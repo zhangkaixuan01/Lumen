@@ -393,7 +393,11 @@ export function NodeHeaderBar({
                         <button
                           type="button"
                           onClick={() => {
-                            switchNodeActiveVersion(nodeId, v.version);
+                            if (!canEditActiveCanvas || locked || lockedByAgent) {
+                              useRuntimeStore.getState().openFullscreenNode(nodeId, false, v.version);
+                            } else {
+                              void switchNodeActiveVersion(nodeId, v.version);
+                            }
                             setVersionMenuOpen(false);
                           }}
                           className="flex min-w-0 flex-1 items-center gap-1.5 truncate text-left cursor-pointer"

@@ -1,3 +1,4 @@
+import { canEditMediaNode, versionOutput, versionSource } from '@/lib/mediaNodeRules';
 import { confirmVersionSelection, versionBaseline, mediaEdit } from './canvasHistory';
 import { isSeedAudio15Model } from '@/config/models/names';
 import { NODE_MODEL_LISTS, tryNormalizeNodeModel } from '@/config/models/normalization';
@@ -14,8 +15,8 @@ import {
   resolveNodeAspectRatioHint,
   resolveAspectAwareTargetDimensions,
 } from './canvasMapping';
-import { nodeVersionSwitchSeq, nodePatchQueue } from './canvasSession';
-import { buildNewMediaNode, isUploadPatch } from './canvasNodeFactory';
+import { getCanvasEpoch, nodeVersionSwitchSeq, nodePatchQueue } from './canvasSession';
+import { buildNewMediaNode, copiedNodeOutput, hasUnloadedVersions, isUploadPatch } from './canvasNodeFactory';
 import { type CanvasStoreState, type CanvasActionContext } from './canvasState';
 import { stopStaleAudioForNode } from './canvasPlayback';
 
@@ -41,32 +42,45 @@ export function createCanvasNodeActions(context: CanvasActionContext): Actions {
     enqueueNodeMutation,
     connectBranch,
   } = context;
-  return {
-    addNode: (modality, position, initialPatch) => {
-      if (!get().canEditActiveCanvas) return '';
-      const existingNodes = get().nodes;
-      const pos = position ?? {
-        x: 240 + (existingNodes.length % 4) * 290,
-        y: 160 + Math.floor(existingNodes.length / 4) * 270,
-      };
-      const placement = initialPatch && isUploadPatch(initialPatch)
-        ? placeUploadedNode(pos, existingNodes, modality, initialPatch)
-        : { position: pos, patch: initialPatch };
-      const { node, apiPayload } = buildNewMediaNode(
-        existingNodes, modality, placement.position, placement.patch,
-      );
-      const nodeId = node.id;
+  function createNode(
+    selectCopy: boolean,
+    ...[modality, position, initialPatch]: Parameters<Actions['addNode']>
+  ) {
+    if (!get().canEditActiveCanvas) return '';
+    const existingNodes = get().nodes;
+    const pos = position ?? {
+      x: 240 + (existingNodes.length % 4) * 290,
+      y: 160 + Math.floor(existingNodes.length / 4) * 270,
+    };
+    const placement = initialPatch && isUploadPatch(initialPatch)
+      ? placeUploadedNode(pos, existingNodes, modality, initialPatch)
+      : { position: pos, patch: initialPatch };
+    const { node, apiPayload } = buildNewMediaNode(
+      existingNodes, modality, placement.position, placement.patch, selectCopy || undefined,
+    );
+    const nodeId = node.id;
 
-      set((state) => {
-        state.nodes.push(node);
-      });
-
-      const canvasId = get().activeCanvasId;
-      if (canvasId) {
-        void enqueueNodeMutation(nodeId, () => createCanvasNodeApi(canvasId, apiPayload));
+    set((state) => {
+      if (selectCopy) {
+        // The next keyboard action belongs to the duplicate, never its source
+        // or the incident edges selected with it by React Flow.
+        for (const original of state.nodes) if (original.selected) original.selected = false;
+        for (const edge of state.edges) if (edge.selected) edge.selected = false;
       }
-      return nodeId;
-    },
+      state.nodes.push(node);
+    });
+
+    if (selectCopy && apiPayload.status === 'done') {
+      useRuntimeStore.getState().setNodeRuntime(nodeId, { status: 'done', progress: 100 });
+    }
+    const canvasId = get().activeCanvasId;
+    if (canvasId) {
+      void enqueueNodeMutation(nodeId, () => createCanvasNodeApi(canvasId, apiPayload));
+    }
+    return nodeId;
+  }
+  return {
+    addNode: (...args) => createNode(false, ...args),
 
     branchDownstreamNode: (sourceNodeId, modality, edgeMeta, extraPatch) => {
       if (!get().canEditActiveCanvas) return '';
@@ -306,13 +320,22 @@ export function createCanvasNodeActions(context: CanvasActionContext): Actions {
       if (!get().canEditActiveCanvas) return null;
       const target = get().nodes.find((n) => n.id === nodeId);
       if (!target || target.type !== 'mediaNode') return null;
-      return get().addNode(
+      if (hasUnloadedVersions(target.data.output)) {
+        useRuntimeStore.getState().showToast(
+          '副本仅包含已加载的版本。要保留完整历史，请在原节点加载版本列表后重新创建副本。',
+          'warning',
+        );
+      }
+      return createNode(
+        true,
         target.data.modality,
         { x: target.position.x + 48, y: target.position.y + 48 },
         {
           ...target.data,
+          created_at: undefined,
+          output: copiedNodeOutput(target.data.output),
           timelineSpec: target.data.timelineSpec,
-          title: `${target.data.title} (副本)`,
+          title: target.data.title.endsWith(' (副本)') ? target.data.title : target.data.title + ' (副本)',
           locked: false,
         },
       );
@@ -322,7 +345,7 @@ export function createCanvasNodeActions(context: CanvasActionContext): Actions {
       if (!get().canEditActiveCanvas) return null;
       const target = get().nodes.find((n) => n.id === nodeId);
       if (!target || target.type !== 'mediaNode') return null;
-      const verRec = versionItem as unknown as Record<string, unknown>;
+      const { id: _oldVersionId, ...snapshot } = versionItem;
       const normVersionModel = tryNormalizeNodeModel(target.data.modality, versionItem.model_id);
       const validModels = NODE_MODEL_LISTS[target.data.modality];
       const resolvedModel =
@@ -340,37 +363,7 @@ export function createCanvasNodeActions(context: CanvasActionContext): Actions {
           executionMode: 'manual',
           prompt: versionItem.prompt,
           model: resolvedModel,
-          output: {
-            text: versionItem.text,
-            url: versionItem.url,
-            thumbnail_url: versionItem.thumbnail_url,
-            mime_type: versionItem.mime_type,
-            model_id: versionItem.model_id,
-            ...(typeof versionItem.is_draft === 'boolean'
-              ? { is_draft: versionItem.is_draft }
-              : {}),
-            resolution: versionItem.resolution,
-            ...(verRec.seed !== undefined ? { seed: verRec.seed as number } : {}),
-            ...(typeof verRec.vendor_task_id === 'string' && verRec.vendor_task_id
-              ? { vendor_task_id: verRec.vendor_task_id }
-              : {}),
-            ...(typeof verRec.last_frame_url === 'string'
-              ? { last_frame_url: verRec.last_frame_url }
-              : {}),
-            ...(typeof verRec.duration === 'number' ? { duration: verRec.duration } : {}),
-            ...(typeof verRec.transcript === 'string' ? { transcript: verRec.transcript } : {}),
-            ...(typeof verRec.track_type === 'string' && verRec.track_type
-              ? { track_type: verRec.track_type }
-              : {}),
-            ...(typeof verRec.track_description === 'string' && verRec.track_description
-              ? { track_description: verRec.track_description }
-              : {}),
-            ...(typeof verRec.dubbed_video_url === 'string' && verRec.dubbed_video_url
-              ? { dubbed_video_url: verRec.dubbed_video_url }
-              : {}),
-            active_version: 1,
-            versions: [{ ...versionItem, version: 1 }],
-          } as MediaNodeData['output'],
+          output: versionOutput({ ...snapshot, version: 1 }),
         },
       );
       if (newId) {
@@ -379,66 +372,34 @@ export function createCanvasNodeActions(context: CanvasActionContext): Actions {
       return newId;
     },
 
-    switchNodeActiveVersion: (nodeId, versionNumber) => {
-      const canvasId = get().activeCanvasId;
-      let didUpdate = false;
-      let pickedPrompt: string | undefined;
-      const prior = get().nodes.find((n) => n.id === nodeId);
-      if (prior?.type !== 'mediaNode') return;
+    switchNodeActiveVersion: async (nodeId, versionNumber) => {
+      const { activeCanvasId: canvasId, canEditActiveCanvas, nodes } = get();
+      const prior = nodes.find((n) => n.id === nodeId);
+      if (prior?.type !== 'mediaNode' || !canEditMediaNode(
+        canEditActiveCanvas, prior.data.locked, useRuntimeStore.getState().nodeRuntime[nodeId]?.lockedByAgent,
+      )) return false;
+      const picked = prior.data.output?.versions?.find((v) => v.version === versionNumber);
+      if (!picked || prior.data.output?.active_version === versionNumber) return false;
+      const pickedPrompt = picked.prompt || undefined;
+      const source = versionSource(picked);
       set((state) => {
         const target = state.nodes.find((n) => n.id === nodeId);
-        if (!target || target.type !== 'mediaNode') return;
-        const versions = target.data.output?.versions ?? [];
-        const picked = versions.find((v) => v.version === versionNumber);
-        if (!picked) return;
-        const pickedRec = picked as unknown as Record<string, unknown>;
-        pickedPrompt = picked.prompt || undefined;
-        const nextPrompt = pickedPrompt || target.data.prompt;
-        target.data.prompt = nextPrompt;
-        const prevOutRec = (target.data.output ?? {}) as Record<string, unknown>;
-        const optStr = (val: unknown): string | null =>
-          typeof val === 'string' && val ? val : null;
-        const nextOutput: Record<string, unknown> = {
-          ...prevOutRec,
-          prompt: nextPrompt,
-          text: picked.text ?? null,
-          url: picked.url ?? null,
-          thumbnail_url: optStr(picked.thumbnail_url),
-          mime_type: picked.mime_type ?? null,
-          model_id: picked.model_id ?? null,
-          is_draft: Boolean(picked.is_draft),
-          vendor_task_id: optStr(pickedRec.vendor_task_id),
-          track_type: optStr(pickedRec.track_type),
-          track_description: optStr(pickedRec.track_description),
-          dubbed_video_url: optStr(pickedRec.dubbed_video_url),
-          resolution: optStr(pickedRec.resolution),
-          ratio: optStr(pickedRec.ratio),
-          output_format: optStr(pickedRec.output_format),
-          seed:
-            pickedRec.seed !== undefined && pickedRec.seed !== null
-              ? (pickedRec.seed as number)
-              : null,
-          last_frame_url: optStr(pickedRec.last_frame_url),
-          duration: typeof pickedRec.duration === 'number' ? pickedRec.duration : null,
-          transcript: typeof pickedRec.transcript === 'string' ? pickedRec.transcript : null,
-          subtitle_srt: typeof pickedRec.subtitle_srt === 'string' ? pickedRec.subtitle_srt : null,
-          subtitle_source_srt:
-            typeof pickedRec.subtitle_source_srt === 'string'
-              ? pickedRec.subtitle_source_srt
-              : null,
-          subtitle_text:
-            typeof pickedRec.subtitle_text === 'string' ? pickedRec.subtitle_text : null,
-          ...('object_key' in prevOutRec || 'object_key' in pickedRec
-            ? { object_key: (pickedRec.object_key as string | null | undefined) ?? null }
-            : {}),
-          active_version: versionNumber,
-          active_version_id: optStr(pickedRec.id) ?? null,
-          versions,
-        };
-        target.data.output = nextOutput as MediaNodeData['output'];
-        didUpdate = true;
+        if (target?.type !== 'mediaNode') return;
+        if (pickedPrompt) target.data.prompt = pickedPrompt;
+        target.data.output = versionOutput(picked, prior.data.output);
+        if (source && target.data.modality !== 'text') {
+          const params = { ...target.data.params };
+          if (source === 'upload') {
+            params.is_uploaded = true;
+            params.source = 'upload';
+            delete params.draft_task_id;
+          } else {
+            delete params.is_uploaded;
+            delete params.source;
+          }
+          target.data.params = params;
+        }
       });
-      if (!didUpdate) return;
       const switchSeq = (nodeVersionSwitchSeq.get(nodeId) ?? 0) + 1;
       nodeVersionSwitchSeq.set(nodeId, switchSeq);
       const committed = get().nodes.find((n) => n.id === nodeId);
@@ -461,23 +422,31 @@ export function createCanvasNodeActions(context: CanvasActionContext): Actions {
           },
           expected: {
             ...versionBaseline(prior.data),
-            ...(pickedPrompt ? { config: { prompt: prior.data.prompt ?? '' } } : {}),
+            config: { locked: false, ...(pickedPrompt ? { prompt: prior.data.prompt ?? '' } : {}) },
           },
         };
         const optimistic = committed.data.output;
-        void enqueueNodeMutation(nodeId, async () => {
+        const epoch = getCanvasEpoch();
+        let confirmed = false;
+        await enqueueNodeMutation(nodeId, async () => {
+          if (get().activeCanvasId !== canvasId || getCanvasEpoch() !== epoch) return;
+          const live = get().nodes.find((n) => n.id === nodeId);
+          if (live?.type !== 'mediaNode' || !canEditMediaNode(
+            get().canEditActiveCanvas, live.data.locked, useRuntimeStore.getState().nodeRuntime[nodeId]?.lockedByAgent,
+          )) throw new Error('节点已锁定或不可用，请重新核对版本');
           // Resolve after the preceding selection finishes, using its own receipt.
           payload.expected.timeline_revision = versionBaseline(prior.data).timeline_revision;
           const updated = await updateCanvasNodeApi(canvasId, nodeId, payload);
           if (!updated) return;
           const spec = updated.config?.timeline_spec as Record<string, unknown> | undefined;
           confirmVersionSelection(optimistic, updated.output, Number(spec?.revision ?? 0));
-          if (nodeVersionSwitchSeq.get(nodeId) !== switchSeq) return;
+          if (getCanvasEpoch() !== epoch || nodeVersionSwitchSeq.get(nodeId) !== switchSeq) return;
           runWithoutTemporalHistory(() => {
             if (
               get().activeCanvasId === canvasId &&
               nodeVersionSwitchSeq.get(nodeId) === switchSeq
             ) {
+              confirmed = true;
               get().upsertServerNodesAndEdges(
                 [updated as unknown as Record<string, unknown>],
                 [],
@@ -485,7 +454,24 @@ export function createCanvasNodeActions(context: CanvasActionContext): Actions {
             }
           });
         });
+        // A rejected write may race with a new edit. Roll back only the parts
+        // of this exact optimistic selection still visible on the same canvas.
+        if (!confirmed && getCanvasEpoch() === epoch && get().activeCanvasId === canvasId &&
+            nodeVersionSwitchSeq.get(nodeId) === switchSeq) {
+          const live = get().nodes.find((n) => n.id === nodeId);
+          if (live?.type === 'mediaNode' && live.data.output === optimistic) {
+            runWithoutTemporalHistory(() => set((state) => {
+              const target = state.nodes.find((n) => n.id === nodeId);
+              if (target?.type !== 'mediaNode') return;
+              target.data.output = prior.data.output;
+              if (live.data.prompt === d.prompt) target.data.prompt = prior.data.prompt;
+              if (live.data.params === d.params) target.data.params = prior.data.params;
+            }));
+          }
+        }
+        return confirmed;
       }
+      return !canvasId;
     },
 
     hasPendingNodeMutation: (nodeId) => nodePatchQueue.has(nodeId),
@@ -535,11 +521,39 @@ export function createCanvasNodeActions(context: CanvasActionContext): Actions {
       if (persist && canvasId && committed && committed.type === 'mediaNode') {
         if (previous?.type !== 'mediaNode') return Promise.resolve();
         const payload = mediaEdit(committed.data, previous.data, patch);
-        return enqueueNodeMutation(
-          nodeId,
-          () => updateCanvasNodeApi(canvasId, nodeId, payload),
-          options,
-        );
+        const output = patch.output && committed.data.output;
+        const last = output?.versions?.at(-1);
+        if (!output || last?.source !== 'upload' ||
+            last.version !== output.active_version || output.active_version === previous.data.output?.active_version) {
+          return enqueueNodeMutation(nodeId, () => updateCanvasNodeApi(canvasId, nodeId, payload), options);
+        }
+        const epoch = getCanvasEpoch();
+        const seq = nodeVersionSwitchSeq.get(nodeId);
+        return enqueueNodeMutation(nodeId, async () => {
+          // Append only this file. Echoing the displayed history could restore
+          // expired entries or overwrite edits to older versions.
+          const updated = await updateCanvasNodeApi(canvasId, nodeId, {
+            ...payload,
+            output: { ...output, versions: [last] },
+            expected: {
+              ...payload.expected,
+              ...versionBaseline(previous.data),
+              ...(previous.data.modality === 'text' ? { output_text: previous.data.output?.text ?? '' } : {}),
+              config: { ...(payload.expected?.config as object), locked: false },
+            },
+          });
+          if (!updated?.output || getCanvasEpoch() !== epoch || get().activeCanvasId !== canvasId) return;
+          const spec = updated.config?.timeline_spec as Record<string, unknown> | undefined;
+          confirmVersionSelection(output, updated.output, Number(spec?.revision ?? 0));
+          const live = get().nodes.find((node) => node.id === nodeId);
+          if (live?.type !== 'mediaNode' || live.data.output !== output || nodeVersionSwitchSeq.get(nodeId) !== seq) return;
+          // The server may renumber a collision or evict history. Preserve
+          // independent optimistic title, prompt and geometry edits.
+          runWithoutTemporalHistory(() => set((state) => {
+            const target = state.nodes.find((node) => node.id === nodeId);
+            if (target?.type === 'mediaNode') target.data.output = updated.output;
+          }));
+        }, options);
       }
       return persist ? (nodePatchQueue.get(nodeId) ?? Promise.resolve()) : Promise.resolve();
     },

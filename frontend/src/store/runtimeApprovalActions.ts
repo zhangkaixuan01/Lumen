@@ -1,6 +1,6 @@
 import { registerKnownStyleMeta, buildFallbackStyleRefs } from './styleReferences';
 import { useChatStreamStore } from '@/store/useChatStreamStore';
-import { type ReceptionMessage, type SelectedStyleRef } from '@/types/canvas';
+import { type ReceptionMessage, type SelectedStyleRef, type TaskBoardItem } from '@/types/canvas';
 import { type QueuedSteerItem, type RuntimeStoreState, type RuntimeActionContext } from './runtimeState';
 import { isOptimisticUserMessage, resolveMcpWaitingSteps } from './runtimeSelectors';
 
@@ -17,6 +17,30 @@ type Actions = Pick<RuntimeStoreState,
   | 'clearQueuedSteers'
   | 'setThreadContextUsage'
 >;
+
+export function pruneApprovalSelections(
+  selections: RuntimeStoreState['approvalSelections'],
+  tasks: TaskBoardItem[],
+) {
+  if (!Object.keys(selections).length) return selections;
+  const byId = new Map(tasks.map((task) => [task.id, task]));
+  let next = selections;
+  for (const [runId, entry] of Object.entries(selections)) {
+    const skipped = new Map(entry.skipped);
+    for (const [id, batchId] of skipped) {
+      const task = byId.get(id);
+      if (!task || (task.runId && task.runId !== runId) || (task.batchId ?? 1) !== batchId ||
+        task.supersededUnapproved || ['completed', 'cancelled', 'failed'].includes(task.status)) {
+        skipped.delete(id);
+      }
+    }
+    if (skipped.size === entry.skipped.size) continue;
+    if (next === selections) next = { ...selections };
+    if (skipped.size) next[runId] = { ...entry, skipped };
+    else delete next[runId];
+  }
+  return next;
+}
 
 export function createRuntimeApprovalActions(context: RuntimeActionContext): Actions {
   const { set, get } = context;

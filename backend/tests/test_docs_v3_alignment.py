@@ -292,7 +292,7 @@ def test_seed_audio_v3_protocols_subtitles_and_presets() -> None:
     p10 = aud_prov.build_audio_create_payload(
         AudioGenerationRequest(
             model_id="seed-audio-1.0",
-            text="A" * 3500,
+            text="A" * 3000,
             audio_format="mp3",
             sample_rate=40000,
             speech_rate=999,

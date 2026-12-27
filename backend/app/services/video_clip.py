@@ -36,6 +36,7 @@ from app.core.events import CanvasEvent
 from app.models.asset import Asset
 from app.models.base import generate_id
 from app.models.canvas import CanvasEdge, CanvasNode
+from app.services.clip_range import valid_clip_span
 from app.services.image_studio import (
     MAX_STUDIO_IMAGE_PIXELS,
     SubprocessCancelToken,
@@ -43,6 +44,7 @@ from app.services.image_studio import (
     reset_subprocess_cancel_token,
     run_ffmpeg_killable,
 )
+from app.services.subtitle_timing import SubtitleTimingError, has_timing, slice_timed_track, target_subtitles
 from app.storage import StorageProvider, get_storage_provider
 from app.storage.auth import normalize_storage_object_key
 from app.storage.base import cleanup_orphan_storage_keys
@@ -61,11 +63,6 @@ _VIDEO_STREAM_RE = re.compile(r"Stream #\d+:\d+[^:]*:\s*Video:([^\n]*)")
 _VIDEO_DIM_RE = re.compile(r"\b(\d{2,5})x(\d{2,5})\b")
 _DISPLAYMATRIX_ROT_RE = re.compile(r"displaymatrix:\s*rotation\s+of\s+(-?\d+(?:\.\d+)?)\s*degrees", re.IGNORECASE)
 _ROTATE_TAG_RE = re.compile(r"\brotate\s*:\s*(-?\d+)\b", re.IGNORECASE)
-_HMS_DOT_RE = re.compile(r"(\d{2}:\d{2}:\d{2})[.,](\d{1,3})")
-_MS_ARROW_RE = re.compile(
-    r"(?<![:\d])(\d{2}:\d{2})[.,](\d{1,3})(\s*-->\s*)(?:(\d{2}:\d{2}:\d{2})|(\d{2}:\d{2}))[.,](\d{1,3})"
-)
-_SRT_TIMELINE_RE = re.compile(r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})")
 
 
 class VideoClipSegmentSpec(BaseModel):
@@ -201,90 +198,20 @@ def build_normalized_srt(
     """Normalize existing SRT timestamps (shifting by `-clip_start_sec` and dropping out-of-window cues
     when trimming) or auto-convert plain dialogue lines into UTF-8 SRT.
     """
-    txt = (raw_text or "").lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").strip()
-    txt = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", txt)
-    txt = re.sub(r"\s*```$", "", txt).strip()
+    txt = target_subtitles(raw_text or "")
     if not txt:
         return ""
-
-    # Bilingual dubbing subtitle markdown contains both target & source SRT sections with identical
-    # timestamps; extract only the target-language section so burned captions never overlap!
-    tgt_section_match = re.search(
-        r"(?:^|\n)##\s*目标语言字幕\s*\n(.*?)(?=\n##\s+|$)",
-        txt,
-        flags=re.DOTALL,
-    )
-    if tgt_section_match is not None:
-        extracted_tgt = tgt_section_match.group(1).strip()
-        extracted_tgt = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", extracted_tgt)
-        extracted_tgt = re.sub(r"\s*```$", "", extracted_tgt).strip()
-        if extracted_tgt:
-            txt = extracted_tgt
-
-    if "-->" in txt:
-        raw_lines = txt.splitlines()
-        cleaned_lines: list[str] = []
-        seen_cue = False
-        for ln in raw_lines:
-            stripped = ln.strip()
-            if not seen_cue and stripped.startswith("#"):
-                continue
-            if "-->" in stripped or stripped.isdigit():
-                seen_cue = True
-            cleaned_lines.append(ln)
-        joined = "\n".join(cleaned_lines).strip()
-
-        def _fix_short_arrow(match: re.Match[str]) -> str:
-            s_mmss, s_ms, arrow, e_hms, e_mmss, e_ms = match.groups()
-            s_full = f"00:{s_mmss},{s_ms.ljust(3, '0')[:3]}"
-            e_base = e_hms or f"00:{e_mmss}"
-            e_full = f"{e_base},{e_ms.ljust(3, '0')[:3]}"
-            return f"{s_full}{arrow}{e_full}"
-
-        joined = _MS_ARROW_RE.sub(_fix_short_arrow, joined)
-        joined = _HMS_DOT_RE.sub(
-            lambda m: f"{m.group(1)},{m.group(2).ljust(3, '0')[:3]}",
-            joined,
-        )
-        blocks = [b.strip() for b in re.split(r"\n\s*\n", joined) if b.strip()]
-        normalized_blocks: list[str] = []
-        has_window = clip_start_sec > 0.0 or clip_end_sec is not None
-        win_st = max(0.0, float(clip_start_sec or 0.0))
-        win_ed = float(clip_end_sec) if clip_end_sec is not None else (win_st + max(0.2, float(total_duration or 0.0)))
-        win_dur = max(0.2, win_ed - win_st)
-        cue_idx = 1
-        for blk in blocks:
-            b_lines = [x.strip() for x in blk.splitlines() if x.strip()]
-            if not b_lines:
-                continue
-            arrow_pos = next((i for i, l_str in enumerate(b_lines) if "-->" in l_str), -1)
-            if arrow_pos == -1:
-                continue
-            ts_line = b_lines[arrow_pos]
-            body_lines = b_lines[arrow_pos + 1 :]
-            if not body_lines:
-                continue
-            if has_window:
-                tm = _SRT_TIMELINE_RE.search(ts_line)
-                if tm is not None:
-                    ms1 = tm.group(4).ljust(3, "0")[:3]
-                    ms2 = tm.group(8).ljust(3, "0")[:3]
-                    c_start = int(tm.group(1)) * 3600 + int(tm.group(2)) * 60 + int(tm.group(3)) + int(ms1) / 1000.0
-                    c_end = int(tm.group(5)) * 3600 + int(tm.group(6)) * 60 + int(tm.group(7)) + int(ms2) / 1000.0
-                    if c_end <= win_st + 1e-3 or c_start >= win_ed - 1e-3:
-                        continue
-                    shifted_st = max(0.0, c_start - win_st)
-                    shifted_ed = min(win_dur, c_end - win_st)
-                    if shifted_ed <= shifted_st + 0.02:
-                        continue
-                    ts_line = f"{_format_srt_timestamp(shifted_st)} --> {_format_srt_timestamp(shifted_ed)}"
-            normalized_blocks.append("\n".join([str(cue_idx), ts_line, *body_lines]))
-            cue_idx += 1
-        if normalized_blocks:
-            return "\n\n".join(normalized_blocks) + "\n"
-        if has_window:
-            # All timed cues fell outside `[win_st, win_ed]`; return empty SRT rather than re-segmenting!
-            return ""
+    if has_timing(txt):
+        try:
+            return slice_timed_track(
+                txt,
+                start=max(0.0, clip_start_sec),
+                end=clip_end_sec,
+                duration=clip_end_sec or total_duration,
+                validate_duration=False,  # A trim window is shorter than the original track.
+            )
+        except SubtitleTimingError as exc:
+            raise ValueError(str(exc)) from exc
 
     # Plain prose / dialogue lines -> auto-segment across `total_duration`
     raw_clauses = [
@@ -301,11 +228,11 @@ def build_normalized_srt(
         else:
             clauses.append(line)
 
-    clauses = [c for c in clauses if c][:60]
+    clauses = [c for c in clauses if c]
     if not clauses:
         return ""
 
-    dur_budget = max(0.4, float(total_duration or 4.0))
+    dur_budget = max(0.2, float(total_duration or 4.0))
     weights = [max(1, len(c)) for c in clauses]
     weight_sum = sum(weights)
     cues: list[str] = []
@@ -315,7 +242,8 @@ def build_normalized_srt(
             end_t = dur_budget
         else:
             seg = dur_budget * (w / weight_sum)
-            end_t = min(dur_budget, max(cursor + 0.15, cursor + seg))
+            minimum = min(0.15, dur_budget / len(clauses))
+            end_t = min(dur_budget - (len(clauses) - idx) * minimum, cursor + max(seg, minimum))
         cues.append(f"{idx}\n{_format_srt_timestamp(cursor)} --> {_format_srt_timestamp(end_t)}\n{clause}")
         cursor = end_t
     return "\n\n".join(cues) + "\n"
@@ -382,10 +310,13 @@ def _run_video_clips_pipeline_sync(
     clip_specs: list[tuple[float, float, str]],
     raw_subtitle_text: str,
     work_dir: Path,
+    require_subtitles: bool = False,
+    through_eof: bool = False,
 ) -> list[tuple[str, bytes, bytes | None, float]]:
     """Execute FFmpeg trim/split/subtitle-burn jobs inside `work_dir` (`cwd=work_dir`)."""
     outputs: list[tuple[str, bytes, bytes | None, float]] = []
     for idx, (st_sec, ed_sec, seg_title) in enumerate(clip_specs):
+        st_sec, ed_sec = round(st_sec, 3), round(ed_sec, 3)
         seg_dur = max(0.2, ed_sec - st_sec)
         seg_dir = work_dir / f"seg_{idx:02d}"
         seg_dir.mkdir(parents=True, exist_ok=True)
@@ -404,20 +335,16 @@ def _run_video_clips_pipeline_sync(
                 vf_parts.append(SUBTITLE_FORCE_STYLE)
                 has_subtitles = True
 
+        if require_subtitles and not has_subtitles:
+            raise ValueError("选段内没有可烧录的有效字幕。请检查字幕时间码或调整选段。")
+        open_tail = through_eof and idx == len(clip_specs) - 1
         out_mp4 = seg_dir / f"clip_{idx:02d}.mp4"
         if has_subtitles:
             # Frame-accurate trim + PTS reset BEFORE burning `subs.srt` avoids `-ss` before `-i` keyframe drift!
-            v_trim_prefix = (
-                f"trim=start={st_sec:.3f}:duration={seg_dur:.3f},setpts=PTS-STARTPTS"
-                if st_sec > 0.001
-                else f"trim=duration={seg_dur:.3f},setpts=PTS-STARTPTS"
-            )
+            trim = f"trim=start={st_sec:.3f}" + ("" if open_tail else f":duration={seg_dur:.3f}")
+            v_trim_prefix = f"{trim},setpts=PTS-STARTPTS"
             if has_audio:
-                a_trim_expr = (
-                    f"atrim=start={st_sec:.3f}:duration={seg_dur:.3f},asetpts=PTS-STARTPTS"
-                    if st_sec > 0.001
-                    else f"atrim=duration={seg_dur:.3f},asetpts=PTS-STARTPTS"
-                )
+                a_trim_expr = f"a{trim},asetpts=PTS-STARTPTS"
                 fc_sub = f"[0:v]{v_trim_prefix},{','.join(vf_parts)}[vout];[0:a]{a_trim_expr}[aout]"
                 cmd = [
                     ffmpeg_exe,
@@ -476,8 +403,7 @@ def _run_video_clips_pipeline_sync(
                 "-hide_banner",
                 "-ss",
                 f"{st_sec:.3f}",
-                "-t",
-                f"{seg_dur:.3f}",
+                *([] if open_tail else ["-t", f"{seg_dur:.3f}"]),
                 "-i",
                 str(src_video_path.resolve()),
                 "-vf",
@@ -661,7 +587,7 @@ async def execute_node_video_clip(
                             ed = float(payload.end_sec) if payload.end_sec is not None else total_dur
                             if probed_total_dur > 0:
                                 ed = min(ed, probed_total_dur)
-                            if ed - st < 0.2:
+                            if not valid_clip_span(st, ed):
                                 raise HTTPException(
                                     status_code=400,
                                     detail="裁剪片段有效时长不能少于 0.2 秒，请检查起止时间范围",
@@ -675,7 +601,7 @@ async def execute_node_video_clip(
                                     ed = float(seg.end_sec)
                                     if probed_total_dur > 0:
                                         ed = min(ed, probed_total_dur)
-                                    if ed - st < 0.2:
+                                    if not valid_clip_span(st, ed):
                                         raise HTTPException(
                                             status_code=400,
                                             detail=f"第 {idx + 1} 段起止时间无效（有效时长至少 0.2 秒）",
@@ -684,7 +610,7 @@ async def execute_node_video_clip(
                                     clip_specs.append((st, ed, seg_t[:200]))
                             else:
                                 n_parts = int(payload.split_count)
-                                if total_dur < n_parts * 0.2:
+                                if not valid_clip_span(0, total_dur, count=n_parts):
                                     raise HTTPException(
                                         status_code=400,
                                         detail="原视频时长过短，无法拆分为指定段数",
@@ -702,6 +628,8 @@ async def execute_node_video_clip(
                             has_audio=has_audio,
                             clip_specs=clip_specs,
                             raw_subtitle_text=raw_sub_text,
+                            require_subtitles=payload.mode == "burn_subtitles",
+                            through_eof=payload.end_sec is None and not payload.segments,
                             work_dir=tmpdir,
                         )
                 except subprocess.TimeoutExpired as exc:

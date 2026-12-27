@@ -86,6 +86,7 @@ async def generate_sandbox(
             None,
             svg_bytes,
             "image/svg+xml",
+            sandbox_video_preview=node.node_type == "video",
             owner_user_id=owner_user_id,
             prompt=prompt,
             pending_assets=pending_assets,

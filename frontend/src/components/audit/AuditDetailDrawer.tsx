@@ -286,7 +286,7 @@ export function AuditDetailDrawer({
 
   const catMeta = detail ? getCategoryMeta(detail.category) : null;
   const statusMeta = detail ? getStatusMeta(detail.status) : null;
-  const basisMeta = detail ? getCostBasisMeta(detail.cost_basis) : null;
+  const basisMeta = detail ? getCostBasisMeta(detail.cost_basis, detail.status, detail.error_code, detail.pricing_detail?.note) : null;
   const promptText = detail ? extractFullPromptText(detail) : '';
   const inputMediaRefs = detail ? extractMediaRefs(detail.input_payload, 10) : [];
   const outputMediaRefs = detail ? extractMediaRefs(detail.output_payload, 10) : [];
@@ -421,7 +421,9 @@ export function AuditDetailDrawer({
             <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 rounded-[12px] border border-line bg-control/60 px-3.5 py-2.5">
               <div className="flex items-baseline gap-2">
                 <span className="font-mono text-[20px] leading-none font-semibold tracking-[-0.02em] text-fg tabular-nums">
-                  {formatCostCny(detail.cost_cny, true)}
+                  {detail.cost_cny === 0 && (detail.cost_basis === 'unknown' || detail.status === 'running')
+                    ? '—'
+                    : formatCostCny(detail.cost_cny, true)}
                 </span>
                 <Badge tone={basisMeta.tone}>{basisMeta.full}</Badge>
               </div>

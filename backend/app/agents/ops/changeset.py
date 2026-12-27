@@ -51,6 +51,8 @@ from app.services.library_ops import (
     is_asset_owner,
     soft_delete_asset_in_place,
 )
+from app.services.post_commit import flush_pending_user_revocations, queue_cancellation
+from app.services.run_termination import sync_cancelled_run
 from app.storage import get_storage_provider
 from app.storage.auth import extract_storage_object_key
 
@@ -1226,6 +1228,31 @@ async def execute_confirmed_delete(
     }
 
 
+async def _commit_revert(db: AsyncSession, run: AgentRun, *, mark_reverted: bool, cancelled: bool) -> None:
+    if mark_reverted and run.thread_id:
+        messages = await db.scalars(
+            select(Message)
+            .where(
+                Message.thread_id == run.thread_id,
+                Message.sender_role == "assistant",
+                Message.metadata_json["run_id"].as_string() == run.id,
+            )
+            .order_by(Message.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        for message in messages:
+            message.metadata_json = {**message.metadata_json, "reverted": True}
+    cost = await sync_cancelled_run(db, run) if cancelled else None
+    await db.commit()
+    await flush_pending_user_revocations(db)
+    if cost is not None:
+        await _safe_publish(
+            run.canvas_id,
+            CanvasEvent(type="run.cost", canvas_id=run.canvas_id, run_id=run.id, thread_id=run.thread_id, data=cost),
+        )
+
+
 async def revert_run_changeset(
     *,
     db: AsyncSession,
@@ -1234,6 +1261,7 @@ async def revert_run_changeset(
 ) -> dict[str, Any]:
     """Conflict-aware lossless revert of an AgentRun's changeset under row lock & emit `run.reverted`."""
     is_pg = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
+    await begin_sqlite_canvas_write(db, run.canvas_id)
     stmt = select(AgentRun).where(AgentRun.id == run.id).execution_options(populate_existing=True)
     if is_pg:
         stmt = stmt.with_for_update()
@@ -1278,6 +1306,8 @@ async def revert_run_changeset(
                     TaskItem.run_id == locked_run.id,
                     TaskItem.status.in_(("pending", "ready", "running")),
                 )
+                .order_by(TaskItem.id)
+                .with_for_update()
                 .execution_options(populate_existing=True)
             )
         ).all()
@@ -1285,21 +1315,12 @@ async def revert_run_changeset(
     cancelled_task_notifications: list[tuple[str, str | None]] = []
     lingering_node_ids: set[str] = set()
     if lingering_tasks:
-        from app.core.redis import set_run_cancelled, set_task_cancelled
-
-        try:
-            await set_run_cancelled(locked_run.id)
-        except Exception:
-            pass
-
+        queue_cancellation(db, "run", locked_run.id)
         for lt in lingering_tasks:
             lt.status = "cancelled"
             lt.progress = 0
             lt.error_message = "任务已随撤销取消"
-            try:
-                await set_task_cancelled(lt.id)
-            except Exception:
-                pass
+            queue_cancellation(db, "task", lt.id)
             cancelled_task_notifications.append((lt.id, lt.target_node_id))
             if lt.target_node_id:
                 lingering_node_ids.add(lt.target_node_id)
@@ -1366,24 +1387,7 @@ async def revert_run_changeset(
                 state["reverted"] = True
             locked_run.state = state
             flag_modified(locked_run, "state")
-            if mark_empty_reverted and cancelled_confirmations and locked_run.thread_id:
-                thread_msgs_empty = list(
-                    (
-                        await db.scalars(
-                            select(Message).where(
-                                Message.thread_id == locked_run.thread_id,
-                                Message.sender_role == "assistant",
-                            )
-                        )
-                    ).all()
-                )
-                for tm in thread_msgs_empty:
-                    mmeta = dict(tm.metadata_json or {})
-                    if mmeta.get("run_id") == locked_run.id:
-                        mmeta["reverted"] = True
-                        tm.metadata_json = mmeta
-                        flag_modified(tm, "metadata_json")
-            await db.commit()
+            await _commit_revert(db, locked_run, mark_reverted=mark_empty_reverted, cancelled=bool(lingering_tasks))
             for rnd in reset_empty_nodes:
                 await _safe_publish(
                     locked_run.canvas_id,
@@ -1546,26 +1550,6 @@ async def revert_run_changeset(
         locked_run.state = state
         flag_modified(locked_run, "state")
 
-    if should_mark_reverted:
-        # Persist `reverted: True` on assistant Message(s) belonging to this Run
-        if locked_run.thread_id:
-            thread_msgs = list(
-                (
-                    await db.scalars(
-                        select(Message).where(
-                            Message.thread_id == locked_run.thread_id,
-                            Message.sender_role == "assistant",
-                        )
-                    )
-                ).all()
-            )
-            for tm in thread_msgs:
-                mmeta = dict(tm.metadata_json or {})
-                if mmeta.get("run_id") == locked_run.id:
-                    mmeta["reverted"] = True
-                    tm.metadata_json = mmeta
-                    flag_modified(tm, "metadata_json")
-
     from app.agents.character_cards import merge_production_bible
 
     sibling_cids_by_folder: dict[str, list[str]] = {}
@@ -1623,7 +1607,7 @@ async def revert_run_changeset(
                     fld_id,
                 )
 
-    await db.commit()
+    await _commit_revert(db, locked_run, mark_reverted=should_mark_reverted, cancelled=bool(lingering_tasks))
 
     if batch.pending_storage_deletes:
         try:

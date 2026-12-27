@@ -189,6 +189,7 @@ async def _run_single_turn(
     model: str,
     db_name: str,
     canvas_settings: dict[str, Any] | None = None,
+    character_ids: list[str] | None = None,
     prior_answer: str = "",
     model_response: ModelResponse | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], str]:
@@ -231,7 +232,7 @@ async def _run_single_turn(
                 thread_id=thd.id,
                 goal=goal,
                 status="planning",
-                state={"run_config": {"model": model, "thinking_effort": "auto"}},
+                state={"run_config": {"model": model, "thinking_effort": "auto", "character_ids": character_ids or []}},
             )
             db.add(run)
             await db.commit()
@@ -297,10 +298,53 @@ _CANVAS_MEMORY_QUESTION = (
         "本画布的记忆里有什么？再把它写入文本节点。",
         "基于本画布的记忆，对比两个角色的画面风格是什么？",
         "What is the difference between this canvas's memory and project memory?",
+        "本画布的记忆有哪些？若未设置就记住主色是青色。",
+        "当前画布的记忆有哪些？如果为空请添加一条‘配色选蓝色’。",
+        "当前画布的记忆有哪些？如果没有就写一段分镜。",
+        "What is in this canvas's memory, if empty set the lead to Sam?",
+        "What are this canvas's memories, delete the oldest one.",
+        "本画布的记忆若没有请设置主色为白色，当前主色是什么？",
+        "What are this canvas's memories? If empty, remember the lead is Sam.",
     ],
 )
 def test_memory_question_does_not_disable_tools_for_mixed_tasks(goal: str) -> None:
     assert not is_canvas_memory_question(goal)
+
+
+@pytest.mark.parametrize("suffix", ["若没有只答未设置。", "如果没有，请只回答未设置。", "不要猜测。"])
+def test_memory_question_keeps_answer_only_suffixes(suffix: str) -> None:
+    assert is_canvas_memory_question(f"当前画布的记忆有哪些？{suffix}")
+
+
+@pytest.mark.parametrize(("prompt", "expected"), [("请核对@青禾的外貌和服饰。", True), ("请把@青禾重命名。", False)])
+async def test_visual_card_review_on_empty_canvas(tmp_path, monkeypatch, prompt, expected):
+    from unittest.mock import AsyncMock
+
+    from app.agents.perception import PerceptionBundle
+
+    perceive = AsyncMock(return_value=PerceptionBundle(context_block="定妆感知命中"))
+    monkeypatch.setattr("app.orchestration.session_runner._call_perceive_media_nodes", perceive)
+    _, seen, _ = await _run_single_turn(
+        tmp_path,
+        monkeypatch,
+        goal=prompt,
+        model="deepseek:deepseek-flash",
+        db_name="card.db",
+        character_ids=["c1"],
+        canvas_settings={
+            "character_cards": [
+                {"id": "c1", "name": "青禾", "avatar_url": "https://a.invalid/character.png"},
+                {"id": "c2", "name": "明月", "avatar_url": "https://b.invalid/character.png"},
+            ]
+        },
+    )
+    assert ("定妆感知命中" in seen["prompt"]) is expected
+    if expected:
+        assert perceive.await_args.kwargs["nodes"] == []
+        assert [c["id"] for c in perceive.await_args.kwargs["character_cards"]] == ["c1"]
+        assert perceive.await_args.kwargs["deps"].canvas_id
+    else:
+        perceive.assert_not_awaited()
 
 
 @pytest.mark.parametrize("enabled", [False, True])

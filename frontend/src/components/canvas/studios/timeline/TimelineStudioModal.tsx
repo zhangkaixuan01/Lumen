@@ -1,3 +1,5 @@
+import { audioOverruns } from './timelineAudio';
+import { SubtitleImportError } from './subtitleImport';
 import { getCanvasEpoch, getCanvasSessionGeneration } from '@/store/canvasSession';
 import { useTimelineJobPolling } from './useTimelineJobPolling';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -61,6 +63,7 @@ import {
   planInitialTimeline,
   round2,
   round3,
+  computeTimelineLayout,
   validateSpecForRender,
 } from './timelineMath';
 import { TimelineStudioContext, type TimelineStudioContextValue } from './TimelineStudioContext';
@@ -480,11 +483,19 @@ export function TimelineStudioModal() {
 
   const runAction = useCallback(
     (fn: (spec: TimelineSpec) => ActionResult, opts?: { coalesceKey?: string }): boolean => {
-      const res = fn(state.spec);
+      let res: ActionResult;
+      try {
+        res = fn(state.spec);
+      } catch (err) {
+        if (!(err instanceof SubtitleImportError)) throw err;
+        showToast(err.message, 'warning');
+        return false;
+      }
       if ('error' in res) {
         showToast(res.error, 'warning');
         return false;
       }
+      if (res.confirmation && !window.confirm(res.confirmation + '\n确定按上述方式导入并替换当前字幕轨吗？')) return false;
       state.commit(() => res.spec, { ...opts, select: res.select, pauseAt: res.pauseAt });
       if (res.message) {
         showToast(res.message, 'info');
@@ -614,7 +625,20 @@ export function TimelineStudioModal() {
           ? cs.nodes.filter((n) => !extractRawTimelineSpec(n))
           : cs.nodes;
       const plan = planInitialTimeline(candidateNodes, cs.edges, initialNodeIds);
-      const built = buildInitialTimelineSpec(plan, measuredDurationsRef.current);
+      let built: TimelineSpec;
+      try {
+        built = buildInitialTimelineSpec(plan, measuredDurationsRef.current, {
+          onSubtitleWarning(message) {
+            if (!window.confirm(message + '\n确定按上述方式导入字幕吗？')) {
+              throw new SubtitleImportError('已跳过字幕导入，原文本节点已保留');
+            }
+          },
+        });
+      } catch (err) {
+        if (!(err instanceof SubtitleImportError)) throw err;
+        showToast(err.message, 'warning');
+        built = buildInitialTimelineSpec({ ...plan, subtitleNode: null }, measuredDurationsRef.current);
+      }
       const initialTitle = `${curTitle} · 成片工程`;
       latestNodeIdRef.current = null;
       setTrackedNodeId(null);
@@ -777,6 +801,10 @@ export function TimelineStudioModal() {
       const postSaveNodeId = state.getNodeId();
       const postSaveRev = state.getBaseRevision();
       const postSaveSpec = state.getLatestSpec();
+      const over = audioOverruns(postSaveSpec, computeTimelineLayout(postSaveSpec).total_duration_sec);
+      if (over.length && !window.confirm(
+        over.map(item => item.message).join('\n') + '\n按当前片长继续导出吗？取消后可在导出面板延长末镜。',
+      )) return;
       const postSaveSeq = state.getSeq();
       const sessionEpoch = state.getSessionEpoch();
       const targetId =

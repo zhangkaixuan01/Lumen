@@ -7,51 +7,9 @@
 import { API_BASE, authHeaders } from '@/api/client';
 import { getCanvasStoreState } from '@/store/canvasStoreRegistry';
 import { getOrCreateDevSingleton } from '@/store/devSingleton';
-import type { LumenMediaNode, LumenNode, NodeModality } from '@/types/canvas';
+import type { LumenMediaNode, LumenNode } from '@/types/canvas';
 
-const IMAGE_EXTS = new Set(['jpg', 'jpeg', 'png', 'webp', 'svg', 'gif']);
-const VIDEO_EXTS = new Set(['mp4', 'mov', 'webm', 'm4v']);
-const AUDIO_EXTS = new Set(['mp3', 'wav', 'flac', 'aac', 'ogg', 'm4a']);
-const TEXT_EXTS = new Set(['txt', 'md', 'csv', 'json']);
-
-export function validateMediaUploadFile(file: File): {
-  ok: boolean;
-  modality: NodeModality;
-  error?: string;
-} {
-  const ext = (file.name.split('.').pop() || '').toLowerCase();
-  const mime = (file.type || '').toLowerCase();
-
-  if (mime.startsWith('image/') || IMAGE_EXTS.has(ext)) {
-    if (file.size > 30 * 1024 * 1024) {
-      return { ok: false, modality: 'image', error: `图片「${file.name}」超过 30MB 上限` };
-    }
-    return { ok: true, modality: 'image' };
-  }
-  if (mime.startsWith('video/') || VIDEO_EXTS.has(ext)) {
-    if (file.size > 500 * 1024 * 1024) {
-      return { ok: false, modality: 'video', error: `视频「${file.name}」超过 500MB 上限` };
-    }
-    return { ok: true, modality: 'video' };
-  }
-  if (mime.startsWith('audio/') || AUDIO_EXTS.has(ext)) {
-    if (file.size > 50 * 1024 * 1024) {
-      return { ok: false, modality: 'audio', error: `音频「${file.name}」超过 50MB 上限` };
-    }
-    return { ok: true, modality: 'audio' };
-  }
-  if (mime.startsWith('text/') || TEXT_EXTS.has(ext)) {
-    if (file.size > 20 * 1024 * 1024) {
-      return { ok: false, modality: 'text', error: `文档「${file.name}」超过 20MB 上限` };
-    }
-    return { ok: true, modality: 'text' };
-  }
-  return {
-    ok: false,
-    modality: 'image',
-    error: `不支持的文件格式「${file.name}」（支持 JPG/PNG/WEBP、MP4/MOV、MP3/WAV/FLAC/AAC/OGG/M4A）`,
-  };
-}
+export { validateMediaUploadFile } from './mediaFileRules';
 
 export function loadImageElement(url: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
@@ -123,18 +81,21 @@ export async function splitGridImageToFiles(
   const img = await loadImageElement(url);
   const natW = Math.max(1, img.naturalWidth || img.width || 1080);
   const natH = Math.max(1, img.naturalHeight || img.height || 1080);
-  const cellW = Math.max(1, Math.floor(natW / safeCols));
-  const cellH = Math.max(1, Math.floor(natH / safeRows));
+  if (natW < safeCols || natH < safeRows) throw new Error('图片像素不足，请选择更小的宫格');
+  // Round absolute boundaries so adjacent tiles share an edge and the last
+  // edge lands exactly on the original width / height.
+  const x = (col: number) => Math.round(natW * col / safeCols);
+  const y = (row: number) => Math.round(natH * row / safeRows);
 
   const out: { file: File; row: number; col: number; label: string }[] = [];
   for (let r = 0; r < safeRows; r += 1) {
     for (let c = 0; c < safeCols; c += 1) {
       const cvs = document.createElement('canvas');
-      cvs.width = Math.max(1, cellW);
-      cvs.height = Math.max(1, cellH);
+      cvs.width = x(c + 1) - x(c);
+      cvs.height = y(r + 1) - y(r);
       const ctx = cvs.getContext('2d');
-      if (!ctx) continue;
-      ctx.drawImage(img, c * cellW, r * cellH, cellW, cellH, 0, 0, cvs.width, cvs.height);
+      if (!ctx) throw new Error('浏览器不支持 2D Canvas');
+      ctx.drawImage(img, x(c), y(r), cvs.width, cvs.height, 0, 0, cvs.width, cvs.height);
       const idx = r * safeCols + c + 1;
       const label = `${baseTitle} #${String(idx).padStart(2, '0')}`;
       const file = await canvasToPngFile(cvs, `grid_${safeRows}x${safeCols}_${idx}.png`);
@@ -572,16 +533,13 @@ export async function captureVideoFrameToFile(
             : capturedLiveDuration !== null
               ? capturedLiveDuration
               : 1;
-        const targetSec = atEnd
-          ? Math.max(0, dur - 0.08)
-          : mode === 'first'
-            ? Math.min(0.05, dur)
-            : capturedLiveTime !== null
-              ? Math.min(dur, capturedLiveTime)
-              : dur * 0.5;
-        const clampedTarget = Math.max(0.001, Math.min(dur, targetSec));
+        // Use the first decoded sample, or seek just inside the end. Fixed
+        // offsets of tens of milliseconds can skip several actual frames.
+        const clampedTarget = mode === 'first' ? 0
+          : atEnd ? dur - Math.min(0.0001, dur / 2)
+          : Math.min(dur, capturedLiveTime ?? dur * 0.5);
         try {
-          if (Math.abs(vid.currentTime - clampedTarget) < 0.0005) {
+          if (vid.currentTime === clampedTarget) {
             if (vid.readyState >= 2) {
               void exportCurrentFrame();
             } else {

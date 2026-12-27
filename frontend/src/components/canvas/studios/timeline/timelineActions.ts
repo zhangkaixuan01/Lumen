@@ -7,6 +7,7 @@ import {
   autoAnchorAt,
   clamp,
   collectAllIds,
+  computeTimelineLayout,
   genId,
   pickSfxLane,
   round3,
@@ -24,17 +25,22 @@ import {
 } from './types';
 
 export type ActionResult =
-  | { spec: TimelineSpec; select?: TimelineSelection; message?: string; pauseAt?: number }
+  | { spec: TimelineSpec; select?: TimelineSelection; message?: string; confirmation?: string; pauseAt?: number }
   | { error: string };
 
 export function splitAtPlayhead(spec: TimelineSpec, clipId: string, at: number): ActionResult {
   const rightId = genId('v', collectAllIds(spec));
   const result = splitVideoClip(spec, clipId, at, rightId);
   if ('error' in result) return result;
+  const next = computeTimelineLayout(result.spec);
+  const shifted = round3(next.by_id[rightId].start_sec - at);
+  const message = shifted >= 0.002
+    ? `入场转场缩短 ${shifted} 秒，后段从 ${next.by_id[rightId].start_sec} 秒开始。可在右侧定位到镜头起点`
+    : result.warnings[0];
   return {
     spec: result.spec,
     select: { kind: 'video', id: rightId },
-    message: result.warnings[0],
+    message,
     pauseAt: at,
   };
 }
@@ -233,10 +239,11 @@ export function addCueAt(
   if (cues.length >= TIMELINE_LIMITS.MAX_SUB_CUES) {
     return { error: `字幕最多 ${TIMELINE_LIMITS.MAX_SUB_CUES} 条` };
   }
+  if (Array.from(text).length > 500) return { error: '每条字幕最多 500 字，请分段后再输入' };
   const start = round3(Math.max(0, at));
   const end = round3(Math.min(Math.max(start + 0.5, layout.total_duration_sec || start + durationSec), start + durationSec));
   const id = genId('sub', collectAllIds(spec));
-  const cue = { id, start_sec: start, end_sec: end, text: text.slice(0, 500) || '新字幕', ...autoAnchorAt(layout, start) };
+  const cue = { id, start_sec: start, end_sec: end, text: text || '新字幕', ...autoAnchorAt(layout, start) };
   return {
     spec: {
       ...spec,

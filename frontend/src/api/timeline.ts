@@ -150,6 +150,10 @@ export type TimelineSaveMode = 'update_node' | 'new_node' | 'export_only';
 export type TimelineJobStatus = 'queued' | 'running' | 'done' | 'failed' | 'cancelled';
 
 export interface TimelineVideoMeasurement {
+  clip_id?: string;
+  title?: string;
+  requested_in_sec?: number;
+  requested_out_sec?: number;
   width: number | null;
   height: number | null;
   duration_sec: number | null;

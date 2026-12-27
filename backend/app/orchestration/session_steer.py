@@ -9,7 +9,8 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
-from app.agents.deps import RunCostTracker, normalize_generation_mode
+from app.agents.deps import RunCostTracker
+from app.agents.steer_state import steer_preferences
 from app.core.events import CanvasEvent
 from app.core.redis import get_arq_pool, set_task_cancelled
 from app.models.base import generate_id
@@ -125,41 +126,10 @@ async def replace_approval_if_steered(db: AsyncSession, run: AgentRun, lease_epo
             fs_model = first_steer.get("model") if "model" in first_steer else first_steer_meta.get("model")
             if fs_model:
                 wa_rcfg["model"] = str(fs_model).strip()
-            fs_effort = (
-                first_steer.get("thinking_effort")
-                if "thinking_effort" in first_steer
-                else first_steer_meta.get("thinking_effort")
-            )
-            if fs_effort:
-                wa_rcfg["thinking_effort"] = str(fs_effort).strip()
-            fs_ws = first_steer.get("web_search") if "web_search" in first_steer else first_steer_meta.get("web_search")
-            if fs_ws is not None:
-                wa_rcfg["web_search"] = bool(fs_ws)
-            if "mcp_connector_ids" in first_steer or "mcp_connector_ids" in first_steer_meta:
-                raw_fs_mcp = (
-                    first_steer.get("mcp_connector_ids")
-                    if "mcp_connector_ids" in first_steer
-                    else first_steer_meta.get("mcp_connector_ids")
-                )
-                if raw_fs_mcp is not None:
-                    wa_rcfg["mcp_connector_ids"] = (
-                        [str(x).strip() for x in raw_fs_mcp if str(x or "").strip()]
-                        if isinstance(raw_fs_mcp, list)
-                        else []
-                    )
-                    wa_st.pop("mcp_connector_ids", None)
-            fs_gmode = (
-                first_steer.get("generation_mode")
-                if "generation_mode" in first_steer
-                else first_steer_meta.get("generation_mode")
-            )
-            if fs_gmode:
-                wa_rcfg["generation_mode"] = normalize_generation_mode(str(fs_gmode))
-            fs_mtier = (
-                first_steer.get("media_tier") if "media_tier" in first_steer else first_steer_meta.get("media_tier")
-            )
-            if fs_mtier:
-                wa_rcfg["media_tier"] = str(fs_mtier).strip()
+            preferences = steer_preferences([first_steer_meta, first_steer])
+            wa_rcfg.update(preferences)
+            if "mcp_connector_ids" in preferences:
+                wa_st.pop("mcp_connector_ids", None)
             for _list_key in (
                 "selected_node_ids",
                 "focused_node_ids",
@@ -378,7 +348,9 @@ async def replace_approval_if_steered(db: AsyncSession, run: AgentRun, lease_epo
         )
         try:
             pool = await get_arq_pool()
-            await pool.enqueue_job("job_run_reception", run_id, req_uid, "approval_replaced")
+            await pool.enqueue_job(
+                "job_run_reception", run_id, req_uid, "approval_replaced", expected_epoch=lease_epoch
+            )
         except Exception:
             pass
 

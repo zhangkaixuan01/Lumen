@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Brain, Monitor, Moon, Sun, X } from 'lucide-react';
+import { currentSessionToken } from '@/api/client';
 import {
   AGENT_MODEL_OPTIONS,
   type AgentModelSpec,
@@ -44,6 +45,17 @@ function resolveSavedThinking(val: unknown): DeepSeekThinkingEffort {
   return val === 'auto' || val === 'none' || val === 'low' || val === 'high' || val === 'max'
     ? val
     : 'auto';
+}
+
+// A background /me or profile response may change preferences while this
+// panel is open. Untouched controls follow it and never become pending edits.
+function usePreferenceField<T extends string | boolean>(saved: T, scope: string | null) {
+  const [draft, setDraft] = useState<T>();
+  useEffect(() => setDraft(undefined), [scope]);
+  useEffect(() => {
+    if (draft === saved) setDraft(undefined);
+  }, [draft, saved]);
+  return [draft ?? saved, setDraft] as const;
 }
 
 export function PreferencesSection({
@@ -92,7 +104,7 @@ export function PreferencesSection({
 
   const savedInstructions = user?.preferences?.custom_instructions ?? '';
   const savedGenMode: GenerationAutonomy = resolveEffectiveGenerationMode(
-    canSyncCanvasGenMode ? canvasGenMode : undefined,
+    undefined,
     user?.preferences?.generation_mode,
     prefGenMode,
   );
@@ -107,92 +119,33 @@ export function PreferencesSection({
   const savedLearnHabits = user?.preferences?.learn_from_generations ?? true;
   const savedWatermark = Boolean(user?.preferences?.ai_watermark);
 
-  const [instructions, setInstructions] = useState(savedInstructions);
-  const [genMode, setGenMode] = useState<GenerationAutonomy>(savedGenMode);
-  const [mediaTier, setMediaTier] = useState<MediaQualityTier>(savedMediaTier);
-  const [defaultThinking, setDefaultThinking] = useState<DeepSeekThinkingEffort>(savedThinking);
-  const [budgetInput, setBudgetInput] = useState(savedBudget);
-  const [learnHabits, setLearnHabits] = useState(savedLearnHabits);
-  const [watermark, setWatermark] = useState(savedWatermark);
+  const scope = open ? user?.id ?? '' : null;
+  const [instructions, setInstructions] = usePreferenceField<string>(savedInstructions, scope);
+  const [genMode, setDraftMode] = usePreferenceField<GenerationAutonomy>(savedGenMode, scope);
+  const [mediaTier, setMediaTier] = usePreferenceField<MediaQualityTier>(savedMediaTier, scope);
+  const [defaultThinking, setDefaultThinking] = usePreferenceField<DeepSeekThinkingEffort>(savedThinking, scope);
+  const [budgetInput, setBudgetInput] = usePreferenceField<string>(savedBudget, scope);
+  const [learnHabits, setLearnHabits] = usePreferenceField<boolean>(savedLearnHabits, scope);
+  const [watermark, setWatermark] = usePreferenceField<boolean>(savedWatermark, scope);
+  const [pendingSync, setPendingSync] = useState<{ id: string; mode: GenerationAutonomy } | null>(null);
+  const retrySync = canSyncCanvasGenMode && pendingSync?.id === activeCanvasId &&
+    pendingSync?.mode === genMode && canvasGenMode !== genMode;
+  useEffect(() => setPendingSync(null), [scope]);
 
-  const prevOpenRef = useRef<boolean>(open);
-  const prevUserIdRef = useRef<string | undefined>(user?.id);
-  const prevSavedGenModeRef = useRef<GenerationAutonomy>(savedGenMode);
-  const prevSavedMediaTierRef = useRef<MediaQualityTier>(savedMediaTier);
-  const isSavingRef = useRef(false);
-
-  // Reset all form fields only when the modal transitions to open or the signed-in user changes
-  useEffect(() => {
-    const openedNow = !prevOpenRef.current && open;
-    const userChanged = prevUserIdRef.current !== user?.id;
-    prevOpenRef.current = open;
-    prevUserIdRef.current = user?.id;
-    if (!openedNow && !userChanged) return;
-    setInstructions(savedInstructions);
-    setGenMode(savedGenMode);
-    setMediaTier(savedMediaTier);
-    setDefaultThinking(savedThinking);
-    setBudgetInput(savedBudget);
-    setLearnHabits(savedLearnHabits);
-    setWatermark(savedWatermark);
-    prevSavedGenModeRef.current = savedGenMode;
-    prevSavedMediaTierRef.current = savedMediaTier;
-  }, [
-    open,
-    user?.id,
-    savedInstructions,
-    savedGenMode,
-    savedMediaTier,
-    savedThinking,
-    savedBudget,
-    savedLearnHabits,
-    savedWatermark,
+  const patch = useMemo(() => ({
+    ...(instructions !== savedInstructions && { custom_instructions: instructions }),
+    ...(genMode !== savedGenMode && { generation_mode: genMode }),
+    ...(mediaTier !== savedMediaTier && { media_tier: mediaTier }),
+    ...(defaultThinking !== savedThinking && { agent_thinking_effort: defaultThinking }),
+    ...(learnHabits !== savedLearnHabits && { learn_from_generations: learnHabits }),
+    ...(watermark !== savedWatermark && { ai_watermark: watermark }),
+  }), [
+    instructions, savedInstructions, genMode, savedGenMode, mediaTier, savedMediaTier,
+    defaultThinking, savedThinking, learnHabits, savedLearnHabits, watermark, savedWatermark,
   ]);
-
-  // Sync genMode externally without clobbering unrelated unsaved form edits
-  useEffect(() => {
-    if (isSavingRef.current) return;
-    const prevSaved = prevSavedGenModeRef.current;
-    if (prevSaved === savedGenMode) return;
-    prevSavedGenModeRef.current = savedGenMode;
-    setGenMode((cur) => (cur === prevSaved ? savedGenMode : cur));
-  }, [savedGenMode]);
-
-  // Sync mediaTier externally without clobbering unrelated unsaved form edits
-  useEffect(() => {
-    if (isSavingRef.current) return;
-    const prevSaved = prevSavedMediaTierRef.current;
-    if (prevSaved === savedMediaTier) return;
-    prevSavedMediaTierRef.current = savedMediaTier;
-    setMediaTier((cur) => (cur === prevSaved ? savedMediaTier : cur));
-  }, [savedMediaTier]);
-
-  const isDirty = useMemo(
-    () =>
-      instructions !== savedInstructions ||
-      genMode !== savedGenMode ||
-      mediaTier !== savedMediaTier ||
-      defaultThinking !== savedThinking ||
-      budgetInput.trim() !== savedBudget ||
-      learnHabits !== savedLearnHabits ||
-      watermark !== savedWatermark,
-    [
-      instructions,
-      savedInstructions,
-      genMode,
-      savedGenMode,
-      mediaTier,
-      savedMediaTier,
-      defaultThinking,
-      savedThinking,
-      budgetInput,
-      savedBudget,
-      learnHabits,
-      savedLearnHabits,
-      watermark,
-      savedWatermark,
-    ],
-  );
+  const budgetChanged = budgetInput.trim() !== savedBudget;
+  const hasAccountChanges = budgetChanged || Object.keys(patch).length > 0;
+  const isDirty = hasAccountChanges || retrySync;
 
   useEffect(() => {
     onDirtyChange(isDirty);
@@ -202,7 +155,7 @@ export function PreferencesSection({
   const save = useCallback(async () => {
     const trimmedBudget = budgetInput.trim();
     let parsedBudget: number | null = null;
-    if (trimmedBudget !== '') {
+    if (budgetChanged && trimmedBudget !== '') {
       const num = Number(trimmedBudget);
       if (!Number.isFinite(num) || num <= 0) {
         throw new Error('单次任务预算上限需大于 0 元，或留空表示不限');
@@ -213,57 +166,39 @@ export function PreferencesSection({
       parsedBudget = Math.round(num * 100) / 100;
     }
 
-    isSavingRef.current = true;
-    try {
-      const curToken = token;
-      if (curToken) {
-        bumpGenerationModePrefSeq();
-        const updated = await updateUserPreferencesApi({
-          custom_instructions: instructions,
-          generation_mode: genMode,
-          media_tier: mediaTier,
-          agent_thinking_effort: defaultThinking,
-          learn_from_generations: learnHabits,
-          ai_watermark: watermark,
-          agent_budget_cny: parsedBudget,
-        });
-        if (useAuthStore.getState().token !== curToken) return;
-        setSession(curToken, updated);
-        setBudgetInput(parsedBudget !== null ? String(parsedBudget) : '');
-        setAgentThinkingEffort(defaultThinking);
-        setMediaQualityTier(mediaTier);
-        setPrefGenerationMode(genMode);
-      } else {
-        setMediaQualityTier(mediaTier);
-        setPrefGenerationMode(genMode);
+    if (token && hasAccountChanges) {
+      if (patch.generation_mode) bumpGenerationModePrefSeq();
+      const updated = await updateUserPreferencesApi({
+        ...patch,
+        ...(budgetChanged && { agent_budget_cny: parsedBudget }),
+      });
+      if (currentSessionToken() !== token || updated.id !== user?.id) return;
+      setSession(token, updated);
+      if (budgetChanged) setBudgetInput(parsedBudget !== null ? String(parsedBudget) : '');
+    }
+    if (patch.agent_thinking_effort) setAgentThinkingEffort(patch.agent_thinking_effort);
+    if (patch.media_tier) setMediaQualityTier(patch.media_tier);
+    if (patch.generation_mode) {
+      setPrefGenerationMode(genMode);
+      setDraftMode(undefined);
+    }
+    if ((patch.generation_mode || retrySync) && canSyncCanvasGenMode && activeCanvasId) {
+      const current = useCanvasStore.getState();
+      if (current.activeCanvasId !== activeCanvasId || current.currentView !== 'canvas' ||
+          !current.canEditActiveCanvas) {
+        throw new Error('个人默认已保存。当前画布或编辑权限已变更，未同步画布。');
       }
-      if (canSyncCanvasGenMode && canvasGenMode !== genMode) {
+      if (current.canvasSettings.generation_mode !== genMode) {
+        setPendingSync({ id: activeCanvasId, mode: genMode });
         const ok = await updateCanvasSettings({ generation_mode: genMode });
-        if (!ok) {
-          throw new Error('同步当前画布生成方式失败，请重试');
-        }
+        if (!ok) throw new Error('个人默认已保存，同步当前画布生成方式失败，请重试');
       }
-      prevSavedGenModeRef.current = genMode;
-      prevSavedMediaTierRef.current = mediaTier;
-    } finally {
-      isSavingRef.current = false;
+      setPendingSync(null);
     }
   }, [
-    canSyncCanvasGenMode,
-    canvasGenMode,
-    defaultThinking,
-    mediaTier,
-    budgetInput,
-    updateCanvasSettings,
-    genMode,
-    token,
-    instructions,
-    learnHabits,
-    watermark,
-    setSession,
-    setAgentThinkingEffort,
-    setMediaQualityTier,
-    setPrefGenerationMode,
+    activeCanvasId, canSyncCanvasGenMode, patch, retrySync, budgetChanged, hasAccountChanges,
+    setBudgetInput, setDraftMode, budgetInput, updateCanvasSettings, genMode, token, user?.id, setSession,
+    setAgentThinkingEffort, setMediaQualityTier, setPrefGenerationMode,
   ]);
 
   useEffect(() => {
@@ -422,12 +357,16 @@ export function PreferencesSection({
                 <HelpTip label="生成前确认：付费生图/视频前先弹勾选确认卡（默认）；仅写参数：只建节点填参数由你手动触发；全自动：跳过确认连续执行到底" />
               </span>
             }
-            meta={canSyncCanvasGenMode ? '同步至当前画布' : undefined}
+            meta={canSyncCanvasGenMode ? (
+              <>更改后同步至当前画布{canvasGenMode && '（当前：' + GEN_MODE_OPTIONS.find(
+                (item) => item.value === canvasGenMode,
+              )?.label + '）'}</>
+            ) : undefined}
           >
             <SegmentedControl
               fullWidth
               value={genMode}
-              onChange={setGenMode}
+              onChange={setDraftMode}
               options={GEN_MODE_OPTIONS}
             />
           </FieldBlock>

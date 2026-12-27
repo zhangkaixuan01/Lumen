@@ -48,7 +48,9 @@ from app.orchestration.lease import (
 from app.orchestration.node_status_utils import (
     reset_cancelled_node_status as _reset_cancelled_node_status,
 )
+from app.orchestration.recovery_tasks import stage_video_poll, task_probes, waiting_batches
 from app.orchestration.task_executor import (
+    MAX_TRANSIENT_GENERATION_RETRIES,
     _cascade_cancel_dependents_and_sync_cost,
     _try_wake_run_if_ready,
 )
@@ -212,29 +214,23 @@ async def recover_orphaned_work() -> dict[str, int]:
     approval_expiry_cutoff = now - timedelta(hours=WAITING_APPROVAL_TTL_HOURS)
 
     async with factory() as db:
-        running_tasks = list(
-            (
-                await db.scalars(
-                    select(TaskItem).where(TaskItem.status == "running").execution_options(populate_existing=True)
-                )
-            ).all()
+        running_tasks = await db.execute(
+            select(
+                TaskItem.id,
+                TaskItem.run_id,
+                TaskItem.canvas_id,
+                TaskItem.target_node_id,
+                TaskItem.created_at,
+                TaskItem.result_payload["agent_name"].as_string(),
+                TaskItem.result_payload["provider_task_id"].as_string(),
+            ).where(TaskItem.status == "running", TaskItem.updated_at < running_cutoff)
         )
+        poll_candidates: set[str] = set()
         stale_running_snapshots: list[tuple[str, str, str, str | None, datetime | None, str]] = []
-        for t in running_tasks:
-            ts = t.updated_at or t.created_at
-            ts_utc = _as_utc(ts) if ts is not None else None
-            if ts_utc is not None and ts_utc >= running_cutoff:
-                continue
-            stale_running_snapshots.append(
-                (
-                    str(t.id),
-                    str(t.run_id),
-                    str(t.canvas_id),
-                    str(t.target_node_id) if t.target_node_id else None,
-                    t.created_at,
-                    str((t.result_payload or {}).get("agent_name") or "Agent"),
-                )
-            )
+        for tid, rid, cid, nid, created, name, provider_id in running_tasks:
+            stale_running_snapshots.append((tid, rid, cid, nid, created, name or "Agent"))
+            if provider_id:
+                poll_candidates.add(tid)
         await release_readonly_tx(db)
         locked_running_nids = await _check_nodes_locked_batch_fail_closed(
             [target_nid for _, _, _, target_nid, _, _ in stale_running_snapshots if target_nid]
@@ -303,7 +299,7 @@ async def recover_orphaned_work() -> dict[str, int]:
             tid, rid, cid, target_nid, agent_name, nd_id, nd_ts, nd_ver = item
             upd_done = await db.execute(
                 update(TaskItem)
-                .where(TaskItem.id == tid, TaskItem.status == "running")
+                .where(TaskItem.id == tid, TaskItem.status == "running", TaskItem.updated_at < running_cutoff)
                 .values(status="completed", progress=100)
             )
             if (upd_done.rowcount or 0) == 1:
@@ -382,6 +378,43 @@ async def recover_orphaned_work() -> dict[str, int]:
         elif db.in_transaction():
             await db.rollback()
 
+        # Only requeue an accepted job with a stable provider identity. The executor requires
+        # resume_provider_task_id and never falls back to another vendor submission.
+        recovered_polls: set[str] = set()
+        for tid, rid, cid, target_nid, _ in failed_cand_info:
+            if tid not in poll_candidates or not target_nid or await is_task_cancelled(tid):
+                continue
+            if not await stage_video_poll(
+                db,
+                rid,
+                tid,
+                target_nid,
+                running_cutoff,
+                max_retries=MAX_TRANSIENT_GENERATION_RETRIES,
+                cancelled=await _ar.is_run_cancelled(rid),
+            ):
+                await db.rollback()
+                continue
+            await db.commit()
+            recovered_polls.add(tid)
+            healed_tasks += 1
+            await _safe_publish(
+                cid,
+                CanvasEvent(
+                    type="task.item.updated",
+                    canvas_id=cid,
+                    run_id=rid,
+                    node_id=target_nid,
+                    data={"task_id": tid, "status": "ready", "message": "服务已恢复，正在续查原视频任务"},
+                ),
+            )
+            try:
+                pool = await get_arq_pool()
+                await pool.enqueue_job("job_execute_generation_task", tid, _job_id=f"gen_{tid}")
+            except Exception:
+                # The durable ready row is retried by the stranded-job sweep.
+                pass
+
         # Phase 1b: Commit and handle failed orphaned `TaskItem`s in their own transaction
         orphaned_by_run: dict[tuple[str, str], set[str]] = {}
         healed_failed_task_events: list[tuple[str, str, str | None, str, str, str]] = []
@@ -389,9 +422,11 @@ async def recover_orphaned_work() -> dict[str, int]:
         healed_failed_nodes_by_run: dict[tuple[str, str], list[CanvasNode]] = {}
         err_msg = "服务中断导致生成任务异常终止"
         for tid, rid, cid, target_nid, agent_name in failed_cand_info:
+            if tid in recovered_polls:
+                continue
             upd = await db.execute(
                 update(TaskItem)
-                .where(TaskItem.id == tid, TaskItem.status == "running")
+                .where(TaskItem.id == tid, TaskItem.status == "running", TaskItem.updated_at < running_cutoff)
                 .values(status="failed", error_message=err_msg)
             )
             if (upd.rowcount or 0) == 0:
@@ -460,39 +495,33 @@ async def recover_orphaned_work() -> dict[str, int]:
             await db.rollback()
 
         # Re-enqueue stranded `ready` tasks whose ARQ job may have been lost (verifying parent Run is alive!)
-        ready_tasks = list(
-            (
-                await db.scalars(
-                    select(TaskItem).where(TaskItem.status == "ready").execution_options(populate_existing=True)
+        stale_ready_tasks = (
+            await db.execute(
+                select(
+                    TaskItem.id,
+                    TaskItem.run_id,
+                    TaskItem.updated_at,
+                    AgentRun.status.label("parent_status"),
+                    TaskItem.result_payload["stop_after_land"].as_boolean().label("stop_after_land"),
+                    TaskItem.result_payload["provider_task_id"].as_string().label("provider_task_id"),
                 )
-            ).all()
-        )
-        stale_ready_tasks: list[TaskItem] = []
-        for rt in ready_tasks:
-            ts = rt.updated_at or rt.created_at
-            if ts is not None and _as_utc(ts) >= ready_cutoff:
-                continue
-            stale_ready_tasks.append(rt)
-        ready_parent_run_ids = list(dict.fromkeys(str(rt.run_id) for rt in stale_ready_tasks if rt.run_id))
-        # Lightweight tuple projection (id, status) — never pull multi-MB `AgentRun.state` JSONB!
-        ready_parent_statuses: dict[str, str] = {}
-        if ready_parent_run_ids:
-            pr_rows = (
-                await db.execute(select(AgentRun.id, AgentRun.status).where(AgentRun.id.in_(ready_parent_run_ids)))
-            ).all()
-            ready_parent_statuses = {str(r_id): str(r_st) for r_id, r_st in pr_rows}
-        cancelled_ready_tasks: list[TaskItem] = []
+                .outerjoin(AgentRun, TaskItem.run_id == AgentRun.id)
+                .where(TaskItem.status == "ready", TaskItem.updated_at < ready_cutoff)
+                .order_by(TaskItem.id)
+            )
+        ).all()
+        await release_readonly_tx(db)
+        cancel_candidates: dict[str, datetime] = {}
         cancelled_ready_nodes: list[tuple[str, str, str, str]] = []
         for rt in stale_ready_tasks:
-            parent_status = ready_parent_statuses.get(str(rt.run_id)) if rt.run_id else None
-            rt_pl = rt.result_payload if isinstance(rt.result_payload, dict) else {}
+            parent_status = rt.parent_status
             task_cancelled_rt = await is_task_cancelled(rt.id)
             allow_graceful_resume_rt = (
                 parent_status is not None
                 and parent_status != "failed"
                 and not task_cancelled_rt
-                and bool(rt_pl.get("stop_after_land"))
-                and bool(str(rt_pl.get("provider_task_id") or "").strip())
+                and bool(rt.stop_after_land)
+                and bool(str(rt.provider_task_id or "").strip())
             )
             if (
                 parent_status is None
@@ -503,15 +532,7 @@ async def recover_orphaned_work() -> dict[str, int]:
                     and not allow_graceful_resume_rt
                 )
             ):
-                rt.status = "cancelled"
-                rt.error_message = "父任务已结束或取消，自动清理排队任务"
-                cancelled_ready_tasks.append(rt)
-                healed_tasks += 1
-                if rt.target_node_id:
-                    rnd = await db.get(CanvasNode, rt.target_node_id)
-                    if rnd is not None and rnd.status in ("queued", "needs_review"):
-                        rnd.status = _reset_cancelled_node_status(rnd)
-                        cancelled_ready_nodes.append((rt.canvas_id, rt.run_id, rnd.id, rnd.status))
+                cancel_candidates[rt.id] = rt.updated_at
                 continue
             try:
                 r_cli = get_redis()
@@ -524,6 +545,28 @@ async def recover_orphaned_work() -> dict[str, int]:
                 await pool.enqueue_job("job_execute_generation_task", rt.id, _job_id=f"gen_{rt.id}")
             except Exception:
                 pass
+        # Redis probes and enqueues never share a transaction with mutation locks.
+        cancelled_ready_tasks: list[TaskItem] = []
+        if cancel_candidates:
+            locked_tasks = await db.scalars(
+                select(TaskItem)
+                .where(TaskItem.id.in_(list(cancel_candidates)), TaskItem.status == "ready")
+                .order_by(TaskItem.id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            for candidate in locked_tasks:
+                if candidate.updated_at != cancel_candidates[candidate.id]:
+                    continue
+                candidate.status = "cancelled"
+                candidate.error_message = "父任务已结束或取消，自动清理排队任务"
+                cancelled_ready_tasks.append(candidate)
+                healed_tasks += 1
+                if candidate.target_node_id:
+                    rnd = await db.get(CanvasNode, candidate.target_node_id, populate_existing=True)
+                    if rnd is not None and rnd.status in ("queued", "needs_review"):
+                        rnd.status = _reset_cancelled_node_status(rnd)
+                        cancelled_ready_nodes.append((candidate.canvas_id, candidate.run_id, rnd.id, rnd.status))
         if cancelled_ready_tasks:
             await db.commit()
             for crt in cancelled_ready_tasks:
@@ -555,44 +598,9 @@ async def recover_orphaned_work() -> dict[str, int]:
 
         # Unblock `waiting_generation` Runs' fan-in `pending` tasks & wake Runs whose tasks finished
         is_pg_sweep = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
-        # Lightweight projection avoiding multi-MB `AgentRun.state["messages_json"]` on PG.
-        if is_pg_sweep:
-            waiting_run_rows = [
-                (str(r_id), str(r_cid), bool(r_steers))
-                for r_id, r_cid, r_steers in (
-                    await db.execute(
-                        select(
-                            AgentRun.id,
-                            AgentRun.canvas_id,
-                            AgentRun.state.op("->")("queued_steers"),
-                        ).where(AgentRun.status == "waiting_generation")
-                    )
-                ).all()
-            ]
-        else:
-            waiting_run_rows = [
-                (str(r_id), str(r_cid), bool((r_st or {}).get("queued_steers")))
-                for r_id, r_cid, r_st in (
-                    await db.execute(
-                        select(AgentRun.id, AgentRun.canvas_id, AgentRun.state).where(
-                            AgentRun.status == "waiting_generation"
-                        )
-                    )
-                ).all()
-            ]
-        for wr_id, wr_canvas_id, wr_has_steers in waiting_run_rows:
+        async for wr_id, wr_canvas_id, wr_has_steers, active_ids, wr_tasks in waiting_batches(db):
             if await _ar.is_run_cancelled(wr_id):
                 continue
-            wr_tasks = list(
-                (
-                    await db.scalars(
-                        select(TaskItem)
-                        .where(TaskItem.run_id == wr_id)
-                        .order_by(TaskItem.id.asc())
-                        .execution_options(populate_existing=True)
-                    )
-                ).all()
-            )
             bad_ids = {t.id for t in wr_tasks if t.status in ("failed", "cancelled")}
             if bad_ids and any(
                 t.status in ("pending", "ready") and any(dep in bad_ids for dep in list(t.depends_on or []))
@@ -605,27 +613,20 @@ async def recover_orphaned_work() -> dict[str, int]:
                     failed_or_cancelled_ids=bad_ids,
                     reason_prefix="前置依赖任务失败或已取消",
                 )
-                wr_tasks = list(
-                    (
-                        await db.scalars(
-                            select(TaskItem)
-                            .where(TaskItem.run_id == wr_id)
-                            .order_by(TaskItem.id.asc())
-                            .execution_options(populate_existing=True)
-                        )
-                    ).all()
-                )
+                wr_tasks = (await task_probes(db, [wr_id])).get(wr_id, [])
 
             done_ids = {t.id for t in wr_tasks if t.status == "completed"}
             promoted_ids: list[str] = []
             for t in wr_tasks:
                 if (
                     t.status == "pending"
-                    and not bool((t.result_payload or {}).get("awaiting_approval"))
+                    and not t.awaiting_approval
                     and all(dep in done_ids for dep in list(t.depends_on or []))
                 ):
                     prom_res = await db.execute(
-                        update(TaskItem).where(TaskItem.id == t.id, TaskItem.status == "pending").values(status="ready")
+                        update(TaskItem)
+                        .where(TaskItem.id == t.id, TaskItem.status == "pending", TaskItem.updated_at == t.updated_at)
+                        .values(status="ready")
                     )
                     if (prom_res.rowcount or 0) == 1:
                         promoted_ids.append(t.id)
@@ -641,7 +642,8 @@ async def recover_orphaned_work() -> dict[str, int]:
             elif db.in_transaction():
                 await db.rollback()
 
-            if await _try_wake_run_if_ready(wr_id):
+            blocked = any(t.id in active_ids and t.status in ("pending", "ready", "running") for t in wr_tasks)
+            if not blocked and await _try_wake_run_if_ready(wr_id):
                 resumed_runs += 1
             elif (
                 wr_has_steers
@@ -670,7 +672,13 @@ async def recover_orphaned_work() -> dict[str, int]:
                     wr_uid = (wr_st.get("run_config") or {}).get("requester_user_id")
                     try:
                         pool = await get_arq_pool()
-                        await pool.enqueue_job("job_run_reception", wr_locked.id, wr_uid, "user_steer")
+                        await pool.enqueue_job(
+                            "job_run_reception",
+                            wr_locked.id,
+                            wr_uid,
+                            "user_steer",
+                            expected_epoch=int(wr_st.get("lease_epoch") or 0),
+                        )
                         resumed_runs += 1
                     except Exception:
                         pass
@@ -1197,6 +1205,7 @@ async def recover_orphaned_work() -> dict[str, int]:
                     r.id,
                     req_uid,
                     "crash_recovery",
+                    expected_epoch=epoch,
                     _job_id=f"recover_{r.id}_{epoch}_{recovery_count}",
                 )
                 resumed_runs += 1

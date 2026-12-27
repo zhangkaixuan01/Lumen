@@ -251,14 +251,9 @@ async def stream_asr_websocket(
                 pass
             except Exception:
                 pass
-            finally:
-                while queue.full():
-                    try:
-                        queue.get_nowait()
-                    except asyncio.QueueEmpty:
-                        break
-                with contextlib.suppress(asyncio.QueueFull):
-                    queue.put_nowait(None)
+            # END is ordered behind all accepted audio. Cancellation deliberately
+            # bypasses this await: the provider may already have stopped reading.
+            await queue.put(None)
 
         async def _chunk_iter() -> AsyncIterator[bytes]:
             while True:
@@ -279,39 +274,40 @@ async def stream_asr_websocket(
                     transcribe_kwargs["hotwords"] = hotwords
             except (TypeError, ValueError):
                 pass
-            async for chunk in audio_provider.stream_transcribe(
-                _chunk_iter(),
-                **transcribe_kwargs,  # type: ignore[arg-type]
-            ):
-                if (time.monotonic() - started_mono) > MAX_ASR_SESSION_DURATION_SEC:
-                    limit_error = limit_error or "语音识别会话已达到最长时长限制"
-                    break
-                if chunk.log_id:
-                    last_log_id = str(chunk.log_id)
-                if chunk.text:
-                    final_transcript = str(chunk.text)
-                if isinstance(chunk.utterances, list):
-                    for utt in chunk.utterances:
-                        if isinstance(utt, dict):
-                            raw_et = utt.get("end_time")
-                            if raw_et is not None and not isinstance(raw_et, bool):
-                                try:
-                                    et_f = float(raw_et)
-                                    if et_f > 0:
-                                        # Volcengine SAUC utterance timestamps are always in milliseconds
-                                        cand_s = et_f / 1000.0
-                                        if cand_s > max_utterance_end_sec:
-                                            max_utterance_end_sec = cand_s
-                                except (TypeError, ValueError):
-                                    pass
-                await websocket.send_json(
-                    {
-                        "text": chunk.text,
-                        "is_final": chunk.is_final,
-                        "utterances": chunk.utterances,
-                        "log_id": chunk.log_id,
-                    }
-                )
+            async with asyncio.timeout(MAX_ASR_SESSION_DURATION_SEC):
+                async for chunk in audio_provider.stream_transcribe(
+                    _chunk_iter(),
+                    **transcribe_kwargs,  # type: ignore[arg-type]
+                ):
+                    if (time.monotonic() - started_mono) > MAX_ASR_SESSION_DURATION_SEC:
+                        limit_error = limit_error or "语音识别会话已达到最长时长限制"
+                        break
+                    if chunk.log_id:
+                        last_log_id = str(chunk.log_id)
+                    if chunk.text:
+                        final_transcript = str(chunk.text)
+                    if isinstance(chunk.utterances, list):
+                        for utt in chunk.utterances:
+                            if isinstance(utt, dict):
+                                raw_et = utt.get("end_time")
+                                if raw_et is not None and not isinstance(raw_et, bool):
+                                    try:
+                                        et_f = float(raw_et)
+                                        if et_f > 0:
+                                            # Volcengine SAUC utterance timestamps are always in milliseconds
+                                            cand_s = et_f / 1000.0
+                                            if cand_s > max_utterance_end_sec:
+                                                max_utterance_end_sec = cand_s
+                                    except (TypeError, ValueError):
+                                        pass
+                    await websocket.send_json(
+                        {
+                            "text": chunk.text,
+                            "is_final": chunk.is_final,
+                            "utterances": chunk.utterances,
+                            "log_id": chunk.log_id,
+                        }
+                    )
             if limit_error:
                 with contextlib.suppress(Exception):
                     await websocket.send_json({"error": limit_error, "is_final": True})

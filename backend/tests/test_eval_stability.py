@@ -599,3 +599,50 @@ async def test_judge_result_survives_progress_write_failure(control, monkeypatch
         assert trial.judge_input_tokens == 100
         run = await db.get(EvalRun, key)
         assert run.status == "completed" and run.passed_trials == 1
+
+
+async def test_queued_eval_executes_original_turn_after_manual_case_is_removed(control, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from app.api.v1 import admin_evals
+    from app.models.user import User
+
+    key, factory, url = control
+    queue = AsyncMock()
+    monkeypatch.setattr(admin_evals, "get_arq_pool", AsyncMock(return_value=queue))
+    monkeypatch.setattr(admin_evals, "_model_has_credentials", lambda *_: True)
+    async with factory() as db:
+        old = await db.get(EvalRun, key)
+        old.status = "completed"
+        case = await db.scalar(select(EvalCase).where(EvalCase.case_key == key))
+        case.source = "manual"
+        admin = User(username="review" + key[:10], nickname="Reviewer", password_hash="unused", is_admin=True)
+        db.add(admin)
+        await db.commit()
+        run = await admin_evals.create_eval_run(
+            admin_evals.EvalRunCreateRequest(case_keys=[key], candidate_model_spec=MODEL, enable_judge=False), admin, db
+        )
+        queue.enqueue_job.assert_awaited_once()
+        case.turns_json = [{"user": "changed while queued"}]
+        await db.commit()
+        await admin_evals.delete_eval_case(case.id, db)
+
+    requests = []
+
+    async def respond(messages, info):
+        requests.append(str(messages))
+        return ModelResponse(parts=[TextPart("可以创作图像、音频和视频。")])
+
+    assert (
+        await runner_proc.execute_eval_run(
+            run["id"], control_db_url=url, override_candidate_model=FunctionModel(respond)
+        )
+        == 0
+    )
+    assert requests and "请介绍一下产品" in requests[0] and "changed while queued" not in requests[0]
+    async with factory() as db:
+        trial = await db.scalar(select(EvalTrialResult).where(EvalTrialResult.eval_run_id == run["id"]))
+        assert trial is not None and trial.case_id is None and trial.case_key_snapshot == key
+        assert trial.status == "completed"
+        detail = await admin_evals.list_case_trials_for_run(run["id"], key, db)
+        assert detail["case"]["turns"] == [{"user": "请介绍一下产品"}]

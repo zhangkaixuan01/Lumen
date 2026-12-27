@@ -17,6 +17,10 @@ from typing import Any
 
 from app.core.model_params import is_enabled_param as _coerce_bool
 
+# Internal revision of the rates and routing rules in this module. Bump
+# when changing a rate or metering rule and retain the source/date by its table.
+PRICING_VERSION = "lumen-2026-12.2"
+
 # --- DeepSeek V4.1 Official Vision Token Grid Constants ---
 PATCH_SIZE = 14
 DOWNSAMPLE_RATIO = 3
@@ -368,19 +372,19 @@ def estimate_generation_cost_cny(
             or p.get("estimated_duration")
         )
 
+        drive_seconds = _safe_positive_float(p.get("audio_drive_duration"))
+        if drive_seconds:
+            # Non-S2V requests use integral seconds, rounded up at dispatch.
+            raw_audio_dur = math.ceil(drive_seconds) if _seedance_task_type(p) != "first_last" else None
+
         # 1. Kuaishou Kling (`kling-v3`, `kling-v3-omni`, `kling-4.5-preview`)
         if mspec.startswith("kling:") or mspec.startswith("kling"):
             dur_src_k = p.get("duration") if has_explicit_dur else raw_audio_dur
             if "4.5" in mspec or "4-5" in mspec:
                 dur_k45 = _coerce_bounded_seconds(dur_src_k, min_sec=3, max_sec=45, default_sec=5)
-                mode_k45 = str(p.get("kling_mode") or p.get("mode") or "").strip().lower()
                 is_draft_k45 = _coerce_bool(p.get("is_draft") if "is_draft" in p else p.get("draft"))
-                if is_draft_k45 or "480" in res_str or mode_k45 == "draft":
-                    rate_k45 = KLING_45_PREVIEW_CNY_PER_SECOND["480p"]
-                elif mode_k45 == "std":
-                    rate_k45 = KLING_45_PREVIEW_CNY_PER_SECOND["720p"]
-                else:
-                    rate_k45 = KLING_45_PREVIEW_CNY_PER_SECOND["1080p"]
+                # The initial V2 submission ignores the legacy V1 mode.
+                rate_k45 = KLING_45_PREVIEW_CNY_PER_SECOND["480p" if is_draft_k45 or res_str == "480p" else "1080p"]
                 return round(rate_k45 * dur_k45, 4), False
 
             dur_kv3 = _coerce_bounded_seconds(dur_src_k, min_sec=3, max_sec=15, default_sec=5)
@@ -423,11 +427,14 @@ def estimate_generation_cost_cny(
         if is_dashscope_vid:
             if any(k in mspec for k in ("s2v", "wan2.2", "wan-2.2")):
                 raw_s2v_dur = (
-                    p.get("audio_drive_duration")
-                    or p.get("duration_sec")
-                    or p.get("audio_duration")
-                    or p.get("estimated_duration")
-                    or p.get("duration")
+                    (p.get("audio_drive_duration") or 5)
+                    if "audio_drive_duration" in p
+                    else (
+                        p.get("duration_sec")
+                        or p.get("audio_duration")
+                        or p.get("estimated_duration")
+                        or p.get("duration")
+                    )
                 )
                 dur_s2v_f: float | None = None
                 if raw_s2v_dur is not None and not isinstance(raw_s2v_dur, bool):
@@ -1518,11 +1525,6 @@ def calculate_actual_cost_cny(
             p_res_k = str(p.get("resolution") or "720p").strip().lower()
             res_raw_k = u_res_k or p_res_k
             if "4.5" in mid or "4-5" in mid:
-                mode_k45 = (
-                    str(u.get("kling_mode") or u.get("mode") or p.get("kling_mode") or p.get("mode") or "")
-                    .strip()
-                    .lower()
-                )
                 is_draft_k45 = _coerce_bool(p.get("is_draft") if "is_draft" in p else p.get("draft"))
                 if "480" in u_res_k:
                     res_bucket_k45 = "480p"
@@ -1530,10 +1532,8 @@ def calculate_actual_cost_cny(
                     res_bucket_k45 = "1080p"
                 elif "720" in u_res_k:
                     res_bucket_k45 = "720p"
-                elif is_draft_k45 or "480" in p_res_k or mode_k45 == "draft":
+                elif is_draft_k45 or p_res_k == "480p":
                     res_bucket_k45 = "480p"
-                elif mode_k45 == "std":
-                    res_bucket_k45 = "720p"
                 else:
                     res_bucket_k45 = "1080p"
                 rate_k45 = KLING_45_PREVIEW_CNY_PER_SECOND[res_bucket_k45]

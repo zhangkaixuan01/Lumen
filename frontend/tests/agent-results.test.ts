@@ -112,7 +112,7 @@ it('recomputes the no-reference rate when the final video source edge is removed
   }
 });
 
-it.each(['minimax:speech-2.8-turbo', newer])('blocks an explicitly cleared voice draft until it is edited (%s)', (model) => {
+it.each(['minimax:speech-2.8-turbo', newer, seed])('blocks an explicitly cleared voice draft until it is edited (%s)', (model) => {
   const original = useCanvasStore.getState();
   const host = document.createElement('div');
   const root = createRoot(host);
@@ -140,12 +140,13 @@ it.each(['minimax:speech-2.8-turbo', newer])('blocks an explicitly cleared voice
     expect(approve().disabled).toBe(true);
     if (model === 'minimax:speech-2.8-turbo') {
       expect(isSpokenAudioRequest(model, { purpose: 'music' })).toBe(true);
-      update('𠀀'.repeat(10_001));
-      expect(host.textContent).toContain('单次朗读最多 10000 字符');
-      expect(approve().disabled).toBe(true);
-      update('𠀀'.repeat(10_000));
-      expect(approve().disabled).toBe(false);
     }
+    const limit = model === seed ? 3000 : 10000;
+    update('𠀀'.repeat(limit + 1));
+    expect(host.textContent).toContain(model === newer ? '单次输入最多 10000 字符' : '单次朗读最多 ' + limit + ' 字符');
+    expect(approve().disabled).toBe(true);
+    update('𠀀'.repeat(limit));
+    expect(approve().disabled).toBe(false);
     update(script);
     expect(host.textContent).toContain(script);
     if (model === 'minimax:speech-2.8-turbo') expect(approve().textContent).toContain('¥0.0116');

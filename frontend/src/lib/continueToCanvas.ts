@@ -1,3 +1,5 @@
+import { resolveRunFocus } from '@/api/agentRuns';
+import { getSessionGeneration } from '@/store/useNavigationStore';
 import { buildUploadedNodeOutput } from '@/api/library';
 import {
   AGENT_MODEL_OPTIONS,
@@ -88,7 +90,7 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
     appendThreadMessage,
     setComposerBanner,
     startThreadStreaming,
-    setLastSubmittedPrompt,
+    rememberPrompt,
     setNodeRuntime,
   } = useRuntimeStore.getState();
 
@@ -105,6 +107,7 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
         ? `按「${submittedStyleTitles.join(' + ')}」风格策划并展开画布创作`
         : '');
 
+  const submissionSession = getSessionGeneration();
   const created = await createAndOpenCanvas({
     title: '未命名画布',
     spaceType: 'personal',
@@ -112,9 +115,11 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
     seedStarterNode: false,
   });
 
-  if (useCanvasStore.getState().activeCanvasId !== created.id || !useAuthStore.getState().token) {
-    return;
-  }
+  const outsideSession = () =>
+    submissionSession !== getSessionGeneration() ||
+    useCanvasStore.getState().activeCanvasId !== created.id ||
+    !useAuthStore.getState().token;
+  if (outsideSession()) return;
 
   // Connect SSE from the beginning of the brand-new canvas stream instead of "$"
   setLatestStreamId('0-0');
@@ -129,12 +134,7 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
       const file = payload.uploadedFiles[i];
       try {
         const asset = await uploadAssetApi(file, { spaceType: created.space_type });
-        if (
-          useCanvasStore.getState().activeCanvasId !== created.id ||
-          !useAuthStore.getState().token
-        ) {
-          return;
-        }
+        if (outsideSession()) return;
         const modality = inferModalityFromUpload(file, asset.media_type);
         const resolvedMime = resolveFallbackMimeType(file, modality);
         const cleanTitle = file.name.replace(/\.[^.]+$/, '') || '参考素材';
@@ -162,12 +162,7 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
           });
         }
       } catch (err) {
-        if (
-          useCanvasStore.getState().activeCanvasId !== created.id ||
-          !useAuthStore.getState().token
-        ) {
-          return;
-        }
+        if (outsideSession()) return;
         failedFileNames.push(file.name);
         lastUploadError = err instanceof Error ? err.message : '参考素材上传失败，请重新上传后再试';
       }
@@ -300,8 +295,11 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
       updatedAt: Date.now(),
     });
 
-    setLastSubmittedPrompt({
+    const focusedNodeIds = resolveRunFocus(uploadedNodeIds);
+    rememberPrompt({
+      canvasId: created.id, threadId: receptionThreadId, launchId: tempMsgId,
       text: finalPrompt,
+      focusedNodeIds,
       selectedNodeIds: uploadedNodeIds.length > 0 ? uploadedNodeIds : undefined,
       attachments: wireAttachments.length > 0 ? wireAttachments : undefined,
       ...(submittedStyleRefs.length > 0
@@ -323,12 +321,7 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
     try {
       if (uploadedNodeIds.length > 0) {
         await flushPendingNodeMutations(uploadedNodeIds);
-        if (
-          useCanvasStore.getState().activeCanvasId !== created.id ||
-          !useAuthStore.getState().token
-        ) {
-          return;
-        }
+        if (outsideSession()) return;
       }
       if (!getLatestStreamId()) {
         setLatestStreamId('0-0');
@@ -345,16 +338,13 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
         thinkingEffort: payload.thinkingEffort,
         webSearch: payload.webSearch,
         generationMode: resolvedGenMode,
+        focusedNodeIds,
         selectedNodeIds: uploadedNodeIds,
         attachments: wireAttachments as unknown as Record<string, unknown>[],
         ...(submittedStyleCardIds.length > 0 ? { styleCardIds: submittedStyleCardIds } : {}),
       });
-      if (
-        useCanvasStore.getState().activeCanvasId !== created.id ||
-        !useAuthStore.getState().token
-      ) {
-        return;
-      }
+      if (outsideSession()) return;
+      useRuntimeStore.getState().bindPromptRun(tempMsgId, res);
       const targetTid = res.thread_id || receptionThreadId;
       if (res.thread_title && targetTid) {
         useCanvasStore.getState().updateThreadTitle(targetTid, res.thread_title);
@@ -375,18 +365,14 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
           .setActiveRun(res.run_id, res.status, targetTid || undefined);
       }
     } catch (err) {
-      if (
-        useCanvasStore.getState().activeCanvasId !== created.id ||
-        !useAuthStore.getState().token
-      ) {
-        return;
-      }
+      if (outsideSession()) return;
       const errMsg = err instanceof Error ? err.message : '发送失败，请重试';
       if (receptionThreadId) {
         useRuntimeStore.getState().clearThreadStreaming(receptionThreadId);
       }
       setComposerBanner({
         kind: 'error',
+        retry: { launchId: tempMsgId },
         text: errMsg,
       });
       if (receptionThreadId) {

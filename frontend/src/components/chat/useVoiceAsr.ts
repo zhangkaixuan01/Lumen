@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { TOKEN_STORAGE_KEY, wsBaseUrl } from '@/api/client';
+import { currentSessionToken, wsBaseUrl } from '@/api/client';
 import { claimActiveVoiceAsr, releaseActiveVoiceAsr } from '@/lib/voiceAsrCoordinator';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
@@ -336,11 +336,12 @@ export function useVoiceAsr({
       return;
     }
 
+    const token = currentSessionToken();
+    if (token === undefined) return;
     connectingRef.current = true;
     claimActiveVoiceAsr(coordinatorStopRef.current);
 
     let openedAndStreaming = false;
-    const token = localStorage.getItem(TOKEN_STORAGE_KEY) || '';
     const activeCanvasId = useCanvasStore.getState().activeCanvasId?.trim() || '';
     const params = new URLSearchParams();
     if (token) params.set('token', token);

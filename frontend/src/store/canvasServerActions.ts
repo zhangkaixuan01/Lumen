@@ -246,8 +246,10 @@ export function createCanvasServerActions(context: CanvasActionContext): Actions
                     ? (cfg.card_color as TextCardColor)
                     : prev.data.cardColor;
                 const nextCardWidth =
+                  !hasPendingPatch && rn.width === null ? undefined :
                   !hasPendingPatch && hasWidth ? Number(rn.width) : prev.data.cardWidth;
                 const nextCardHeight =
+                  !hasPendingPatch && rn.height === null ? undefined :
                   !hasPendingPatch && hasHeight ? Number(rn.height) : prev.data.cardHeight;
                 const nextAgentName =
                   'agent_name' in cfg

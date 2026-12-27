@@ -108,12 +108,20 @@ export function getStatusMeta(status: string): {
   return { label: status || '未知', tone: 'neutral' };
 }
 
-export function getCostBasisMeta(basis: string): {
+export function getCostBasisMeta(
+  basis: string,
+  status?: string,
+  errorCode?: string | null,
+  note?: unknown,
+): {
   short: string;
   full: string;
   tone: 'ok' | 'warn' | 'neutral';
 } {
   const b = (basis || '').trim().toLowerCase();
+  if (status === 'running' && b !== 'exact_usage') {
+    return { short: '待', full: '调用进行中，费用待结算', tone: 'neutral' };
+  }
   if (b === 'exact_usage') {
     return { short: '精', full: '按厂商真实用量精确结算', tone: 'ok' };
   }
@@ -121,7 +129,14 @@ export function getCostBasisMeta(basis: string): {
     return { short: '估', full: '参数估算', tone: 'warn' };
   }
   if (b === 'unknown') {
-    return { short: '未', full: '外部模型暂无官方费率表', tone: 'neutral' };
+    if (errorCode === 'worker_crash_orphan') {
+      return { short: '未', full: '执行进程中断，费用未知，请核对供应商账单', tone: 'warn' };
+    }
+    return {
+      short: '未',
+      full: note === 'no_exact_pricing_table' ? '暂无可用费率，费用未知' : '费用未知，请核对供应商账单',
+      tone: 'neutral',
+    };
   }
   return { short: '零', full: '未计费', tone: 'neutral' };
 }
@@ -577,6 +592,7 @@ export function buildPricingBreakdownRows(detail: AuditLogDetail): PricingBreakd
   const rows: PricingBreakdownRow[] = [];
   const pd = detail.pricing_detail && typeof detail.pricing_detail === 'object' ? detail.pricing_detail : {};
   const meter = String(pd.meter || '').trim();
+  if (typeof pd.version === 'string') rows.push({ label: '计价版本', value: pd.version });
 
   if (meter === 'deepseek_tokens') {
     const tier = String(pd.model_tier || detail.model_id);
@@ -878,6 +894,7 @@ export function buildPricingBreakdownRows(detail: AuditLogDetail): PricingBreakd
       count: '计费数量',
     };
     for (const [k, v] of Object.entries(pd)) {
+      if (k === 'version') continue;
       if (v === null || v === undefined || v === '') continue;
       rows.push({
         label: keyLabelMap[k] || k,

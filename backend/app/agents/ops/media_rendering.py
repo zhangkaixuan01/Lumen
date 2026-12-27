@@ -44,6 +44,8 @@ async def render_media_jobs(
         _run_extract_audio_from_video_sync,
         probe_audio_duration_sync,
     )
+    from app.services.audio_clip_dialogue import edited_dialogue
+    from app.services.clip_range import clip_window, valid_clip_span
     from app.services.image_studio import (
         MAX_STUDIO_IMAGE_PIXELS,
         SubprocessCancelToken,
@@ -198,46 +200,36 @@ async def render_media_jobs(
                                         if isinstance(seg, dict):
                                             st = max(0.0, _safe_float(seg.get("start_sec"), 0.0))
                                             ed = _safe_float(seg.get("end_sec"), eff_total)
-                                            if ed > st + 0.1:
-                                                stitle = (
-                                                    str(seg.get("title") or "").strip()[:200]
-                                                    or f"{tspec['title']} · 片段 {s_i + 1}"
-                                                )
-                                                clip_specs_run.append((st, min(eff_total, ed), stitle))
+                                            st, ed = clip_window(st, ed, eff_total)
+                                            stitle = (
+                                                str(seg.get("title") or "").strip()[:200]
+                                                or f"{tspec['title']} · 片段 {s_i + 1}"
+                                            )
+                                            clip_specs_run.append((st, ed, stitle))
                                 if not clip_specs_run:
                                     sc = job["split_count"]
-                                    seg_len = max(0.25, eff_total / sc)
+                                    if not valid_clip_span(0, eff_total, count=sc):
+                                        raise ValueError("原视频时长过短，无法拆分为指定段数")
+                                    seg_len = eff_total / sc
                                     for s_i in range(sc):
                                         st = round(s_i * seg_len, 3)
                                         ed = eff_total if s_i == sc - 1 else round((s_i + 1) * seg_len, 3)
                                         clip_specs_run.append(
                                             (st, max(st + 0.2, ed), f"{tspec['title']} · 片段 {s_i + 1}")
                                         )
-                            elif mode == "burn_subtitles":
-                                st = min(job["start_sec"], max(0.0, eff_total - 0.2))
-                                ed_raw = job["end_sec"]
-                                ed = (
-                                    min(eff_total, max(st + 0.2, float(ed_raw)))
-                                    if (ed_raw is not None and ed_raw > 0)
-                                    else eff_total
-                                )
-                                clip_specs_run.append((st, ed, f"{tspec['title']} · 字幕版"))
                             else:
-                                st = min(job["start_sec"], max(0.0, eff_total - 0.2))
-                                ed_raw = job["end_sec"]
-                                ed = (
-                                    min(eff_total, max(st + 0.2, float(ed_raw)))
-                                    if (ed_raw is not None and ed_raw > 0)
-                                    else eff_total
-                                )
-                                clip_specs_run.append((st, ed, f"{tspec['title']} · 裁剪"))
+                                st, ed = clip_window(job["start_sec"], job["end_sec"], eff_total)
+                                suffix = "字幕版" if mode == "burn_subtitles" else "裁剪"
+                                clip_specs_run.append((st, ed, f"{tspec['title']} · {suffix}"))
 
                             return _run_video_clips_pipeline_sync(
                                 ffmpeg_exe=ffmpeg_exe,
                                 src_video_path=src_path,
                                 has_audio=has_audio,
                                 clip_specs=clip_specs_run,
-                                raw_subtitle_text=sub_text_eff if mode == "burn_subtitles" else (sub_text_eff or ""),
+                                raw_subtitle_text=sub_text_eff or "",
+                                require_subtitles=mode == "burn_subtitles",
+                                through_eof=job["end_sec"] is None and not job.get("segments"),
                                 work_dir=tmp_dir,
                             )
 
@@ -545,7 +537,7 @@ async def render_media_jobs(
                                 tmp_dir: Path = tmp_dir,
                                 job: dict[str, Any] = job,
                                 out_fmt: str = out_fmt,
-                            ) -> tuple[bytes, float]:
+                            ) -> tuple[bytes, float, dict[str, Any]]:
                                 ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
                                 in_path = load_studio_media_to_path_sync(
                                     tspec["url"],
@@ -561,18 +553,13 @@ async def render_media_jobs(
                                 )
                                 dur = probe_audio_duration_sync(ffmpeg_exe, in_path)
                                 eff_total = dur if dur > 0 else 10.0
-                                st = min(job["start_sec"], max(0.0, eff_total - 0.2))
-                                ed_raw = job["end_sec"]
-                                ed = (
-                                    min(eff_total, max(st + 0.2, float(ed_raw)))
-                                    if (ed_raw is not None and ed_raw > 0)
-                                    else eff_total
-                                )
-                                return _run_audio_process_sync(
+                                st, ed = clip_window(job["start_sec"], job["end_sec"], eff_total)
+                                data, processed_duration = _run_audio_process_sync(
                                     ffmpeg_exe=ffmpeg_exe,
                                     in_path=in_path,
                                     start_sec=st,
                                     eff_end=ed,
+                                    through_eof=job["end_sec"] is None,
                                     fade_in_sec=job["fade_in_sec"],
                                     fade_out_sec=job["fade_out_sec"],
                                     volume_gain_db=job["volume_gain_db"],
@@ -583,7 +570,17 @@ async def render_media_jobs(
                                     work_dir=tmp_dir,
                                 )
 
-                            aud_bytes, aud_dur = await asyncio.wait_for(
+                                dialogue = edited_dialogue(
+                                    tspec.get("output") or {},
+                                    start=st,
+                                    end=job["end_sec"],
+                                    duration=dur,
+                                    speed=float(job.get("speed") or 1),
+                                    output_duration=processed_duration,
+                                )
+                                return data, processed_duration, dialogue
+
+                            aud_bytes, aud_dur, dialogue = await asyncio.wait_for(
                                 asyncio.to_thread(_do_audio_proc),
                                 timeout=STAGE_B_OP_TIMEOUT_SEC,
                             )
@@ -598,6 +595,7 @@ async def render_media_jobs(
                             staged_media[idx] = {
                                 "ok": True,
                                 "mode": "process",
+                                "dialogue": dialogue,
                                 "save_as_new": job["save_as_new"],
                                 "stored": stored_a,
                                 "mime_type": a_mime,
@@ -606,6 +604,11 @@ async def render_media_jobs(
                                 "uploaded_keys": op_uploaded_keys,
                             }
                             a_payload = {
+                                "output": {
+                                    "duration": aud_dur,
+                                    "purpose": (tspec.get("output") or {}).get("purpose"),
+                                    **dialogue,
+                                },
                                 "url": stored_a.public_url,
                                 "object_key": stored_a.object_key,
                             }

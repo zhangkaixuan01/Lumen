@@ -17,6 +17,7 @@ from app.agents.aliases import is_group_node
 from app.agents.ops.batch_rules import _coerce_timeline_bool, _extract_positive_duration_sec, _is_svg_url_or_output
 from app.agents.ops.serializers import MODALITY_BADGES
 from app.core.canvas_values import _safe_float, _safe_int
+from app.core.media_versions import append_edit
 from app.models.canvas import CanvasNode
 
 
@@ -473,38 +474,14 @@ def _apply_timeline_render_version_compat(
             snap_dict = spec_to_storage_dict(spec)
 
         out = copy.deepcopy(dict(node.output or {}))
-        versions = list(out.get("versions") or [])
-        next_ver = (
-            max(
-                int(node.version or 0),
-                *(_safe_int(v.get("version"), 0) for v in versions if isinstance(v, dict)),
-                0,
-            )
-            + 1
-        )
         ver_item = {
-            "version": next_ver,
             "prompt": prompt_desc,
             "created_at": datetime.now(UTC).isoformat(),
             **entry,
             "timeline_spec": copy.deepcopy(snap_dict),
         }
-        versions.append(ver_item)
-        if max_versions > 0 and len(versions) > max_versions:
-            versions = versions[-max_versions:]
-        out.update(
-            {
-                **entry,
-                "active_version": next_ver,
-                "versions": versions,
-                "error": None,
-            }
-        )
-        out.pop("media_caption", None)
-        out.pop("media_caption_url", None)
-        out.pop("media_caption_source", None)
+        node.version = append_edit(out, ver_item, node.version if out else None, limit=max_versions)
         node.output = out
-        node.version = next_ver
         node.status = "done"
         flag_modified(node, "output")
         return overwritten

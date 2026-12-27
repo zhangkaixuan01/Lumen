@@ -1,3 +1,4 @@
+import { permissionResultToast } from '@/lib/permissionResultToast';
 import {
   memo,
   useCallback,
@@ -481,20 +482,15 @@ export const CanvasTopBar = memo(function CanvasTopBar({
     if (busyActionKey) return;
     setBusyActionKey(key);
     try {
-      await resolveEditRequestApi(req.request_id, {
+      const scope = grantScope ?? (req.resource_type === 'folder' ? 'folder' : 'canvas');
+      const result = await resolveEditRequestApi(req.request_id, {
         action,
-        ...(action === 'approve'
-          ? { grant_scope: grantScope ?? (req.resource_type === 'folder' ? 'folder' : 'canvas') }
-          : {}),
+        ...(action === 'approve' && { grant_scope: scope }),
+        ...(grantScope === 'folder' && req.resource_type === 'canvas' && req.folder_id &&
+          { expected_folder_id: req.folder_id }),
       });
-      showToast(
-        action === 'approve'
-          ? grantScope === 'folder'
-            ? `已授权 @${req.nickname || req.username} 编辑整个项目`
-            : `已同意 @${req.nickname || req.username} 的编辑申请`
-          : `已拒绝 @${req.nickname || req.username} 的编辑申请`,
-        action === 'approve' ? 'success' : 'info',
-      );
+      const toast = permissionResultToast(result, action, scope);
+      showToast(toast.message, toast.tone);
       void useNotificationStore.getState().refreshNotifications();
       await loadPermissionsData();
     } catch (err) {
@@ -1124,7 +1120,8 @@ export const CanvasTopBar = memo(function CanvasTopBar({
                       >
                         同意
                       </Button>
-                      {req.resource_type === 'canvas' && activeFolderId && (
+                      {req.resource_type === 'canvas' && activeFolderId &&
+                        req.can_grant_folder && req.folder_id === activeFolderId && (
                         <Button
                           variant="secondary"
                           size="sm"

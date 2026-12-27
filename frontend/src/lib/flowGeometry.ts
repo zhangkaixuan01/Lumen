@@ -1,7 +1,7 @@
 import { Position } from '@xyflow/react';
 import { getImageRatioSpec } from '@/config/models/image';
 import { getVideoRatioSpec } from '@/config/models/video';
-import type { LumenNode } from '@/types/canvas';
+import type { LumenNode, MediaNodeData } from '@/types/canvas';
 
 export const VIRTUALIZE_ABOVE = 55;
 
@@ -44,7 +44,12 @@ function initialNodeSize(node: LumenNode) {
   if (node.type === 'groupNode') {
     return { width: Number(node.style?.width ?? 560), height: Number(node.style?.height ?? 340) };
   }
-  const { modality, cardWidth, cardHeight, output, params } = node.data;
+  return mediaNodeSize(node.data);
+}
+
+export function mediaNodeSize(
+  { modality, cardWidth, cardHeight, output, params }: Pick<MediaNodeData, 'modality' | 'cardWidth' | 'cardHeight' | 'output' | 'params'>,
+) {
   if (modality === 'audio') return { width: 336, height: 196 };
   if (modality === 'text') return { width: cardWidth ?? 248, height: cardHeight ?? 278 };
   const ratio = params?.ratio ?? output?.ratio;

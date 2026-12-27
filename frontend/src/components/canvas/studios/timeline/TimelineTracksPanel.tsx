@@ -1275,12 +1275,12 @@ export function TimelineTracksPanel() {
               backgroundImage:
                 'repeating-linear-gradient(135deg, rgba(250,204,21,0.28) 0px, rgba(250,204,21,0.28) 5px, rgba(0,0,0,0.52) 5px, rgba(0,0,0,0.52) 10px)',
             }}
-            title={`尾帧定格 ${formatSec(clip.hold_sec)}`}
+            title={`${isImage ? '画面延长' : '尾帧定格'} ${formatSec(clip.hold_sec)}`}
             className="pointer-events-none absolute inset-y-0 right-0 flex items-end justify-end border-l border-amber-300/50 px-1.5 pb-1"
           >
             {clip.hold_sec * pps >= 38 && (
               <span className="rounded-[4px] bg-black/75 px-1 py-0.5 text-[9px] font-medium text-amber-200 tabular-nums">
-                定格 {formatSec(clip.hold_sec)}
+                {isImage ? '延长' : '定格'} {formatSec(clip.hold_sec)}
               </span>
             )}
           </div>

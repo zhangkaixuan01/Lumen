@@ -36,11 +36,12 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from sqlalchemy import String, and_, cast, or_, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.aliases import AliasRegistry, compute_node_alias, is_group_node
+from app.agents.history_search import HistoryRankings, search_history_page
 from app.agents.perception import DEFAULT_GENERIC_TITLES
 from app.agents.prompt import CANVAS_AGENT_SYSTEM_PROMPT
 from app.core.canvas_values import finite_coordinate as _safe_comment_float
@@ -494,6 +495,7 @@ def _format_user_history_message(
     node_titles: dict[str, str] | None = None,
     *,
     group_ids: set[str] | None = None,
+    compact: bool = False,
 ) -> str:
     """Render a past user turn cleanly; preserve referenced node titles/aliases & spatial annotation notes."""
     body = (msg.content or "").strip()
@@ -633,6 +635,17 @@ def _format_user_history_message(
             att_names.append(f"{aname}({aal})" if aal else aname)
         if att_names:
             notes.append("附带图片/文件(已降级为引用): " + "、".join(att_names))
+    if compact:
+        body = re.sub(r"\s+", " ", body)
+        if meta.get("character_ids"):
+            anchors = list(dict.fromkeys(re.findall(r"@[^\s@，。！？、,;；]+", body)))
+            if anchors:
+                notes.append("角色: " + "、".join(anchors[:3]))
+        if notes and len(body) + sum(len(note) + 1 for note in notes) + 1 > 160:
+            # A long body used to consume all 160 characters before the first reference.
+            per_note = max(10, (94 - len(notes)) // len(notes))
+            refs = "；".join(re.sub(r"\s+", " ", note)[:per_note] for note in notes)
+            return f"{body[: 158 - len(refs)]}（{refs}）"
     if notes:
         return f"{body}\n（{'；'.join(notes)}）" if body else f"（{'；'.join(notes)}）"
     return body
@@ -723,7 +736,11 @@ def _deterministic_compact(prev_summary: str, msgs: list[Message]) -> str:
         tail_lines.extend(ln for ln in prev_rest.splitlines() if ln.strip())
     for m in msgs:
         tag = "用户" if m.sender_role == "user" else "助手"
-        rendered = _format_user_history_message(m) if m.sender_role == "user" else _format_folded_assistant_message(m)
+        rendered = (
+            _format_user_history_message(m, compact=True)
+            if m.sender_role == "user"
+            else _format_folded_assistant_message(m)
+        )
         snippet = re.sub(r"\s+", " ", rendered.strip())[:160]
         if snippet:
             tail_lines.append(f"- [{tag}] {snippet}")
@@ -2066,8 +2083,10 @@ def score_search_relevance(query: str, text: str, *, title_text: str = "") -> in
     return 0
 
 
-def _escape_sql_like(term: str) -> str:
-    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+def _render_history_hit(msg: Message) -> str:
+    if msg.sender_role == "user":
+        return _format_user_history_message(msg).strip()
+    return (msg.content or "").strip() or _format_folded_assistant_message(msg).strip()
 
 
 async def search_thread_history(
@@ -2075,114 +2094,27 @@ async def search_thread_history(
     thread_id: str | None,
     query: str,
     limit: int = 8,
+    *,
+    offset: int = 0,
+    rankings: HistoryRankings | None = None,
 ) -> list[dict[str, str]]:
-    """Retrieve original pre-compaction details across the FULL thread with CJK bigram scoring."""
-    if not thread_id or not (query or "").strip():
+    """Search original messages. Continue paging with the same turn's ID ranking."""
+    if not thread_id or not (query or "").strip() or limit <= 0:
         return []
     words, bigrams = _extract_search_grams(query)
     if not words and not bigrams:
         return []
-
-    is_sqlite = bool(db.bind is not None and getattr(db.bind.dialect, "name", "") == "sqlite")
-    sql_terms = list(dict.fromkeys([*words[:20], *bigrams[:28]]))
-    content_clauses = []
-    meta_clauses = []
-    att_clauses = []
-    for term in sql_terms:
-        if not term:
-            continue
-        esc_term = _escape_sql_like(term)
-        pat = f"%{esc_term}%"
-        content_clauses.append(Message.content.ilike(pat, escape="\\"))
-        meta_clauses.append(cast(Message.metadata_json, String).ilike(pat, escape="\\"))
-        att_clauses.append(cast(Message.attachments, String).ilike(pat, escape="\\"))
-        if is_sqlite:
-            ascii_json_term = json.dumps(term, ensure_ascii=True)[1:-1]
-            if ascii_json_term and ascii_json_term != term:
-                esc_ascii_pat = f"%{_escape_sql_like(ascii_json_term)}%"
-                meta_clauses.append(cast(Message.metadata_json, String).ilike(esc_ascii_pat, escape="\\"))
-                att_clauses.append(cast(Message.attachments, String).ilike(esc_ascii_pat, escape="\\"))
-    like_clauses = [
-        *content_clauses,
-        *(
-            [
-                and_(
-                    Message.sender_role == "user",
-                    or_(*meta_clauses, *att_clauses),
-                )
-            ]
-            if (meta_clauses or att_clauses)
-            else []
-        ),
-        *(
-            [
-                and_(
-                    Message.sender_role == "assistant",
-                    (Message.content == "") | Message.content.is_(None),
-                    or_(*meta_clauses),
-                )
-            ]
-            if meta_clauses
-            else []
-        ),
-    ]
-    base_stmt = select(Message).where(
-        Message.thread_id == thread_id,
-        Message.sender_role.in_(("user", "assistant")),
+    return await search_history_page(
+        db,
+        thread_id,
+        query,
+        words=words,
+        bigrams=bigrams,
+        render=_render_history_hit,
+        limit=limit,
+        offset=max(0, offset),
+        rankings=rankings,
     )
-    if like_clauses:
-        base_stmt = base_stmt.where(or_(*like_clauses))
-    msgs = list(
-        (
-            await db.scalars(
-                base_stmt.order_by(Message.created_at.desc(), Message.id.desc()).limit(max(400, int(limit or 8) * 10))
-            )
-        ).all()
-    )
-    scored: list[tuple[int, int, str, Message]] = []
-    for m in msgs:
-        if m.sender_role not in ("user", "assistant"):
-            continue
-        txt = (
-            _format_user_history_message(m).strip()
-            if m.sender_role == "user"
-            else ((m.content or "").strip() or _format_folded_assistant_message(m).strip())
-        )
-        if not txt:
-            continue
-        low = txt.lower()
-        score = 0
-        first_pos = -1
-        for w in words:
-            pos = low.find(w)
-            if pos >= 0:
-                score += 4
-                if first_pos < 0 or pos < first_pos:
-                    first_pos = pos
-        for bg in bigrams:
-            pos = low.find(bg)
-            if pos >= 0:
-                score += 1
-                if first_pos < 0 or pos < first_pos:
-                    first_pos = pos
-        if score > 0:
-            scored.append((score, max(0, first_pos), txt, m))
-    scored.sort(key=lambda item: item[0], reverse=True)
-
-    out: list[dict[str, str]] = []
-    for _, pos, full, m in scored[:limit]:
-        role = "用户" if m.sender_role == "user" else "Agent"
-        ts = m.created_at.strftime("%m-%d %H:%M") if m.created_at else ""
-        if len(full) <= 600:
-            snippet = full
-        else:
-            start = max(0, min(pos - 160, len(full) - 600))
-            end = start + 600
-            prefix = "…" if start > 0 else ""
-            suffix = "…" if end < len(full) else ""
-            snippet = f"{prefix}{full[start:end]}{suffix}"
-        out.append({"role": role, "time": ts, "content": snippet})
-    return out
 
 
 _OPEN_EXT_CONTENT_RE = re.compile(r"<\s*external_content(?![A-Za-z0-9])", re.I)

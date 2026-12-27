@@ -38,6 +38,7 @@ from app.storage import StorageProvider
 from app.storage.auth import (
     is_internal_storage_url,
 )
+from app.storage.media import upload_media_bytes
 
 logger = logging.getLogger(__name__)
 _B64_THREAD_THRESHOLD = 256 * 1024
@@ -280,7 +281,7 @@ async def _maybe_extract_video_last_frame(
                 filename=f"{node_id}_last_frame.jpg",
                 content_type="image/jpeg",
             )
-            stored_lf = await storage.put_bytes(lf_bytes, object_key=lf_key, content_type="image/jpeg")
+            stored_lf = await upload_media_bytes(storage, lf_bytes, object_key=lf_key, content_type="image/jpeg")
             entry["last_frame_url"] = stored_lf.public_url
             cur_thumb = str(entry.get("thumbnail_url") or "").strip()
             if not cur_thumb or _is_video_url_or_same_as_video(cur_thumb, vid_url):
@@ -350,7 +351,7 @@ async def _maybe_extract_video_poster(
                 filename=f"{node_id}_poster.jpg",
                 content_type="image/jpeg",
             )
-            stored_poster = await storage.put_bytes(poster_bytes, object_key=p_key, content_type="image/jpeg")
+            stored_poster = await upload_media_bytes(storage, poster_bytes, object_key=p_key, content_type="image/jpeg")
             entry["thumbnail_url"] = stored_poster.public_url
             if pending_assets is not None:
                 _sync_pending_asset_thumbnail(pending_assets, entry.get("asset_id"), stored_poster.public_url)

@@ -786,6 +786,7 @@ async def test_cross_vendor_prompt_dialect_compiler_and_share_clone_scrubbing(
             storage_public_base_url="http://testserver/static/storage",
         )
     )
+    monkeypatch.setattr("app.api.v1.shares.get_storage_provider", lambda: storage)
     hero_stored = await storage.put_bytes(
         _tiny_png_bytes(),
         object_key="canvas/cvs_dom/hero.png",
@@ -1271,10 +1272,10 @@ def test_round3_final_post_fix_review_20_items_regressions() -> None:
     est_20s_k45, _ = estimate_generation_cost_cny("video", "kling:kling-4.5-preview", {"duration": 20})
     assert est_20s_k45 == pytest.approx(11.40)
     assert requires_high_cost_approval(est_20s_k45) is True
-    est_std_v1_k45, _ = estimate_generation_cost_cny(
+    est_std_v2_k45, _ = estimate_generation_cost_cny(
         "video", "kling:kling-4.5-preview", {"duration": 10, "kling_mode": "std"}
     )
-    assert est_std_v1_k45 == pytest.approx(3.50)
+    assert est_std_v2_k45 == pytest.approx(5.70)  # V2 ignores the legacy V1 mode.
 
     # 2. [P0-3] Keyframe-only video models normalize stale `video_mode="reference"` to `"first_last"`
     kv3_norm_p = clamp_video_params_for_model(

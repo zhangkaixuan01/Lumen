@@ -96,6 +96,49 @@ def backups(root):
     )
 
 
+# Include only durable local objects referenced by a current output. Two joins let
+# PostgreSQL use the asset ID / object key indexes independently.
+MEDIA_SAMPLE_SQL = """
+WITH refs AS (
+    SELECT output->>'asset_id' AS asset_id, output->>'object_key' AS object_key
+    FROM canvas_nodes
+), active AS (
+    SELECT a.id FROM refs r JOIN assets a ON a.id = r.asset_id
+    UNION
+    SELECT a.id FROM refs r JOIN assets a ON a.object_key = r.object_key
+)
+SELECT coalesce(json_agg(sample), '[]'::json) FROM (
+    SELECT a.id, a.object_key, a.file_size
+    FROM active JOIN assets a USING (id)
+    WHERE a.storage_provider = 'local' AND a.media_type IN ('image', 'video', 'audio')
+      AND a.object_key NOT LIKE 'previews/%'
+    ORDER BY a.created_at DESC, a.id LIMIT 64
+) AS sample
+"""
+
+
+def verify_media_sample(storage: Path, sample: list[dict]) -> int:
+    root = storage.resolve(strict=True)
+    bad = []
+    for asset in sample:
+        key = Path(asset["object_key"])
+        try:
+            path = (root / key).resolve(strict=True)
+            if key.is_absolute() or ".." in key.parts or not path.is_relative_to(root) or not path.is_file():
+                raise ValueError
+            size = asset.get("file_size") or 0
+            if size > 0 and path.stat().st_size != size:
+                raise ValueError
+            with path.open("rb") as stream:
+                if not stream.read(1):
+                    raise ValueError
+        except (OSError, ValueError, RuntimeError):
+            bad.append(asset["id"])
+    if bad:
+        raise ValueError(f"Unreadable or mismatched active local media ({len(bad)}/{len(sample)}): {bad}")
+    return len(sample)
+
+
 def drill(args):
     sets = backups(args.root)
     if not sets:
@@ -132,12 +175,26 @@ def drill(args):
             )
             rows = pg(args, "psql", "-XAtw", "-v", "ON_ERROR_STOP=1", "-d", scratch, "-c", sql, stdout=subprocess.PIPE)
             revision, canvases, nodes = rows.stdout.decode().strip().split("|")
+            media = pg(
+                args,
+                "psql",
+                "-XAtw",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-d",
+                scratch,
+                "-c",
+                MEDIA_SAMPLE_SQL,
+                stdout=subprocess.PIPE,
+            )
+            checked = verify_media_sample(storage, json.loads(media.stdout))
             print(
                 json.dumps(
                     dict(
                         backup=path.name,
                         revision=revision,
                         canvases=int(canvases),
+                        active_local_media_checked=checked,
                         nodes=int(nodes),
                         local_files=sum(p.is_file() for p in storage.rglob("*")),
                     )

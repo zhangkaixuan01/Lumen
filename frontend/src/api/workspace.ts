@@ -367,6 +367,12 @@ export async function deleteCanvasApi(canvasId: string): Promise<void> {
   if (!res.ok) throw new Error(await parseErrorMessage(res, '删除画布失败'));
 }
 
+export class PartialCanvasMoveError extends Error {
+  constructor(readonly affected: number, readonly expected: number) {
+    super('仅移动了 ' + affected + '/' + expected + ' 幅画布，请刷新后核对画布及项目。');
+  }
+}
+
 export async function batchCanvasesApi(payload: {
   canvas_ids: string[];
   action: 'move_to_folder' | 'move_to_space' | 'delete';
@@ -380,7 +386,14 @@ export async function batchCanvasesApi(payload: {
     body: JSON.stringify(payload),
   });
   if (!res.ok) throw new Error(await parseErrorMessage(res, '批量操作失败'));
-  return res.json();
+  const data: { affected: number } = await res.json();
+  const expected = new Set(payload.canvas_ids).size;
+  const affected = Number.isSafeInteger(data?.affected) && data.affected >= 0 && data.affected <= expected
+    ? data.affected : 0;
+  if (payload.action !== 'delete' && affected !== expected) {
+    throw new PartialCanvasMoveError(affected, expected);
+  }
+  return { affected };
 }
 
 export interface FolderCharacterCardsResponse {

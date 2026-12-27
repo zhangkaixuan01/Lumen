@@ -330,7 +330,9 @@ async def test_generation_done_in_release_window_uses_original_lease(sessions, m
                 pool.enqueue_job.assert_not_awaited()
             else:
                 assert latest.status == status == "running"
-                pool.enqueue_job.assert_awaited_once_with("job_run_reception", rid, None, "generation_done")
+                pool.enqueue_job.assert_awaited_once_with(
+                    "job_run_reception", rid, None, "generation_done", expected_epoch=1
+                )
 
 
 @pytest.mark.parametrize("expensive", [True, False])

@@ -19,7 +19,7 @@ import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
 import { validateMediaUploadFile } from '@/lib/mediaTools';
-import { findNonOverlappingPosition } from '@/lib/viewportGeometry';
+import { placeEmptyNode } from '@/lib/viewportGeometry';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import { getLastCanvasInteractionAt, useRuntimeStore } from '@/store/useRuntimeStore';
 import type { NodeModality } from '@/types/canvas';
@@ -139,7 +139,7 @@ export const CanvasCreationRail = memo(function CanvasCreationRail({
     }
     setSpacePanning(false);
     const curNodes = useCanvasStore.getState().nodes;
-    const pos = findNonOverlappingPosition(getViewportCenter(), curNodes, 0);
+    const pos = placeEmptyNode(getViewportCenter(), curNodes, modality);
     const id = addNode(modality, pos);
     if (id && onFocusNode) {
       onFocusNode(id);
@@ -165,7 +165,7 @@ export const CanvasCreationRail = memo(function CanvasCreationRail({
         continue;
       }
       try {
-        const asset = await uploadAssetApi(file, resolveActiveCanvasUploadSpace());
+        const asset = await uploadAssetApi(file, { ...resolveActiveCanvasUploadSpace(), nodeModality: check.modality });
         if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
         const modality: NodeModality = check.modality;
         const cleanTitle = file.name.replace(/\.[^.]+$/, '').slice(0, 40) || '上传素材';
@@ -220,7 +220,7 @@ export const CanvasCreationRail = memo(function CanvasCreationRail({
         ref={fileInputRef}
         type="file"
         multiple
-        accept="image/*,video/*,audio/*"
+        accept="image/*,video/*,audio/*,.txt,.md,.csv,.json"
         onChange={(e) => void handleUploadFiles(e)}
         className="hidden"
       />

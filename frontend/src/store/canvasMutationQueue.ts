@@ -1,4 +1,4 @@
-import { nodePatchQueue } from './canvasSession';
+import { getCanvasSessionGeneration, nodePatchQueue } from './canvasSession';
 
 // Background edits handle their own failures. A dependent operation must still
 // see a failure in the chain, including an edge write shared by two queues.
@@ -47,6 +47,7 @@ export function queueNodeWrites(
   onError: (error: unknown) => void,
   rethrow = false,
 ): Promise<void> {
+  const generation = getCanvasSessionGeneration();
   const previous = pending(ids);
   const tracked = Promise.all(previous).then(async () => {
     for (const p of previous) {
@@ -62,7 +63,9 @@ export function queueNodeWrites(
     failures.set(tracked, { error });
     onError(error);
   }).finally(() => {
-    const failure = failures.get(tracked);
+    // A second user may already be saving the same shared node. Report the
+    // original failure to its caller and keep observers scoped to that session.
+    const failure = generation === getCanvasSessionGeneration() ? failures.get(tracked) : undefined;
     for (const id of ids) {
       if (failure) observers.get(id)?.forEach((notify) => notify(id, failure));
       if (nodePatchQueue.get(id) === tracked) nodePatchQueue.delete(id);

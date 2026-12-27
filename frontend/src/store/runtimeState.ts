@@ -100,7 +100,12 @@ export type ComposerBanner =
   | { kind: 'waiting_approval'; runId: string; titles: string[] }
   | { kind: 'waiting_generation'; titles: string[] }
   | { kind: 'completed'; count: number; nodeId?: string }
-  | { kind: 'error'; text: string; errorCode?: string };
+  | {
+      kind: 'error';
+      text: string;
+      errorCode?: string;
+      retry?: { launchId: string } | { runId: string; threadId: string };
+    };
 
 export type ComposerBannerState = ComposerBanner;
 
@@ -112,7 +117,11 @@ export interface MemorySavedBannerState {
   canvasId?: string | null;
 }
 
-export interface LastSubmittedPromptInfo {
+export interface SubmittedPrompt {
+  canvasId: string;
+  threadId: string;
+  launchId: string;
+  runId?: string;
   text: string;
   selectedNodeIds?: string[];
   focusedNodeIds?: string[];
@@ -189,7 +198,8 @@ export interface RuntimeStoreState {
   memorySavedBanner: MemorySavedBannerState | null;
   floatingAgentCard: FloatingAgentReplyState | null;
   waitingApprovalMinimized: boolean;
-  lastSubmittedPrompt: LastSubmittedPromptInfo | null;
+  submittedPrompts: SubmittedPrompt[];
+  approvalSelections: Record<string, { canvasId: string | null; skipped: Map<string, number> }>;
   providerStatus: ProviderRuntimeStatus;
   pendingByokAction: (() => void | Promise<void>) | null;
 
@@ -222,6 +232,7 @@ export interface RuntimeStoreState {
   minimapVisible: boolean;
   fullscreenNodeId: string | null;
   fullscreenStartEdit: boolean;
+  fullscreenPreviewVersion?: number;
   assetDrawerOpen: boolean;
   libraryTab: LibraryTab;
   settingsModalOpen: boolean;
@@ -325,7 +336,11 @@ export interface RuntimeStoreState {
   ) => void;
   dismissFloatingAgentCard: () => void;
   setWaitingApprovalMinimized: (minimized: boolean) => void;
-  setLastSubmittedPrompt: (prompt: LastSubmittedPromptInfo | null) => void;
+  rememberPrompt: (snapshot: SubmittedPrompt) => void;
+  bindPromptRun: (
+    launchId: string,
+    response: { run_id: string; canvas_id: string; thread_id: string; status: string },
+  ) => void;
   setProviderStatus: (patch: Partial<ProviderRuntimeStatus>) => void;
   setPendingByokAction: (fn: (() => void | Promise<void>) | null) => void;
   consumePendingByokAction: () => (() => void | Promise<void>) | null;
@@ -424,7 +439,7 @@ export interface RuntimeStoreState {
   setSidebarWidth: (width: number) => void;
   setReceptionWidth: (width: number) => void;
   setMinimapVisible: (visible: boolean | ((prev: boolean) => boolean)) => void;
-  openFullscreenNode: (nodeId: string | null, startEdit?: boolean) => void;
+  openFullscreenNode: (nodeId: string | null, startEdit?: boolean, previewVersion?: number) => void;
   setAssetDrawerOpen: (open: boolean | ((prev: boolean) => boolean)) => void;
   openLibraryDrawer: (open: boolean, tab?: LibraryTab) => void;
   openSettingsModal: (

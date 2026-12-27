@@ -254,6 +254,7 @@ export function PreviewStage({
   const [stageSize, setStageSize] = useState({ w: 0, h: 0 });
   const [showSubs, setShowSubs] = useState(true);
   const [cueText, setCueText] = useState('');
+  const lastCueText = useRef('');
   const [proxyJobId, setProxyJobId] = useState<string | null>(null);
   const [proxyStarting, setProxyStarting] = useState(false);
   const [proxyOpen, setProxyOpen] = useState(false);
@@ -353,14 +354,13 @@ export function PreviewStage({
   );
 
   useEffect(() => {
-    let lastText = '';
     return playback.subscribe((t) => {
       if (timecodeRef.current) timecodeRef.current.textContent = formatTimecode(t);
       syncVideoZoomTransforms(t);
       const cue = cuesRef.current ? activeCueAt(cuesRef.current, t) : null;
       const text = cue?.text ?? '';
-      if (text !== lastText) {
-        lastText = text;
+      if (text !== lastCueText.current) {
+        lastCueText.current = text;
         setCueText(text);
       }
     });
@@ -370,7 +370,8 @@ export function PreviewStage({
   useEffect(() => {
     const t = playback.getTime();
     const cue = cues ? activeCueAt(cues, t) : null;
-    setCueText(cue?.text ?? '');
+    lastCueText.current = cue?.text ?? '';
+    setCueText(lastCueText.current);
     const raf = window.requestAnimationFrame(() => {
       syncVideoZoomTransforms(playback.getTime());
     });

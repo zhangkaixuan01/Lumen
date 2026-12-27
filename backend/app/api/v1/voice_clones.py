@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import binascii
 import logging
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin
@@ -12,7 +13,7 @@ from urllib.parse import urljoin
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.model_policy import is_voice_clone_audio_model
@@ -223,11 +224,14 @@ async def list_my_voice_clones(
     provider: str | None = Query(default=None),
     target_model: str | None = Query(default=None),
     include_enrolling: bool = Query(default=True),
+    include_cleanup: bool = False,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """List personal ready/enrolling voice clones (strictly scoped to `current_user.id`)."""
     statuses = ["ready", "enrolling"] if include_enrolling else ["ready"]
+    if include_cleanup:
+        statuses.extend(["delete_pending", "deleting"])
     stmt = (
         select(UserVoiceClone)
         .where(
@@ -254,7 +258,8 @@ async def list_my_voice_clones(
     rows = [
         r
         for r in (await db.scalars(stmt)).all()
-        if not (r.target_model == LEGACY_QWEN_TTS_VC_MODEL_ID and not (r.source_audio_url or "").strip())
+        if r.status in {"delete_pending", "deleting"}
+        or not (r.target_model == LEGACY_QWEN_TTS_VC_MODEL_ID and not (r.source_audio_url or "").strip())
     ]
     items = [_serialize_voice_clone(r) for r in rows]
     return {"items": items, "total": len(items)}
@@ -452,44 +457,59 @@ async def delete_my_voice_clone(
     if row.status == "deleted":
         return {"ok": True, "id": row.id, "status": "deleted", "vendor_deleted": False}
 
-    vendor_deleted = False
-    vendor_error: str | None = None
-    if row.provider == "dashscope" and (row.vendor_voice_id or "").strip():
-        vendor_vid = row.vendor_voice_id.strip()
-        target_m = row.target_model
-        await release_readonly_tx(db)
-        try:
-            models = registry_for_user(current_user)
-            ds_audio, _ = models.resolve_audio(f"dashscope:{target_m}")
-            if isinstance(ds_audio, DashScopeAudioProvider):
-                vendor_deleted = await ds_audio.delete_voice(vendor_vid, target_m)
-        except Exception as exc:
-            vendor_error = str(exc)[:300]
-            logger.warning(
-                "Best-effort DashScope delete_voice failed for clone %s (%s): %s",
-                clone_id,
-                vendor_vid,
-                exc,
-            )
+    started = datetime.now(UTC)
+    if row.status == "enrolling":
+        raise HTTPException(status_code=409, detail="音色仍在复刻中，请完成后重试")
+    if row.status == "deleting" and started - row.updated_at.replace(tzinfo=UTC) < timedelta(minutes=2):
+        raise HTTPException(status_code=409, detail="正在清理云端音色，请稍后刷新")
 
-    fresh_row = await db.scalar(
-        select(UserVoiceClone)
-        .where(
-            UserVoiceClone.id == clone_id,
-            UserVoiceClone.user_id == current_user.id,
-        )
-        .execution_options(populate_existing=True)
+    # Commit the claim before network I/O. A stale worker cannot finalize a newer retry.
+    scope = (UserVoiceClone.id == clone_id, UserVoiceClone.user_id == current_user.id)
+    vendor_vid = (row.vendor_voice_id or "").strip()
+    remote = row.provider == "dashscope" and bool(vendor_vid)
+    target_m = row.target_model
+    meta = dict(row.meta or {})
+    claimed = await db.execute(
+        update(UserVoiceClone)
+        .where(*scope, UserVoiceClone.status == row.status, UserVoiceClone.updated_at == row.updated_at)
+        .values(status="deleting" if remote else "deleted", updated_at=started)
+        .execution_options(synchronize_session=False)
     )
-    if fresh_row is not None:
-        fresh_row.status = "deleted"
-        if vendor_error:
-            fresh_row.meta = {**dict(fresh_row.meta or {}), "delete_vendor_warning": vendor_error}
-        await db.commit()
+    if not claimed.rowcount:
+        raise HTTPException(status_code=409, detail="音色状态已变化，请刷新后重试")
+    await db.commit()
+    if not remote:
+        return {"ok": True, "id": clone_id, "status": "deleted", "vendor_deleted": False}
 
+    vendor_deleted = False
+    warning = None
+    try:
+        ds_audio, _ = registry_for_user(current_user).resolve_audio(f"dashscope:{target_m}")
+        if not isinstance(ds_audio, DashScopeAudioProvider):
+            raise RuntimeError("Unavailable voice provider")
+        # False means the vendor already has no such voice.
+        vendor_deleted = await ds_audio.delete_voice(vendor_vid, target_m)
+    except Exception as exc:
+        warning = "云端清理未完成，请检查百炼配置后重试"
+        logger.warning("Voice cleanup failed for clone %s (%s)", clone_id, type(exc).__name__)
+
+    status = "delete_pending" if warning else "deleted"
+    meta.pop("delete_vendor_warning", None)
+    if warning:
+        meta["delete_vendor_warning"] = warning
+    saved = await db.execute(
+        update(UserVoiceClone)
+        .where(*scope, UserVoiceClone.status == "deleting", UserVoiceClone.updated_at == started)
+        .values(status=status, meta=meta)
+        .execution_options(synchronize_session=False)
+    )
+    if not saved.rowcount:
+        raise HTTPException(status_code=409, detail="音色状态已变化，请刷新后重试")
+    await db.commit()
     return {
         "ok": True,
         "id": clone_id,
-        "status": "deleted",
+        "status": status,
         "vendor_deleted": vendor_deleted,
-        **({"warning": vendor_error} if vendor_error else {}),
+        **({"warning": warning} if warning else {}),
     }

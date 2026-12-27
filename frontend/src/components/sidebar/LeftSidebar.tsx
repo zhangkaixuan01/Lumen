@@ -1,3 +1,4 @@
+import { canTransferCanvas } from '@/lib/canvasTransfer';
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -370,6 +371,8 @@ export function LeftSidebar({
 
   const handleMoveCanvasToTeam = async (cid: string) => {
     setMenuCanvas(null);
+    const current = canvases.find((c) => c.id === cid);
+    if (!current || !canTransferCanvas(activeSpaceType, current.owner_id, user?.id)) return;
     const nextSpace = activeSpaceType === 'personal' ? 'team' : 'personal';
     let targetTeamId: string | null = null;
     if (nextSpace === 'team') {
@@ -924,6 +927,7 @@ export function LeftSidebar({
 
                 {menuCanvas.isOwner && (
                   <>
+                    {canTransferCanvas(activeSpaceType, menuCanvas.canvas.owner_id, user?.id) && (
                     <button
                       type="button"
                       onMouseDown={(e) => e.preventDefault()}
@@ -941,6 +945,7 @@ export function LeftSidebar({
                       <Users className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
                       <span>{activeSpaceType === 'personal' ? '移至团队空间' : '移回个人空间'}</span>
                     </button>
+                    )}
 
                     <div className="my-1 h-px bg-line" />
 

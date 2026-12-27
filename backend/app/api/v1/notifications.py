@@ -11,7 +11,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials
-from sqlalchemy import func, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
@@ -28,7 +28,10 @@ from app.core.security import (
     verify_token_password_fingerprint,
 )
 from app.core.stream_drain import drainable_events
+from app.models.canvas import Canvas
 from app.models.collaboration import UserNotification
+from app.models.folder import CanvasFolder
+from app.models.team import Team, TeamMember
 from app.models.user import User
 
 router = APIRouter(prefix="/notifications", tags=["notifications"])
@@ -285,35 +288,107 @@ async def mark_all_notifications_read(
     return {"ok": True, "unread_count": 0}
 
 
+async def _annotate_pending_canvas_actions(
+    db: AsyncSession,
+    user_id: str,
+    pending: list[dict[str, Any]],
+) -> None:
+    """Batch UI hints only. The resolve endpoint rechecks access and the exact folder under lock."""
+    if not pending:
+        return
+    ids = {str(p.get("resource_id") or "") for p in pending}
+    rows = await db.execute(
+        select(
+            Canvas.id,
+            Canvas.folder_id,
+            Canvas.user_id,
+            CanvasFolder.user_id.label("folder_owner"),
+            Team.owner_id,
+        )
+        .join(Team, Team.id == Canvas.team_id)
+        .outerjoin(CanvasFolder, and_(CanvasFolder.id == Canvas.folder_id, CanvasFolder.team_id == Team.id))
+        .where(
+            Canvas.id.in_(ids),
+            Canvas.space_type == "team",
+            or_(
+                Team.owner_id == user_id,
+                Team.id.in_(select(TeamMember.team_id).where(TeamMember.user_id == user_id)),
+            ),
+        )
+    )
+    by_canvas = {row.id: row for row in rows}
+    for item in pending:
+        target = by_canvas.get(str(item.get("resource_id") or ""))
+        item["can_resolve"] = bool(target and user_id in (target.user_id, target.folder_owner, target.owner_id))
+        item["folder_changed"] = bool(target and item.get("folder_id") != target.folder_id)
+        item["can_grant_folder"] = bool(
+            target
+            and target.folder_id
+            and not item["folder_changed"]
+            and user_id in (target.folder_owner, target.owner_id)
+        )
+
+
 @router.get("")
 async def list_notifications(
     limit: int = Query(default=40, ge=1, le=200),
+    before_created_at: datetime | None = Query(default=None),
+    before_id: str | None = Query(default=None, min_length=1, max_length=64),
+    unread_only: bool = Query(default=False),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
+    if (before_created_at is None) != (before_id is None):
+        raise HTTPException(status_code=400, detail="分页游标不完整")
     unread_count = await _count_unread(db, current_user.id)
-    rows = (
-        await db.scalars(
-            select(UserNotification)
-            .where(UserNotification.recipient_user_id == current_user.id)
-            .order_by(UserNotification.created_at.desc())
-            .limit(limit)
+    stmt = select(UserNotification).where(UserNotification.recipient_user_id == current_user.id)
+    if unread_only:
+        stmt = stmt.where(UserNotification.is_read.is_(False))
+    if before_created_at is not None and before_id is not None:
+        cursor = (
+            before_created_at.astimezone(UTC) if before_created_at.tzinfo else before_created_at.replace(tzinfo=UTC)
         )
+        stmt = stmt.where(
+            or_(
+                UserNotification.created_at < cursor,
+                and_(UserNotification.created_at == cursor, UserNotification.id < before_id),
+            )
+        )
+    rows = (
+        await db.scalars(stmt.order_by(UserNotification.created_at.desc(), UserNotification.id.desc()).limit(limit + 1))
     ).all()
+    next_cursor = None
+    if len(rows) > limit:
+        rows = rows[:limit]
+        next_cursor = {"before_created_at": rows[-1].created_at, "before_id": rows[-1].id}
+
     actor_ids = list({n.actor_user_id for n in rows if n.actor_user_id})
     actor_avatars: dict[str, str | None] = {}
     if actor_ids:
         av_rows = (await db.execute(select(User.id, User.avatar_url).where(User.id.in_(actor_ids)))).all()
         actor_avatars = {str(uid): av for uid, av in av_rows}
+    payloads = {n.id: dict(n.payload or {}) for n in rows}
+    await _annotate_pending_canvas_actions(
+        db,
+        current_user.id,
+        [
+            payloads[n.id]
+            for n in rows
+            if n.kind == "edit_request"
+            and payloads[n.id].get("request_status") == "pending"
+            and payloads[n.id].get("resource_type") == "canvas"
+        ],
+    )
     return {
         "unread_count": unread_count,
+        "next_cursor": next_cursor,
         "items": [
             {
                 "id": n.id,
                 "kind": n.kind,
                 "title": n.title,
                 "body": n.body,
-                "payload": dict(n.payload or {}),
+                "payload": payloads[n.id],
                 "is_read": n.is_read,
                 "actor_user_id": n.actor_user_id,
                 "actor_avatar_url": actor_avatars.get(n.actor_user_id) if n.actor_user_id else None,

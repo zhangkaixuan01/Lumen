@@ -14,6 +14,7 @@ from app.agents.character_cards import (
     scrub_cross_user_character_cards,
     scrub_cross_user_private_bindings,
 )
+from app.agents.ops.frame_slots import template_edges_error
 from app.api.v1.teams import get_user_accessible_team_ids, resolve_accessible_team
 from app.core.database import get_db
 from app.core.security import get_current_user
@@ -283,6 +284,8 @@ async def create_template(
         dict(payload.graph_data or {}),
         space_type=payload.space_type,
     )
+    if error := template_edges_error(gdata):
+        raise HTTPException(status_code=400, detail=error)
     if payload.tags is not None:
         gdata["tags"] = normalize_template_tags(payload.tags)
     elif "tags" in gdata:

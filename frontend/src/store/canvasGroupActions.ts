@@ -1,12 +1,8 @@
 import {
-  batchDeleteCanvasNodesApi,
   createCanvasNodeApi,
-  deleteCanvasNodeApi,
   updateCanvasNodeApi,
 } from '@/lib/api';
-import { abortGroupWave } from '@/lib/groupWaveManager';
 import { nodeSize } from '@/lib/flowGeometry';
-import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import { resolveUniqueDefaultTitle, makeId } from './canvasMapping';
 import { type CanvasStoreState, type CanvasActionContext } from './canvasState';
@@ -21,7 +17,7 @@ type Actions = Pick<CanvasStoreState,
 >;
 
 export function createCanvasGroupActions(context: CanvasActionContext): Actions {
-  const { set, get, enqueueNodeMutation, enqueueBatchNodeMutation } = context;
+  const { set, get, enqueueNodeMutation } = context;
   return {
     groupSelectedNodes: (nodeIds, opts) => {
       if (!get().canEditActiveCanvas) return;
@@ -67,6 +63,9 @@ export function createCanvasGroupActions(context: CanvasActionContext): Actions 
             nd.selected = false;
           }
         }
+        for (const edge of state.edges) {
+          if (edge.selected) edge.selected = false;
+        }
         state.nodes.unshift({
           id: groupId,
           type: 'groupNode',
@@ -102,101 +101,14 @@ export function createCanvasGroupActions(context: CanvasActionContext): Actions 
     },
 
     ungroupNode: (groupId) => {
-      if (!get().canEditActiveCanvas) return;
-      const canvasId = get().activeCanvasId;
-      const grp = get().nodes.find((n) => n.id === groupId);
-      if (!grp || grp.type !== 'groupNode') return;
-      const memberSet = new Set(grp.data.memberNodeIds ?? []);
-
-      set((state) => {
-        state.nodes = state.nodes.filter((n) => n.id !== groupId);
-        for (const nd of state.nodes) {
-          if (memberSet.has(nd.id)) {
-            nd.selected = false;
-          }
-        }
-      });
-
-      abortGroupWave(canvasId, groupId);
-
-      if (canvasId) {
-        void enqueueNodeMutation(groupId, () => deleteCanvasNodeApi(canvasId, groupId, true));
+      if (get().nodes.some((n) => n.id === groupId && n.type === 'groupNode')) {
+        void get().removeNodes([groupId], 'ungroup');
       }
     },
 
     deleteGroupWithMembers: (groupId) => {
-      if (!get().canEditActiveCanvas) return;
-      const canvasId = get().activeCanvasId;
-      const curNodes = get().nodes;
-      const grp = curNodes.find((n) => n.id === groupId);
-      if (!grp || grp.type !== 'groupNode') return;
-
-      let memberIds = grp.data.memberNodeIds ?? [];
-      if (memberIds.length === 0) {
-        const gw = Number(grp.style?.width ?? 560);
-        const gh = Number(grp.style?.height ?? 340);
-        memberIds = curNodes
-          .filter(
-            (n) =>
-              n.id !== groupId &&
-              n.type !== 'groupNode' &&
-              !n.hidden &&
-              n.position.x >= grp.position.x - 20 &&
-              n.position.x <= grp.position.x + gw &&
-              n.position.y >= grp.position.y - 20 &&
-              n.position.y <= grp.position.y + gh,
-          )
-          .map((n) => n.id);
-      }
-
-      const rtMap = useRuntimeStore.getState().nodeRuntime;
-      const unlockedMemberIds: string[] = [];
-      let blockedByLock = false;
-      for (const mid of memberIds) {
-        const memberNode = curNodes.find((x) => x.id === mid);
-        if (
-          (memberNode && 'locked' in memberNode.data && memberNode.data.locked) ||
-          Boolean(rtMap[mid]?.lockedByAgent)
-        ) {
-          blockedByLock = true;
-          continue;
-        }
-        unlockedMemberIds.push(mid);
-      }
-
-      const delSet = new Set<string>([groupId, ...unlockedMemberIds]);
-
-      set((state) => {
-        state.nodes = state.nodes.filter((n) => !delSet.has(n.id));
-        for (const nd of state.nodes) {
-          if (nd.type === 'groupNode' && nd.data.memberNodeIds?.length) {
-            nd.data.memberNodeIds = nd.data.memberNodeIds.filter((id) => !delSet.has(id));
-          }
-        }
-        state.edges = state.edges.filter((e) => !delSet.has(e.source) && !delSet.has(e.target));
-      });
-      const delIds = Array.from(delSet);
-      abortGroupWave(canvasId, groupId);
-      useRuntimeStore.getState().pruneDeletedNodes(delIds);
-      const audioStore = useAudioPlaybackStore.getState();
-      for (const nid of delIds) {
-        audioStore.stopIfNode(nid);
-      }
-      if (blockedByLock) {
-        useRuntimeStore
-          .getState()
-          .showToast('节点已锁定或正在由 Agent 操作，暂不可删除', 'warning');
-      }
-
-      if (canvasId) {
-        if (delIds.length === 1) {
-          const singleId = delIds[0];
-          void enqueueNodeMutation(singleId, () => deleteCanvasNodeApi(canvasId, singleId, true));
-        } else if (delIds.length > 1) {
-          void enqueueBatchNodeMutation(delIds, () =>
-            batchDeleteCanvasNodesApi(canvasId, delIds, true),
-          );
-        }
+      if (get().nodes.some((n) => n.id === groupId && n.type === 'groupNode')) {
+        void get().removeNodes([groupId], 'confirmed');
       }
     },
 

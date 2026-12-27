@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
@@ -63,6 +63,7 @@ class PermissionRequestCreate(BaseModel):
 class PermissionRequestResolve(BaseModel):
     action: Literal["approve", "reject"]
     grant_scope: ResourceType | None = None
+    expected_folder_id: str | None = Field(default=None, min_length=1, max_length=64)
 
 
 class PermissionGrantCreate(BaseModel):
@@ -205,14 +206,13 @@ async def create_edit_permission_request(
                 .where(
                     UserNotification.recipient_user_id.in_(manager_ids),
                     UserNotification.kind == "edit_request",
+                    UserNotification.payload["request_id"].as_string() == req.id,
                 )
                 .order_by(UserNotification.created_at.desc())
-                .limit(500)
             )
         ).all()
         for n in mgr_notifs:
-            if (n.payload or {}).get("request_id") == req.id and n.recipient_user_id not in existing_notifs_by_mgr:
-                existing_notifs_by_mgr[n.recipient_user_id] = n
+            existing_notifs_by_mgr.setdefault(n.recipient_user_id, n)
 
     now_utc = datetime.now(UTC)
     for mgr_id in manager_ids:
@@ -221,6 +221,7 @@ async def create_edit_permission_request(
             matched_notif.title = notif_title
             matched_notif.body = clean_msg
             matched_notif.payload = dict(notif_payload)
+            matched_notif.created_at = now_utc
             matched_notif.is_read = False
             matched_notif.updated_at = now_utc
             flag_modified(matched_notif, "payload")
@@ -283,10 +284,28 @@ async def resolve_edit_permission_request(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    stmt = select(EditPermissionRequest).where(EditPermissionRequest.id == request_id)
-    if db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql":
-        stmt = stmt.with_for_update()
-    req = await db.scalar(stmt)
+    # Serialize against moves and concurrent approvals. Match the resource -> request
+    # lock order used when refreshing a pending application.
+    dialect = db.get_bind().dialect.name
+    if dialect == "sqlite":
+        # SQLite ignores FOR UPDATE. Take the write lock before reading either row.
+        await db.execute(
+            update(EditPermissionRequest)
+            .where(EditPermissionRequest.id == request_id, EditPermissionRequest.status == "pending")
+            .values(updated_at=EditPermissionRequest.updated_at)
+        )
+    elif dialect == "postgresql":
+        target = (
+            await db.execute(
+                select(EditPermissionRequest.resource_type, EditPermissionRequest.resource_id).where(
+                    EditPermissionRequest.id == request_id
+                )
+            )
+        ).first()
+        if target:
+            model = Canvas if target.resource_type == "canvas" else CanvasFolder
+            await db.scalar(select(model.id).where(model.id == target.resource_id).with_for_update())
+    req = await db.scalar(select(EditPermissionRequest).where(EditPermissionRequest.id == request_id).with_for_update())
     if req is None:
         raise HTTPException(status_code=404, detail="权限申请不存在")
 
@@ -307,14 +326,6 @@ async def resolve_edit_permission_request(
             raise HTTPException(status_code=403, detail="仅资源所有者可审批该权限申请")
         if canvas.folder_id:
             fld = await db.get(CanvasFolder, canvas.folder_id)
-        if (
-            payload.action == "approve"
-            and payload.grant_scope == "folder"
-            and fld is not None
-            and await can_manage_folder(db, fld, current_user.id)
-        ):
-            eff_type = "folder"
-            eff_id = fld.id
     else:
         fld = await db.get(CanvasFolder, req.resource_id)
         if fld is None:
@@ -334,6 +345,14 @@ async def resolve_edit_permission_request(
             "resolved_scope": req.resolved_scope,
             "grant_scope": req.resolved_scope,
         }
+
+    if canvas is not None and payload.action == "approve" and payload.grant_scope == "folder":
+        if fld is None or payload.expected_folder_id != fld.id:
+            raise HTTPException(status_code=409, detail="画布所属项目已变化或未确认，请从画布协作者面板重新确认")
+        if not await can_manage_folder(db, fld, current_user.id):
+            raise HTTPException(status_code=403, detail="无权审批整个项目，请仅审批此画布")
+        eff_type = "folder"
+        eff_id = fld.id
 
     if eff_type == "folder":
         assert fld is not None
@@ -661,6 +680,7 @@ async def list_resource_collaborators(
         ).all()
     )
 
+    can_grant_folder = False
     pending_rows: list[EditPermissionRequest] = []
     if is_manager:
         req_clauses = [
@@ -672,6 +692,7 @@ async def list_resource_collaborators(
         if resource_type == "canvas" and folder_id_for_inheritance:
             parent_fld = await db.get(CanvasFolder, folder_id_for_inheritance)
             if parent_fld is not None and await can_manage_folder(db, parent_fld, current_user.id):
+                can_grant_folder = True
                 req_clauses.append(
                     and_(
                         EditPermissionRequest.resource_type == "folder",
@@ -731,6 +752,8 @@ async def list_resource_collaborators(
                 "avatar_url": u.avatar_url,
                 "message": r.message,
                 "resource_type": r.resource_type,
+                "can_grant_folder": can_grant_folder,
+                "folder_id": folder_id_for_inheritance,
                 "created_at": r.created_at,
             }
         )

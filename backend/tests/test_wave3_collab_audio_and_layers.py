@@ -731,6 +731,14 @@ async def test_node_audio_clip_ffmpeg_process_and_extract_subtitles(
             )
             assert too_short.status_code == 400
 
+            for end, status in ((0.699, 400), (0.7, 200)):
+                boundary = await client.post(
+                    f"/api/v1/nodes/{aud_nid}/audio-clip",
+                    headers=h_alice,
+                    json={"mode": "process", "start_sec": 0.5, "end_sec": end, "save_to_canvas": False},
+                )
+                assert boundary.status_code == status
+
             # 1) Lossless WAV process (trim + fade in/out + gain + dynaudnorm) with save_to_canvas=True
             published_events.clear()
             proc_wav = await client.post(
@@ -762,6 +770,8 @@ async def test_node_audio_clip_ffmpeg_process_and_extract_subtitles(
                 assert new_aud is not None
                 assert new_aud.node_type == "audio"
                 assert new_aud.title == "女主独白原声 · 音频精修"
+                assert not new_aud.config["prompt"]
+                assert new_aud.output["versions"][0]["audio_clip_processed"]
                 assert new_aud.position_x == 620.0  # semantic right_of: 220.0 + 336.0 + 64.0
                 rel_key = new_aud.output["object_key"]
                 disk_bytes = (local_storage.root / rel_key).read_bytes()

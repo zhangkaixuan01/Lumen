@@ -1,3 +1,6 @@
+import { studioSourceKey } from './studioSource';
+import { mediaExtension } from '@/lib/mediaFileRules';
+import { activeMediaVersion, versionOutput } from '@/lib/mediaNodeRules';
 import { capturedFrameLabels, formatMediaTime } from '@/lib/mediaLabels';
 import { connectDerivedProvenanceEdge, submitStudioNode, markStudioResultDone, useStudioOperation } from './studioActions';
 import {
@@ -110,7 +113,8 @@ export function FullscreenMediaModal() {
   const showToast = useRuntimeStore((s) => s.showToast);
 
   const activeCanvasId = useCanvasStore((s) => s.activeCanvasId);
-  const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
+  const canWriteCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
+  const previewVersion = useRuntimeStore((s) => s.fullscreenPreviewVersion);
   const nodes = useCanvasStore((s) => (fullscreenNodeId ? s.nodes : EMPTY_NODES));
   const addNode = useCanvasStore((s) => s.addNode);
   const switchNodeActiveVersion = useCanvasStore((s) => s.switchNodeActiveVersion);
@@ -158,8 +162,17 @@ export function FullscreenMediaModal() {
   const rawTargetNode = fullscreenNodeId
     ? nodes.find((n) => n.id === fullscreenNodeId)
     : undefined;
-  const node: LumenMediaNode | null =
-    rawTargetNode && rawTargetNode.type === 'mediaNode' ? rawTargetNode : null;
+  const source = rawTargetNode?.type === 'mediaNode' ? rawTargetNode : null;
+  const primaryVersion = activeMediaVersion(source?.data.output)?.version ?? source?.data.output?.active_version;
+  const node = useMemo<LumenMediaNode | null>(() => {
+    if (!source || previewVersion == null) return source;
+    const item = source.data.output?.versions?.find((v) => v.version === previewVersion);
+    if (!item) return source;
+    return { ...source, data: {
+      ...source.data, prompt: item.prompt ?? '', output: versionOutput(item, source.data.output),
+    } };
+  }, [source, previewVersion]);
+  const canEditActiveCanvas = canWriteCanvas && previewVersion == null && !node?.data.locked && !nodeLockedByAgent;
 
   const loupeMediaNodes = useMemo(
     () =>
@@ -180,7 +193,8 @@ export function FullscreenMediaModal() {
   const nodeVersions = node?.data.output?.versions ?? EMPTY_VERSIONS;
   const nodeVersionsTrimmed = Boolean(node?.data.output?.versions_trimmed);
   const nodeVersionsCount = node?.data.output?.versions_count ?? 0;
-  const nodeActiveVer = node?.data.output?.active_version ?? nodeVersions.length;
+  const activeVerObj = activeMediaVersion(node?.data.output);
+  const nodeActiveVer = activeVerObj?.version ?? node?.data.output?.active_version ?? nodeVersions.length;
 
   useEscapeLayer(
     isMediaLoupeOpen,
@@ -202,6 +216,11 @@ export function FullscreenMediaModal() {
 
   comparingPrevRef.current = comparingPrev;
 
+  // A same-node source change aborts the capture in useStudioOperation.
+  // Its old finally block no longer owns this panel.
+  const captureSource = studioSourceKey(source?.data.output);
+  useEffect(() => { setCapturingFrame(false); }, [node?.id, captureSource]);
+
   // Reset compare mode & follow-up state whenever closing or switching target node
   useEffect(() => {
     comparingPrevRef.current = false;
@@ -211,7 +230,6 @@ export function FullscreenMediaModal() {
     setVidPlaying(false);
     setVidCurrentTime(0);
     setVidRate(1);
-    setCapturingFrame(false);
     if (!node) {
       setVidDuration(0);
       setCompareOpen(false);
@@ -257,9 +275,7 @@ export function FullscreenMediaModal() {
         ? prevVer.url || prevVer.thumbnail_url
         : node.data.output?.url || node.data.output?.thumbnail_url) || ''
     : '';
-  const previewActiveVerObj =
-    nodeVersions.find((v) => v.version === nodeActiveVer) ??
-    nodeVersions[nodeVersions.length - 1];
+  const previewActiveVerObj = activeMediaVersion(node?.data.output);
   const previewMediaMime = previewActiveVerObj?.mime_type ?? node?.data.output?.mime_type;
   const willAutoPlayFullscreenMedia = Boolean(
     isModalOpen &&
@@ -500,9 +516,8 @@ export function FullscreenMediaModal() {
   if (typeof document === 'undefined') return null;
 
   const versions = node.data.output?.versions ?? [];
-  const activeVerNum = node.data.output?.active_version ?? versions.length;
-  const activeVerObj =
-    versions.find((v) => v.version === activeVerNum) ?? versions[versions.length - 1];
+  const activeVerNum = nodeActiveVer;
+  const displayedVersion = comparingPrev && prevVer ? prevVer : activeVerObj;
 
   const canCompareVersions =
     versions.length >= 2 && (node.data.modality === 'image' || node.data.modality === 'video');
@@ -551,25 +566,7 @@ export function FullscreenMediaModal() {
 
   const handleDownloadMedia = async () => {
     if (!displayUrl || downloading) return;
-    const mime = (activeMeta?.mime_type || '').toLowerCase();
-    const ext =
-      node.data.modality === 'video'
-        ? mime.includes('webm')
-          ? 'webm'
-          : mime.includes('quicktime') || /\.mov(\?|$)/i.test(displayUrl)
-            ? 'mov'
-            : 'mp4'
-        : node.data.modality === 'audio'
-          ? mime.includes('wav') || /\.wav(\?|$)/i.test(displayUrl)
-            ? 'wav'
-            : mime.includes('ogg')
-              ? 'ogg'
-              : 'mp3'
-          : mime.includes('webp')
-            ? 'webp'
-            : mime.includes('jpeg') || mime.includes('jpg') || /\.jpe?g(\?|$)/i.test(displayUrl)
-              ? 'jpg'
-              : 'png';
+    const ext = mediaExtension(node.data.modality, displayUrl, activeMeta?.mime_type);
     const verNum = comparingPrev && prevVer ? prevVer.version : activeVerNum || 1;
     const baseName = `${node.data.title || node.data.modality}_v${verNum}`.replace(
       /[\\/:*?"<>|]+/g,
@@ -579,7 +576,8 @@ export function FullscreenMediaModal() {
     setDownloading(true);
     try {
       await downloadMediaFile(displayUrl, filename, {
-        assetId: comparingPrev && prevVer ? undefined : node.data.output?.asset_id,
+        assetId: comparingPrev || previewVersion != null ? displayedVersion?.asset_id : node.data.output?.asset_id,
+        canvasId: activeCanvasId,
         nodeId: node.id,
       });
     } catch (err) {
@@ -875,13 +873,12 @@ export function FullscreenMediaModal() {
           ],
         },
       });
-      if (newId) {
-        await connectDerivedProvenanceEdge(node.id, newId);
-        if (!op.current()) return;
-        if (!markStudioResultDone(newId)) return;
-        useRuntimeStore.getState().pulseFlashingNodes([newId]);
-        useRuntimeStore.getState().pulseHighlightNode(newId);
-      }
+      if (!newId) throw new Error('未能创建抓拍节点，请核对画布编辑权限');
+      await connectDerivedProvenanceEdge(node.id, newId);
+      if (!op.current()) return;
+      if (!markStudioResultDone(newId)) return;
+      useRuntimeStore.getState().pulseFlashingNodes([newId]);
+      useRuntimeStore.getState().pulseHighlightNode(newId);
       showToast('已抓拍当前帧到画布', 'success');
     } catch (err) {
       if (!op.current()) return;
@@ -893,16 +890,16 @@ export function FullscreenMediaModal() {
     }
   };
 
-  const handleSetMainVersion = (verNum: number) => {
+  const handleSetMainVersion = async (verNum: number) => {
     if (!canEditActiveCanvas) return;
     pendingSeekRestoreRef.current = null;
-    switchNodeActiveVersion(node.id, verNum);
-    showToast(`已将 v${verNum} 设为当前节点主版本`, 'success');
+    if (await switchNodeActiveVersion(node.id, verNum)) {
+      showToast(`已将 v${verNum} 设为当前节点主版本`, 'success');
+    }
   };
 
   const handleApplyToCanvas = () => {
-    if (activeVerObj) {
-      splitVersionToNewNode(node.id, activeVerObj);
+    if (displayedVersion && splitVersionToNewNode(node.id, displayedVersion)) {
       openFullscreenNode(null);
       setComposerBanner({ kind: 'delivered', agentText: '已将当前版本作为独立节点应用到画布' });
     }
@@ -1024,7 +1021,7 @@ export function FullscreenMediaModal() {
 
           {(versions.length > 0 || nodeVersionsCount > 0) && (
             <Badge className="tabular-nums">
-              v{comparingPrev && prevVer ? prevVer.version : activeVerNum}/
+              {previewVersion != null && '只读预览 '}v{comparingPrev && prevVer ? prevVer.version : activeVerNum}/
               {Math.max(versions.length, nodeVersionsCount)}
             </Badge>
           )}
@@ -1062,14 +1059,15 @@ export function FullscreenMediaModal() {
 
         {/* Right: Split Version, Studio Toggle, Download, Close */}
         <div className="flex shrink-0 items-center gap-2">
-          {canEditActiveCanvas && activeVerObj && (
+          {canWriteCanvas && displayedVersion && (
             <Button
               variant="secondary"
               size="sm"
               onClick={handleApplyToCanvas}
               icon={<ExternalLink className="h-3.5 w-3.5" />}
             >
-              拆分为新节点
+              {isComparing || comparingPrev || previewVersion != null
+                ? `拆分 v${displayedVersion.version} 为新节点` : '拆分为新节点'}
             </Button>
           )}
 
@@ -1098,7 +1096,8 @@ export function FullscreenMediaModal() {
               ) : (
                 <Download className="h-3.5 w-3.5" />
               )}
-              <span>{downloading ? '下载中…' : '下载'}</span>
+              <span>{downloading ? '下载中…' : isComparing || comparingPrev || previewVersion != null
+                ? `下载 v${displayedVersion?.version ?? activeVerNum}` : '下载'}</span>
             </button>
           )}
 
@@ -1143,7 +1142,7 @@ export function FullscreenMediaModal() {
                   {versions.map((v) => (
                     <option key={`l_${v.version}`} value={v.version}>
                       v{v.version}
-                      {v.version === activeVerNum ? ' (当前主版)' : ''}
+                      {v.version === primaryVersion ? ' (当前主版)' : ''}
                     </option>
                   ))}
                 </select>
@@ -1172,7 +1171,7 @@ export function FullscreenMediaModal() {
                   {versions.map((v) => (
                     <option key={`r_${v.version}`} value={v.version}>
                       v{v.version}
-                      {v.version === activeVerNum ? ' (当前主版)' : ''}
+                      {v.version === primaryVersion ? ' (当前主版)' : ''}
                     </option>
                   ))}
                 </select>
@@ -1296,7 +1295,7 @@ export function FullscreenMediaModal() {
                   ] as const
                 ).map((item, idx) => {
                   const vNum = item.ver?.version ?? (idx === 0 ? leftVerNum : rightVerNum);
-                  const isMain = vNum === activeVerNum;
+                  const isMain = vNum === primaryVersion;
                   const promptStr = (item.ver?.prompt || node.data.prompt || '').trim();
                   return (
                     <div
@@ -1375,7 +1374,7 @@ export function FullscreenMediaModal() {
                   ] as const
                 ).map((item, idx) => {
                   const vNum = item.ver?.version ?? (idx === 0 ? leftVerNum : rightVerNum);
-                  const isMain = vNum === activeVerNum;
+                  const isMain = vNum === primaryVersion;
                   const promptStr = (item.ver?.prompt || node.data.prompt || '').trim();
                   const realVid = isVideoResource(
                     item.url,
@@ -1738,7 +1737,8 @@ export function FullscreenMediaModal() {
                         active={v.version === activeVerNum}
                         onClick={() => {
                           pendingSeekRestoreRef.current = null;
-                          switchNodeActiveVersion(node.id, v.version);
+                          if (canEditActiveCanvas) void switchNodeActiveVersion(node.id, v.version);
+                          else openFullscreenNode(node.id, false, v.version);
                         }}
                         className="tabular-nums"
                       >

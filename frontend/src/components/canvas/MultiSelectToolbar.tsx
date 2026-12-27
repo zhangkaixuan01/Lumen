@@ -270,10 +270,7 @@ export const MultiSelectToolbar = memo(function MultiSelectToolbar({
 
   const handleCopy = () => {
     if (!canCopy) return;
-    const count = copyNodes(selectedIds);
-    if (count > 0) {
-      useRuntimeStore.getState().showToast(`已复制 ${count} 个节点`, 'info');
-    }
+    copyNodes(selectedIds);
   };
 
   const handleGroup = () => {

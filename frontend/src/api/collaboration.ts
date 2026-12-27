@@ -1,4 +1,3 @@
-import { safeStorageGet } from '@/lib/safeStorage';
 import type {
   CollaboratorGrantItem,
   NotificationItem,
@@ -6,7 +5,7 @@ import type {
   TeamItem,
   TeamMemberItem,
 } from '@/types/canvas';
-import { API_BASE, authHeaders, parseErrorMessage, TOKEN_STORAGE_KEY } from './client';
+import { API_BASE, authHeaders, parseErrorMessage, currentSessionToken } from './client';
 
 export interface CollaboratorPermissionsResponse {
   owner?: {
@@ -28,10 +27,16 @@ export interface EditPermissionRequestResponse {
 export interface ResolveEditRequestResponse {
   request_id: string;
   status: string;
-  grant_scope?: 'canvas' | 'folder';
+  grant_scope?: 'canvas' | 'folder' | null;
+}
+
+export interface NotificationCursor {
+  before_id: string;
+  before_created_at: string;
 }
 
 export interface NotificationsListResponse {
+  next_cursor?: NotificationCursor | null;
   items: NotificationItem[];
   unread_count?: number;
 }
@@ -137,7 +142,7 @@ export async function requestEditPermissionApi(payload: {
 
 export async function resolveEditRequestApi(
   requestId: string,
-  payload: { action: 'approve' | 'reject'; grant_scope?: 'canvas' | 'folder' },
+  payload: { action: 'approve' | 'reject'; grant_scope?: 'canvas' | 'folder'; expected_folder_id?: string },
 ): Promise<ResolveEditRequestResponse> {
   const res = await fetch(
     `${API_BASE}/permissions/requests/${encodeURIComponent(requestId)}/resolve`,
@@ -149,10 +154,14 @@ export async function resolveEditRequestApi(
   );
   if (!res.ok) throw new Error(await parseErrorMessage(res, '处理权限申请失败'));
   const data = await res.json();
+  if (data?.status !== 'approved' && data?.status !== 'rejected') {
+    throw new Error('无法确认审批结果，请刷新后核对');
+  }
+  const scope = data.grant_scope ?? data.resolved_scope;
   return {
-    request_id: String(data?.request_id ?? requestId),
-    status: String(data?.status ?? (payload.action === 'approve' ? 'approved' : 'rejected')),
-    grant_scope: data?.grant_scope ?? payload.grant_scope,
+    request_id: String(data.request_id ?? requestId),
+    status: data.status,
+    grant_scope: data.status === 'approved' && (scope === 'canvas' || scope === 'folder') ? scope : null,
   };
 }
 
@@ -211,8 +220,12 @@ export async function revokeEditPermissionApi(grantId: string): Promise<void> {
    Notification Inbox
    ========================================================================== */
 
-export async function fetchNotificationsApi(limit = 40): Promise<NotificationsListResponse> {
-  const qs = new URLSearchParams({ limit: String(limit) });
+export async function fetchNotificationsApi(
+  limit = 40,
+  opts?: { cursor?: NotificationCursor | null; unreadOnly?: boolean },
+): Promise<NotificationsListResponse> {
+  const qs = new URLSearchParams({ limit: String(limit), ...opts?.cursor });
+  if (opts?.unreadOnly) qs.set('unread_only', 'true');
   const res = await fetch(`${API_BASE}/notifications?${qs.toString()}`, {
     headers: authHeaders(),
   });
@@ -227,6 +240,8 @@ export async function fetchNotificationsApi(limit = 40): Promise<NotificationsLi
       : Array.isArray(data?.notifications)
         ? (data.notifications as NotificationItem[])
         : [],
+    next_cursor: data?.next_cursor?.before_id && data.next_cursor.before_created_at
+      ? data.next_cursor : null,
     unread_count:
       typeof data?.unread_count === 'number' ? data.unread_count : undefined,
   };
@@ -303,7 +318,7 @@ export function subscribeNotificationStream(
 
   const scheduleReconnect = (gen: number) => {
     if (closed || gen !== connectGen || typeof window === 'undefined') return;
-    if (!safeStorageGet(TOKEN_STORAGE_KEY)) return;
+    if (!currentSessionToken()) return;
     clearRetryTimer();
     const delayMs = Math.min(15_000, 1500 * 2 ** Math.min(retryAttempt, 4));
     retryAttempt += 1;
@@ -315,7 +330,7 @@ export function subscribeNotificationStream(
 
   const connect = async () => {
     if (closed) return;
-    if (!safeStorageGet(TOKEN_STORAGE_KEY)) return;
+    if (!currentSessionToken()) return;
 
     const gen = ++connectGen;
     clearRetryTimer();
@@ -369,7 +384,7 @@ export function subscribeNotificationStream(
 
       if (res.status === 401) {
         void res.body?.cancel().catch(() => {});
-        if (!closed && typeof window !== 'undefined' && safeStorageGet(TOKEN_STORAGE_KEY)) {
+        if (!closed && typeof window !== 'undefined' && currentSessionToken()) {
           window.dispatchEvent(new CustomEvent('lumen:auth-unauthorized'));
         }
         return;

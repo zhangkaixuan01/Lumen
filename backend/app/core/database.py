@@ -8,7 +8,8 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import event, select, text
+from sqlalchemy import event, inspect, select, text
+from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -136,11 +137,37 @@ async def release_readonly_tx(db: AsyncSession | None) -> bool:
     return False
 
 
+def _upgrade_local_runtime_columns(conn: Connection) -> None:
+    """Development databases can predate the current ORM and have no Alembic history."""
+    if conn.dialect.name not in {"postgresql", "sqlite"}:
+        return
+    inspector = inspect(conn)
+    for table, name in (
+        ("direct_jobs", "poll_snapshot"),
+        ("eval_runs", "case_snapshot_json"),
+        ("agent_runs", "failed_at"),
+    ):
+        if name in {col["name"] for col in inspector.get_columns(table)}:
+            continue
+        sql_type = Base.metadata.tables[table].c[name].type.compile(dialect=conn.dialect)
+        modifier = "IF NOT EXISTS " if conn.dialect.name == "postgresql" else ""
+        conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {modifier}{name} {sql_type}"))
+    conn.execute(text("CREATE INDEX IF NOT EXISTS ix_agent_runs_failed_at ON agent_runs (failed_at)"))
+
+
 async def init_db_tables() -> None:
     """Ensure all ORM tables exist (used in local dev & SQLite test suites; production uses Alembic)."""
     engine = get_engine()
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await conn.run_sync(_upgrade_local_runtime_columns)
+        # create_all skips new indexes on pre-existing development tables.
+        await conn.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_canvas_sync_requests_canvas_created "
+                "ON canvas_sync_requests (canvas_id, created_at)"
+            )
+        )
         dialect_name = conn.dialect.name
         if dialect_name == "postgresql":
             await conn.execute(

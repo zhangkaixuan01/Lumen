@@ -48,11 +48,11 @@ from app.orchestration.input_references import (
     _substitute_at_tokens_in_place,
 )
 from app.orchestration.media_processing import (
-    _b64decode_async,
     _maybe_extract_video_last_frame,
     _maybe_extract_video_poster,
     _sync_pending_asset_thumbnail,
 )
+from app.orchestration.media_result import decode_generated_data_uri
 from app.orchestration.provider_call import video_audit_duration, video_call_options
 from app.orchestration.upstream_media import (
     _is_uploaded_media_node,
@@ -61,25 +61,17 @@ from app.orchestration.upstream_media import (
     _SlottedUpstreamContext,
 )
 from app.orchestration.video_plan import VideoPlan, validate_draft_upscale
+from app.orchestration.video_poll import VideoSubmission as _VideoSubmission
+from app.orchestration.video_poll import notify_created, restore_submission
 from app.providers import (
     MediaGenerationResult,
     VideoGenerationRequest,
-    VideoGenProvider,
 )
 from app.services.usage_audit import AuditHandle
 from app.storage.auth import extract_storage_object_key
+from app.storage.media import upload_media_bytes
 
 logger = logging.getLogger(__name__)
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class _VideoSubmission:
-    provider: VideoGenProvider
-    request: VideoGenerationRequest
-    audit: dict[str, Any]
-    video: VideoPlan
-    seed: int | None
-    draft_id: str | None
 
 
 async def generate_video(
@@ -94,29 +86,36 @@ async def generate_video(
     draft_task_id_param: str | None,
     resume_provider_task_id: str | None,
     on_provider_task_created: Callable[[str], Awaitable[None]] | None,
+    poll_snapshot: dict[str, Any] | None = None,
 ) -> Candidate:
-    plan = await _prepare_video(
-        io,
-        inputs,
-        slotted_ctx=slotted_ctx,
-        visual=visual,
-        inline_budget=inline_budget,
-        video_plan=video_plan,
-        draft_task_id_param=draft_task_id_param,
+    plan = (
+        restore_submission(video_plan, poll_snapshot, inputs.prompt)
+        if poll_snapshot is not None
+        else await _prepare_video(
+            io,
+            inputs,
+            slotted_ctx=slotted_ctx,
+            visual=visual,
+            inline_budget=inline_budget,
+            video_plan=video_plan,
+            draft_task_id_param=draft_task_id_param,
+        )
     )
     async with dispatch.audit(io.db, resume_id=resume_provider_task_id, **plan.audit) as audit:
 
         async def task_created(task_id: str) -> None:
             dispatch.dispatched = True
-            await audit.attach_vendor_ids(vendor_task_id=task_id)
-            if on_provider_task_created is not None:
-                await on_provider_task_created(task_id)
+            try:
+                await audit.attach_vendor_ids(vendor_task_id=task_id)
+            finally:
+                if on_provider_task_created is not None:
+                    await notify_created(on_provider_task_created, plan, task_id, inputs.prompt)
 
         options = video_call_options(
             plan.provider.generate_video, dispatch.progress, dispatch.cancelled, task_created, resume_provider_task_id
         )
         wait_for_task_id = not resume_provider_task_id and "on_task_created" in options
-        with dispatch.submit(audit, wait_for_task_id=wait_for_task_id):
+        with dispatch.submit(audit, wait_for_task_id=wait_for_task_id, poll_only=bool(resume_provider_task_id)):
             res = await plan.provider.generate_video(plan.request, **options)
         return await _convert_video(io, inputs, plan, res, audit, dispatch)
 
@@ -1493,48 +1492,34 @@ async def _convert_video(
             )
             lf_vendor_url = vid_meta.get("last_frame_url")
             if isinstance(lf_vendor_url, str) and lf_vendor_url:
-                last_lf_exc: Exception | None = None
-                for _lf_attempt in range(2):
-                    try:
-                        if lf_vendor_url.startswith("data:"):
-                            hdr_f, _, b64_f = lf_vendor_url.partition(",")
-                            f_mime = "image/png"
-                            if ";" in hdr_f and hdr_f.startswith("data:"):
-                                parsed_fm = hdr_f[5:].split(";", 1)[0].strip()
-                                if parsed_fm:
-                                    f_mime = parsed_fm
-                            f_key = storage.build_object_key(
-                                category=f"canvas/{node.canvas_id}/frames",
-                                content_type=f_mime,
-                            )
-                            stored_frame = await storage.put_bytes(
-                                await _b64decode_async(b64_f),
-                                object_key=f_key,
-                                content_type=f_mime,
-                            )
-                        else:
-                            stored_frame = await storage.mirror_from_url(
-                                lf_vendor_url, category=f"canvas/{node.canvas_id}/frames"
-                            )
-                        result_entry["thumbnail_url"] = stored_frame.public_url
-                        result_entry["last_frame_url"] = stored_frame.public_url
-                        _sync_pending_asset_thumbnail(
-                            pending_assets,
-                            result_entry.get("asset_id"),
-                            stored_frame.public_url,
+                try:
+                    if lf_vendor_url.startswith("data:"):
+                        frame_bytes, f_mime = await decode_generated_data_uri(lf_vendor_url, "image/png", "image")
+                        f_key = storage.build_object_key(
+                            category=f"canvas/{node.canvas_id}/frames",
+                            content_type=f_mime,
                         )
-                        last_lf_exc = None
-                        break
-                    except Exception as lf_exc:
-                        last_lf_exc = lf_exc
-                        if _lf_attempt == 0 and not lf_vendor_url.startswith("data:"):
-                            await asyncio.sleep(1.0)
-                if last_lf_exc is not None:
-                    logger.warning(
-                        "Failed to mirror video last_frame_url for node %s after retry: %s",
-                        node_id,
-                        last_lf_exc,
+                        stored_frame = await upload_media_bytes(
+                            storage,
+                            frame_bytes,
+                            object_key=f_key,
+                            content_type=f_mime,
+                        )
+                    else:
+                        stored_frame = await storage.mirror_from_url(
+                            lf_vendor_url, category=f"canvas/{node.canvas_id}/frames", fallback_content_type="image/png"
+                        )
+                    result_entry["thumbnail_url"] = stored_frame.public_url
+                    result_entry["last_frame_url"] = stored_frame.public_url
+                    _sync_pending_asset_thumbnail(
+                        pending_assets,
+                        result_entry.get("asset_id"),
+                        stored_frame.public_url,
                     )
+                except ExecutionCancelledError:
+                    raise
+                except Exception as lf_exc:
+                    logger.warning("Failed to mirror video last frame for node %s: %s", node_id, lf_exc)
             if want_last_frame and not result_entry.get("last_frame_url"):
                 await _maybe_extract_video_last_frame(
                     result_entry,

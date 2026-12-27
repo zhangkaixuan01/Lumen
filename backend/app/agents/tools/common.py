@@ -138,6 +138,7 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
     Enforces terminal-status and ``deps.lease_epoch`` fencing under ``FOR UPDATE`` so a superseded
     zombie worker finishing a tool call can never steal steers intended for a newer epoch or terminal run.
     """
+    from app.agents.steer_state import apply_steer_preferences, claim_steers
     from app.orchestration.lease import (
         TERMINAL_RUN_STATUSES,
         _coerce_lease_epoch,
@@ -189,7 +190,7 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
                     if sdb is not deps.db and sdb.in_transaction():
                         await sdb.rollback()
                     return ""
-                state["queued_steers"] = []
+                steers = claim_steers(state, recover=False)
                 drained_run_state = dict(state)
                 run.state = state
                 flag_modified(run, "state")
@@ -206,15 +207,18 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
             steers = list(state.get("queued_steers") or [])
             if not steers:
                 return ""
-            state["queued_steers"] = []
+            steers = claim_steers(state, recover=False)
             drained_run_state = dict(state)
             run.state = state
             flag_modified(run, "state")
             await deps.db.commit()
     except Exception:
         return ""
+    apply_steer_preferences(deps, steers)
+    steer_mids = [str(s["message_id"]) for s in steers if isinstance(s, dict) and s.get("message_id")]
+    for mid in steer_mids:
+        deps.tool_steer_receipts[mid] = ""
     if steers and deps.canvas_id:
-        steer_mids = [str(s["message_id"]) for s in steers if isinstance(s, dict) and s.get("message_id")]
         await _safe_publish(
             deps.canvas_id,
             CanvasEvent(
@@ -323,14 +327,6 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
             cid_s = str(raw_cid or "").strip()
             if cid_s and hasattr(deps, "explicit_character_ids") and cid_s not in deps.explicit_character_ids:
                 deps.explicit_character_ids.append(cid_s)
-
-        if "mcp_connector_ids" in s:
-            raw_s_mcp = s.get("mcp_connector_ids")
-            deps.mcp_connector_ids = (
-                [str(x).strip() for x in raw_s_mcp if str(x or "").strip()][:10]
-                if isinstance(raw_s_mcp, list)
-                else None
-            )
 
         txt = str(s.get("content") or "").strip()
         if txt:
@@ -746,12 +742,16 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
             suffix += "\n\n" + drained_cmt_blk
         if drained_style_blk and not is_unsafe_steer:
             suffix += "\n\n" + drained_style_blk
+        for mid in steer_mids:
+            deps.tool_steer_receipts[mid] = suffix
         return suffix
     suffix = "\n\n【用户中途插话（请立即优先响应并在下一步调整）】\n" + "\n".join(lines)
     if drained_cmt_blk:
         suffix += "\n\n" + drained_cmt_blk
     if drained_style_blk:
         suffix += "\n\n" + drained_style_blk
+    for mid in steer_mids:
+        deps.tool_steer_receipts[mid] = suffix
     return suffix
 
 

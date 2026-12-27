@@ -49,7 +49,7 @@
 | 断线补读 | [reconcile](../frontend/src/hooks/canvasStream/reconcile.ts) 与 [snapshotRules](../frontend/src/hooks/canvasStream/snapshotRules.ts) | 同时只读一份快照。合并前复核游标、待保存记录、变化的节点和边及边的端点。与实时事件冲突时最多追加一次追赶读取，重试同样遵守合并规则。网络错误只重试读取 |
 | 音频引用 | [audioEdgeRules](../frontend/src/components/canvas/nodes/audioEdgeRules.ts) 与 [audioParams](../frontend/src/components/canvas/nodes/audioParams.ts) | 根据目标模型与用途按原顺序保留兼容来源，跳过派生连线。组件执行删除与提示 |
 | 视频设置与帧 | [videoNodeRules](../frontend/src/components/canvas/nodes/videoNodeRules.ts) 与 [videoFrameActions](../frontend/src/components/canvas/nodes/videoFrameActions.ts) | 保存、运行、换模共用能力约束。显式槽位优先。交换时将两条连线和帧地址放进同一次条件写入。纯本地帧只写节点 |
-| 样片升清和上传 | [videoDraftActions](../frontend/src/components/canvas/nodes/videoDraftActions.ts)、[mediaTarget](../frontend/src/components/canvas/nodes/shared/mediaTarget.ts) 与 [uploadTimedMedia](../frontend/src/components/canvas/nodes/shared/uploadTimedMedia.ts) | 保存成功后再次核对样片版本及任务号。`draft_task_id` 仅用于当次升清。等待保存期间如果运行状态已由其他任务接管，则放弃提交和错误回写。失败时只恢复仍属于本次操作的参数。结果未确认时沿用请求号查询，重试前核对已恢复的参数与样片身份。上传保留此前的版本记录 |
+| 样片升清和上传 | [videoDraftActions](../frontend/src/components/canvas/nodes/videoDraftActions.ts)、[mediaTarget](../frontend/src/components/canvas/nodes/shared/mediaTarget.ts) 与 [uploadNodeMedia](../frontend/src/components/canvas/nodes/shared/uploadNodeMedia.ts) | 保存成功后再次核对样片版本及任务号。`draft_task_id` 仅用于当次升清。等待保存期间如果运行状态已由其他任务接管，则放弃提交和错误回写。失败时只恢复仍属于本次操作的参数。结果未确认时沿用请求号查询，重试前核对已恢复的参数与样片身份。上传保留此前的版本记录 |
 
 [事件样例](../backend/tests/fixtures/canvas_events.json) 由 [Python 发布测试](../backend/tests/test_canvas_event_contract.py) 和 [客户端订阅测试](../frontend/tests/canvasStream.test.ts) 共同读取。媒体参数和异步写入分别见 [规则测试](../frontend/tests/mediaPlans.test.ts) 和 [保存与提交测试](../frontend/tests/studioActions.test.ts)。修改帧逻辑时还要运行 [浏览器用例](../frontend/e2e/workspace.spec.ts)，核对真实写入次数和撤销后的数据。
 
@@ -103,7 +103,7 @@
 
 - [direct_jobs.py](../backend/app/services/direct_jobs.py) 管理请求受理、领取、取消、输出校验和回收。成功写入和任务完成由生成入口在同一事务提交。[node_lease.py](../backend/app/orchestration/node_lease.py) 只维护 Redis 执行锁，数据库记录决定任务能否提交。
 - [session_meter.py](../backend/app/orchestration/session_meter.py) 根据会话历史和模型用量计算上下文数据，主循环仍负责会话流程和唤醒。
-- [groupExecution.ts](../frontend/src/components/canvas/nodes/groupExecution.ts) 负责分组依赖与任务结果确认。[uploadTimedMedia.ts](../frontend/src/components/canvas/nodes/shared/uploadTimedMedia.ts) 合并音视频上传结果，[saveFullscreenText.ts](../frontend/src/components/canvas/studios/saveFullscreenText.ts) 按编辑基线提交文本，二者共用当前画布与节点身份检查。
+- [groupExecution.ts](../frontend/src/components/canvas/nodes/groupExecution.ts) 负责分组依赖与任务结果确认。[uploadNodeMedia.ts](../frontend/src/components/canvas/nodes/shared/uploadNodeMedia.ts) 合并图像、音频及视频上传结果，[saveFullscreenText.ts](../frontend/src/components/canvas/studios/saveFullscreenText.ts) 按编辑基线提交文本，二者共用当前画布与节点身份检查。
 
 ## 第五轮设计
 

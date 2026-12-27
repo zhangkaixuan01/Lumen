@@ -1,3 +1,4 @@
+import { runtimeBag } from '@/store/runtimeSession';
 import { trackNodeWrites } from '@/store/canvasMutationQueue';
 import { nodePatchQueue } from '@/store/canvasSession';
 import { fetchCanvasBootstrap } from '@/lib/api';
@@ -126,6 +127,10 @@ export function createReconciler(
         plan.nodes as unknown as Record<string, unknown>[],
         plan.edges as unknown as Record<string, unknown>[],
       );
+
+      if (!plan.concurrent && snapshot?.edit_revision) {
+        runtimeBag.editRevision = Math.max(runtimeBag.editRevision ?? 0, snapshot.edit_revision);
+      }
 
       if (!guard.saw('canvas.renamed') && !plan.concurrent) {
         const allThreads = snapshot?.threads ?? detail.threads;

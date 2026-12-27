@@ -9,12 +9,12 @@
 import { type RefObject, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { sfxAudioUrl } from '@/api/timeline';
 import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
+import { nativeDuckGain, voiceSpans } from './timelineAudio';
 import {
   audioClipDuration,
   clamp,
   dbToGain,
   findClipIndexAt,
-  isAnyVoiceActiveAt,
   sourceTimeAt,
 } from './timelineMath';
 import type {
@@ -65,7 +65,7 @@ const CORRECTION_COOLDOWN_MS = 300;
 const SCRUB_THROTTLE_MS = 80;
 const BUFFER_LRU = 24;
 const DUCK_GAIN = 0.4;
-const PREVIEW_DUCK_VIDEO_GAIN = 0.3;
+
 
 type AudioTrack = 'A1' | 'A2' | 'A3';
 
@@ -129,6 +129,11 @@ export function useTimelinePlayback({
 
   const specRef = useRef(spec);
   specRef.current = spec;
+  const duckSpansRef = useRef<ReturnType<typeof voiceSpans>>([]);
+  duckSpansRef.current = useMemo(
+    () => voiceSpans(spec.voice_clips, layout.total_duration_sec),
+    [spec.voice_clips, layout.total_duration_sec],
+  );
   const layoutRef = useRef(layout);
   layoutRef.current = layout;
   const resolveRef = useRef(resolveMedia);
@@ -829,7 +834,7 @@ export function useTimelinePlayback({
       loadSlot(ownerSlot, ownerClip, els[ownerSlot], imgEls[ownerSlot]);
       loadSlot(otherSlot, secondClip, els[otherSlot], imgEls[otherSlot]);
 
-      const anyVoice = sp.clip_audio_mode === 'duck' && isAnyVoiceActiveAt(sp, tt);
+      const duckGain = sp.clip_audio_mode === 'duck' && isAudible(mix, 'A1') ? nativeDuckGain(duckSpansRef.current, tt) : 1;
       const v1Audible = isAudible(mix, 'V1') && sp.clip_audio_mode !== 'mute';
       let overUnity = false;
       const now = performance.now();
@@ -908,7 +913,7 @@ export function useTimelinePlayback({
         }
         const rawGain = clip.muted || !v1Audible ? 0 : dbToGain(clip.volume_db);
         if (rawGain > 1.001 && audioFactor > 0) overUnity = true;
-        const vol = clamp(rawGain * audioFactor * (anyVoice ? PREVIEW_DUCK_VIDEO_GAIN : 1), 0, 1);
+        const vol = clamp(rawGain * audioFactor * duckGain, 0, 1);
         el.muted = vol <= 0.0001;
         el.volume = vol;
         el.style.opacity = String(visual.opacity);

@@ -800,6 +800,30 @@ def format_style_summary_line(card: StyleArchetypeCard) -> str:
     return line
 
 
+def _style_search_page(
+    result: StyleSearchResult, offset: int
+) -> tuple[list[StyleArchetypeCard], list[StyleArchetypeCard]]:
+    if result.is_listing_mode:
+        return [], result.summary_cards[offset : offset + 24]
+    if not offset:
+        return result.full_cards, result.summary_cards
+    ranked = result.all_ranked_cards or [*result.full_cards, *result.summary_cards]
+    page = ranked[offset : offset + 6]
+    return page[:2], page[2:]
+
+
+def style_search_page_note(result: StyleSearchResult, offset: int) -> str:
+    prefix = f"共命中 {result.total_matches} 项"
+    if not result.total_matches:
+        return prefix
+    full, summaries = _style_search_page(result, offset)
+    if not full and not summaries:
+        return f"{prefix}（offset={offset} 已超出末尾）"
+    end = offset + len(full) + len(summaries)
+    more = f"，传 offset={end} 可继续翻页" if end < result.total_matches else ""
+    return f"{prefix}（当前展示 {offset + 1}..{end}{more}）"
+
+
 def format_style_search_response(
     result: StyleSearchResult,
     *,
@@ -818,45 +842,19 @@ def format_style_search_response(
             "或直接基于通用导演光学与构图法则自由创作）。"
         )
 
+    display_full, display_summaries = _style_search_page(result, safe_off)
+    page_note = style_search_page_note(result, safe_off)
+    if not display_full and not display_summaries:
+        return f"风格与媒介知识库{page_note}。"
     if result.is_listing_mode:
-        page_size = 24
-        page = result.summary_cards[safe_off : safe_off + page_size]
-        if not page:
-            return f"风格与媒介知识库共 {result.total_matches} 张卡片（offset={safe_off} 已超出末尾）。"
-        end_idx = safe_off + len(page)
-        more_hint = (
-            f"，传 offset={end_idx} 查看下一页，或传具体 query 关键词获取完整光学与构图配方"
-            if end_idx < result.total_matches
-            else "，传具体 query 关键词（支持 '风格 | 媒介' 联合检索）可获取完整光学配方"
-        )
-        lines = [format_style_summary_line(c) for c in page]
+        lines = [format_style_summary_line(c) for c in display_summaries]
         return (
             f"{FLEXIBLE_GUIDANCE_HEADER}\n"
-            f"风格与媒介知识库共命中 {result.total_matches} 项（当前展示摘要 {safe_off}..{end_idx}{more_hint}）：\n"
+            f"风格与媒介知识库{page_note}，传具体 query 关键词（支持 '风格 | 媒介' 联合检索）可获取完整光学配方：\n"
             + "\n".join(lines)
         )
 
-    display_full = result.full_cards
-    display_summaries = result.summary_cards
-    page_note = ""
-    if safe_off > 0:
-        ranked_pool = result.all_ranked_cards or [
-            *result.full_cards,
-            *result.summary_cards,
-        ]
-        if safe_off >= len(ranked_pool):
-            return (
-                f"风格与媒介知识库检索「{query or category}」共命中 {result.total_matches} 项"
-                f"（offset={safe_off} 已超出末尾）。"
-            )
-        page_slice = ranked_pool[safe_off : safe_off + 6]
-        display_full = page_slice[:2]
-        display_summaries = page_slice[2:6]
-        end_ranked = safe_off + len(page_slice)
-        next_bit = f"，传 offset={end_ranked} 可继续翻页" if end_ranked < len(ranked_pool) else ""
-        page_note = f"（当前翻页展示排名 {safe_off + 1}..{end_ranked} / 共 {len(ranked_pool)} 项{next_bit}）"
-
-    blocks: list[str] = [f"{FLEXIBLE_GUIDANCE_HEADER}\n{page_note}" if page_note else FLEXIBLE_GUIDANCE_HEADER]
+    blocks: list[str] = [f"{FLEXIBLE_GUIDANCE_HEADER}\n{page_note}"]
     for card in display_full:
         blocks.append(format_style_card_for_agent(card, settings=settings))
     if display_summaries:

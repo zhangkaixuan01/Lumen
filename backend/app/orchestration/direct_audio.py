@@ -17,6 +17,7 @@ from app.agents.character_cards import (
 )
 from app.agents.model_policy import is_voice_clone_audio_model
 from app.agents.perception import _is_local_storage_backed
+from app.core.audio_limits import audio_text_limit
 from app.core.database import release_readonly_tx
 from app.core.user_credentials import assert_registry_can_generate
 from app.models.asset import Asset
@@ -430,6 +431,10 @@ async def _prepare_audio(
     voice = None
     voice_clone_cache_hit = None
     if is_vc_model:
+        # Fail before any billable voice enrollment, after resolving real speaker labels.
+        if clone_limit := audio_text_limit(f"{aud_prov_name}:{model_id}"):
+            spoken = _sanitize_verbatim_tts_for_engine(prompt, preserve_paralinguistic_tags=False)
+            clone_limit.check(_strip_leading_verbatim_speaker_tag(spoken, matched_cards))
         card = _CardVoice(card_voice_clone_id, card_voice_ref_audio_url, card_icl_speaker_id)
         voice_id_val, voice, voice_clone_cache_hit = await _resolve_voice_clone(
             io,
@@ -666,6 +671,8 @@ async def _prepare_audio(
     ):
         if params.get(aud_extra_k) is not None:
             audio_req_params[aud_extra_k] = params[aud_extra_k]
+    if audio_task_type != "dubbing" and (limit := audio_text_limit(f"{aud_prov_name}:{model_id}")):
+        limit.check(tts_text)
     audio_req = AudioGenerationRequest(
         model_id=model_id,
         text=tts_text,

@@ -1,3 +1,4 @@
+import { getSessionGeneration } from '@/store/useNavigationStore';
 import {
   useCallback,
   useEffect,
@@ -1964,6 +1965,7 @@ export function MainChatDrawer({
       (firstFileName
         ? `基于参考素材「${firstFileName}」进行画布分析与创作`
         : '');
+    const submissionSession = getSessionGeneration();
     const originCanvasId = useCanvasStore.getState().activeCanvasId || activeCanvasId;
     const originComposerThreadId = currentThread?.id ?? receptionThread?.id ?? '';
     if (!text || !originCanvasId) return false;
@@ -2092,7 +2094,7 @@ export function MainChatDrawer({
             return uploaded ? { item, asset: uploaded } : null;
           }),
         );
-        if (useCanvasStore.getState().activeCanvasId !== originCanvasId) {
+        if (submissionSession !== getSessionGeneration() || useCanvasStore.getState().activeCanvasId !== originCanvasId) {
           return false;
         }
         const currentAttachedIds = new Set(bridge.getAttachedFiles().map((f) => f.id));
@@ -2123,7 +2125,7 @@ export function MainChatDrawer({
       }
     }
 
-    if (useCanvasStore.getState().activeCanvasId !== originCanvasId) {
+    if (submissionSession !== getSessionGeneration() || useCanvasStore.getState().activeCanvasId !== originCanvasId) {
       return false;
     }
 
@@ -2208,7 +2210,8 @@ export function MainChatDrawer({
     pendingLaunchByThreadRef.current.set(launchKey, launchId);
     useRuntimeStore.getState().clearPendingLaunchCancelled(launchKey);
 
-    useRuntimeStore.getState().setLastSubmittedPrompt({
+    useRuntimeStore.getState().rememberPrompt({
+      canvasId: originCanvasId, threadId: targetThreadId, launchId,
       text,
       selectedNodeIds: boundNodeIds,
       ...(ambientFocusedIds.length > 0 ? { focusedNodeIds: ambientFocusedIds } : {}),
@@ -2258,7 +2261,7 @@ export function MainChatDrawer({
     const syncRuntimeSnapshotSilently = () => {
       void fetchCanvasRuntimeSnapshot(originCanvasId)
         .then((snap) => {
-          if (useCanvasStore.getState().activeCanvasId === originCanvasId) {
+          if (submissionSession === getSessionGeneration() && useCanvasStore.getState().activeCanvasId === originCanvasId) {
             useRuntimeStore
               .getState()
               .hydrateFromSnapshot(snap, undefined, { preserveTransientUi: true });
@@ -2365,6 +2368,7 @@ export function MainChatDrawer({
     setInFlightSendCount((c) => c + 1);
     try {
       await flushPendingNodeMutations();
+      if (submissionSession !== getSessionGeneration()) return false;
       const rtPreFlight = useRuntimeStore.getState();
       if (
         useCanvasStore.getState().activeCanvasId !== originCanvasId ||
@@ -2400,8 +2404,10 @@ export function MainChatDrawer({
         ...(resolvedCharacterIds.length > 0 ? { characterIds: resolvedCharacterIds } : {}),
         ...(submittedStyleCardIds.length > 0 ? { styleCardIds: submittedStyleCardIds } : {}),
       });
+      if (submissionSession !== getSessionGeneration()) return false;
       const resolvedTid = res.thread_id || targetThreadId;
       const rtNow = useRuntimeStore.getState();
+      rtNow.bindPromptRun(launchId, res);
       const launchCancelled =
         cancelledLaunchIdsRef.current.has(launchId) ||
         rtNow.isPendingLaunchCancelled(launchKey, launchId) ||
@@ -2459,7 +2465,7 @@ export function MainChatDrawer({
       }
       return true;
     } catch (err) {
-      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return false;
+      if (submissionSession !== getSessionGeneration() || useCanvasStore.getState().activeCanvasId !== originCanvasId) return false;
       const msg = err instanceof Error ? err.message : '发送失败，请检查配置后重试';
       if (targetThreadId) {
         if (wasWaitingApproval) {
@@ -2468,7 +2474,7 @@ export function MainChatDrawer({
           clearThreadStreaming(targetThreadId, 'pending');
         }
       }
-      useRuntimeStore.getState().setComposerBanner({ kind: 'error', text: msg });
+      useRuntimeStore.getState().setComposerBanner({ kind: 'error', retry: { launchId }, text: msg });
       if (targetThreadId) {
         appendThreadMessage(targetThreadId, {
           id: `msg_err_${Date.now()}`,

@@ -1,3 +1,5 @@
+import { StudioSourceNotice, useStudioSource } from './studioSource';
+import { clipDuration, clipRange, clipSeconds, updateTail } from './clipRange';
 import { capturedFrameLabels } from '@/lib/mediaLabels';
 import { captureMediaTarget } from '../nodes/shared/mediaTarget';
 import { syncClipResults } from '../nodes/shared/mediaResults';
@@ -157,19 +159,6 @@ async function decodeImageFileDims(file: File): Promise<{ w: number; h: number }
   }
 }
 
-function normalizeStudioVideoDuration(rawDur: number, declaredDur?: number | null): number {
-  if (!Number.isFinite(rawDur) || rawDur <= 0) return 5;
-  const decl = Number(declaredDur ?? 0);
-  if (Number.isFinite(decl) && decl > 0 && Math.abs(rawDur - decl) <= 0.14) {
-    return Math.max(0.5, Math.round(decl * 10) / 10);
-  }
-  const nearestInt = Math.round(rawDur);
-  if (nearestInt >= 1 && Math.abs(rawDur - nearestInt) <= 0.09) {
-    return nearestInt;
-  }
-  return Math.max(0.5, Math.round(rawDur * 10) / 10);
-}
-
 type VideoStudioBusyAction =
   | 'capture:first'
   | 'capture:current'
@@ -272,6 +261,7 @@ export function VideoStudioModal() {
   const open = Boolean(node && videoUrl);
   const isOpen = open;
   const presence = usePresence(open, 200);
+  const source = useStudioSource(open ? node : undefined);
 
   const lastNodeRef = useRef<LumenMediaNode | null>(null);
   const lastUrlRef = useRef('');
@@ -320,25 +310,24 @@ export function VideoStudioModal() {
     const rawDeclaredDur = Number(
       curNode?.data.output?.duration ?? curNode?.data.params?.duration ?? 5,
     );
-    const fallbackDur = Math.max(1, Number.isFinite(rawDeclaredDur) ? rawDeclaredDur : 5);
-    const roundedDur = normalizeStudioVideoDuration(fallbackDur);
+    const fallbackDur = clipDuration(rawDeclaredDur, 5);
     setBusyAction(null);
     setBusyMessage('');
-    setVideoDuration(roundedDur);
+    setVideoDuration(fallbackDur);
     setInSec(0);
-    setOutSec(roundedDur);
+    setOutSec(fallbackDur);
     setPreviewingSegment(false);
     setSplitCount(3);
     setSelectedSubtitleNodeId('');
     setCameraMove('平滑推进');
     setShotScale('中景');
-    setExtendPrompt('');
-    setTargetDesc('');
-    setReplaceDesc('');
+    if (!source.changed) setExtendPrompt('');
+    if (!source.changed) setTargetDesc('');
+    if (!source.changed) setReplaceDesc('');
     setRefImageNodeId('');
     setBdSensitivity('auto');
     setBdMaxShots(8);
-    setBdAdaptationHint('');
+    if (!source.changed) setBdAdaptationHint('');
     setBdResult(null);
     setBdShots([]);
     setBdSelectedIndices([]);
@@ -348,7 +337,7 @@ export function VideoStudioModal() {
     setBdIncludeReplication(true);
     setBdConnectOrigFrame(false);
     setBdExtractClips(false);
-  }, [open, nodeId]);
+  }, [open, nodeId, source.key]);
 
   const subtitleTextNodes = useMemo(() => {
     const list = nodes.filter(
@@ -455,7 +444,7 @@ export function VideoStudioModal() {
       requestViewportFocus({ nodeIds: createdNodeIds, highlight: true, ts: Date.now() });
     }
 
-    const successText = customSuccessText || '零模型消耗 · 已无损导出剪辑视频节点';
+    const successText = customSuccessText || '零模型消耗 · 已导出剪辑视频节点（重新编码）';
     showToast(successText, 'success');
   };
 
@@ -593,20 +582,17 @@ export function VideoStudioModal() {
 
   const handleExportTrimmed = async () => {
     if (!guardWritable() || busy) return;
-    const safeStart = Math.max(0, Math.min(inSec, Math.max(0, videoDuration - 0.2)));
-    const safeEnd = Math.max(safeStart + 0.2, Math.min(outSec, videoDuration));
     setBusyAction('trim');
     setBusyMessage(
       selectedSubtitleNodeId
-        ? '正在无损修剪片段并压制画布字幕...'
-        : '正在执行 FFmpeg 无损区间修剪...',
+        ? '正在精确修剪片段并压制画布字幕...'
+        : '正在执行 FFmpeg 区间修剪与重新编码...',
     );
     const op = beginOperation(activeNode.id);
     try {
       const res = await clipVideoNodeApi(activeNode.id, {
         mode: 'trim',
-        start_sec: Number(safeStart.toFixed(2)),
-        end_sec: Number(safeEnd.toFixed(2)),
+        ...clipRange(inSec, outSec, videoDuration),
         subtitle_node_id: selectedSubtitleNodeId || null,
         save_to_canvas: true,
       }, op.signal);
@@ -626,16 +612,13 @@ export function VideoStudioModal() {
 
   const handleExtractAudioTrack = async () => {
     if (!guardWritable() || busy) return;
-    const safeStart = Math.max(0, Math.min(inSec, Math.max(0, videoDuration - 0.2)));
-    const safeEnd = Math.max(safeStart + 0.2, Math.min(outSec, videoDuration));
     setBusyAction('extract_audio');
-    setBusyMessage('正在无损提取选段纯音轨 (WAV)...');
+    setBusyMessage('正在提取选段纯音轨 (WAV)...');
     const op = beginOperation(activeNode.id);
     try {
       const res = await clipVideoNodeApi(activeNode.id, {
         mode: 'extract_audio',
-        start_sec: Number(safeStart.toFixed(2)),
-        end_sec: Number(safeEnd.toFixed(2)),
+        ...clipRange(inSec, outSec, videoDuration),
         output_format: 'wav',
         save_to_canvas: true,
       }, op.signal);
@@ -660,7 +643,7 @@ export function VideoStudioModal() {
   const handleSmartSceneSplit = async () => {
     if (!guardWritable() || busy) return;
     setBusyAction('split');
-    setBusyMessage(`正在无损切分为 ${splitCount} 段分镜节点...`);
+    setBusyMessage(`正在切分为 ${splitCount} 段分镜节点...`);
     const op = beginOperation(activeNode.id);
     try {
       const res = await clipVideoNodeApi(activeNode.id, {
@@ -766,6 +749,7 @@ export function VideoStudioModal() {
     delete next.first_frame;
     delete next.last_frame;
     delete next.is_uploaded;
+    delete next.source;
     delete next.is_draft;
     delete next.draft;
     delete next.draft_task_id;
@@ -1272,7 +1256,7 @@ export function VideoStudioModal() {
     setBusyAction('breakdown_apply');
     setBusyMessage(
       bdExtractClips
-        ? `正在无损切分 ${chosenBdShots.length} 段原片并铺入分镜拉片工作流...`
+        ? `正在切分 ${chosenBdShots.length} 段原片并铺入分镜拉片工作流...`
         : `正在将 ${chosenBdShots.length} 组首帧、拉片脚本与复刻骨架铺入画布...`,
     );
     const op = beginOperation(activeNode.id);
@@ -1347,13 +1331,7 @@ export function VideoStudioModal() {
   const syncVideoDurationElement = (el: HTMLVideoElement) => {
     const rawDur = el.duration;
     if (Number.isFinite(rawDur) && rawDur > 0) {
-      const declaredDur = Number(
-        activeNode.data.output?.duration ?? activeNode.data.params?.duration ?? 0,
-      );
-      const accurateDur = normalizeStudioVideoDuration(
-        rawDur,
-        Number.isFinite(declaredDur) && declaredDur > 0 ? declaredDur : null,
-      );
+      const accurateDur = rawDur;
       setVideoDuration(accurateDur);
       if (metadataLoadedNodeRef.current !== activeNode.id) {
         metadataLoadedNodeRef.current = activeNode.id;
@@ -1361,16 +1339,16 @@ export function VideoStudioModal() {
         setOutSec(accurateDur);
       } else {
         setInSec((prev) =>
-          Math.max(0, Math.min(prev, Math.max(0, accurateDur - 0.3))),
+          Math.max(0, Math.min(prev, Math.max(0, accurateDur - 0.2))),
         );
-        setOutSec((prev) => Math.max(0.3, Math.min(prev, accurateDur)));
+        setOutSec((prev) => updateTail(prev, videoDuration, accurateDur));
       }
     }
   };
 
-  const selectedSegmentDur = Math.max(0.1, outSec - inSec);
-  const trimSliderMax = Math.max(0.5, videoDuration);
-  const trimMinGap = Math.min(0.3, Math.max(0.1, Number((trimSliderMax * 0.4).toFixed(1))));
+  const selectedSegmentDur = Math.max(0, Math.round(outSec * 1000) - Math.round(inSec * 1000)) / 1000;
+  const trimSliderMax = videoDuration;
+  const trimMinGap = 0.2;
   const specRatio = String(
     activeNode.data.output?.ratio || activeNode.data.params?.ratio || '',
   ).trim();
@@ -1401,7 +1379,9 @@ export function VideoStudioModal() {
           : 'pointer-events-none opacity-0'
       }`}
     >
+      {source.pending && <StudioSourceNotice onContinue={source.accept} onClose={() => openVideoStudio(null)} />}
       <div
+        inert={source.pending}
         onClick={(e) => e.stopPropagation()}
         className={`flex max-h-[calc(100dvh-32px)] sm:max-h-[calc(100dvh-48px)] w-full flex-col overflow-hidden rounded-[22px] border border-line-strong/80 bg-shell/96 text-fg shadow-lm-lg backdrop-blur-2xl transition-[opacity,transform,max-width] duration-200 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
           activeTool === 'breakdown' ? 'max-w-[1100px]' : 'max-w-[940px]'
@@ -1903,14 +1883,14 @@ export function VideoStudioModal() {
 
                   <div className="flex items-center justify-between gap-3 border-t border-line/60 pt-2">
                     <span className="text-[12px] text-fg-muted">
-                      同时无损切出每镜独立原片视频片段
+                      同时切出每镜独立原片视频片段
                     </span>
                     <Switch
                       size="sm"
                       disabled={busy}
                       checked={bdExtractClips}
                       onChange={setBdExtractClips}
-                      ariaLabel="同时无损切出每镜独立原片视频片段"
+                      ariaLabel="同时切出每镜独立原片视频片段"
                     />
                   </div>
                 </div>
@@ -1921,7 +1901,7 @@ export function VideoStudioModal() {
               <div className="space-y-3">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[14px] font-semibold text-fg">
-                    无损修剪与字幕压制
+                    精确修剪与字幕压制（重新编码）
                   </span>
                   <Badge tone="ok">零模型消耗</Badge>
                 </div>
@@ -1930,7 +1910,7 @@ export function VideoStudioModal() {
                 <div className="space-y-2.5 rounded-[12px] border border-line bg-elevated p-3">
                   <div className="flex items-center justify-between gap-2 text-[11px]">
                     <span className="font-medium text-fg-muted tabular-nums">
-                      已选：{inSec.toFixed(1)}s – {outSec.toFixed(1)}s（{selectedSegmentDur.toFixed(1)}s / 共 {videoDuration.toFixed(1)}s）
+                      已选：{clipSeconds(inSec)}s – {clipSeconds(outSec)}s（{clipSeconds(selectedSegmentDur)}s / 共 {clipSeconds(videoDuration)}s）
                     </span>
                     {isRealVideo && (
                       <Button
@@ -1955,20 +1935,16 @@ export function VideoStudioModal() {
                   <div className="space-y-1">
                     <div className="flex items-center justify-between text-[11px] text-fg-muted">
                       <span>入点起点</span>
-                      <span className="font-mono text-fg tabular-nums">{inSec.toFixed(1)}s</span>
+                      <span className="font-mono text-fg tabular-nums">{clipSeconds(inSec)}s</span>
                     </div>
                     <Slider
                       min={0}
                       max={trimSliderMax}
-                      step={0.1}
+                      step={0.001}
                       disabled={busy}
                       value={Math.max(0, Math.min(inSec, Math.max(0, outSec - trimMinGap)))}
                       onChange={(v) =>
-                        setInSec(
-                          Number(
-                            Math.max(0, Math.min(v, Math.max(0, outSec - trimMinGap))).toFixed(1),
-                          ),
-                        )
+                        setInSec(Math.max(0, Math.min(v, outSec - trimMinGap)))
                       }
                       ariaLabel="入点起点"
                     />
@@ -1977,20 +1953,16 @@ export function VideoStudioModal() {
                   <div className="space-y-1">
                     <div className="flex items-center justify-between text-[11px] text-fg-muted">
                       <span>出点终点</span>
-                      <span className="font-mono text-fg tabular-nums">{outSec.toFixed(1)}s</span>
+                      <span className="font-mono text-fg tabular-nums">{clipSeconds(outSec)}s</span>
                     </div>
                     <Slider
                       min={0}
                       max={trimSliderMax}
-                      step={0.1}
+                      step={0.001}
                       disabled={busy}
                       value={Math.min(trimSliderMax, Math.max(inSec + trimMinGap, outSec))}
                       onChange={(v) =>
-                        setOutSec(
-                          Number(
-                            Math.min(trimSliderMax, Math.max(inSec + trimMinGap, v)).toFixed(1),
-                          ),
-                        )
+                        setOutSec(Math.min(trimSliderMax, Math.max(inSec + trimMinGap, v)))
                       }
                       ariaLabel="出点终点"
                     />

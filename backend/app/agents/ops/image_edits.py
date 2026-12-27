@@ -39,7 +39,8 @@ from app.agents.ops.spatial import (
     get_node_dimensions,
 )
 from app.agents.ops.studio_prompts import _build_image_studio_prompt_spec
-from app.core.canvas_values import _as_str_list, _safe_int
+from app.core.canvas_values import _as_str_list
+from app.core.media_versions import append_edit
 from app.core.model_catalog import normalize_node_model_spec
 from app.models.asset import Asset
 from app.models.base import generate_id
@@ -453,17 +454,8 @@ async def dispatch_image_process(batch: BatchContext, idx: int, raw_op: dict[str
             batch.db.add(ast)
 
             out = dict(target.output or {})
-            versions = list(out.get("versions") or [])
-            next_ver = (
-                max(
-                    int(target.version or 0),
-                    *(_safe_int(v.get("version"), 0) for v in versions),
-                    0,
-                )
-                + 1
-            )
             ver_item = {
-                "version": next_ver,
+                "storage_provider": stored_img.provider,
                 "url": stored_img.public_url,
                 "thumbnail_url": stored_img.public_url,
                 "object_key": stored_img.object_key,
@@ -476,26 +468,12 @@ async def dispatch_image_process(batch: BatchContext, idx: int, raw_op: dict[str
                 "prompt": f"{target.title} ({im_mode})",
                 "created_at": datetime.now(UTC).isoformat(),
             }
-            versions.append(ver_item)
-            out.update(
-                {
-                    "url": stored_img.public_url,
-                    "thumbnail_url": stored_img.public_url,
-                    "object_key": stored_img.object_key,
-                    "asset_id": ast.id,
-                    "mime_type": imime,
-                    "size_bytes": stored_img.size,
-                    "width": iw_px,
-                    "height": ih_px,
-                    "ratio": i_ratio,
-                    "active_version": next_ver,
-                    "versions": versions,
-                    "error": None,
-                }
+            next_ver = append_edit(
+                out,
+                ver_item,
+                target.version,
+                keep=("source", "generation_provider", "z_index", "layer_name", "layer_description"),
             )
-            out.pop("media_caption", None)
-            out.pop("media_caption_url", None)
-            out.pop("media_caption_source", None)
             if src_is_uploaded_ip:
                 t_cfg_ip = dict(target.config or {})
                 _stamp_upload_provenance(t_cfg_ip, out, [ver_item], clear_model=False)

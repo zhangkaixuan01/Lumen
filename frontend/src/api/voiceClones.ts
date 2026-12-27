@@ -1,7 +1,7 @@
 import { API_BASE, authHeaders, parseErrorMessage } from './client';
 
 export type VoiceCloneProvider = 'dashscope' | 'volcengine';
-export type VoiceCloneStatus = 'enrolling' | 'ready' | 'failed' | 'deleted';
+export type VoiceCloneStatus = 'enrolling' | 'ready' | 'failed' | 'deleting' | 'delete_pending' | 'deleted';
 
 export interface VoiceCloneRecord {
   id: string;
@@ -29,6 +29,7 @@ export interface ListVoiceClonesParams {
   provider?: string;
   targetModel?: string;
   includeEnrolling?: boolean;
+  includeCleanup?: boolean;
 }
 
 export interface EnrollVoiceClonePayload {
@@ -122,6 +123,7 @@ export async function listVoiceClonesApi(
   const qs = new URLSearchParams();
   if (params?.provider) qs.set('provider', params.provider);
   if (params?.targetModel) qs.set('target_model', params.targetModel);
+  if (params?.includeCleanup) qs.set('include_cleanup', 'true');
   if (params?.includeEnrolling !== undefined) {
     qs.set('include_enrolling', params.includeEnrolling ? 'true' : 'false');
   }

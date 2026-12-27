@@ -1,3 +1,7 @@
+import { useStudioWaveform } from './useStudioWaveform';
+import { isUploadedMedia } from '@/lib/mediaNodeRules';
+import { studioSourceKey, StudioSourceNotice, useStudioSource } from './studioSource';
+import { clipDuration, clipRange, clipSeconds, updateTail } from './clipRange';
 import { syncClipResults } from '../nodes/shared/mediaResults';
 import { type StudioOperation, markStudioResultDone, useStudioOperation } from './studioActions';
 import { useEffect, useRef, useState } from 'react';
@@ -64,11 +68,6 @@ const VOICE_CLONE_MODELS = AUDIO_MODELS.filter((m) => m.isVoiceClone);
 const DEFAULT_VOICE_CLONE_MODEL =
   VOICE_CLONE_MODELS[0]?.id ?? 'dashscope:cosyvoice-v3-flash';
 
-const WAVEFORM_BARS = [
-  24, 46, 38, 68, 52, 86, 60, 92, 48, 74, 96, 56, 82, 44, 90, 62, 78, 42, 66, 50, 72, 36, 58, 30,
-  64, 48, 80, 54,
-] as const;
-
 export function AudioStudioModal() {
   const beginOperation = useStudioOperation('audioStudioNodeId');
   const nodeId = useRuntimeStore((s) => s.audioStudioNodeId);
@@ -120,6 +119,7 @@ export function AudioStudioModal() {
   // Tab 2: Extract SRT Subtitles state
   const [textHint, setTextHint] = useState('');
   const initialTranscript = useRef('');
+  const displayedTranscript = useRef('');
   const [subtitleError, setSubtitleError] = useState('');
 
   const node = nodes.find(
@@ -129,6 +129,8 @@ export function AudioStudioModal() {
   const audioUrl = node?.data.output?.url || '';
   const open = Boolean(node && audioUrl);
   const presence = usePresence(open, 200);
+  const source = useStudioSource(open ? node : undefined);
+  const waveform = useStudioWaveform(open ? audioUrl : '', source.key);
 
   const lastNodeRef = useRef<LumenMediaNode | null>(null);
   const lastUrlRef = useRef('');
@@ -175,16 +177,14 @@ export function AudioStudioModal() {
         (n): n is LumenMediaNode =>
           n.id === nodeId && n.type === 'mediaNode' && n.data.modality === 'audio',
       );
-    const fallbackDur = Math.max(
-      1,
-      Number(curNode?.data.output?.duration ?? curNode?.data.params?.duration ?? 12),
+    const fallbackDur = clipDuration(
+      Number(curNode?.data.output?.duration ?? curNode?.data.params?.duration), 12,
     );
-    const roundedDur = Math.max(0.5, Math.round(fallbackDur * 10) / 10);
     setBusy(false);
-    setAudioDuration(roundedDur);
+    setAudioDuration(fallbackDur);
     setPlayheadSec(0);
     setStartSec(0);
-    setEndSec(roundedDur);
+    setEndSec(fallbackDur);
     setPreviewingSegment(false);
     setFadeInSec(0);
     setFadeOutSec(0);
@@ -195,27 +195,33 @@ export function AudioStudioModal() {
     setOutputFormat(curNode?.data.params?.format === 'mp3' ? 'mp3' : 'wav');
     const rawOut = curNode?.data.output as
       | (NonNullable<LumenMediaNode['data']['output']> & {
+          audio_clip_processed?: boolean;
+          subtitle_error?: unknown;
           subtitle_text?: unknown;
           subtitle_srt?: unknown;
           subtitle_source_srt?: unknown;
           subtitle?: unknown;
         })
       | undefined;
+    const sourcePrompt = curNode && !isUploadedMedia(curNode.data) ? curNode.data.prompt || '' : '';
+    const usablePrompt = rawOut?.audio_clip_processed ||
+      (sourcePrompt === curNode?.data.title && sourcePrompt.includes('音频精修')) ? '' : sourcePrompt;
     const rawHint =
       (typeof rawOut?.subtitle_text === 'string' && rawOut.subtitle_text.trim()) ||
       rawOut?.transcript ||
       rawOut?.text ||
-      curNode?.data.prompt ||
-      '';
+      usablePrompt;
     // Leave untouched transcripts to the server so native timing and bilingual
     // tracks take precedence. A supplied hint explicitly overrides those tracks.
     const displayedHint = extractSpokenScriptForVerbatimTts(String(rawHint)).text;
     const hasNativeTrack = rawOut?.subtitle_srt || rawOut?.subtitle_source_srt || rawOut?.subtitle;
+    const preserveEdits = source.changed && textHint !== displayedTranscript.current;
+    displayedTranscript.current = displayedHint;
     initialTranscript.current = hasNativeTrack
       ? displayedHint.trim()
-      : String(rawOut?.transcript || rawOut?.text || curNode?.data.prompt || '').trim();
-    setTextHint(displayedHint);
-    setSubtitleError('');
+      : String(rawOut?.transcript || rawOut?.text || usablePrompt).trim();
+    if (!preserveEdits) setTextHint(displayedHint);
+    setSubtitleError(typeof rawOut?.subtitle_error === 'string' ? rawOut.subtitle_error : '');
     setClonePanelOpen(false);
     setCloneName((curNode?.data.title || '自定义音色').slice(0, 32));
     setCloneModel(DEFAULT_VOICE_CLONE_MODEL);
@@ -224,7 +230,7 @@ export function AudioStudioModal() {
     setEnrollingClone(false);
     setCloneError('');
     setLastEnrolledClone(null);
-  }, [open, nodeId]);
+  }, [open, nodeId, source.key]);
 
   useEffect(() => {
     const el = audioRef.current;
@@ -234,7 +240,14 @@ export function AudioStudioModal() {
     } catch {
       // ignore playbackRate assignment errors before metadata loads
     }
-  }, [speed, open, nodeId]);
+  }, [speed, open, nodeId, source.key]);
+
+  useEffect(() => {
+    const el = audioRef.current;
+    return () => {
+      if (el && !el.paused) el.pause();
+    };
+  }, [open, nodeId, source.key]);
 
   const activeNode = node ?? lastNodeRef.current;
   const activeAudioUrl = audioUrl || lastUrlRef.current;
@@ -243,6 +256,7 @@ export function AudioStudioModal() {
     return null;
   }
 
+  const transcriptReference = (activeNode.data.output as { transcript_reference?: unknown } | undefined)?.transcript_reference;
   const guardWritable = (): boolean => {
     if (!useCanvasStore.getState().canEditActiveCanvas) {
       showToast('当前画布为只读浏览模式，无法修改或生成节点', 'warning');
@@ -318,15 +332,12 @@ export function AudioStudioModal() {
 
   const handleExportProcessedAudio = async () => {
     if (!guardWritable() || busy || enrollingClone) return;
-    const safeStart = Math.max(0, Math.min(startSec, Math.max(0, audioDuration - 0.2)));
-    const safeEnd = Math.max(safeStart + 0.2, Math.min(endSec, audioDuration));
     setBusy(true);
     const op = beginOperation(activeNode.id);
     try {
       const res = await clipAudioNodeApi(activeNode.id, {
         mode: 'process',
-        start_sec: Number(safeStart.toFixed(2)),
-        end_sec: Number(safeEnd.toFixed(2)),
+        ...clipRange(startSec, endSec, audioDuration),
         fade_in_sec: fadeInSec,
         fade_out_sec: fadeOutSec,
         volume_gain_db: volumeGainDb,
@@ -356,7 +367,7 @@ export function AudioStudioModal() {
     }
     const safeStart = Math.max(0, Math.min(startSec, Math.max(0, audioDuration - 0.2)));
     const safeEnd = Math.max(safeStart + 0.2, Math.min(endSec, audioDuration));
-    if (safeEnd - safeStart < 3.0) {
+    if (Math.round(safeEnd * 1000) - Math.round(safeStart * 1000) < 3000) {
       setCloneError('选段时长不足 3 秒，请拉宽入出点至 3~20 秒清晰人声后再复刻');
       return;
     }
@@ -378,8 +389,8 @@ export function AudioStudioModal() {
         audio_node_id: activeNode.id,
         name: trimmedName,
         target_model: cloneModel,
-        start_sec: Number(safeStart.toFixed(2)),
-        end_sec: Number(safeEnd.toFixed(2)),
+        start_sec: Number(safeStart.toFixed(3)),
+        end_sec: Number(safeEnd.toFixed(3)),
         ...(isIcl && trimmedSpeaker ? { speaker_id: trimmedSpeaker } : {}),
         confirm_overwrite: confirmOverwrite,
       }, op.signal);
@@ -430,8 +441,9 @@ export function AudioStudioModal() {
 
   const syncAudioDurationElement = (el: HTMLAudioElement) => {
     const rawDur = el.duration;
+    waveform.observeDuration(rawDur);
     if (Number.isFinite(rawDur) && rawDur > 0) {
-      const accurateDur = Math.max(0.5, Math.round(rawDur * 10) / 10);
+      const accurateDur = rawDur;
       setAudioDuration(accurateDur);
       setPlayheadSec((prev) => Math.max(0, Math.min(prev, accurateDur)));
       if (metadataLoadedNodeRef.current !== activeNode.id) {
@@ -442,12 +454,12 @@ export function AudioStudioModal() {
         setStartSec((prev) =>
           Math.max(0, Math.min(prev, Math.max(0, accurateDur - 0.2))),
         );
-        setEndSec((prev) => Math.max(0.2, Math.min(prev, accurateDur)));
+        setEndSec((prev) => updateTail(prev, audioDuration, accurateDur));
       }
     }
   };
 
-  const selectedSegmentDur = Math.max(0.1, endSec - startSec);
+  const selectedSegmentDur = Math.max(0, Math.round(endSec * 1000) - Math.round(startSec * 1000)) / 1000;
   const playheadRatio = audioDuration > 0 ? Math.min(1, Math.max(0, playheadSec / audioDuration)) : 0;
 
   return createPortal(
@@ -479,7 +491,9 @@ export function AudioStudioModal() {
           : 'pointer-events-none opacity-0'
       }`}
     >
+      {source.pending && <StudioSourceNotice onContinue={source.accept} onClose={() => openAudioStudio(null)} />}
       <div
+        inert={source.pending}
         onClick={(e) => e.stopPropagation()}
         className={`flex max-h-[calc(100dvh-32px)] sm:max-h-[calc(100dvh-48px)] w-full max-w-[940px] flex-col overflow-hidden rounded-[22px] border border-line-strong/80 bg-shell/96 text-fg shadow-lm-lg backdrop-blur-2xl transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
           presence.active ? 'scale-100 opacity-100' : 'scale-[0.98] opacity-0'
@@ -493,7 +507,7 @@ export function AudioStudioModal() {
             <span className="max-w-[180px] truncate text-[13px] font-semibold text-fg">
               {activeNode.data.title || '音频节点'}
             </span>
-            <Badge className="tabular-nums">{audioDuration.toFixed(1)}s</Badge>
+            <Badge className="tabular-nums">{clipSeconds(audioDuration)}s</Badge>
           </div>
 
           {/* Center: SegmentedControl switching studio tools */}
@@ -535,13 +549,13 @@ export function AudioStudioModal() {
                     {activeNode.data.title || '音频片段'}
                   </div>
                   <div className="mt-0.5 truncate text-[11px] text-white/65 tabular-nums">
-                    总时长 {audioDuration.toFixed(1)}s · 已选 {selectedSegmentDur.toFixed(1)}s
+                    总时长 {clipSeconds(audioDuration)}s · 已选 {clipSeconds(selectedSegmentDur)}s
                   </div>
                 </div>
               </div>
 
               <span className="rounded-[6px] border border-white/12 bg-white/[0.06] px-2 py-0.5 font-mono text-[11px] text-white/80 tabular-nums">
-                {playheadSec.toFixed(1)}s
+                {clipSeconds(playheadSec)}s
               </span>
             </div>
 
@@ -549,11 +563,11 @@ export function AudioStudioModal() {
             <div
               role="slider"
               tabIndex={0}
-              aria-label="拖拽或点击波形定位音频播放位置"
+              aria-label={waveform.peaks ? '拖拽或点击波形定位音频播放位置' : '音频进度条'}
               aria-valuemin={0}
               aria-valuemax={audioDuration}
               aria-valuenow={playheadSec}
-              title="拖拽或点击波形任意位置跳转试听（支持 ← / → 键微调）"
+              title="拖拽或点击跳转试听（支持 ← / → 键微调）"
               onPointerDown={(e) => {
                 if (e.button !== 0 && e.pointerType === 'mouse') return;
                 e.stopPropagation();
@@ -608,14 +622,22 @@ export function AudioStudioModal() {
                   }
                 }
               }}
-              className="relative my-5 flex h-28 w-full touch-none items-center justify-between gap-1.5 rounded-[8px] px-2 py-2 outline-none focus-visible:ring-2 focus-visible:ring-accent/60 cursor-pointer select-none"
+              className="relative my-5 flex h-28 w-full touch-none items-center justify-between gap-px rounded-[8px] py-2 outline-none focus-visible:ring-2 focus-visible:ring-accent/60 cursor-pointer select-none"
             >
-              {WAVEFORM_BARS.map((hPct, idx, arr) => {
-                const barRatio = idx / Math.max(1, arr.length - 1);
+              {!waveform.peaks && (
+                <div aria-hidden className="relative h-2 w-full overflow-hidden rounded-full bg-white/15">
+                  <span className="absolute inset-y-0 bg-[var(--lm-mod-audio)]"
+                    style={{ left: (startSec / audioDuration) * 100 + '%', width: (endSec - startSec) / audioDuration * 100 + '%' }} />
+                </div>
+              )}
+              <span aria-hidden className="pointer-events-none absolute inset-y-1 z-10 w-px bg-white"
+                style={{ left: playheadRatio * 100 + '%' }} />
+              {waveform.peaks?.map((hPct, idx, arr) => {
+                const barRatio = (idx + 0.5) / arr.length;
                 const inRatio = audioDuration > 0 ? startSec / audioDuration : 0;
                 const outRatio = audioDuration > 0 ? endSec / audioDuration : 1;
-                const inRange = barRatio >= inRatio - 0.02 && barRatio <= outRatio + 0.02;
-                const passedPlayhead = barRatio <= playheadRatio + 0.01;
+                const inRange = barRatio >= inRatio && barRatio <= outRatio;
+                const passedPlayhead = barRatio <= playheadRatio;
                 return (
                   <span
                     key={idx}
@@ -635,6 +657,7 @@ export function AudioStudioModal() {
 
             <div className="w-full space-y-2.5">
               <audio
+                key={studioSourceKey(activeNode.data.output)}
                 ref={audioRef}
                 src={activeAudioUrl}
                 controls
@@ -679,7 +702,7 @@ export function AudioStudioModal() {
 
               <div className="flex items-center justify-between text-[11px] text-white/65">
                 <span className="text-white/65 tabular-nums">
-                  选段：{startSec.toFixed(1)}s – {endSec.toFixed(1)}s
+                  选段：{clipSeconds(startSec)}s – {clipSeconds(endSec)}s
                 </span>
                 <button
                   type="button"
@@ -700,6 +723,11 @@ export function AudioStudioModal() {
                   )}
                 </button>
               </div>
+              {activeTool === 'trim' && (
+                <p className="text-[11px] leading-relaxed text-white/65">
+                  试听包含选段和变速。淡入淡出、增益、响度和音调调整在导出时生效。
+                </p>
+              )}
             </div>
           </div>
 
@@ -720,18 +748,18 @@ export function AudioStudioModal() {
                     <div className="flex justify-between text-[11px] text-fg-muted">
                       <span>入点</span>
                       <span className="font-mono font-medium text-fg tabular-nums">
-                        {startSec.toFixed(1)}s
+                        {clipSeconds(startSec)}s
                       </span>
                     </div>
                     <Slider
                       min={0}
-                      max={Math.max(0.5, audioDuration)}
-                      step={0.1}
+                      max={audioDuration}
+                      step={0.001}
                       disabled={busy || enrollingClone}
                       value={Math.min(startSec, Math.max(0, endSec - 0.2))}
                       onChange={(v) => {
                         setStartSec(
-                          Number(Math.max(0, Math.min(v, Math.max(0, endSec - 0.2))).toFixed(1)),
+                          Math.max(0, Math.min(v, endSec - 0.2)),
                         );
                         setCloneOverwriteInfo(null);
                       }}
@@ -743,18 +771,18 @@ export function AudioStudioModal() {
                     <div className="flex justify-between text-[11px] text-fg-muted">
                       <span>出点</span>
                       <span className="font-mono font-medium text-fg tabular-nums">
-                        {endSec.toFixed(1)}s
+                        {clipSeconds(endSec)}s
                       </span>
                     </div>
                     <Slider
                       min={0}
-                      max={Math.max(0.5, audioDuration)}
-                      step={0.1}
+                      max={audioDuration}
+                      step={0.001}
                       disabled={busy || enrollingClone}
                       value={Math.max(startSec + 0.2, Math.min(endSec, audioDuration))}
                       onChange={(v) => {
                         setEndSec(
-                          Number(Math.min(audioDuration, Math.max(startSec + 0.2, v)).toFixed(1)),
+                          Math.min(audioDuration, Math.max(startSec + 0.2, v)),
                         );
                         setCloneOverwriteInfo(null);
                       }}
@@ -938,7 +966,7 @@ export function AudioStudioModal() {
                         选段复刻为我的音色
                       </span>
                       <span className="rounded-[5px] border border-line bg-panel px-1.5 py-0.5 font-mono text-[10px] text-fg-faint tabular-nums">
-                        {selectedSegmentDur.toFixed(1)}s
+                        {clipSeconds(selectedSegmentDur)}s
                       </span>
                     </div>
                     {clonePanelOpen ? (
@@ -952,7 +980,7 @@ export function AudioStudioModal() {
                     <div className="mt-2.5 space-y-2.5 border-t border-line pt-2.5">
                       <div className="flex items-center justify-between text-[11px]">
                         <span className="text-fg-muted tabular-nums">
-                          区间：{startSec.toFixed(1)}s – {endSec.toFixed(1)}s
+                          区间：{clipSeconds(startSec)}s – {clipSeconds(endSec)}s
                         </span>
                         {selectedSegmentDur < 3 ? (
                           <span className="font-medium text-warn">需 ≥3s 清晰人声</span>
@@ -1129,6 +1157,13 @@ export function AudioStudioModal() {
                 <p className="text-xs leading-relaxed text-fg-muted">
                   优先复用已有时间轴。识别或对齐台词可能调用模型并产生费用，按实际用量计费。无法对齐时会按台词长度估算时间。
                 </p>
+                {typeof transcriptReference === 'string' && transcriptReference.trim() && (
+                  <details className="text-xs leading-relaxed text-fg-muted">
+                    <summary className="cursor-pointer">原始台词（仅供核对）</summary>
+                    <p>原文可能包含已剪掉的片段，不会自动用于字幕识别。</p>
+                    <p className="whitespace-pre-wrap break-words">{transcriptReference}</p>
+                  </details>
+                )}
                 {subtitleError && (
                   <p role="alert" className="whitespace-pre-wrap break-words text-xs leading-relaxed text-danger">
                     {subtitleError}

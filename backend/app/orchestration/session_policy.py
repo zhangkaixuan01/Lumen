@@ -67,7 +67,8 @@ def high_cost_scope(cand_act_rows: Sequence[TaskView]) -> tuple[set[str], set[st
             continue
         pl_act = dict(r_act.result_payload or {})
         if (
-            not pl_act.get("explicitly_approved")
+            not pl_act.get("provider_task_id")
+            and not pl_act.get("explicitly_approved")
             and not pl_act.get("high_cost_approved")
             and (bool(pl_act.get("high_cost_guard")) or requires_high_cost_approval(pl_act.get("estimated_cny")))
         ):
@@ -93,3 +94,22 @@ def dependent_scope(rows: Sequence[TaskView], seeds: set[str]) -> set[str]:
                 scope.add(child)
                 stack.append(child)
     return scope
+
+
+def should_resume_review(reason: str | None, active_ids: list[str], promised_ids: list[str]) -> bool:
+    """Replacing another approval must honor explicit await_generations commitments."""
+    return bool(active_ids) and (
+        reason in ("user_steer", "approval_rejected")
+        or (reason == "approval_replaced" and not set(active_ids).isdisjoint(promised_ids))
+    )
+
+
+def can_consume_wake(status: str, state: dict[str, Any], reason: str | None, expected_epoch: int) -> bool:
+    """Fence duplicates after another initial job, wake, recovery or lease handoff."""
+    if status not in ("planning", "running", "queued") or int(state.get("lease_epoch") or 0) != expected_epoch:
+        return False
+    if reason == "crash_recovery":
+        return True
+    if reason is None:
+        return expected_epoch == 0 and not state.get("pending_wake_reason")
+    return status == "running" and state.get("pending_wake_reason") == reason

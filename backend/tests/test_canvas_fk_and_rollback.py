@@ -681,3 +681,75 @@ async def test_cancel_during_second_upload_cleans_the_first_tile(tmp_path, monke
             publish.assert_not_awaited()
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_canvas_tool_chain_preserves_group_history_and_locked_source(tmp_path, monkeypatch):
+    _patch_redis_and_sse(monkeypatch)
+    engine, maker = await _make_strict_fk_db(tmp_path, "tool_chain.db")
+    monkeypatch.setattr("app.orchestration.agent_runner.get_session_factory", lambda: maker)
+    monkeypatch.setattr("app.agents.canvas_agent.get_session_factory", lambda: maker)
+    try:
+        async with maker() as db:
+            c = Canvas(title="canvas", settings={})
+            db.add(c)
+            await db.flush()
+            for k, kind in [("txt", "text"), ("pic", "image")]:
+                db.add(
+                    CanvasNode(
+                        canvas_id=c.id,
+                        title=k,
+                        node_type=kind,
+                        position_x=80,
+                        position_y=100,
+                        status="done",
+                        config={},
+                        output=({"text": "s"} if k == "txt" else {"url": "/static/storage/local.png"}),
+                    )
+                )
+            await db.commit()
+            deps = AgentDeps(
+                db=db,
+                canvas_id=c.id,
+                thread_id="",
+                run_id="",
+                goal="测试",
+                models=get_registry_for_credentials(deepseek_api_key="test-only", ark_api_key="test-only"),
+                storage=LocalStorageProvider(Settings(storage_local_root=str(tmp_path / "media"))),
+                aliases=AliasRegistry(),
+                cost=RunCostTracker(),
+            )
+
+            async def op(name, **kw):
+                value = await execute_canvas_ops_batch(deps=deps, ops=[dict(op=name, **kw)])
+                assert value["ok"] is (name != "unlock"), value
+                await db.refresh(c)
+
+            await op("rename_canvas", title="review")
+            assert c.title == "review"
+            await op("duplicate_node", target="txt", title="duplicate")
+            await op("move_nodes", targets=["txt"], dx=50, dy=10)
+            await op("group", members=["txt", "duplicate"], title="g1")
+            await op("update_group", target="g1", title="g2")
+            await op("ungroup", target="g2")
+            await op("add_comment", text="test", target="txt")
+            cid = c.settings["comments"][0]["id"]
+            await op("resolve_comment", comment_id=cid)
+            await op("reopen_comment", comment_id=cid)
+            for kind in (
+                "image_studio_prompt",
+                "multi_angle",
+                "relight",
+                "erase",
+                "cutout",
+            ):
+                await op(kind, target="pic")
+            await op("lock", targets=["txt"])
+            await op("unlock", targets=["txt"])
+            nodes = (await db.scalars(select(CanvasNode).where(CanvasNode.canvas_id == c.id))).all()
+            assert len(nodes) == 8
+            assert not any(n.config.get("is_group") for n in nodes)
+            txt = next(n for n in nodes if n.title == "txt")
+            assert txt.position_x == 130 and txt.config.get("locked")
+    finally:
+        await engine.dispose()

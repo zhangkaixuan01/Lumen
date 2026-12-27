@@ -14,6 +14,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.core.config import get_settings
 from app.core.database import close_db, get_session_factory
+from app.evals.case_snapshot import comparison_cases, freeze_cases
 from app.models.evals import AgentSpecVersion, EvalCase, EvalRun, EvalTrialResult
 from app.models.user import User
 
@@ -266,6 +267,7 @@ async def _eval_run(args: argparse.Namespace) -> int:
             baseline_run_id=baseline_run_id,
             suites_json=suites,
             case_keys_json=case_keys or sorted(c.case_key for c in matching_cases),
+            case_snapshot_json=freeze_cases(matching_cases),
             candidate_model_spec=candidate_model,
             judge_model_spec=judge_model,
             enable_judge=enable_judge,
@@ -334,7 +336,7 @@ async def _eval_run(args: argparse.Namespace) -> int:
                 all_cmp_keys = sorted({t.case_key_snapshot for t in [*b_trials, *c_trials] if t.case_key_snapshot})
                 cases_meta: dict[str, dict[str, object]] = {}
                 if all_cmp_keys:
-                    c_rows = list((await db.scalars(select(EvalCase).where(EvalCase.case_key.in_(all_cmp_keys)))).all())
+                    c_rows = (await comparison_cases(db, all_cmp_keys, b_run, finished)).values()
                     cases_meta = {
                         c.case_key: {
                             "suite": c.suite,
@@ -404,7 +406,7 @@ async def _eval_compare(
         all_cmp_keys = sorted({t.case_key_snapshot for t in [*base_trials, *cand_trials] if t.case_key_snapshot})
         cases_meta: dict[str, dict[str, object]] = {}
         if all_cmp_keys:
-            c_rows = list((await db.scalars(select(EvalCase).where(EvalCase.case_key.in_(all_cmp_keys)))).all())
+            c_rows = (await comparison_cases(db, all_cmp_keys, base_run, cand_run)).values()
             cases_meta = {
                 c.case_key: {
                     "suite": c.suite,

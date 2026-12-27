@@ -1,3 +1,6 @@
+import { useWorkspaceDelete } from './WorkspaceDeleteProgress';
+import { useFolderMove } from './useFolderMove';
+import { canTransferCanvas } from '@/lib/canvasTransfer';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { BATCH_LIMIT, useWorkspacePages } from './useWorkspacePages';
 import type { CanvasSort } from '@/api/workspace';
@@ -54,6 +57,7 @@ import {
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import {
   batchCanvasesApi,
+  PartialCanvasMoveError,
   createFolderApi,
   deleteCanvasApi,
   deleteFolderApi,
@@ -94,10 +98,6 @@ interface RenameModalState {
   kind: 'folder' | 'canvas';
   id: string;
   initialName: string;
-}
-
-interface MoveFolderModalState {
-  canvasIds: string[];
 }
 
 type OpenMenuTarget =
@@ -245,11 +245,6 @@ export function WorkspacePage() {
   const [shareDialogCanvasId, setShareDialogCanvasId] = useState<string | null>(null);
   const [togglingSharePublic, setTogglingSharePublic] = useState(false);
   const [shareUrlCopied, setShareUrlCopied] = useState(false);
-  const [moveModal, setMoveModal] = useState<MoveFolderModalState | null>(null);
-  const [allSpaceFolders, setAllSpaceFolders] = useState<FolderItem[]>([]);
-  const [newFolderInlineName, setNewFolderInlineName] = useState('');
-  const [movingSubmitting, setMovingSubmitting] = useState(false);
-  const [creatingInlineFolder, setCreatingInlineFolder] = useState(false);
   const [coverTargetCanvasId, setCoverTargetCanvasId] = useState<string | null>(null);
   const [deleteConfirm, setDeleteConfirm] = useState<
     | { kind: 'folder'; id: string; name: string; count: number }
@@ -371,9 +366,9 @@ export function WorkspacePage() {
   }, [folderScope, sortBy, filterKind, searchQuery]);
 
   useEffect(() => {
-    const onPermUpdated = () => {
+    const onPermUpdated = (event: Event) => {
       void loadWorkspaceData();
-      void loadTeams();
+      if (!(event as CustomEvent).detail?.fromNotificationStream) void loadTeams().catch(() => {});
     };
     window.addEventListener('lumen:permissions-updated', onPermUpdated);
     return () => {
@@ -730,70 +725,21 @@ export function WorkspacePage() {
     });
   };
 
-  const handleOpenMoveToFolderModal = async (canvasIds: string[]) => {
-    setOpenMenu(null);
-    if (canvasIds.length === 0) return;
-    try {
-      const list = await fetchFolders(
-        workspaceSpace,
-        workspaceSpace === 'team' ? effectiveTeamId : null,
-      );
-      setAllSpaceFolders(list);
-      setNewFolderInlineName('');
-      setMoveModal({ canvasIds });
-    } catch (err) {
-      showToast(
-        err instanceof Error ? err.message : t.workspace.toastFoldersLoadFailed,
-        'warning',
-      );
-    }
-  };
-
-  const handleConfirmMoveToFolder = async (targetFolderId: string | null) => {
-    if (!moveModal || movingSubmitting) return;
-    setMovingSubmitting(true);
-    try {
-      await batchCanvasesApi({
-        canvas_ids: moveModal.canvasIds,
-        action: 'move_to_folder',
-        target_folder_id: targetFolderId,
-      });
-      setMoveModal(null);
+  const {
+    moveModal, allSpaceFolders, newFolderInlineName, setNewFolderInlineName,
+    movingSubmitting, creatingInlineFolder, open: openMove, close: closeMove,
+    handleConfirmMoveToFolder, handleCreateFolderInsideMoveModal,
+  } = useFolderMove({
+    scope: folderScope, space: workspaceSpace, teamId, reload: loadWorkspaceData,
+    onCreated: (created) => setFolders((prev) => [created, ...prev]),
+    onMoved: () => {
       setSelectionMode(false);
       setSelectedCanvasIds(new Set());
-      await loadWorkspaceData();
-      showToast(
-        targetFolderId ? t.workspace.toastMovedToFolder : t.workspace.toastMovedToRoot,
-        'success',
-      );
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : t.workspace.toastMoveFailed, 'warning');
-    } finally {
-      setMovingSubmitting(false);
-    }
-  };
-
-  const handleCreateFolderInsideMoveModal = async () => {
-    const name = newFolderInlineName.trim();
-    if (!name || creatingInlineFolder || movingSubmitting) return;
-    setCreatingInlineFolder(true);
-    try {
-      const created = await createFolderApi(
-        name,
-        workspaceSpace,
-        workspaceSpace === 'team' ? effectiveTeamId : null,
-      );
-      setAllSpaceFolders((prev) => [created, ...prev]);
-      setFolders((prev) => [created, ...prev]);
-      setNewFolderInlineName('');
-    } catch (err) {
-      showToast(
-        err instanceof Error ? err.message : t.workspace.toastFolderCreateFailed,
-        'warning',
-      );
-    } finally {
-      setCreatingInlineFolder(false);
-    }
+    },
+  });
+  const handleOpenMoveToFolderModal = (canvasIds: string[]) => {
+    setOpenMenu(null);
+    return openMove(canvasIds);
   };
 
   const handleShareCanvas = (canvas: CanvasSummary) => {
@@ -982,6 +928,7 @@ export function WorkspacePage() {
       await loadWorkspaceData();
       showToast(t.workspace.toastMovedToFolder, 'success');
     } catch (err) {
+      if (err instanceof PartialCanvasMoveError) await loadWorkspaceData();
       showToast(err instanceof Error ? err.message : t.workspace.toastMoveFailed, 'warning');
     }
   };
@@ -1000,6 +947,7 @@ export function WorkspacePage() {
       await loadWorkspaceData();
       showToast(t.workspace.toastMovedToRoot, 'success');
     } catch (err) {
+      if (err instanceof PartialCanvasMoveError) await loadWorkspaceData();
       showToast(err instanceof Error ? err.message : t.workspace.toastMoveFailed, 'warning');
     }
   };
@@ -1030,6 +978,7 @@ export function WorkspacePage() {
         workspaceSpace,
         workspaceSpace === 'team' ? effectiveTeamId : null,
       );
+      if (currentScope.current !== folderScope) return;
       await batchCanvasesApi({
         canvas_ids: [srcId, targetCanvasId],
         action: 'move_to_folder',
@@ -1038,13 +987,20 @@ export function WorkspacePage() {
       await loadWorkspaceData();
       showToast(t.workspace.toastMergedIntoProject, 'success');
     } catch (err) {
+      if (err instanceof PartialCanvasMoveError) await loadWorkspaceData();
       showToast(err instanceof Error ? err.message : t.workspace.toastMoveFailed, 'warning');
     }
   };
 
+  const canTransferIds = (ids: string[]) => {
+    const transferable = new Set(canvases.filter((c) => isItemOwned(c) &&
+      canTransferCanvas(workspaceSpace, c.owner_id, currentUser?.id)).map((c) => c.id));
+    return ids.every((id) => transferable.has(id));
+  };
+
   const handleMoveToOtherSpace = async (canvasIds: string[]) => {
     setOpenMenu(null);
-    if (canvasIds.length === 0) return;
+    if (canvasIds.length === 0 || !canTransferIds(canvasIds)) return;
     const targetSpace = workspaceSpace === 'personal' ? 'team' : 'personal';
     if (targetSpace === 'team' && !effectiveTeamId) return;
     try {
@@ -1064,107 +1020,19 @@ export function WorkspacePage() {
         'success',
       );
     } catch (err) {
+      if (err instanceof PartialCanvasMoveError) await loadWorkspaceData();
       showToast(err instanceof Error ? err.message : t.workspace.toastMoveFailed, 'warning');
     }
   };
 
-  const handleBatchDelete = async (targetCanvasIds: string[], targetFolderIds: string[] = []) => {
-    if (targetCanvasIds.length === 0 && targetFolderIds.length === 0) return;
-
-    const succeededFolderIds: string[] = [];
-    const failedFolderIds: string[] = [];
-    const errorMessages: string[] = [];
-
-    if (targetFolderIds.length > 0) {
-      const folderResults = await Promise.allSettled(
-        targetFolderIds.map(async (fid) => {
-          await deleteFolderApi(fid);
-          return fid;
-        }),
-      );
-      folderResults.forEach((res, idx) => {
-        const fid = targetFolderIds[idx];
-        if (res.status === 'fulfilled') {
-          succeededFolderIds.push(fid);
-        } else {
-          failedFolderIds.push(fid);
-          const msg =
-            res.reason instanceof Error ? res.reason.message : t.workspace.toastFolderDeleteFailed;
-          if (!errorMessages.includes(msg)) errorMessages.push(msg);
-        }
-      });
-      for (const fid of succeededFolderIds) {
-        cleanupDeletedFolder(fid);
-      }
-      if (succeededFolderIds.length > 0) {
-        const deletedFolderSet = new Set(succeededFolderIds);
-        setFolders((prev) => prev.filter((f) => !deletedFolderSet.has(f.id)));
-        setSelectedFolderIds((prev) => {
-          const next = new Set(prev);
-          for (const fid of succeededFolderIds) next.delete(fid);
-          return next;
-        });
-      }
-    }
-
-    let canvasesDeletedCount = 0;
-    let canvasesFailedCount = 0;
-    if (targetCanvasIds.length > 0) {
-      try {
-        await batchCanvasesApi({ canvas_ids: targetCanvasIds, action: 'delete' });
-        canvasesDeletedCount = targetCanvasIds.length;
-        const deletedCanvasSet = new Set(targetCanvasIds);
-        setCanvases((prev) => prev.filter((c) => !deletedCanvasSet.has(c.id)));
-        setSelectedCanvasIds((prev) => {
-          const next = new Set(prev);
-          for (const cid of targetCanvasIds) next.delete(cid);
-          return next;
-        });
-      } catch (err) {
-        canvasesFailedCount = targetCanvasIds.length;
-        const msg = err instanceof Error ? err.message : t.workspace.toastBatchDeleteFailed;
-        if (!errorMessages.includes(msg)) errorMessages.push(msg);
-      }
-    }
-
-    const totalSucceeded = succeededFolderIds.length + canvasesDeletedCount;
-    const totalFailed = failedFolderIds.length + canvasesFailedCount;
-
-    if (totalFailed === 0) {
+  const { handleBatchDelete, progressDialog } = useWorkspaceDelete({
+    scope: folderScope, folders, cleanupDeletedFolder, reload: loadWorkspaceData,
+    resetSelection: () => {
       setSelectionMode(false);
       setSelectedCanvasIds(new Set());
       setSelectedFolderIds(new Set());
-    }
-
-    if (totalSucceeded > 0) {
-      await loadWorkspaceData();
-    }
-
-    if (totalFailed > 0 && totalSucceeded > 0) {
-      const detail = errorMessages[0] ? `（${errorMessages[0]}）` : '';
-      showToast(
-        locale === 'en'
-          ? `Deleted ${totalSucceeded} items, ${totalFailed} failed${detail}`
-          : locale === 'zh-TW'
-            ? `已刪除 ${totalSucceeded} 項，${totalFailed} 項失敗${detail}`
-            : `已删除 ${totalSucceeded} 项，${totalFailed} 项失败${detail}`,
-        'warning',
-      );
-    } else if (totalFailed > 0) {
-      showToast(errorMessages[0] || t.workspace.toastBatchDeleteFailed, 'warning');
-    } else {
-      showToast(
-        targetFolderIds.length > 0
-          ? locale === 'en'
-            ? `Deleted ${totalSucceeded} items`
-            : locale === 'zh-TW'
-              ? `已刪除 ${totalSucceeded} 項`
-              : `已删除 ${totalSucceeded} 项`
-          : t.workspace.toastBatchDeleted(canvasesDeletedCount),
-        'info',
-      );
-    }
-  };
+    },
+  });
 
   const handleToggleItemMenu = (
     key: string,
@@ -1909,7 +1777,7 @@ export function WorkspacePage() {
             )}
             {canvasOwned && (
               <>
-                {canMoveToOtherSpace && (
+                {canMoveToOtherSpace && canTransferCanvas(workspaceSpace, canvas.owner_id, currentUser?.id) && (
                   <button
                     type="button"
                     onClick={() => {
@@ -2453,7 +2321,7 @@ export function WorkspacePage() {
                       disabled={
                         selectingAll || scopedSelectedIds.length === 0 ||
                         scopedSelectedFolderIds.length > 0 ||
-                        !canMoveToOtherSpace
+                        !canTransferIds(scopedSelectedIds)
                       }
                       icon={<Users className="h-3.5 w-3.5" />}
                       onClick={() =>
@@ -3405,7 +3273,7 @@ export function WorkspacePage() {
       <Dialog
         open={Boolean(moveModal)}
         onClose={() => {
-          if (!movingSubmitting && !creatingInlineFolder) setMoveModal(null);
+          if (!movingSubmitting && !creatingInlineFolder) closeMove();
         }}
         title={t.workspace.moveModalTitle(moveModal?.canvasIds.length ?? 0)}
         maxWidthClass="max-w-[460px]"
@@ -3504,6 +3372,7 @@ export function WorkspacePage() {
         </div>
       </Dialog>
 
+      {progressDialog}
       {/* Delete / Space Transfer Confirmation Dialog */}
       <ConfirmDialogModal
         open={Boolean(deleteConfirm)}

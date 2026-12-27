@@ -35,6 +35,7 @@ from app.providers._async_utils import (
     _raise_if_cancelled,
     _safe_progress,
     _sleep_with_cancel,
+    before_submission,
     retire_replaced_client,
 )
 from app.providers.base import (
@@ -880,6 +881,7 @@ class DashScopeVideoProvider(VideoGenProvider):
                         raise ValueError("万相 Wan 2.2 数字人口型需要同时连接 1 张人像图片与 1 段人声音频")
                     if raw_img_u.startswith("data:"):
                         await _safe_progress(on_progress, 5, "正在上传人像图片至阿里云百炼临时存储...")
+                        await before_submission(cancel_check)
                         resolved_s2v_img = await self._upload_data_uri_to_dashscope_oss(
                             client,
                             api_key=api_key,
@@ -892,6 +894,7 @@ class DashScopeVideoProvider(VideoGenProvider):
                         resolved_s2v_img = raw_img_u
                     if raw_aud_u.startswith("data:"):
                         await _safe_progress(on_progress, 6, "正在上传驱动音频至阿里云百炼临时存储...")
+                        await before_submission(cancel_check)
                         resolved_s2v_aud = await self._upload_data_uri_to_dashscope_oss(
                             client,
                             api_key=api_key,
@@ -935,6 +938,7 @@ class DashScopeVideoProvider(VideoGenProvider):
                         if cached_oss is not None:
                             return cached_oss
                         await _safe_progress(on_progress, 5, "正在上传本地参考媒体至阿里云百炼临时存储...")
+                        await before_submission(cancel_check)
                         oss_u = await self._upload_data_uri_to_dashscope_oss(
                             client,
                             api_key=api_key,
@@ -980,6 +984,7 @@ class DashScopeVideoProvider(VideoGenProvider):
                     headers["X-DashScope-OssResourceResolve"] = "enable"
                 await _safe_progress(on_progress, 8, f"正在提交阿里云百炼 {req.model_id} 视频异步任务...")
                 try:
+                    await before_submission(cancel_check)
                     create_resp = await client.post(create_url, headers=headers, json=payload)
                 except httpx.HTTPError as exc:
                     raise RuntimeError(f"连接阿里云百炼服务失败（{base_url}）：{exc}") from exc

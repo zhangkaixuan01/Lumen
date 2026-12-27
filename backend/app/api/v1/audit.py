@@ -39,6 +39,7 @@ from app.models.user import User
 router = APIRouter(prefix="/audit", tags=["audit"])
 
 AuditScope = Literal["personal", "team", "global"]
+CostBasisFilter = Literal["pending", "unknown", "estimated", "exact_usage", "zero"]
 
 _CN_TZ = timezone(timedelta(hours=8))
 _TREND_BUCKETS: tuple[str, ...] = ("llm", "image", "video", "audio", "other")
@@ -287,6 +288,7 @@ def _build_filter_conditions(
     provider: str | None = None,
     model_id: str | None = None,
     status_filter: str | None = None,
+    cost_basis: CostBasisFilter | None = None,
     key_source: str | None = None,
     folder_id: str | None = None,
     canvas_id: str | None = None,
@@ -327,6 +329,15 @@ def _build_filter_conditions(
     status_cond = _apply_multi_or_single(UsageAuditLog.status, status_filter, lower=True)
     if status_cond is not None:
         conditions.append(status_cond)
+
+    if cost_basis == "pending":
+        conditions.append(UsageAuditLog.status == "running")
+    elif cost_basis:
+        conditions.append(UsageAuditLog.cost_basis == cost_basis)
+        # A reopened paid poll may already carry a metered charge. Such
+        # amounts appear in the exact/estimated KPI, not as zero or unknown.
+        if cost_basis in ("zero", "unknown"):
+            conditions.append(UsageAuditLog.status != "running")
 
     clean_key_src = (key_source or "").strip().lower()
     if clean_key_src:
@@ -428,6 +439,7 @@ async def get_audit_summary(
     provider: str | None = Query(None),
     model_id: str | None = Query(None),
     status_filter: str | None = Query(None, alias="status"),
+    cost_basis: CostBasisFilter | None = None,
     key_source: str | None = Query(None),
     folder_id: str | None = Query(None),
     canvas_id: str | None = Query(None),
@@ -448,6 +460,7 @@ async def get_audit_summary(
         provider=provider,
         model_id=model_id,
         status_filter=status_filter,
+        cost_basis=cost_basis,
         key_source=key_source,
         folder_id=folder_id,
         canvas_id=canvas_id,
@@ -486,6 +499,10 @@ async def get_audit_summary(
         func.coalesce(func.sum(case((status_low == "failed", 1), else_=0)), 0).label("failed_calls"),
         func.coalesce(func.sum(case((status_low == "cancelled", 1), else_=0)), 0).label("cancelled_calls"),
         func.coalesce(func.sum(case((status_low == "running", 1), else_=0)), 0).label("running_calls"),
+        func.count(case(((status_low != "running") & (basis_low == "unknown"), 1))).label("unknown_cost_calls"),
+        func.max(
+            case(((status_low != "running") & basis_low.in_(("estimated", "exact_usage")), UsageAuditLog.completed_at))
+        ).label("last_settled_at"),
         func.coalesce(func.sum(UsageAuditLog.input_tokens), 0).label("total_input_tokens"),
         func.coalesce(func.sum(UsageAuditLog.cache_read_tokens), 0).label("total_cache_read_tokens"),
         func.coalesce(func.sum(UsageAuditLog.output_tokens), 0).label("total_output_tokens"),
@@ -814,6 +831,8 @@ async def get_audit_summary(
             "failed_calls": failed_calls,
             "cancelled_calls": cancelled_calls,
             "running_calls": running_calls,
+            "unknown_cost_calls": int(kpi_row.unknown_cost_calls or 0),
+            "last_settled_at": _iso_utc(kpi_row.last_settled_at),
             "success_rate": success_rate,
             "total_input_tokens": total_input_tokens,
             "total_cache_read_tokens": total_cache_read_tokens,
@@ -847,6 +866,7 @@ async def list_audit_logs(
     provider: str | None = Query(None),
     model_id: str | None = Query(None),
     status_filter: str | None = Query(None, alias="status"),
+    cost_basis: CostBasisFilter | None = None,
     key_source: str | None = Query(None),
     folder_id: str | None = Query(None),
     canvas_id: str | None = Query(None),
@@ -871,6 +891,7 @@ async def list_audit_logs(
         provider=provider,
         model_id=model_id,
         status_filter=status_filter,
+        cost_basis=cost_basis,
         key_source=key_source,
         folder_id=folder_id,
         canvas_id=canvas_id,
@@ -1259,6 +1280,7 @@ async def export_audit_logs_csv(
     provider: str | None = Query(None),
     model_id: str | None = Query(None),
     status_filter: str | None = Query(None, alias="status"),
+    cost_basis: CostBasisFilter | None = None,
     key_source: str | None = Query(None),
     folder_id: str | None = Query(None),
     canvas_id: str | None = Query(None),
@@ -1310,6 +1332,7 @@ async def export_audit_logs_csv(
             provider=provider,
             model_id=model_id,
             status_filter=status_filter,
+            cost_basis=cost_basis,
             key_source=key_source,
             folder_id=folder_id,
             canvas_id=canvas_id,

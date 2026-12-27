@@ -14,6 +14,7 @@ export interface AuditQueryParams {
   provider?: string;
   model_id?: string;
   status?: string;
+  cost_basis?: string;
   key_source?: string;
   folder_id?: string;
   canvas_id?: string;
@@ -34,6 +35,8 @@ export interface AuditKpi {
   success_calls: number;
   failed_calls: number;
   running_calls: number;
+  unknown_cost_calls?: number;
+  last_settled_at?: string | null;
   cancelled_calls?: number;
   success_rate: number;
   total_input_tokens: number;

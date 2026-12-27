@@ -31,6 +31,7 @@ from app.agents.model_policy import (
     vcl_row_matches_target_audio_model,
 )
 from app.agents.ops.edge_rules import _is_derived_provenance_edge, normalize_edge_slot
+from app.agents.steer_state import steer_preferences
 from app.agents.title_generator import (
     is_untitled_canvas_name,
     schedule_auto_title_generation,
@@ -80,6 +81,7 @@ from app.orchestration.agent_runner import (
     approve_run_pending_generations,
     reject_run_pending_generations,
 )
+from app.orchestration.approval_scope import load_scope
 from app.orchestration.approvals import (
     _refresh_changeset_node_timestamps,
     _rollback_rejected_auto_edges,
@@ -107,6 +109,8 @@ from app.schemas.execution import (
     ThreadCompactResponse,
 )
 from app.services import direct_jobs
+from app.services.run_termination import sync_cancelled_run
+from app.services.task_cancellation import prune_task_journal
 from app.services.usage_audit import audit_scope
 from app.storage import get_storage_provider
 from app.storage.auth import (
@@ -697,6 +701,9 @@ async def start_reception_run(
         annotations=payload.annotations,
         is_pg=is_pg,
     )
+    from app.services.canvas_lock import begin_sqlite_canvas_write
+
+    await begin_sqlite_canvas_write(db, canvas_id)
     target_thread: Thread | None = None
     if payload.thread_id:
         t_stmt = select(Thread).where(Thread.id == payload.thread_id, Thread.canvas_id == canvas_id)
@@ -912,17 +919,9 @@ async def start_reception_run(
                 rcfg["model"] = eff_start_agent_model
             elif rcfg.get("model"):
                 rcfg["model"] = _resolve_effective_user_agent_model(current_user, str(rcfg.get("model")))
-            if payload.thinking_effort:
-                rcfg["thinking_effort"] = payload.thinking_effort
-            if payload.web_search is not None:
-                rcfg["web_search"] = bool(payload.web_search)
+            rcfg.update(steer_preferences([user_msg.metadata_json]))
             if clean_mcp_ids is not None:
-                rcfg["mcp_connector_ids"] = list(clean_mcp_ids)
                 st.pop("mcp_connector_ids", None)
-            if payload.generation_mode:
-                rcfg["generation_mode"] = normalize_generation_mode(payload.generation_mode)
-            if payload.media_tier:
-                rcfg["media_tier"] = payload.media_tier
             rcfg["selected_node_ids"] = effective_selected_node_ids
             rcfg["focused_node_ids"] = clean_focused_node_ids
             st.pop("focused_node_ids", None)
@@ -1054,7 +1053,13 @@ async def start_reception_run(
             )
             try:
                 pool = await get_arq_pool()
-                await pool.enqueue_job("job_run_reception", active_run.id, current_user.id, "approval_replaced")
+                await pool.enqueue_job(
+                    "job_run_reception",
+                    active_run.id,
+                    current_user.id,
+                    "approval_replaced",
+                    expected_epoch=int(st.get("lease_epoch") or 0),
+                )
             except Exception as exc:
                 from app.orchestration.lease import (
                     cleanup_run_messages_checkpoints,
@@ -1103,7 +1108,7 @@ async def start_reception_run(
                 "style_card_ids": list(clean_style_card_ids),
                 "style_titles": list(clean_style_titles),
                 "comment_ids": clean_comment_ids,
-                **({"mcp_connector_ids": list(clean_mcp_ids)} if clean_mcp_ids is not None else {}),
+                **steer_preferences([user_msg.metadata_json]),
                 "point_anchor": payload.point_anchor,
                 "viewport_rect": clean_viewport_rect,
                 "attachments": list(clean_attachments),
@@ -1153,7 +1158,13 @@ async def start_reception_run(
             )
             try:
                 pool = await get_arq_pool()
-                await pool.enqueue_job("job_run_reception", active_run.id, current_user.id, "user_steer")
+                await pool.enqueue_job(
+                    "job_run_reception",
+                    active_run.id,
+                    current_user.id,
+                    "user_steer",
+                    expected_epoch=int(st_wg.get("lease_epoch") or 0),
+                )
             except Exception as exc:
                 # Never kill a live `waiting_generation` Run on a transient Redis blip!
                 # Restore `waiting_generation` (keeping `queued_steers` durable for cron wake) and return 503.
@@ -1197,7 +1208,7 @@ async def start_reception_run(
                 "style_card_ids": list(clean_style_card_ids),
                 "style_titles": list(clean_style_titles),
                 "comment_ids": clean_comment_ids,
-                **({"mcp_connector_ids": list(clean_mcp_ids)} if clean_mcp_ids is not None else {}),
+                **steer_preferences([user_msg.metadata_json]),
                 "point_anchor": payload.point_anchor,
                 "viewport_rect": clean_viewport_rect,
                 "attachments": list(clean_attachments),
@@ -1521,6 +1532,7 @@ async def stop_reception_run(
                             TaskItem.status.in_(("running", "ready")),
                         )
                         .order_by(TaskItem.created_at.asc())
+                        .with_for_update()
                         .execution_options(populate_existing=True)
                     )
                 ).all()
@@ -1559,23 +1571,15 @@ async def stop_reception_run(
 
                 st = dict(run.state or {})
                 _refresh_changeset_node_timestamps(st, reset_nodes)
-                if st.get("changeset") and forced_ids:
-                    st["changeset"] = [
-                        cs
-                        for cs in list(st.get("changeset") or [])
-                        if not (
-                            isinstance(cs, dict)
-                            and cs.get("kind") in ("generate", "create_edge")
-                            and cs.get("task_id") in forced_ids
-                        )
-                    ]
-                cost_obj = RunCostTracker.from_dict(st.get("cost"))
-                await _recompute_task_costs_ssot(db, run.id, cost_obj)
-                st["cost"] = cost_obj.to_dict()
+                edge_events: list[tuple[str, CanvasEvent]] = []
+                await prune_task_journal(db, canvas_id, run.id, st, candidate_tasks, forced_ids, edge_events)
                 run.state = st
                 flag_modified(run, "state")
+                cost_data = await sync_cancelled_run(db, run)
                 await db.commit()
 
+                for target, event in edge_events:
+                    await _safe_publish(target, event)
                 for lt in candidate_tasks:
                     await _safe_set_task_cancelled(lt.id)
                     await _safe_publish(
@@ -1620,7 +1624,7 @@ async def stop_reception_run(
                         canvas_id=canvas_id,
                         run_id=run_id,
                         thread_id=run.thread_id,
-                        data={"run_id": run_id, **cost_obj.to_dict()},
+                        data=cost_data,
                     ),
                 )
                 return {
@@ -1935,66 +1939,17 @@ async def approve_reception_run(
         else {}
     )
     clean_task_params = sanitize_approval_task_params(payload.task_params if payload is not None else None)
-    if run.status == "waiting_approval":
-        explicit_skip_set = {
-            str(tid).strip()
-            for tid in ((payload.skipped_task_ids if payload is not None else None) or [])
-            if str(tid or "").strip()
-        }
-        explicit_approve_set = (
-            {str(tid).strip() for tid in payload.approved_task_ids if str(tid or "").strip()}
-            if payload is not None and payload.approved_task_ids is not None
-            else None
-        )
-        all_run_tasks = list(
-            (
-                await db.scalars(
-                    select(TaskItem)
-                    .where(
-                        TaskItem.run_id == run.id,
-                        TaskItem.status.in_(("pending", "ready", "failed", "cancelled")),
-                    )
-                    .order_by(TaskItem.created_at.asc(), TaskItem.id.asc())
-                )
-            ).all()
-        )
-        all_pending_ov = [t for t in all_run_tasks if t.status in ("pending", "ready")]
-        upstream_bad_ov = {t.id for t in all_run_tasks if t.status in ("failed", "cancelled")}
-        cand_target_nids = list(dict.fromkeys(str(pt.target_node_id) for pt in all_pending_ov if pt.target_node_id))
-        cand_nodes_by_id: dict[str, CanvasNode] = {}
-        if cand_target_nids:
-            cand_node_rows = (await db.scalars(select(CanvasNode).where(CanvasNode.id.in_(cand_target_nids)))).all()
-            cand_nodes_by_id = {n.id: n for n in cand_node_rows}
-
-        skipped_set: set[str] = set()
-        for pt_s in all_pending_ov:
-            nd_s = cand_nodes_by_id.get(pt_s.target_node_id or "")
-            if nd_s is not None and bool((nd_s.config or {}).get("locked")):
-                skipped_set.add(pt_s.id)
-            elif pt_s.id in explicit_skip_set or (
-                explicit_approve_set is not None
-                and bool((pt_s.result_payload or {}).get("awaiting_approval"))
-                and pt_s.id not in explicit_approve_set
-            ):
-                skipped_set.add(pt_s.id)
-        bad_dep_ov = set(skipped_set) | upstream_bad_ov
-        dep_changed = True
-        while dep_changed:
-            dep_changed = False
-            for pt_s in all_pending_ov:
-                if pt_s.id not in skipped_set and any(dep in bad_dep_ov for dep in list(pt_s.depends_on or [])):
-                    skipped_set.add(pt_s.id)
-                    bad_dep_ov.add(pt_s.id)
-                    dep_changed = True
-
-        candidate_tasks = [
-            pt
-            for pt in all_pending_ov
-            if pt.status == "pending"
-            and pt.id not in skipped_set
-            and bool((pt.result_payload or {}).get("awaiting_approval"))
-        ]
-
+    if run.status != "waiting_approval":
+        return {"status": run.status, "run_id": run_id, "approved_task_ids": []}
+    approved = payload.approved_task_ids if payload is not None else None
+    skipped = payload.skipped_task_ids if payload is not None else None
+    initial = await load_scope(db, run, approved, skipped, lock=False)
+    revision = initial.revision()
+    cand_nodes_by_id = initial.nodes
+    candidate_tasks = initial.approved
+    pending_video_clamps: list[tuple[TaskItem, CanvasNode | None, str]] = []
+    pending_image_clamps: list[tuple[TaskItem, CanvasNode | None]] = []
+    if candidate_tasks:
         media_checks: list[tuple[TaskItem, CanvasNode | None, str, str, dict[str, Any], bool]] = []
         target_node_ids: list[str] = []
         for pt in candidate_tasks:
@@ -2190,8 +2145,6 @@ async def approve_reception_run(
                     for miss_vid in candidate_vcl_ids_ov:
                         vcl_rows_by_id_ov.setdefault(miss_vid, None)
 
-            pending_video_clamps: list[tuple[TaskItem, CanvasNode | None, str]] = []
-            pending_image_clamps: list[tuple[TaskItem, CanvasNode | None]] = []
             for pt, nd_ov, eff_mod, norm_m, merged_p, validate_full_override in media_checks:
                 nd_label = ((nd_ov.title if nd_ov is not None else "") or pt.title or pt.id).strip()
                 eff_prompt_ov = (
@@ -2639,45 +2592,55 @@ async def approve_reception_run(
                         detail=f"节点「{nd_label}」无法切换至所选模型：{down_reason}",
                     )
 
-            for pt_cl, nd_cl, norm_vid_m in pending_video_clamps:
-                pl_cl = dict(pt_cl.result_payload or {})
-                if isinstance(pl_cl.get("params"), dict):
-                    pl_p_cl = dict(pl_cl["params"])
-                    clamp_video_params_for_model(norm_vid_m, pl_p_cl)
-                    pl_cl["params"] = pl_p_cl
-                    pt_cl.result_payload = pl_cl
-                    flag_modified(pt_cl, "result_payload")
-                if nd_cl is not None and isinstance((nd_cl.config or {}).get("params"), dict):
-                    ncfg_cl = dict(nd_cl.config or {})
-                    np_cl = dict(ncfg_cl.get("params") or {})
-                    clamp_video_params_for_model(norm_vid_m, np_cl)
-                    ncfg_cl["params"] = np_cl
-                    nd_cl.config = ncfg_cl
-                    flag_modified(nd_cl, "config")
+    # Expensive credential and media checks happen before the short write transaction.
+    try:
+        prepared = await load_scope(db, run, approved, skipped, lock=True)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if prepared.revision() != revision:
+        raise HTTPException(status_code=409, detail="待审批任务或节点配置已变化，请刷新后重新确认")
+    _require_run_requester(run, current_user)
 
-            for pt_im_cl, nd_im_cl in pending_image_clamps:
-                pl_im_cl = dict(pt_im_cl.result_payload or {})
-                pl_im_p = dict(pl_im_cl.get("params") or {})
-                clamp_image_4k_params_in_place(pl_im_p)
-                if "size" not in pl_im_p and "resolution" not in pl_im_p:
-                    pl_im_p["size"] = "2K"
-                pl_im_cl["params"] = pl_im_p
-                pt_im_cl.result_payload = pl_im_cl
-                flag_modified(pt_im_cl, "result_payload")
-                if nd_im_cl is not None and not bool((nd_im_cl.config or {}).get("locked")):
-                    ncfg_im_cl = dict(nd_im_cl.config or {})
-                    np_im_cl = dict(ncfg_im_cl.get("params") or {})
-                    if clamp_image_4k_params_in_place(np_im_cl):
-                        ncfg_im_cl["params"] = np_im_cl
-                        nd_im_cl.config = ncfg_im_cl
-                        flag_modified(nd_im_cl, "config")
+    for pt_cl, nd_cl, norm_vid_m in pending_video_clamps:
+        pl_cl = dict(pt_cl.result_payload or {})
+        if isinstance(pl_cl.get("params"), dict):
+            pl_p_cl = dict(pl_cl["params"])
+            clamp_video_params_for_model(norm_vid_m, pl_p_cl)
+            pl_cl["params"] = pl_p_cl
+            pt_cl.result_payload = pl_cl
+            flag_modified(pt_cl, "result_payload")
+        if nd_cl is not None and isinstance((nd_cl.config or {}).get("params"), dict):
+            ncfg_cl = dict(nd_cl.config or {})
+            np_cl = dict(ncfg_cl.get("params") or {})
+            clamp_video_params_for_model(norm_vid_m, np_cl)
+            ncfg_cl["params"] = np_cl
+            nd_cl.config = ncfg_cl
+            flag_modified(nd_cl, "config")
+
+    for pt_im_cl, nd_im_cl in pending_image_clamps:
+        pl_im_cl = dict(pt_im_cl.result_payload or {})
+        pl_im_p = dict(pl_im_cl.get("params") or {})
+        clamp_image_4k_params_in_place(pl_im_p)
+        if "size" not in pl_im_p and "resolution" not in pl_im_p:
+            pl_im_p["size"] = "2K"
+        pl_im_cl["params"] = pl_im_p
+        pt_im_cl.result_payload = pl_im_cl
+        flag_modified(pt_im_cl, "result_payload")
+        if nd_im_cl is not None and not bool((nd_im_cl.config or {}).get("locked")):
+            ncfg_im_cl = dict(nd_im_cl.config or {})
+            np_im_cl = dict(ncfg_im_cl.get("params") or {})
+            if clamp_image_4k_params_in_place(np_im_cl):
+                ncfg_im_cl["params"] = np_im_cl
+                nd_im_cl.config = ncfg_im_cl
+                flag_modified(nd_im_cl, "config")
 
     try:
         approved_ids = await approve_run_pending_generations(
             db=db,
             run=run,
-            approved_task_ids=payload.approved_task_ids if payload is not None else None,
-            skipped_task_ids=payload.skipped_task_ids if payload is not None else None,
+            approved_task_ids=approved,
+            skipped_task_ids=skipped,
+            prepared_scope=prepared,
             task_models=payload.task_models if payload is not None else None,
             task_params=payload.task_params if payload is not None else None,
             current_user=current_user,

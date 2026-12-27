@@ -29,7 +29,9 @@ from urllib.parse import urljoin
 import httpx
 import websockets
 
+from app.core.audio_limits import ICL, SEED_AUDIO, SEED_AUDIO_15
 from app.core.config import Settings
+from app.providers._async_utils import before_submission
 from app.providers.base import (
     ASRTranscriptChunk,
     AudioGenerationRequest,
@@ -714,7 +716,7 @@ class VolcengineAudioProvider(AudioProvider):
 
         payload: dict[str, Any] = {
             "model": req.model_id or "seed-audio-1.0",
-            "text_prompt": (req.text or "")[:3000],
+            "text_prompt": SEED_AUDIO.check(req.text or ""),
             "audio_config": {
                 "format": audio_format,
                 "sample_rate": sample_rate,
@@ -755,7 +757,7 @@ class VolcengineAudioProvider(AudioProvider):
             raise ValueError(
                 f"不支持的 Seed Audio 1.5 任务类型 `{req.audio_task_type}`（仅支持 generate / separate / dubbing）"
             )
-        clean_prompt = (req.text or "").strip()[:10_000]
+        clean_prompt = "" if task_type == "dubbing" else SEED_AUDIO_15.check((req.text or "").strip())
         content: list[dict[str, Any]] = []
         include: list[str] = []
         audio_config: dict[str, Any] = {"sample_rate": sample_rate}
@@ -1011,6 +1013,7 @@ class VolcengineAudioProvider(AudioProvider):
             try:
                 resp: httpx.Response | None = None
                 for attempt_idx in range(max_attempts):
+                    await before_submission()
                     try:
                         if isinstance(client, _ORIG_HTTPX_ASYNC_CLIENT):
                             resp = await client.post(create_url, headers=headers, json=payload, timeout=req_timeout)
@@ -1018,7 +1021,7 @@ class VolcengineAudioProvider(AudioProvider):
                             resp = await client.post(create_url, headers=headers, json=payload)
                         break
                     except (httpx.ReadTimeout, httpx.ConnectTimeout) as timeout_exc:
-                        if attempt_idx + 1 < max_attempts:
+                        if isinstance(timeout_exc, httpx.ConnectTimeout) and attempt_idx + 1 < max_attempts:
                             if on_progress is not None:
                                 with contextlib.suppress(Exception):
                                     await on_progress(
@@ -1533,7 +1536,7 @@ class VolcengineAudioProvider(AudioProvider):
         payload: dict[str, Any] = {
             "user": {"uid": "lumen_canvas_user"},
             "req_params": {
-                "text": clean_text[:3000],
+                "text": ICL.check(clean_text),
                 "speaker": speaker_id,
                 "audio_params": {
                     "format": wire_format,
@@ -1600,6 +1603,7 @@ class VolcengineAudioProvider(AudioProvider):
             return False
 
         req_timeout = httpx.Timeout(300.0, connect=20.0)
+        await before_submission()
         async with self._borrow_http_client(timeout=req_timeout, follow_redirects=False) as client:
             use_stream = isinstance(client, _ORIG_HTTPX_ASYNC_CLIENT) or (
                 hasattr(client, "stream") and callable(client.stream)
@@ -1726,6 +1730,7 @@ class VolcengineAudioProvider(AudioProvider):
         if on_progress:
             await on_progress(20, f"正在调用豆包音频生成 ({payload['model']})...")
 
+        await before_submission()
         async with self._borrow_http_client(timeout=300.0, follow_redirects=False) as client:
             if isinstance(client, _ORIG_HTTPX_ASYNC_CLIENT):
                 resp = await client.post(AUDIO_CREATE_URL, headers=headers, json=payload, timeout=300.0)

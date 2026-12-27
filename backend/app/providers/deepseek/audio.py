@@ -12,7 +12,9 @@ from typing import Any
 
 import httpx
 
+from app.core.audio_limits import DEEPSEEK_TTS
 from app.core.config import Settings
+from app.providers._async_utils import before_submission
 from app.providers.base import (
     ASRTranscriptChunk,
     AudioGenerationRequest,
@@ -22,7 +24,7 @@ from app.providers.base import (
 )
 
 DEEPSEEK_TTS_SAMPLE_RATE = 24000
-DEEPSEEK_TTS_MAX_CHARS = 5000
+DEEPSEEK_TTS_MAX_CHARS = DEEPSEEK_TTS.maximum
 DEEPSEEK_ASR_MAX_BYTES = 8 * 1024 * 1024
 DEEPSEEK_ASR_MAX_DURATION_SEC = 120.0
 _ERROR_BODY_LIMIT = 16 * 1024
@@ -189,7 +191,7 @@ class DeepSeekAudioProvider(AudioProvider):
         if not api_key:
             raise RuntimeError("未配置 DeepSeek API Key，无法使用 DeepSeek 语音合成")
 
-        clean_text = (req.text or "").strip()[:DEEPSEEK_TTS_MAX_CHARS]
+        clean_text = DEEPSEEK_TTS.check((req.text or "").strip())
         if not clean_text:
             raise ValueError("语音合成文本不能为空")
 
@@ -213,6 +215,7 @@ class DeepSeekAudioProvider(AudioProvider):
         pcm_chunks: list[bytes] = []
         req_id: str | None = None
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=False) as client:
+            await before_submission()
             async with client.stream("POST", endpoint, headers=headers, json=payload) as resp:
                 req_id = _extract_request_id(resp)
                 if resp.status_code == 401:

@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { invalidateStyleMentionCache } from '@/store/styleMentionCache';
-import { type AuthUser, fetchCurrentUser, TOKEN_STORAGE_KEY } from '@/lib/api';
+import { type AuthUser, fetchCurrentUser, storedSessionToken, TOKEN_STORAGE_KEY } from '@/lib/api';
 import { clearVideoPosterLruCache } from '@/lib/mediaTools';
 import {
   safeStorageGet,
@@ -62,11 +62,6 @@ export type PendingIntent =
       styleRefs?: SelectedStyleRef[];
     };
 
-function readInitialToken(): string | null {
-  const raw = safeStorageGet(TOKEN_STORAGE_KEY);
-  return raw && raw.trim() ? raw : null;
-}
-
 function readInitialUser(): AuthUser | null {
   try {
     const raw = safeStorageGet(USER_STORAGE_KEY);
@@ -100,7 +95,6 @@ interface AuthStoreState {
   consumePendingIntent: () => PendingIntent | null;
   setCompletingPostAuth: (v: boolean) => void;
   setSession: (token: string, user: AuthUser) => void;
-  markPasswordChangeRequired: () => void;
   logout: () => void;
   hydrateSession: () => Promise<void>;
 }
@@ -113,7 +107,7 @@ const hydrateBag = getOrCreateDevSingleton<{
   inflightHydrateToken: null,
 }));
 
-const rawToken = readInitialToken();
+const rawToken = storedSessionToken();
 const initialUser = rawToken ? readInitialUser() : null;
 if (!rawToken) {
   safeStorageRemove(USER_STORAGE_KEY);
@@ -156,7 +150,9 @@ export const useAuthStore = getOrCreateDevSingleton('useAuthStore', () =>
   setCompletingPostAuth: (v) => set({ completingPostAuth: v }),
 
   setSession: (token, user) => {
-    const prevUser = get().user;
+    const { token: prevToken, user: prevUser } = get();
+    if (storedSessionToken() !== prevToken) return;
+    if (prevUser && prevToken === token && prevUser.id !== user.id) return;
     const isAccountSwitch = Boolean(prevUser && prevUser.id !== user.id);
     if (isAccountSwitch) {
       resetAllUserSessionStores({ preserveView: true });
@@ -174,15 +170,8 @@ export const useAuthStore = getOrCreateDevSingleton('useAuthStore', () =>
     set(isAccountSwitch ? { token, user, pendingIntent: null } : { token, user });
   },
 
-  markPasswordChangeRequired: () => {
-    const current = get().user;
-    if (!current || current.must_change_password) return;
-    const updated: AuthUser = { ...current, must_change_password: true };
-    safeStorageSet(USER_STORAGE_KEY, JSON.stringify(updated));
-    set({ user: updated });
-  },
-
   logout: () => {
+    if (storedSessionToken() !== get().token) return;
     safeStorageRemove(TOKEN_STORAGE_KEY);
     safeStorageRemove(USER_STORAGE_KEY);
     resetAllUserSessionStores();
@@ -199,7 +188,7 @@ export const useAuthStore = getOrCreateDevSingleton('useAuthStore', () =>
     const run = (async () => {
       try {
         const freshUser = await fetchCurrentUser();
-        const storedToken = safeStorageGet(TOKEN_STORAGE_KEY);
+        const storedToken = storedSessionToken();
         if (get().token !== token || storedToken !== token) return;
         const prevUser = get().user;
         const isAccountSwitch = Boolean(prevUser && prevUser.id !== freshUser.id);
@@ -219,7 +208,7 @@ export const useAuthStore = getOrCreateDevSingleton('useAuthStore', () =>
         }
         set(isAccountSwitch ? { user: freshUser, pendingIntent: null } : { user: freshUser });
       } catch (err) {
-        if (get().token !== token) return;
+        if (get().token !== token || storedSessionToken() !== token) return;
         const status =
           err && typeof err === 'object' && 'status' in err
             ? (err as { status?: unknown }).status
@@ -321,3 +310,36 @@ export const useAuthStore = getOrCreateDevSingleton('useAuthStore', () =>
 );
 
 registerAuthAccessor(() => useAuthStore.getState());
+
+// Rebuild the tab from the new session. Calling logout() here would erase
+// the other tab's freshly stored identity and preferences.
+export function watchExternalSession(reload = () => window.location.reload()) {
+  let reloading = false;
+  const check = () => {
+    if (reloading || storedSessionToken() === useAuthStore.getState().token) return;
+    reloading = true;
+    reload();
+  };
+  const onStorage = (event: StorageEvent) => {
+    if (event.key === TOKEN_STORAGE_KEY || event.key === null) check();
+  };
+  // HTTP 401 / 403 and socket 4401 / 4403 can arrive after a password
+  // rotation or sign-in. Only the current session's /me can set its gate.
+  const revalidate = () => {
+    check();
+    if (!reloading) void useAuthStore.getState().hydrateSession();
+  };
+  window.addEventListener('storage', onStorage);
+  window.addEventListener('lumen:password-change-required', revalidate);
+  window.addEventListener('lumen:auth-unauthorized', revalidate);
+  window.addEventListener('pageshow', check);
+  window.addEventListener('focus', check);
+  check();
+  return () => {
+    window.removeEventListener('storage', onStorage);
+    window.removeEventListener('lumen:password-change-required', revalidate);
+    window.removeEventListener('lumen:auth-unauthorized', revalidate);
+    window.removeEventListener('pageshow', check);
+    window.removeEventListener('focus', check);
+  };
+}

@@ -42,6 +42,8 @@ import imageio_ffmpeg
 
 from app.services.image_studio import SubprocessCancelToken, run_ffmpeg_killable
 from app.services.rough_cut import measured_video_spec, resolve_rough_cut_canvas_size
+from app.services.subtitle_timing import validate_caption_body
+from app.services.timeline_audio import native_duck_filter, tail_warnings
 from app.services.timeline_spec import (
     MIN_CLIP_SEC,
     MIN_XFADE_SEC,
@@ -1418,6 +1420,9 @@ def render_timeline_media_sync(
     try:
         norm_spec, norm_warnings = normalize_timeline_spec(spec)
         resolved_spec, anchor_warnings = resolve_timeline_anchors(norm_spec)
+        if resolved_spec.subtitle and resolved_spec.subtitle.enabled:
+            for cue in resolved_spec.subtitle.cues:
+                validate_caption_body(cue.text)
     except ValueError as exc:
         raise RuntimeError(str(exc)) from exc
 
@@ -1529,6 +1534,8 @@ def render_timeline_media_sync(
 
     layout = compute_timeline_layout(resolved_spec)
     planned_dur = layout.total_duration_sec
+    warnings_acc.extend(tail_warnings(resolved_spec, planned_dur))
+    used_ranges: dict[str, tuple[float, float]] = {}
     fps = int(resolved_spec.fps)
 
     # Resolve target canvas aspect ratio & dimensions
@@ -1660,6 +1667,8 @@ def render_timeline_media_sync(
             else:
                 err_tail = (proc1.stderr or "").strip()[-320:]
                 raise RuntimeError(f"{stage1_label}失败：{err_tail or '源视频不包含可解码的视频帧'}")
+            in_s, out_s = retry_in_s, retry_out_s
+        used_ranges[vclip.clip_id] = (in_s, out_s)
         norm_paths.append(norm_path)
 
     # -----------------------------------------------------------------------
@@ -1867,8 +1876,10 @@ def render_timeline_media_sync(
             f"atrim=0:{timeline_dur:.4f}",
             "asetpts=PTS-STARTPTS",
         ]
-        if resolved_spec.clip_audio_mode == "duck" and (voice_in_idx is not None or bgm_in_idx is not None):
-            nat_chain.append("volume=-14dB")
+        if resolved_spec.clip_audio_mode == "duck":
+            duck_filter = native_duck_filter(active_voices, timeline_dur)
+            if duck_filter:
+                nat_chain.append(duck_filter)
         need_nat_sc = has_active_bgm and bgm is not None and bgm.ducking and voice_in_idx is None
         if need_nat_sc:
             fc_mix.append(f"[0:a:0]{','.join(nat_chain)},asplit=2[bus_nat][sc_key]")
@@ -2093,15 +2104,20 @@ def render_timeline_media_sync(
 
     # Compare the files, not just the requested project duration against the result.
     video_sources = []
-    for clip in resolved_spec.video_clips:
+    requested = spec if isinstance(spec, TimelineSpec) else norm_spec
+    for idx, clip in enumerate(resolved_spec.video_clips):
         if clip.media_type == "image":
             continue
         source = probed_by_key[clip.node_id]
         video_sources.append(
             {
                 **measured_video_spec(source.width, source.height, source.duration_sec),
-                "in_sec": clip.in_sec,
-                "out_sec": clip.out_sec,
+                "clip_id": clip.clip_id,
+                "title": clip.title,
+                "requested_in_sec": requested.video_clips[idx].in_sec,
+                "requested_out_sec": requested.video_clips[idx].out_sec,
+                "in_sec": used_ranges[clip.clip_id][0],
+                "out_sec": used_ranges[clip.clip_id][1],
             }
         )
     qc: dict[str, Any] = {

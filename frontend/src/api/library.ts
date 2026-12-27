@@ -1,3 +1,4 @@
+import { mediaDownloadName, readNodeDocument } from '@/lib/mediaFileRules';
 import { getCanvasStoreState } from '@/store/canvasStoreRegistry';
 import type { AssetItem, SpaceType, WorkflowTemplateItem } from '@/types/canvas';
 import { API_BASE, authHeaders, parseErrorMessage } from './client';
@@ -266,6 +267,7 @@ function waitWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 export interface UploadedAssetResponse {
+  text?: string;
   id: string;
   media_type?: string;
   title?: string;
@@ -280,6 +282,7 @@ export interface UploadedAssetResponse {
 }
 
 export interface UploadedNodeOutputInput {
+  text?: string;
   id?: string | null;
   asset_id?: string | null;
   url: string;
@@ -295,6 +298,7 @@ export interface UploadedNodeOutputInput {
 }
 
 export interface UploadedNodeOutputPatch {
+  text?: string;
   source: 'upload';
   is_uploaded: true;
   asset_id?: string;
@@ -309,6 +313,14 @@ export interface UploadedNodeOutputPatch {
   ratio?: string;
   active_version: number;
   versions: Array<{
+    source: 'upload';
+    is_uploaded: true;
+    asset_id?: string;
+    text?: string;
+    width?: number;
+    height?: number;
+    fps?: number;
+    ratio?: string;
     version: number;
     prompt: string;
     created_at: string;
@@ -377,7 +389,7 @@ export function buildUploadedNodeOutput(
   const assetId = (asset.id || asset.asset_id || '').trim() || undefined;
   const url = asset.url;
   const thumbnailUrl = asset.thumbnail_url || asset.url;
-  const mimeType = (opts?.mimeType || opts?.file?.type || asset.mime_type || '').trim() || undefined;
+  const mimeType = (asset.mime_type || opts?.mimeType || opts?.file?.type || '').trim() || undefined;
   const width =
     typeof asset.width === 'number' && Number.isFinite(asset.width) && asset.width > 0
       ? Math.round(asset.width)
@@ -409,9 +421,11 @@ export function buildUploadedNodeOutput(
         : '本地上传');
   const createdAt = new Date().toISOString();
 
-  return {
-    source: 'upload',
-    is_uploaded: true,
+  const media = {
+    source: 'upload' as const,
+    is_uploaded: true as const,
+    ...(typeof asset.text === 'string' && (asset.media_type === 'text' || mimeType?.startsWith('text/') || mimeType === 'application/json')
+      ? { text: asset.text } : {}),
     ...(assetId ? { asset_id: assetId } : {}),
     url,
     thumbnail_url: thumbnailUrl,
@@ -422,19 +436,11 @@ export function buildUploadedNodeOutput(
     ...(resolution ? { resolution } : {}),
     ...(fps !== undefined ? { fps } : {}),
     ...(ratio ? { ratio } : {}),
+  };
+  return {
+    ...media,
     active_version: 1,
-    versions: [
-      {
-        version: 1,
-        prompt,
-        created_at: createdAt,
-        url,
-        thumbnail_url: thumbnailUrl,
-        ...(mimeType ? { mime_type: mimeType } : {}),
-        ...(duration !== undefined ? { duration } : {}),
-        ...(resolution ? { resolution } : {}),
-      },
-    ],
+    versions: [{ ...media, version: 1, prompt, created_at: createdAt }],
   };
 }
 
@@ -442,7 +448,7 @@ function triggerBlobDownload(blob: Blob, filename: string): void {
   const objUrl = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = objUrl;
-  a.download = filename;
+  a.download = mediaDownloadName(filename, blob.type);
   a.style.display = 'none';
   document.body.appendChild(a);
   a.click();
@@ -529,6 +535,8 @@ export async function downloadMediaFile(
 export async function uploadAssetFile(
   file: File,
   opts?: {
+    /** Only set when importing the file into a concrete canvas node. */
+    nodeModality?: 'audio' | 'video' | 'image' | 'text';
     spaceType?: SpaceType;
     folder?: string | null;
     teamId?: string | null;
@@ -538,6 +546,16 @@ export async function uploadAssetFile(
     signal?: AbortSignal;
   },
 ): Promise<UploadedAssetResponse> {
+  // Canvas imports also need an editable snapshot. Keep plain asset uploads
+  // and assistant attachments independent of the node's text representation.
+  const text = opts?.nodeModality === 'text' ? await readNodeDocument(file) : undefined;
+  const result = async (res: Response): Promise<UploadedAssetResponse> => {
+    const asset: UploadedAssetResponse = await res.json();
+    if (opts?.nodeModality && asset.media_type && asset.media_type !== opts.nodeModality) {
+      throw new Error('文件实际类型与所选节点不匹配，请核对文件格式');
+    }
+    return text === undefined ? asset : { ...asset, media_type: 'text', text };
+  };
   if (file.size > DIRECT_UPLOAD_MIN_BYTES) {
     const presignRes = await fetch(`${API_BASE}/assets/upload-presign`, {
       method: 'POST',
@@ -589,7 +607,7 @@ export async function uploadAssetFile(
         throw new Error(await parseErrorMessage(completeRes, '确认文件上传失败'));
       }
       opts?.onProgress?.(100);
-      return completeRes.json();
+      return result(completeRes);
     }
   }
 
@@ -608,7 +626,7 @@ export async function uploadAssetFile(
   });
   if (!res.ok) throw new Error(await parseErrorMessage(res, '上传文件失败'));
   opts?.onProgress?.(100);
-  return res.json();
+  return result(res);
 }
 
 export const uploadAssetApi = uploadAssetFile;

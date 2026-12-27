@@ -2,6 +2,8 @@
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { runtimeBag } from '@/store/runtimeSession';
+import { canvasOrigin } from '@/api/canvasElements';
 import { useCanvasStream } from '@/hooks/useCanvasStream';
 import examples from '../../backend/tests/fixtures/canvas_events.json';
 import { useNotificationStore } from '@/store/useNotificationStore';
@@ -59,6 +61,7 @@ beforeEach(async () => {
   useCanvasStore.setState({ activeCanvasId: 'c', nodes: [fixture()], edges: [], canEditActiveCanvas: true });
   useRuntimeStore.setState({ activeRunId: null, nodeRuntime: {}, activeRunsByThread: {}, taskBoard: [], localEditingNodeId: null });
   useChatStreamStore.setState({ streamingByThread: {} });
+  runtimeBag.editRevision = 0;
   setLatestStreamId(null);
   setLatestStreamId('1-0');
   subscribe.mockReturnValue(stop);
@@ -631,4 +634,43 @@ it('replaces pending delivery counts on the final reply without touching an inte
   expect(updated).toMatchObject({ costCny: 1.4, generationOutcomes: { completed: 1 } });
   expect(updated.generationOutcomes?.pending).toBeUndefined();
   expect(interim).toEqual({ ...fin, id: 'interim' });
+});
+
+it('uses commit order for manual edits, including echoes, but accepts legacy Agent patches', async () => {
+  const push = (revision: number, title: string, origin?: string) => emit('canvas.patch', {
+    origin, edit_revision: revision, nodes: [{ id: 'n', node_type: 'video', title }],
+  });
+  push(1, 'first');
+  push(2, 'own', canvasOrigin);
+  push(1, 'late');
+  expect(node().data.title).toBe('first');
+  push(3, 'third');
+  expect(node().data.title).toBe('third');
+  emit('canvas.remove', { edit_revision: 2, node_ids: ['n'] });
+  expect(node().data.title).toBe('third');
+  emit('canvas.patch', { actor: 'agent', nodes: [{ id: 'n', title: 'agent' }] });
+  expect(node().data.title).toBe('agent');
+  await vi.advanceTimersByTimeAsync(500);
+  expect(boot).not.toHaveBeenCalled();
+});
+
+it('reconciles a revision gap and does not resurrect a deleted node on late delivery', async () => {
+  const server = snapshot();
+  server.canvas.nodes = [];
+  server.runtime!.edit_revision = 5;
+  boot.mockResolvedValue(server);
+  emit('canvas.remove', { edit_revision: 3, node_ids: ['n'] });
+  emit('canvas.patch', { edit_revision: 2, nodes: [{ id: 'n', node_type: 'video', title: 'stale' }] });
+  expect(useCanvasStore.getState().nodes).toHaveLength(0);
+  await vi.advanceTimersByTimeAsync(500);
+  expect(boot).toHaveBeenCalledTimes(1);
+  emit('canvas.patch', { edit_revision: 4, nodes: [{ id: 'n', node_type: 'video', title: 'before snapshot' }] });
+  expect(useCanvasStore.getState().nodes).toHaveLength(0);
+});
+
+it('applies changed frame targets on the same removal event', () => {
+  emit('canvas.remove', { edit_revision: 1, node_ids: ['source'], nodes: [
+    { id: 'n', node_type: 'video', title: 'cleared', config: { params: { first_frame_url: null } } },
+  ] });
+  expect(node().data.title).toBe('cleared');
 });

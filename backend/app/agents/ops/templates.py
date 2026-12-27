@@ -18,6 +18,7 @@ from app.agents.character_cards import (
 from app.agents.ops.batch_context import BatchContext
 from app.agents.ops.batch_rules import EPHEMERAL_TEMPLATE_PARAM_KEYS
 from app.agents.ops.edge_rules import normalize_edge_slot
+from app.agents.ops.frame_slots import template_edges_error
 from app.agents.ops.library_handlers import (
     _authorize_media_url,
     _enqueue_library_event,
@@ -364,6 +365,9 @@ async def dispatch_save_template(batch: BatchContext, idx: int, raw_op: dict[str
         "edges": tpl_edges_data,
         "source_canvas_id": batch.deps.canvas_id,
     }
+    if error := template_edges_error(graph_data):
+        batch.results_lines.append(f"#{idx + 1} save_template 失败: {error}")
+        return
     if eff_space_type == "team" and eff_tpl_team_id:
         graph_data["team_id"] = eff_tpl_team_id
     if tpl_tags:
@@ -526,6 +530,9 @@ async def dispatch_apply_template(batch: BatchContext, idx: int, raw_op: dict[st
         batch.results_lines.append(f"#{idx + 1} apply_template 失败: 未找到匹配的可用工作流模板")
         return
     gdata = dict(tpl.graph_data or {})
+    if error := template_edges_error(gdata):
+        batch.results_lines.append(f"#{idx + 1} apply_template 失败: {error}")
+        return
     raw_tpl_nodes = [n for n in list(gdata.get("nodes") or []) if isinstance(n, dict)]
     tpl_bible_default_ratio = await batch.get_bible_default_ratio()
     span_boxes: list[tuple[float, float, float, float]] = []
@@ -910,11 +917,15 @@ async def dispatch_apply_template(batch: BatchContext, idx: int, raw_op: dict[st
             norm_te_slot, _ = normalize_edge_slot(raw_te_slot)
             if norm_te_slot:
                 te_meta["slot"] = norm_te_slot
+            else:
+                te_meta.pop("slot", None)
             ed = CanvasEdge(
                 id=generate_id("edg"),
                 canvas_id=batch.deps.canvas_id,
                 source_node_id=s_nd.id,
                 target_node_id=d_nd.id,
+                source_handle=te.get("source_handle"),
+                target_handle=te.get("target_handle"),
                 edge_meta=te_meta,
             )
             batch.db.add(ed)

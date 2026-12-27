@@ -1,4 +1,4 @@
-import { registerKnownStyleMeta, resetKnownStyleMeta } from './styleReferences';
+import { resetKnownStyleMeta } from './styleReferences';
 import { create } from 'zustand';
 import type { TimelineRenderJob } from '@/api/timeline';
 import { registerAgentProviderStatusGetter } from '@/config/agentPreferences';
@@ -14,6 +14,7 @@ import {
   useChatStreamStore,
 } from '@/store/useChatStreamStore';
 import { createRuntimeMessageActions } from './runtimeMessageActions';
+import { createSubmissionActions } from './runtimeSubmissions';
 import { createRuntimeStreamActions } from './runtimeStreamActions';
 import { createRuntimeApprovalActions } from './runtimeApprovalActions';
 import { createRuntimeComposerActions } from './runtimeComposerActions';
@@ -35,7 +36,7 @@ export {
   type ComposerBanner,
   type ComposerBannerState,
   type MemorySavedBannerState,
-  type LastSubmittedPromptInfo,
+  type SubmittedPrompt,
   type ProviderRuntimeStatus,
   type LibraryTab,
   type ImageStudioTool,
@@ -187,7 +188,8 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
       memorySavedBanner: null,
       floatingAgentCard: null,
       waitingApprovalMinimized: false,
-      lastSubmittedPrompt: null,
+      submittedPrompts: [],
+      approvalSelections: {},
       providerStatus: {
         loaded: false,
         deepseekEnabled: true,
@@ -357,6 +359,8 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
               }
             }
           }
+          const approvalSelections = { ...state.approvalSelections };
+          if (targetRunId) delete approvalSelections[targetRunId];
           const remaining = Object.values(nextByThread);
           if (remaining.length > 0) {
             const stillActive =
@@ -366,12 +370,14 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
             const fallback = stillActive || remaining[remaining.length - 1];
             return {
               activeRunsByThread: nextByThread,
+              approvalSelections,
               activeRunId: fallback.runId,
               activeRunStatus: fallback.status,
             };
           }
           return {
             activeRunsByThread: nextByThread,
+            approvalSelections,
             activeRunId: null,
             activeRunStatus: status,
           };
@@ -440,12 +446,7 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
         })),
       dismissFloatingAgentCard: () => set({ floatingAgentCard: null }),
       setWaitingApprovalMinimized: (waitingApprovalMinimized) => set({ waitingApprovalMinimized }),
-      setLastSubmittedPrompt: (lastSubmittedPrompt) => {
-        if (lastSubmittedPrompt?.styleRefs && lastSubmittedPrompt.styleRefs.length > 0) {
-          registerKnownStyleMeta(lastSubmittedPrompt.styleRefs);
-        }
-        set({ lastSubmittedPrompt });
-      },
+      ...createSubmissionActions(context),
       setProviderStatus: (patch) =>
         set((state) => ({
           providerStatus: { ...state.providerStatus, ...patch },
@@ -787,8 +788,11 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
           minimapVisible: typeof visible === 'function' ? visible(s.minimapVisible) : visible,
         })),
 
-      openFullscreenNode: (nodeId, startEdit = false) =>
-        set({ fullscreenNodeId: nodeId, fullscreenStartEdit: startEdit }),
+      openFullscreenNode: (nodeId, startEdit = false, previewVersion) =>
+        set({
+          fullscreenNodeId: nodeId, fullscreenStartEdit: startEdit,
+          fullscreenPreviewVersion: nodeId ? previewVersion : undefined,
+        }),
 
       setAssetDrawerOpen: (open) =>
         set((s) => ({
@@ -1012,6 +1016,7 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
         clearAllFlashTimers();
         runtimeBag.lastCollaboratorCurrentUserId = null;
         runtimeBag.latestStreamId = null;
+        runtimeBag.editRevision = 0;
         if (runtimeBag.composerBannerTimer !== null && typeof window !== 'undefined') {
           window.clearTimeout(runtimeBag.composerBannerTimer);
           runtimeBag.composerBannerTimer = null;
@@ -1044,7 +1049,8 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
           memorySavedBanner: null,
           floatingAgentCard: null,
           waitingApprovalMinimized: false,
-          lastSubmittedPrompt: null,
+          submittedPrompts: [],
+          approvalSelections: {},
           pendingByokAction: null,
           pendingConfirmations: [],
       confirmingRequestIds: {},

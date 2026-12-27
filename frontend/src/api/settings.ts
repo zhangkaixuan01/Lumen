@@ -1,4 +1,5 @@
-import { API_BASE, authHeaders, parseErrorMessage } from './client';
+import { getSessionGeneration } from '@/store/useNavigationStore';
+import { API_BASE, authHeaders, currentSessionToken, parseErrorMessage } from './client';
 
 export type ProviderSettingKey =
   | 'deepseek_api_key'
@@ -77,22 +78,46 @@ export function mapProviderSettingsToRuntimeStatus(
   };
 }
 
+export function captureProviderSession() {
+  const generation = getSessionGeneration();
+  const token = currentSessionToken();
+  return () => token !== undefined && token === currentSessionToken() && generation === getSessionGeneration();
+}
+
+// An initial dashboard GET may complete after a PUT from the settings panel.
+// Retain a confirmed result only for reads already in flight, never across logins.
+const pendingProviderReads = new Set<{ current: () => boolean; saved?: ProviderSettingsData }>();
+
 export async function fetchProviderSettingsApi(): Promise<ProviderSettingsData> {
-  const res = await fetch(`${API_BASE}/settings/providers`, { headers: authHeaders() });
-  if (!res.ok) throw new Error(await parseErrorMessage(res, '加载模型服务配置失败'));
-  return res.json();
+  const read: { current: () => boolean; saved?: ProviderSettingsData } = { current: captureProviderSession() };
+  pendingProviderReads.add(read);
+  try {
+    const res = await fetch(`${API_BASE}/settings/providers`, { headers: authHeaders() });
+    if (!res.ok) throw new Error(await parseErrorMessage(res, '加载模型服务配置失败'));
+    const data: ProviderSettingsData = await res.json();
+    if (!read.current()) throw new Error('登录状态已变更，请刷新后重试');
+    return read.saved ?? data;
+  } finally {
+    pendingProviderReads.delete(read);
+  }
 }
 
 export async function updateProviderSettingsApi(
   patch: Partial<Record<ProviderSettingKey, string>>,
 ): Promise<ProviderSettingsData> {
+  const current = captureProviderSession();
   const res = await fetch(`${API_BASE}/settings/providers`, {
     method: 'PUT',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(patch),
   });
   if (!res.ok) throw new Error(await parseErrorMessage(res, '保存模型服务配置失败'));
-  return res.json();
+  const saved: ProviderSettingsData = await res.json();
+  if (!current()) throw new Error('登录状态已变更，请刷新后重试');
+  for (const read of pendingProviderReads) {
+    if (read.current()) read.saved = saved;
+  }
+  return saved;
 }
 
 export interface DeepSeekBalanceInfo {

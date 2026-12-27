@@ -6,11 +6,12 @@ export function approvalReferences(canvasNodes: LumenNode[], canvasEdges: LumenE
   const modalityByNodeId = new Map<string, NodeModality>();
   const durationByNodeId = new Map<string, number>();
   const videoSources = new Map<string, Set<string>>();
+  const driveSeconds = new Map<string, number>();
   const imageMimeByNodeId = new Map<string, string>();
   for (const n of canvasNodes) {
     if (n.type === 'mediaNode' && !n.hidden) {
       modalityByNodeId.set(n.id, n.data.modality);
-      if (n.data.modality === 'video') {
+      if (n.data.modality === 'video' || n.data.modality === 'audio') {
         const raw = Number(n.data.output?.duration);
         if (Number.isFinite(raw) && raw > 0) durationByNodeId.set(n.id, raw > 3600 ? raw / 1000 : raw);
       } else if (n.data.modality === 'image') {
@@ -47,6 +48,9 @@ export function approvalReferences(canvasNodes: LumenNode[], canvasEdges: LumenE
       }
     } else if (srcMod === 'audio') {
       audioCounts.set(e.target, (audioCounts.get(e.target) ?? 0) + 1);
+      if (['audio_drive', 'audio', 'ref_audio', 'reference_audio'].includes(slot)) {
+        driveSeconds.set(e.target, Math.max(driveSeconds.get(e.target) ?? 0, durationByNodeId.get(e.source) ?? 0));
+      }
     }
     if (srcMod === 'image' || srcMod === 'video' || srcMod === 'audio') {
       let cur = countsByTarget.get(e.target);
@@ -60,12 +64,17 @@ export function approvalReferences(canvasNodes: LumenNode[], canvasEdges: LumenE
     }
   }
   // Keep derived billing fields separate from node/task parameters.
-  const videoQuoteByTargetId = new Map<string, { video_input: true; reference_video_duration?: number }>();
+  const videoQuoteByTargetId = new Map<string, {
+    video_input?: true; reference_video_duration?: number; audio_drive_duration?: number;
+  }>();
   for (const [id, sources] of videoSources) {
     const seconds = Array.from(sources, key => durationByNodeId.get(key) ?? 0);
     videoQuoteByTargetId.set(id, seconds.every(s => s > 0)
       ? { video_input: true, reference_video_duration: seconds.reduce((a, b) => a + b, 0) }
       : { video_input: true });
+  }
+  for (const [id, duration] of driveSeconds) {
+    videoQuoteByTargetId.set(id, { ...videoQuoteByTargetId.get(id), audio_drive_duration: duration });
   }
   return {
     videoQuoteByTargetId,

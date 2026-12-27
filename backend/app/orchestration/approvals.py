@@ -27,7 +27,7 @@ from app.agents.model_policy import (
     clamp_video_params_for_model,
     resolve_seed_audio_1_5_task,
 )
-from app.agents.ops.edge_rollback import remove_auto_edges
+from app.agents.ops.edge_rollback import rollback_rejected_auto_edges as _rollback_rejected_auto_edges
 from app.agents.ops.event_snapshots import serialize_node_for_sse
 from app.core.events import CanvasEvent
 from app.core.model_catalog import normalize_node_model_spec
@@ -44,6 +44,8 @@ from app.core.user_credentials import (
 )
 from app.models.canvas import CanvasEdge, CanvasNode
 from app.models.task import AgentRun, TaskItem
+from app.orchestration.approval_scope import ApprovalScope, load_scope
+from app.orchestration.generation_budget import approval_quote
 from app.orchestration.lease import _recompute_task_costs_ssot, _safe_publish
 from app.orchestration.node_status_utils import (
     reset_cancelled_node_status as _reset_cancelled_node_status,
@@ -241,44 +243,6 @@ def _refresh_changeset_node_timestamps(
         state["changeset"] = cs_list
 
 
-async def _rollback_rejected_auto_edges(
-    db: AsyncSession,
-    *,
-    canvas_id: str,
-    state: dict[str, object],
-    cancelled_tasks: list[TaskItem],
-    cancelled_task_ids: set[str],
-    cancelled_node_ids: set[str],
-) -> list[str]:
-    """Delete auto-created dependency edges belonging to rejected/skipped tasks and prune them from changeset."""
-    explicit_edge_ids: set[str] = set()
-    for ct in cancelled_tasks:
-        for raw_eid in list((ct.result_payload or {}).get("created_edge_ids") or []):
-            eid_s = str(raw_eid or "").strip()
-            if eid_s:
-                explicit_edge_ids.add(eid_s)
-
-    raw_cs = list(state.get("changeset") or [])  # type: ignore[arg-type]
-    entries = [entry for entry in raw_cs if isinstance(entry, dict)]
-    for entry in entries:
-        if entry.get("task_id") not in cancelled_task_ids:
-            continue
-        if entry.get("kind") == "create_edge" and entry.get("edge_id"):
-            explicit_edge_ids.add(entry["edge_id"])
-        elif entry.get("kind") == "generate":
-            explicit_edge_ids.update(eid for eid in entry.get("created_edge_ids") or [] if eid)
-    removed = await remove_auto_edges(db, canvas_id, entries, explicit_edge_ids, cancelled_node_ids)
-    # Detach cancelled tasks from the undo journal even when a user now owns the edge.
-    detached = explicit_edge_ids.union(removed)
-    if detached and raw_cs:
-        state["changeset"] = [
-            cs
-            for cs in raw_cs
-            if not (isinstance(cs, dict) and cs.get("kind") == "create_edge" and cs.get("edge_id") in detached)
-        ]
-    return removed
-
-
 async def approve_run_pending_generations(
     *,
     db: AsyncSession,
@@ -288,6 +252,7 @@ async def approve_run_pending_generations(
     task_models: dict[str, str] | None = None,
     task_params: dict[str, dict[str, Any]] | None = None,
     current_user: User | None = None,
+    prepared_scope: ApprovalScope | None = None,
 ) -> list[str]:
     """Atomically approve selected `waiting_approval` tasks, cascade-skip locked/deselected tasks, & reset quota."""
     stmt = select(AgentRun).where(AgentRun.id == run.id).execution_options(populate_existing=True)
@@ -298,26 +263,8 @@ async def approve_run_pending_generations(
         return []
 
     state = dict(locked_run.state or {})
-    all_run_tasks = list(
-        (
-            await db.scalars(
-                select(TaskItem)
-                .where(
-                    TaskItem.run_id == locked_run.id,
-                    TaskItem.status.in_(("pending", "ready", "failed", "cancelled")),
-                )
-                .order_by(TaskItem.created_at.asc(), TaskItem.id.asc())
-                .execution_options(populate_existing=True)
-            )
-        ).all()
-    )
-    all_pending = [t for t in all_run_tasks if t.status in ("pending", "ready")]
-    upstream_terminal_bad_ids = {t.id for t in all_run_tasks if t.status in ("failed", "cancelled")}
-    approval_tasks = [
-        pt for pt in all_pending if pt.status == "pending" and bool((pt.result_payload or {}).get("awaiting_approval"))
-    ]
-
-    if not approval_tasks:
+    scope = prepared_scope or await load_scope(db, locked_run, approved_task_ids, skipped_task_ids, lock=True)
+    if not scope.awaiting:
         live_active_tasks = list(
             (
                 await db.scalars(
@@ -372,65 +319,22 @@ async def approve_run_pending_generations(
         req_uid = (state.get("run_config") or {}).get("requester_user_id")
         try:
             pool = await get_arq_pool()
-            await pool.enqueue_job("job_run_reception", locked_run.id, req_uid, "generation_done")
+            await pool.enqueue_job(
+                "job_run_reception",
+                locked_run.id,
+                req_uid,
+                "generation_done",
+                expected_epoch=int(state.get("lease_epoch") or 0),
+            )
         except Exception:
             pass
         return []
 
-    pending_target_nids = list(dict.fromkeys(str(pt.target_node_id) for pt in all_pending if pt.target_node_id))
-    nodes_by_id: dict[str, CanvasNode] = {}
-    if pending_target_nids:
-        nd_rows = (await db.scalars(select(CanvasNode).where(CanvasNode.id.in_(pending_target_nids)))).all()
-        nodes_by_id = {n.id: n for n in nd_rows}
-
-    explicit_skip_set = {str(tid).strip() for tid in (skipped_task_ids or []) if str(tid or "").strip()}
-    explicit_approve_set = (
-        {str(tid).strip() for tid in approved_task_ids if str(tid or "").strip()}
-        if approved_task_ids is not None
-        else None
-    )
-
-    skipped_set: set[str] = set()
-    user_skipped_titles: list[str] = []
-    locked_skipped_titles: list[str] = []
-    cascaded_skipped_titles: list[str] = []
-    skip_reasons: dict[str, str] = {}
-
-    for pt in all_pending:
-        nd = nodes_by_id.get(pt.target_node_id or "")
-        lbl = (nd.title if nd is not None and nd.title else pt.title) or pt.id
-        if nd is not None and bool((nd.config or {}).get("locked")):
-            skipped_set.add(pt.id)
-            locked_skipped_titles.append(lbl)
-            skip_reasons[pt.id] = "节点已上锁，自动跳过生成"
-        elif pt.id in explicit_skip_set or (
-            explicit_approve_set is not None
-            and bool((pt.result_payload or {}).get("awaiting_approval"))
-            and pt.id not in explicit_approve_set
-        ):
-            skipped_set.add(pt.id)
-            user_skipped_titles.append(lbl)
-            skip_reasons[pt.id] = "已按审批勾选跳过本项生成"
-
-    bad_dep_ids = set(skipped_set) | upstream_terminal_bad_ids
-    changed = True
-    while changed:
-        changed = False
-        for pt in all_pending:
-            if pt.id not in skipped_set and any(dep in bad_dep_ids for dep in list(pt.depends_on or [])):
-                skipped_set.add(pt.id)
-                bad_dep_ids.add(pt.id)
-                nd_c = nodes_by_id.get(pt.target_node_id or "")
-                lbl_c = (nd_c.title if nd_c is not None and nd_c.title else pt.title) or pt.id
-                cascaded_skipped_titles.append(lbl_c)
-                if any(dep in upstream_terminal_bad_ids for dep in list(pt.depends_on or [])):
-                    skip_reasons[pt.id] = "前置依赖任务已失败或取消，自动级联取消"
-                else:
-                    skip_reasons[pt.id] = "前置依赖任务已跳过，自动级联取消"
-                changed = True
-
-    to_approve = [pt for pt in approval_tasks if pt.id not in skipped_set]
-    to_cancel = [pt for pt in all_pending if pt.id in skipped_set]
+    nodes_by_id = scope.nodes
+    to_approve, to_cancel = scope.approved, scope.cancelled
+    skip_reasons = scope.reasons
+    user_skipped_titles, locked_skipped_titles = scope.user_skips, scope.locked_skips
+    cascaded_skipped_titles = scope.cascaded_skips
 
     model_patched_nodes: list[CanvasNode] = []
     clean_task_models = {
@@ -499,11 +403,11 @@ async def approve_run_pending_generations(
             audio_task = pt.result_payload or {}
             audio_model = override_raw or audio_cfg.get("model") or audio_task.get("model_spec")
             audio_params = {**(audio_task.get("params") or {}), **(audio_cfg.get("params") or {})}
-            if is_spoken_request(audio_model, audio_params):
-                script = str(audio_cfg.get("prompt", pt.instruction or audio_task.get("prompt")) or "").strip()
-                if not script:
-                    raise ValueError(f"节点「{nd_ov.title}」的朗读原文为空，请填写台词再确认")
-                check_spoken_script_length(script, audio_model)
+            audio_params.update(param_patch_ov or {})
+            script = str(audio_cfg.get("prompt", pt.instruction or audio_task.get("prompt")) or "").strip()
+            if is_spoken_request(audio_model, audio_params) and not script:
+                raise ValueError(f"节点「{nd_ov.title}」的朗读原文为空，请填写台词再确认")
+            check_spoken_script_length(script, audio_model, audio_params)
         if override_raw:
             prev_m_raw = (
                 str((pt.result_payload or {}).get("model_spec") or "").strip()
@@ -761,7 +665,7 @@ async def approve_run_pending_generations(
                         except RuntimeError as exc:
                             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    cost_obj = RunCostTracker.from_dict(state.get("cost"))
+    cost_obj = RunCostTracker.from_run_state(state)
     await _recompute_task_costs_ssot(db, locked_run.id, cost_obj)
 
     video_quotes = await load_video_quote_context(
@@ -771,6 +675,7 @@ async def approve_run_pending_generations(
     )
     est_approved = 0.0
     recomputed_ests: list[float] = []
+    high_quotes: dict[str, dict[str, Any]] = {}
     approve_nodes: list[CanvasNode | None] = []
     for pt in to_approve:
         pl = dict(pt.result_payload or {})
@@ -786,6 +691,8 @@ async def approve_run_pending_generations(
             elif nd.node_type == "video":
                 merged_p.update(video_quotes.get(nd.id, {}))
             est, _ = estimate_generation_cost_cny(nd.node_type, eff_model, merged_p)
+            if requires_high_cost_approval(est):
+                high_quotes[pt.id] = approval_quote(nd.node_type, eff_model, merged_p, est)
         else:
             eff_mod_none = str(pl.get("modality") or "").strip().lower()
             if eff_mod_none and (pl.get("user_overrode_model") or pt.id in clean_task_params):
@@ -804,7 +711,7 @@ async def approve_run_pending_generations(
         rem = cost_obj.remaining_cny or 0.0
         raise ValueError(
             f"当前剩余单次预算（约 ¥{rem:.2f}）不足以执行所选生成（预估约 ¥{est_approved:.2f}），"
-            "请取消勾选部分高成本任务或在个人设置调高预算上限。"
+            "本轮沿用启动时的预算。请减少勾选，或在个人设置调高预算后重新发起任务。"
         )
 
     # Cancel skipped / locked / cascaded tasks and restore their nodes + changeset
@@ -1006,7 +913,13 @@ async def approve_run_pending_generations(
         )
         try:
             pool = await get_arq_pool()
-            await pool.enqueue_job("job_run_reception", locked_run.id, req_uid, "approval_rejected")
+            await pool.enqueue_job(
+                "job_run_reception",
+                locked_run.id,
+                req_uid,
+                "approval_rejected",
+                expected_epoch=int((locked_run.state or {}).get("lease_epoch") or 0),
+            )
         except Exception:
             pass
         return []
@@ -1026,7 +939,11 @@ async def approve_run_pending_generations(
         pl = dict(pt.result_payload or {})
         pl["awaiting_approval"] = False
         pl["explicitly_approved"] = True
-        pl["high_cost_approved"] = True
+        pl["high_cost_approved"] = pt.id in high_quotes
+        if pt.id in high_quotes:
+            pl["approved_quote"] = high_quotes[pt.id]
+        else:
+            pl.pop("approved_quote", None)
         pl["estimated_cny"] = est
         if nd is not None:
             ncfg = dict(nd.config or {})
@@ -1346,7 +1263,7 @@ async def reject_run_pending_generations(
                 )
             ).all()
         )
-    cost_obj = RunCostTracker.from_dict(st.get("cost"))
+    cost_obj = RunCostTracker.from_run_state(st)
     await _recompute_task_costs_ssot(db, locked_run.id, cost_obj)
     st["cost"] = cost_obj.to_dict()
     b1_suffix = (
@@ -1443,7 +1360,13 @@ async def reject_run_pending_generations(
     )
     try:
         pool = await get_arq_pool()
-        await pool.enqueue_job("job_run_reception", locked_run.id, req_uid, "approval_rejected")
+        await pool.enqueue_job(
+            "job_run_reception",
+            locked_run.id,
+            req_uid,
+            "approval_rejected",
+            expected_epoch=int((locked_run.state or {}).get("lease_epoch") or 0),
+        )
     except Exception:
         pass
     return rejected_ids

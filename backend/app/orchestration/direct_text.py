@@ -43,17 +43,33 @@ async def generate_text(
     async with dispatch.audit(io.db, **plan.audit) as text_audit:
         with dispatch.submit(text_audit):
             res = await plan.provider.generate_text(plan.request)
+        reason = str(getattr(res, "finish_reason", None) or "").strip().lower()
+        truncated = reason in {"length", "max_tokens", "max_output_tokens", "incomplete"}
+        empty = not (res.text or "").strip()
+        problem = None
+        if empty:
+            message = (
+                "生成已达到输出长度限制，未返回正文，请提高输出上限或缩短请求"
+                if truncated
+                else "模型未返回有效正文，请检查输入或模型设置"
+            )
+            problem = ValueError(message)
         await text_audit.finish(
-            status="success",
+            status="failed" if problem else "success",
+            error=problem,
             usage=getattr(res, "usage", None),
             vendor_request_id=getattr(res, "vendor_request_id", None),
             output_summary=res.text,
             output_payload={
                 "text_length": len(res.text or ""),
                 "has_reasoning": bool(res.reasoning),
+                "finish_reason": reason or None,
             },
         )
+        if problem:
+            raise problem
         result_entry = {
+            **({"incomplete": True, "finish_reason": reason} if truncated else {}),
             "text": res.text,
             "reasoning": res.reasoning,
             "provider": res.provider,

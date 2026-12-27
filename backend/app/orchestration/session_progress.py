@@ -15,7 +15,7 @@ from app.core.pricing import HIGH_COST_APPROVAL_THRESHOLD_CNY
 from app.models.canvas import CanvasNode
 from app.models.task import TaskItem
 from app.orchestration.approvals import _refresh_changeset_node_timestamps
-from app.orchestration.session_policy import high_cost_scope, needs_generation_review
+from app.orchestration.session_policy import high_cost_scope, needs_generation_review, should_resume_review
 
 
 async def _candidates(db: AsyncSession, run_id: str, ids: list[str], *, lock: bool = False) -> list[TaskItem]:
@@ -141,10 +141,8 @@ async def plan_wait(
     # When woken by `user_steer` (or `approval_rejected` with live Batch 1 tasks), only re-park
     # in `waiting_generation` if tasks are still in-flight or newly completed/failed without being
     # perceived during this turn (preventing duplicate `generation_done` double-reviews!).
-    if (
-        resume_reason in ("user_steer", "approval_rejected")
-        and deps.suspend_reason is None
-        and deps.active_generation_task_ids
+    if deps.suspend_reason is None and should_resume_review(
+        resume_reason, deps.active_generation_task_ids, deps.promised_review_task_ids
     ):
         bg_rows = list(
             (

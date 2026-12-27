@@ -41,6 +41,7 @@ async def test_share_clone_templates_elements_and_batch_zip(tmp_path: Path, monk
         lambda: LocalStorageProvider(local_settings),
     )
     monkeypatch.setattr("app.api.v1.assets.get_settings", lambda: local_settings)
+    monkeypatch.setattr("app.api.v1.shares.get_storage_provider", lambda: LocalStorageProvider(local_settings))
 
     app.dependency_overrides[get_db] = _override_get_db
     try:
@@ -229,6 +230,9 @@ async def test_share_clone_templates_elements_and_batch_zip(tmp_path: Path, monk
             assert c_body["id"] != cid
             assert len(c_body["nodes"]) == 2
             assert len(c_body["edges"]) == 1
+            copied_video = next(n for n in c_body["nodes"] if n["title"] == "片头镜头")
+            assert copied_video["output"]["url"] and copied_video["output"]["url"] != uploaded_url
+            assert (store_dir / copied_video["output"]["object_key"]).is_file()
             cloned_pl = next(n for n in c_body["nodes"] if n["config"].get("is_playlist"))
             cloned_vid = next(n for n in c_body["nodes"] if not n["config"].get("is_playlist"))
             assert cloned_pl["config"]["playlist_clips"][0]["source_node_id"] == cloned_vid["id"]

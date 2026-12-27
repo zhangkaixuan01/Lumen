@@ -22,6 +22,55 @@ export function versionBaseline(previous: MediaNodeData) {
   };
 }
 
+function emptyOutput(value: unknown) {
+  return value == null || (typeof value === 'object' && Object.keys(value).length === 0);
+}
+
+// A switch receipt includes all retained versions. The following bootstrap may
+// return those same entries with counters, or only its active entry. Compare
+// against that exact projection, never against the version number alone.
+function matchesVersionProjection(confirmed: object, live: object) {
+  type Output = NonNullable<MediaNodeData['output']>;
+  const receipt = confirmed as Output;
+  const current = live as Output;
+  const versions = receipt.versions;
+  if (!versions?.length || receipt.versions_trimmed ||
+      current.versions_count !== versions.length ||
+      current.versions_max_version !== Math.max(...versions.map(v => v.version))) return false;
+  const { versions_count, versions_max_version, versions_trimmed, ...display } = current;
+  if (!versions_trimmed) return isJsonValueEqual(receipt, display);
+  const active = versions.find(v => v.version === receipt.active_version &&
+    (!receipt.active_version_id || v.id === receipt.active_version_id));
+  return Boolean(active && isJsonValueEqual({ ...receipt, versions: [active] }, display));
+}
+
+function matchesWrittenOutput(written: unknown, live: unknown) {
+  if (emptyOutput(written) && emptyOutput(live)) return true;
+  if (!written || typeof written !== 'object' || !live || typeof live !== 'object') return false;
+  const receipt = selections.get(written);
+  const confirmed = receipt?.output ?? written;
+  if (isJsonValueEqual(confirmed, live) || (receipt && matchesVersionProjection(confirmed, live))) return true;
+  // Bootstrap adds display counters even to a single complete upload.
+  // A hidden version or any other content change must still prevent undo.
+  const single = (value: object) => {
+    const { versions_count = 1, versions_max_version = 1, ...output } = value as NonNullable<MediaNodeData['output']>;
+    if (output.source !== 'upload' || output.active_version !== 1 || output.versions?.length !== 1 ||
+        versions_count !== 1 || versions_max_version !== 1) return value;
+    return output;
+  };
+  return isJsonValueEqual(single(confirmed), single(live));
+}
+
+export function historyOutputBaseline(previous: MediaNodeData, next: MediaNodeData) {
+  const output = previous.output;
+  // A normal PATCH merges output. Undoing the first upload is the one case
+  // where we intend to remove the entire result, including its only version.
+  const clear = emptyOutput(next.output) &&
+    output?.source === 'upload' && output.active_version === 1 &&
+    output.versions?.length === 1 && (output.versions_count ?? 1) === 1;
+  return { ...versionBaseline(previous), ...(clear ? { initial_upload: output } : {}) };
+}
+
 export function rememberGraphEdit(before: Graph, after: Graph): Graph {
   const snapshot = { nodes: before.nodes, edges: before.edges };
   results.set(snapshot, { nodes: after.nodes, edges: after.edges });
@@ -58,6 +107,17 @@ function inverseFields(previous: object, written: object, current: object) {
   const old = previous as Record<string, unknown>;
   const next = written as Record<string, unknown>;
   const live = current as Record<string, unknown>;
+  // Uploads and switches change the media and its source/model together.
+  // If a collaborator has replaced the result, undoing just the config would
+  // silently remove the new file's upload markers or restore the wrong model.
+  if (old.output !== next.output &&
+      [previous, written].some(data => (data as MediaNodeData).params?.source === 'upload' ||
+        (data as MediaNodeData).output?.source === 'upload') &&
+      !isJsonValueEqual(old.output, next.output) &&
+      !isJsonValueEqual(next.output, live.output) &&
+      !matchesWrittenOutput(next.output, live.output)) {
+    return current;
+  }
   const merged = { ...live };
   for (const key of new Set([...Object.keys(old), ...Object.keys(next)])) {
     if (key === 'timelineSpec' || key === 'created_at') continue;
@@ -68,10 +128,7 @@ function inverseFields(previous: object, written: object, current: object) {
     } else if (
       !isJsonValueEqual(old[key], next[key]) &&
       (isJsonValueEqual(next[key], live[key]) ||
-        (key === 'output' &&
-          next[key] &&
-          live[key] &&
-          isJsonValueEqual(selections.get(next[key] as object)?.output, live[key])))
+        (key === 'output' && matchesWrittenOutput(next[key], live[key])))
     ) {
       if (key in old) merged[key] = old[key];
       else delete merged[key];

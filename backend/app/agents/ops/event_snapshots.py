@@ -9,7 +9,7 @@ from app.models.canvas import CanvasEdge, CanvasNode
 from app.services.timeline_spec import strip_timeline_snapshots
 
 
-def serialize_node_for_sse(n: CanvasNode) -> dict[str, Any]:
+def serialize_node_for_sse(n: CanvasNode, *, output: dict[str, Any] | None = None) -> dict[str, Any]:
     return {
         "id": n.id,
         "node_type": n.node_type,
@@ -21,7 +21,7 @@ def serialize_node_for_sse(n: CanvasNode) -> dict[str, Any]:
         "width": _safe_opt_float(n.width),
         "height": _safe_opt_float(n.height),
         "config": dict(n.config or {}),
-        "output": strip_timeline_snapshots(dict(n.output or {})),
+        "output": strip_timeline_snapshots(dict(n.output or {}) if output is None else output),
         "summary": n.summary or "",
         "version": _safe_int(n.version, 1),
     }

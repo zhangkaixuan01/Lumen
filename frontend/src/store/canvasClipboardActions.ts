@@ -3,8 +3,8 @@ import { createCanvasEdgeApi, createCanvasNodeApi, deleteCanvasEdgeApi } from '@
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import type { LumenEdge, LumenEdgeData, LumenMediaNode, LumenNode, MediaNodeData } from '@/types/canvas';
 import { makeId, remapTimelineSpecNodeIds } from './canvasMapping';
-import { nodePatchQueue } from './canvasSession';
-import { buildNewMediaNode } from './canvasNodeFactory';
+import { getCanvasSessionGeneration, nodePatchQueue } from './canvasSession';
+import { buildNewMediaNode, copiedNodeOutput, hasUnloadedVersions } from './canvasNodeFactory';
 import { type CanvasStoreState, type CanvasActionContext } from './canvasState';
 
 type Actions = Pick<CanvasStoreState,
@@ -46,6 +46,16 @@ export function createCanvasClipboardActions(context: CanvasActionContext): Acti
         state.clipboardInternalPriority = shouldClearOs;
       });
 
+      // A single notice also covers native copy events and mixed selections.
+      if (clonedNodes.some((node) => hasUnloadedVersions(node.data.output))) {
+        useRuntimeStore.getState().showToast(
+          '仅复制已加载的版本。要保留完整历史，请在原节点展开版本列表，加载后重新复制。',
+          'warning',
+        );
+      } else if (shouldClearOs) {
+        useRuntimeStore.getState().showToast(`已复制 ${clonedNodes.length} 个节点`, 'info');
+      }
+
       // Clear any stale OS screenshot/file from system clipboard on toolbar copies so Ctrl+V
       // pastes these nodes; skip during Ctrl+C where the synchronous `copy` event owns clipboardData.
       if (shouldClearOs) {
@@ -82,6 +92,13 @@ export function createCanvasClipboardActions(context: CanvasActionContext): Acti
       const { clipboardNodes: copied, clipboardEdges, clipboardPasteCount } = get();
       if (copied.length === 0) return [];
 
+      if (copied.some((node) => hasUnloadedVersions(node.data.output))) {
+        useRuntimeStore.getState().showToast(
+          '副本仅包含复制时已加载的版本。要保留完整历史，请在原节点加载版本列表后重新复制。',
+          'warning',
+        );
+      }
+
       const minX = Math.min(...copied.map((n) => n.position.x));
       const minY = Math.min(...copied.map((n) => n.position.y));
       const cascadeStep = (clipboardPasteCount + 1) * 48;
@@ -97,6 +114,7 @@ export function createCanvasClipboardActions(context: CanvasActionContext): Acti
 
       for (const n of copied) {
         const clonedData = JSON.parse(JSON.stringify(n.data)) as MediaNodeData;
+        clonedData.output = copiedNodeOutput(clonedData.output);
         delete clonedData.created_at;
         const pos = position
           ? { x: position.x + (n.position.x - minX), y: position.y + (n.position.y - minY) }
@@ -184,6 +202,9 @@ export function createCanvasClipboardActions(context: CanvasActionContext): Acti
         for (const nd of state.nodes) {
           if (nd.selected) nd.selected = false;
         }
+        for (const edge of state.edges) {
+          if (edge.selected) edge.selected = false;
+        }
         for (const item of pendingNodes) {
           state.nodes.push(item.node);
         }
@@ -207,12 +228,14 @@ export function createCanvasClipboardActions(context: CanvasActionContext): Acti
             createCanvasNodeApi(canvasId, item.apiPayload),
           );
         }
+        const generation = getCanvasSessionGeneration();
         for (const item of pendingEdges) {
           const edgeId = item.edge.id;
           const prevSrcMutation = nodePatchQueue.get(item.source);
           void enqueueNodeMutation(item.target, async () => {
             if (prevSrcMutation) {
               await prevSrcMutation.catch(() => {});
+              if (generation !== getCanvasSessionGeneration()) return;
             }
             const createdEdge = await createCanvasEdgeApi(canvasId, {
               id: edgeId,
@@ -223,7 +246,7 @@ export function createCanvasClipboardActions(context: CanvasActionContext): Acti
               ...(item.hasEdgeMeta ? { edge_meta: item.apiEdgeMeta } : {}),
             });
             if (createdEdge && (createdEdge.id !== edgeId || createdEdge.created_at)) {
-              if (get().activeCanvasId !== canvasId) return;
+              if (generation !== getCanvasSessionGeneration() || get().activeCanvasId !== canvasId) return;
               let edgeFound = false;
               runWithoutTemporalHistory(() => {
                 set((state) => {

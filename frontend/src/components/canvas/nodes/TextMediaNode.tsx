@@ -1,3 +1,4 @@
+import { readNodeDocument } from '@/lib/mediaFileRules';
 import {
   type DragEvent,
   type PointerEvent as ReactPointerEvent,
@@ -8,6 +9,7 @@ import {
   useState,
 } from 'react';
 import { captureMediaTarget } from './shared/mediaTarget';
+import { appendedUploadHistory, uploadVersionInfo } from '@/lib/mediaNodeRules';
 import { NodeToolbar, Position, useReactFlow, useStore, type NodeProps } from '@xyflow/react';
 import {
   AlignLeft,
@@ -212,6 +214,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
   });
   const [isResizing, setIsResizing] = useState(false);
   const [isDragOver, setIsDragOver] = useState(false);
+  const documentRead = useRef(0);
   const resizeCleanupRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
@@ -566,7 +569,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
     if (!canEditActiveCanvas || data.locked || lockedByAgent) return;
     const target = captureMediaTarget(id);
     stopDictation({ discardPending: true });
-    const promptToRun = localPrompt.trim() || (data.prompt ?? '').trim();
+    const promptToRun = localPrompt.trim();
     if (!promptToRun || isBusy) return;
     const curStatus = useRuntimeStore.getState().providerStatus;
     if (curStatus.loaded && !isNodeModelProviderConfigured('text', selectedModel, curStatus)) {
@@ -623,23 +626,18 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
       return;
     }
     const target = captureMediaTarget(id);
+    const selection = ++documentRead.current;
     try {
-      const rawText = await file.text();
+      const rawText = await readNodeDocument(file);
+      if (selection !== documentRead.current) return;
       const latest = target.editable();
       if (!latest) return;
       const curOutput = latest.data.output;
-      const curVersions = curOutput?.versions ?? versions;
-      const prevCount = curOutput?.versions_count ?? 0;
-      const maxVer = Math.max(
-        curOutput?.versions_max_version ?? 0,
-        prevCount,
-        curOutput?.active_version ?? 0,
-        ...curVersions.map((v) => v.version ?? 0),
-        curVersions.length,
-      );
-      const nextVer = maxVer + 1;
+      const history = uploadVersionInfo(curOutput, data.output);
       const newVerItem = {
-        version: nextVer,
+        version: history.nextVer,
+        source: 'upload',
+        is_uploaded: true,
         prompt: `本地导入: ${file.name}`,
         created_at: new Date().toISOString(),
         text: rawText,
@@ -650,21 +648,19 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
           title !== data.title || (title && title !== 'Text' && title !== '文本')
             ? title
             : file.name.replace(/\.[^.]+$/, '').slice(0, 32) || file.name.slice(0, 32),
+        params: { ...latest.data.params, source: 'upload', is_uploaded: true },
         output: {
-          ...curOutput,
+          source: 'upload',
+          is_uploaded: true,
           text: rawText,
-          active_version: nextVer,
-          active_version_id: null,
-          versions: [...curVersions, newVerItem],
-          versions_count: Math.max(prevCount, curVersions.length) + 1,
-          versions_max_version: nextVer,
+          ...appendedUploadHistory(curOutput, history, newVerItem),
         },
       });
-      if (!saved) return;
+      if (!saved || selection !== documentRead.current) return;
       setNodeRuntime(id, { status: 'done', progress: 100, message: '' });
       showToast(`已导入文档「${file.name}」`, 'success');
     } catch (err) {
-      if (!target.canReportError()) return;
+      if (selection !== documentRead.current || !target.canReportError()) return;
       const msg = err instanceof Error ? err.message : '读取文本文件失败';
       setNodeRuntime(id, {
         status: 'failed',
@@ -1213,6 +1209,9 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
 
           {hasContent ? (
             <div className="nowheel flex h-full flex-col gap-2 overflow-y-auto pr-0.5">
+              {rawOutputMeta?.incomplete === true && (
+                <div className="text-warn text-[11px]">输出达到长度上限，已保留部分正文</div>
+              )}
               {data.output?.reasoning && (
                 <div className="nodrag rounded-[8px] border border-line bg-black/[0.04] px-2.5 py-1.5 text-[11px] dark:bg-white/[0.05]">
                   <button
@@ -1401,7 +1400,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
                 }}
                 onKeyDown={(e) => {
                   if (handleMentionKeyDown(e)) return;
-                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                     e.preventDefault();
                     void handleRunGenerate();
                   }
@@ -1580,12 +1579,12 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
               dictating={dictating}
               onToggleDictation={toggleDictation}
               isBusy={isBusy}
-              hasPrompt={Boolean(localPrompt.trim() || (data.prompt ?? '').trim())}
+              hasPrompt={Boolean(localPrompt.trim())}
               sendTitle="发送生成 (Enter)"
               onSend={() => void handleRunGenerate()}
               polishing={polishing}
               onPolish={() => {
-                const raw = localPrompt.trim() || (data.prompt ?? '').trim();
+                const raw = localPrompt.trim();
                 if (!raw || isBusy || polishing || !canMutateNode) return;
                 const curStatus = useRuntimeStore.getState().providerStatus;
                 if (

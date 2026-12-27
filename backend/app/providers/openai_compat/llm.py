@@ -90,11 +90,13 @@ class OpenAICompatLLMProvider(LLMProvider):
             messages=messages,  # type: ignore[arg-type]
             **req.params,
         )
-        text = resp.choices[0].message.content or ""
+        choice = resp.choices[0] if resp.choices else None
+        text = (choice.message.content or "") if choice else ""
         usage = resp.usage.model_dump() if resp.usage else {}
         return TextGenerationResult(
             provider=self.provider_name,
             model_id=req.model_id,
+            finish_reason=getattr(choice, "finish_reason", None),
             text=text,
             usage=usage,
             vendor_request_id=_extract_vendor_request_id(resp),

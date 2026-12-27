@@ -250,6 +250,25 @@ class LocalStorageProvider(StorageProvider):
 
         return await asyncio.to_thread(_copy_sync)
 
+    async def copy_object(
+        self, source: str, *, object_key: str, content_type: str, max_bytes: int
+    ) -> StoredObject | None:
+        """Copy directly to the destination instead of staging a second local file."""
+        destination = self._resolve_safe_path(object_key)
+        size = await self.download_to_file(source, destination, max_bytes=max_bytes)
+        if size is None:
+            return None
+        if destination.stat().st_size != size:
+            raise OSError("Incomplete local media copy")
+        return StoredObject(
+            provider=self.name,
+            object_key=object_key,
+            public_url=self.get_public_url(object_key),
+            thumbnail_url=self.get_thumbnail_url(object_key) if content_type.startswith("image/") else None,
+            content_type=content_type,
+            size=size,
+        )
+
     def get_public_url(self, object_key: str) -> str:
         clean_key = normalize_storage_object_key(object_key)
         if clean_key is None:

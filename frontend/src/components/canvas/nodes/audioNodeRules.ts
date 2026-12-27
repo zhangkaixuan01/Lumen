@@ -1,3 +1,4 @@
+import { mediaExtension } from '@/lib/mediaFileRules';
 import { getAudioModelCapabilities } from '@/config/models/audio';
 import { type AudioFormat, type AudioPurpose } from '@/config/models/catalog';
 import {
@@ -30,22 +31,7 @@ export function resolveAudioFormatExt(
   mimeType: string | undefined,
   fallbackFormat: AudioFormat,
 ): string {
-  const urlMatch = /\.([a-z0-9]{2,5})(?:[?#]|$)/i.exec(audioUrl);
-  if (urlMatch) {
-    const candidate = urlMatch[1].toLowerCase();
-    if (['mp3', 'wav', 'ogg', 'opus', 'flac', 'aac', 'm4a', 'webm'].includes(candidate)) {
-      return candidate;
-    }
-  }
-  const mime = (mimeType || '').toLowerCase();
-  if (mime.includes('mpeg') || mime.includes('mp3')) return 'mp3';
-  if (mime.includes('wav')) return 'wav';
-  if (mime.includes('ogg') || mime.includes('opus')) return 'ogg';
-  if (mime.includes('flac')) return 'flac';
-  if (mime.includes('mp4') || mime.includes('m4a')) return 'm4a';
-  if (mime.includes('aac')) return 'aac';
-  if (mime.includes('webm')) return 'webm';
-  return fallbackFormat === 'ogg_opus' ? 'ogg' : fallbackFormat;
+  return mediaExtension('audio', audioUrl, mimeType, fallbackFormat === 'ogg_opus' ? 'ogg' : fallbackFormat);
 }
 
 export function isPurposeSupportedByAudioCaps(

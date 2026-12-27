@@ -3,6 +3,7 @@
  * layout (xfade overlap / fade_black / hold), magnetic anchors, split, normalization, snapping,
  * SRT, smart initial spec builder and source-anchor → timeline mapping.
  */
+import { invalidCaption, limitCaptions, parseSrtText, type ImportWarning } from './subtitleImport';
 import type { TimelineVideoMeasurement } from '@/api/timeline';
 import type { LumenEdge, LumenMediaNode, LumenNode } from '@/types/canvas';
 import {
@@ -36,6 +37,8 @@ import {
   type TimelineVoiceClip,
   XFADE_TRANSITIONS,
 } from './types';
+
+export { parseSrtText, type ParsedCue } from './subtitleImport';
 
 /* ------------------------------------------------------------------ */
 /* Numeric helpers                                                      */
@@ -143,6 +146,19 @@ export function clipEffectiveDuration(c: TimelineVideoClip): number {
   return Math.max(TIMELINE_LIMITS.MIN_CLIP_SEC, clipPlayDuration(c) + Math.max(0, c.hold_sec || 0));
 }
 
+// Match build_rough_cut_timeline_spec. A long narration can use the still's
+// remaining span first, then the same capped tail extension as a video shot.
+export function extendShot(clip: TimelineVideoClip, seconds: number): TimelineVideoClip {
+  const room = clip.media_type === 'image'
+    ? Math.max(0, TIMELINE_LIMITS.IMAGE_DURATION[1] - (clip.out_sec - clip.in_sec)) : 0;
+  const span = Math.min(room, Math.max(0, seconds));
+  return {
+    ...clip,
+    out_sec: round3(clip.out_sec + span),
+    hold_sec: round3(clamp(clip.hold_sec + seconds - span, ...TIMELINE_LIMITS.HOLD)),
+  };
+}
+
 /** Clamp a requested xfade length per §2 rule 1. */
 export function clampXfadeSec(reqSec: number, prevDur: number, curDur: number): number {
   return Math.max(
@@ -174,7 +190,7 @@ export function computeTimelineLayout(spec: TimelineSpec): TimelineLayout {
     let start = prevEnd;
     if (idx > 0 && isXfade(type)) {
       tSec = clampXfadeSec(c.transition_in?.duration_sec ?? 0, prevDur, d);
-      if (tSec <= 0.001) {
+      if (tSec < 0.04) {
         tSec = 0;
         type = 'none';
       }
@@ -263,7 +279,7 @@ export function resolveTimelineAnchors(
         cuesChanged = true;
         return { ...cue, anchor_clip_id: null, anchor_offset_sec: 0 };
       }
-      const dur = Math.max(0.1, cue.end_sec - cue.start_sec);
+      const dur = Math.max(0.05, cue.end_sec - cue.start_sec);
       const start = round3(Math.max(0, lay.start_sec + cue.anchor_offset_sec));
       if (Math.abs(start - cue.start_sec) < 0.0005) return cue;
       cuesChanged = true;
@@ -293,6 +309,31 @@ export function autoAnchorAt(
 /* Split                                                                */
 /* ------------------------------------------------------------------ */
 
+/** Validate on the source timebase first, then check that normalization cannot pad either half. */
+export function splitProblem(clip: TimelineVideoClip, local: number): string | null {
+  const play = clipPlayDuration(clip);
+  if (!Number.isFinite(local) || local <= 0 || local >= play) {
+    if (local >= play && clip.hold_sec > 0) {
+      return clip.media_type === 'image' ? '延长段不可切分，请把播放头移到图片原停留区间内' : '定格段不可切分，请把播放头移到镜头画面内';
+    }
+    return '切分点不在镜头画面内';
+  }
+  if (clip.media_type === 'image') {
+    return Math.min(local, play - local) < TIMELINE_LIMITS.IMAGE_DURATION[0] - 1e-6
+      ? '每段图片至少需要 0.4 秒' : null;
+  }
+  const speed = clip.speed || 1;
+  const point = round3(clip.in_sec + local * speed);
+  const left = point - clip.in_sec, right = clip.out_sec - point;
+  if (Math.min(left, right) < TIMELINE_LIMITS.MIN_SOURCE_SPAN - 1e-6) {
+    return '切分点离镜头边缘太近，每段素材至少需要 0.1 秒';
+  }
+  if (Math.min(left / speed, right / speed + clip.hold_sec) < TIMELINE_LIMITS.MIN_CLIP_SEC - 1e-6) {
+    return '切分点离镜头边缘太近，每段播放时长至少需要 0.2 秒';
+  }
+  return null;
+}
+
 export function splitVideoClip(
   spec: TimelineSpec,
   clipId: string,
@@ -308,16 +349,9 @@ export function splitVideoClip(
   }
   const clip = spec.video_clips[idx];
   const isImage = clip.media_type === 'image';
-  const minMargin = isImage ? TIMELINE_LIMITS.IMAGE_DURATION[0] : TIMELINE_LIMITS.MIN_SOURCE_SPAN;
   const local = atSec - lay.start_sec;
-  if (local <= minMargin || local >= lay.play_duration_sec - minMargin) {
-    return {
-      error:
-        local >= lay.play_duration_sec && clip.hold_sec > 0
-          ? '定格段不可切分，请把播放头移到镜头画面内'
-          : '切分点离镜头边缘太近',
-    };
-  }
+  const problem = splitProblem(clip, local);
+  if (problem) return { error: problem };
   const rightId = newClipId || genId('v', collectAllIds(spec));
   let left: TimelineVideoClip;
   let right: TimelineVideoClip;
@@ -328,7 +362,6 @@ export function splitVideoClip(
       clip_id: rightId,
       in_sec: 0,
       out_sec: round3(Math.max(TIMELINE_LIMITS.IMAGE_DURATION[0], lay.play_duration_sec - local)),
-      hold_sec: 0,
       transition_in: { type: 'none', duration_sec: 0 },
     };
   } else {
@@ -505,7 +538,7 @@ export function coerceTimelineSpec(raw: unknown): TimelineSpec | null {
         in_sec: 0,
         out_sec: round3(outSec),
         speed: 1,
-        hold_sec: 0,
+        hold_sec: num(o.hold_sec, 0),
         volume_db: num(o.volume_db, 0),
         muted: true,
         transition_in: { type: coerceTransitionType(tr.type), duration_sec: num(tr.duration_sec, 0) },
@@ -658,7 +691,7 @@ export function normalizeSpecClient(spec: TimelineSpec): TimelineSpec {
         in_sec: 0,
         out_sec: round3(outSec),
         speed: 1,
-        hold_sec: 0,
+        hold_sec: round3(clamp(num(c.hold_sec, 0), ...L.HOLD)),
         volume_db: round2(volC(c.volume_db)),
         muted: true,
         transition_in: {
@@ -744,8 +777,8 @@ export function normalizeSpecClient(spec: TimelineSpec): TimelineSpec {
             return {
               ...cue,
               start_sec: s,
-              end_sec: round3(Math.max(s + 0.1, cue.end_sec)),
-              text: cue.text.slice(0, 500),
+              end_sec: round3(Math.max(s + 0.05, cue.end_sec)),
+              text: Array.from(cue.text).slice(0, 500).join(''),
               anchor_offset_sec: round3(cue.anchor_offset_sec),
             };
           }),
@@ -757,6 +790,9 @@ export function normalizeSpecClient(spec: TimelineSpec): TimelineSpec {
 /** Human readable validation issues that would make the backend reject the spec. */
 export function validateSpecForRender(spec: TimelineSpec, layout: TimelineLayout): string[] {
   const issues: string[] = [];
+  if (spec.subtitle?.enabled && spec.subtitle.cues.some(c => invalidCaption(c.text))) {
+    issues.push('字幕正文含残留时间码，请修正后再导出');
+  }
   if (spec.video_clips.length === 0) issues.push('时间轴上至少需要 1 个视频镜头');
   if (layout.total_duration_sec > TIMELINE_LIMITS.MAX_TOTAL_SEC) {
     issues.push(`成片总时长不能超过 ${TIMELINE_LIMITS.MAX_TOTAL_SEC / 60} 分钟`);
@@ -881,61 +917,19 @@ export function snapTime(
 /* SRT                                                                  */
 /* ------------------------------------------------------------------ */
 
-function parseSrtTimecode(raw: string): number | null {
-  const m = raw.trim().match(/^(?:(\d{1,2}):)?(\d{1,2}):(\d{1,2})(?:[,.](\d{1,3}))?$/);
-  if (!m) return null;
-  const hrs = Number(m[1] ?? 0);
-  const mins = Number(m[2] ?? 0);
-  const secs = Number(m[3] ?? 0);
-  const ms = Number((m[4] ?? '0').padEnd(3, '0'));
-  return hrs * 3600 + mins * 60 + secs + ms / 1000;
-}
-
-export interface ParsedCue {
-  start_sec: number;
-  end_sec: number;
-  text: string;
-}
-
-export function parseSrtText(rawText: string): ParsedCue[] {
-  const normalized = rawText.replace(/\r\n/g, '\n').trim();
-  if (!normalized) return [];
-  const cues: ParsedCue[] = [];
-  for (const block of normalized.split(/\n\s*\n/)) {
-    const lines = block
-      .split('\n')
-      .map((l) => l.trim())
-      .filter(Boolean);
-    const arrowIdx = lines.findIndex((l) => l.includes('-->'));
-    if (arrowIdx === -1) continue;
-    const [startStr, endStr] = lines[arrowIdx].split('-->');
-    const s = parseSrtTimecode(startStr ?? '');
-    const e = parseSrtTimecode((endStr ?? '').trim().split(/\s+/)[0] ?? '');
-    if (s === null || e === null || e <= s) continue;
-    const text = lines.slice(arrowIdx + 1).join('\n').trim();
-    if (text) cues.push({ start_sec: s, end_sec: e, text: text.slice(0, 500) });
-  }
-  return cues;
-}
-
 /** Parse SRT into cues clamped to the timeline duration (mirror of `parse_srt_to_cues`). */
 export function parseSrtToCues(
   text: string,
   totalDurationSec: number,
   layout?: TimelineLayout,
   taken: Set<string> = new Set(),
+  onWarning?: ImportWarning,
 ): TimelineSubtitleCue[] {
-  const parsed = parseSrtText(text);
-  const out: TimelineSubtitleCue[] = [];
-  for (const p of parsed) {
-    if (totalDurationSec > 0 && p.start_sec >= totalDurationSec) continue;
-    const s = round3(p.start_sec);
-    const e = round3(totalDurationSec > 0 ? Math.min(p.end_sec, totalDurationSec) : p.end_sec);
-    if (e <= s + 0.05) continue;
-    const anchor = layout ? autoAnchorAt(layout, s) : { anchor_clip_id: null, anchor_offset_sec: 0 };
-    out.push({ id: genId('sub', taken), start_sec: s, end_sec: e, text: p.text, ...anchor });
-  }
-  return out.slice(0, TIMELINE_LIMITS.MAX_SUB_CUES);
+  const parsed = limitCaptions(parseSrtText(text), totalDurationSec, onWarning);
+  return parsed.map(p => ({
+    ...p, id: genId('sub', taken),
+    ...(layout ? autoAnchorAt(layout, p.start_sec) : { anchor_clip_id: null, anchor_offset_sec: 0 }),
+  }));
 }
 
 function srtTimecode(sec: number): string {
@@ -960,43 +954,35 @@ export function linesToClipCues(
   text: string,
   layout: TimelineLayout,
   taken: Set<string>,
+  onWarning?: ImportWarning,
 ): TimelineSubtitleCue[] {
-  const lines = text
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-  const out: TimelineSubtitleCue[] = [];
-  layout.clips.forEach((lay, i) => {
-    const line = lines[i];
-    if (!line) return;
-    const s = round3(lay.start_sec + (i > 0 ? lay.transition_sec : 0) + 0.1);
-    const e = round3(Math.max(s + 0.5, lay.end_sec - 0.1));
-    out.push({
-      id: genId('sub', taken),
-      start_sec: s,
-      end_sec: e,
-      text: line.slice(0, 500),
-      anchor_clip_id: lay.clip_id,
-      anchor_offset_sec: round3(s - lay.start_sec),
-    });
+  const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  const parsed = lines.map((line, i) => {
+    const lay = layout.clips[i];
+    if (!lay) return { start_sec: layout.total_duration_sec, end_sec: layout.total_duration_sec, text: line };
+    const start = round3(lay.start_sec + (i > 0 ? lay.transition_sec : 0) + 0.1);
+    return { start_sec: start, end_sec: round3(Math.max(start + 0.05, lay.end_sec - 0.1)), text: line };
   });
-  return out;
+  return limitCaptions(parsed, layout.total_duration_sec, onWarning).map((c, i) => ({
+    ...c, id: genId('sub', taken), anchor_clip_id: layout.clips[i].clip_id,
+    anchor_offset_sec: round3(c.start_sec - layout.clips[i].start_sec),
+  }));
 }
 
 export function cuesFromTextNodeBody(
   body: string,
   layout: TimelineLayout,
   taken: Set<string>,
+  onWarning?: ImportWarning,
 ): TimelineSubtitleCue[] {
-  if (body.includes('-->')) return parseSrtToCues(body, layout.total_duration_sec, layout, taken);
-  return linesToClipCues(body, layout, taken);
+  if (body.includes('-->')) return parseSrtToCues(body, layout.total_duration_sec, layout, taken, onWarning);
+  return linesToClipCues(body, layout, taken, onWarning);
 }
 
 export function activeCueAt(cues: TimelineSubtitleCue[], t: number): TimelineSubtitleCue | null {
-  for (const c of cues) {
-    if (t >= c.start_sec && t < c.end_sec) return c;
-  }
-  return null;
+  const active = cues.filter(c => t >= c.start_sec && t < c.end_sec);
+  if (active.length < 2) return active[0] ?? null;
+  return { ...active[0], text: active.map(c => c.text).join('\n') };
 }
 
 /* ------------------------------------------------------------------ */
@@ -1272,7 +1258,7 @@ function activeVersionOf(node: LumenMediaNode): number | null {
 export function buildInitialTimelineSpec(
   plan: InitialTimelinePlan,
   durations: Record<string, number>,
-  opts: { bgmVolumeDb?: number; ratio?: string; resolution?: '720p' | '1080p' } = {},
+  opts: { onSubtitleWarning?: ImportWarning; bgmVolumeDb?: number; ratio?: string; resolution?: '720p' | '1080p' } = {},
 ): TimelineSpec {
   const spec = createEmptySpec();
   const taken = new Set<string>();
@@ -1300,7 +1286,7 @@ export function buildInitialTimelineSpec(
         in_sec: 0,
         out_sec: round3(imgDur),
         speed: 1,
-        hold_sec: 0,
+        hold_sec: round3(clamp(voiceDur - imgDur, ...TIMELINE_LIMITS.HOLD)),
         volume_db: 0,
         muted: true,
         transition_in: { type: 'none' as const, duration_sec: 0 },
@@ -1372,26 +1358,10 @@ export function buildInitialTimelineSpec(
     });
     // Last clip hold (or image duration extension) to cover the global voice
     const gap = dur - layout.total_duration_sec;
-    if (gap > 0.05) {
+    if (gap > 0.001) {
       const lastIdx = spec.video_clips.length - 1;
       const last = spec.video_clips[lastIdx];
-      if (last.media_type === 'image') {
-        spec.video_clips[lastIdx] = {
-          ...last,
-          out_sec: round3(
-            clamp(
-              last.out_sec + gap,
-              TIMELINE_LIMITS.IMAGE_DURATION[0],
-              TIMELINE_LIMITS.IMAGE_DURATION[1],
-            ),
-          ),
-        };
-      } else {
-        spec.video_clips[lastIdx] = {
-          ...last,
-          hold_sec: round3(clamp(last.hold_sec + gap, 0, TIMELINE_LIMITS.HOLD[1])),
-        };
-      }
+      spec.video_clips[lastIdx] = extendShot(last, gap);
       layout = computeTimelineLayout(spec);
     }
   }
@@ -1419,7 +1389,7 @@ export function buildInitialTimelineSpec(
 
   if (plan.subtitleNode) {
     const body = getTextNodeBody(plan.subtitleNode);
-    const cues = cuesFromTextNodeBody(body, layout, taken);
+    const cues = cuesFromTextNodeBody(body, layout, taken, opts.onSubtitleWarning);
     if (cues.length > 0) {
       spec.subtitle = {
         enabled: true,

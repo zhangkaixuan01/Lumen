@@ -65,6 +65,14 @@ export const CanvasBottomRightControls = memo(function CanvasBottomRightControls
   const handleToggleCanvasLock = () => {
     const nextLocked = !canvasInteractiveLocked;
     const nextInteractive = !nextLocked;
+    if (nextLocked) {
+      // Hiding React Flow's selection box does not deselect controlled nodes or edges.
+      const canvas = useCanvasStore.getState();
+      canvas.onNodesChange(canvas.nodes.filter(n => n.selected)
+        .map(n => ({ type: 'select', id: n.id, selected: false })));
+      canvas.onEdgesChange(canvas.edges.filter(e => e.selected)
+        .map(e => ({ type: 'select', id: e.id, selected: false })));
+    }
     setCanvasInteractiveLocked(nextLocked);
     rfStore.setState({
       nodesDraggable: nextInteractive,
@@ -104,7 +112,7 @@ export const CanvasBottomRightControls = memo(function CanvasBottomRightControls
   const agentAppearance = canvasSettings.agent_appearance ?? 'character';
   const agentSound = Boolean(canvasSettings.agent_sound);
   const snapToGrid = Boolean(canvasSettings.snap_to_grid);
-  const allowNodeLock = Boolean(canvasSettings.allow_node_lock);
+  const confirmNodeRemoval = Boolean(canvasSettings.allow_node_lock);
 
   const handleSetGenMode = async (mode: GenerationAutonomy) => {
     if (mode === currentGenMode) return;
@@ -194,8 +202,8 @@ export const CanvasBottomRightControls = memo(function CanvasBottomRightControls
           size="sm"
           active={isCanvasLocked}
           onClick={handleToggleCanvasLock}
-          title={isCanvasLocked ? '解锁画布交互' : '锁定画布交互'}
-          aria-label={isCanvasLocked ? '解锁画布交互' : '锁定画布交互'}
+          title={isCanvasLocked ? '解锁拖拽、选取和连线' : '锁定拖拽、选取和连线'}
+          aria-label={isCanvasLocked ? '解锁拖拽、选取和连线' : '锁定拖拽、选取和连线'}
           aria-pressed={isCanvasLocked}
         >
           {isCanvasLocked ? <Lock className="h-4 w-4" /> : <Unlock className="h-4 w-4" />}
@@ -239,12 +247,12 @@ export const CanvasBottomRightControls = memo(function CanvasBottomRightControls
                   </div>
 
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-[12px] text-fg">节点防误删锁定</span>
+                    <span className="text-[12px] text-fg">删除节点前确认</span>
                     <Switch
                       size="sm"
-                      checked={allowNodeLock}
+                      checked={confirmNodeRemoval}
                       onChange={(next) => void updateCanvasSettings({ allow_node_lock: next })}
-                      ariaLabel="节点防误删锁定"
+                      ariaLabel="删除节点前确认"
                     />
                   </div>
                 </div>

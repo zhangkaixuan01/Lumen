@@ -3,6 +3,7 @@ import { hasOtherLiveTask, liveProgress, taskStart } from '@/lib/taskProgress';
 import { useNavigationStore } from '@/store/useNavigationStore';
 import { getCanvasEpoch, getCanvasSessionGeneration } from '@/store/canvasSession';
 import { recordsWithId } from './canvasStream/snapshotRules';
+import { acceptEditRevision } from '@/store/runtimeSession';
 import { createManualEventGuard, planNodeOutput, planNodeStatus } from './canvasStream/nodeEvents';
 import { createThreadDeltas } from './canvasStream/threadDeltas';
 import { createReconciler } from './canvasStream/reconcile';
@@ -414,6 +415,8 @@ export function useCanvasStream(canvasId: string) {
       (evt) => {
         if (!isCanvasStillActive() || (evt.canvas_id && evt.canvas_id !== originCanvasId) ||
             !evt.data || typeof evt.data !== 'object') return;
+        const graphEdit = evt.type === 'canvas.patch' || evt.type === 'canvas.remove';
+        if (graphEdit && !acceptEditRevision(evt.data.edit_revision, () => scheduleReconcile(100))) return;
         if (evt.type !== 'canvas.permission.updated') reconcile.observe(evt);
         lastSseActivityAt = Date.now();
         const runtime = useRuntimeStore.getState();
@@ -421,7 +424,7 @@ export function useCanvasStream(canvasId: string) {
         const currentUserId = useAuthStore.getState().user?.id;
         const soundEnabled = Boolean(canvasStore.canvasSettings.agent_sound);
 
-        if ((evt.type === 'canvas.patch' || evt.type === 'canvas.remove') && evt.data.origin === canvasOrigin) return;
+        if (graphEdit && evt.data.origin === canvasOrigin) return;
         if (evt.type === 'canvas.patch' && evt.data.resync) {
           scheduleReconcile(100);
           return;
@@ -506,6 +509,14 @@ export function useCanvasStream(canvasId: string) {
           const nodeIds = Array.isArray(evt.data.node_ids) ? evt.data.node_ids.map(String) : [];
           const edgeIds = Array.isArray(evt.data.edge_ids) ? evt.data.edge_ids.map(String) : [];
           canvasStore.applyServerRemovals(nodeIds, edgeIds);
+          const changed = recordsWithId(evt.data.nodes);
+          if (changed.length) {
+            canvasStore.upsertServerNodesAndEdges(changed, []);
+            const pending = changed.map((n) => String(n.id)).filter(canvasStore.hasPendingNodeMutation);
+            if (pending.length) void flushPendingNodeMutations(pending).then(() => {
+              if (isCanvasStillActive()) scheduleReconcile(100);
+            });
+          }
         } else if (evt.type === 'canvas.renamed') {
           const targetCanvasId =
             typeof evt.data.canvas_id === 'string' && evt.data.canvas_id
@@ -1630,6 +1641,7 @@ export function useCanvasStream(canvasId: string) {
               kind: 'error',
               text: errMsg,
               errorCode,
+              retry: { runId: evtRunId || '', threadId },
             });
             if (soundEnabled) playAgentChime('attention');
           }

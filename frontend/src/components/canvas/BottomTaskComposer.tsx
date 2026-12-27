@@ -1,3 +1,6 @@
+import { getSessionGeneration } from '@/store/useNavigationStore';
+import { promptForFailure } from '@/store/runtimeSubmissions';
+import type { SubmittedPrompt } from '@/store/runtimeState';
 import {
   memo,
   type MutableRefObject,
@@ -373,20 +376,6 @@ function RefThumbCard({
   );
 }
 
-interface RetryPromptPayload {
-  text: string;
-  selectedNodeIds?: string[];
-  focusedNodeIds?: string[];
-  pointAnchor?: { x: number; y: number } | null;
-  characterIds?: string[];
-  styleRefs?: SelectedStyleRef[];
-  styleCardIds?: string[];
-  styleTitles?: string[];
-  commentIds?: string[];
-  rawAnnotations?: Record<string, unknown>[];
-  attachments?: MessageAttachmentItem[];
-}
-
 /**
  * Isolated Viewport Suggestion Pill rendered inside the lightweight `BottomTaskComposer` outer shell.
  * Subscribes only to `viewportSuggestion` and `canvasToolMode`.
@@ -434,28 +423,29 @@ const ViewportSuggestionPill = memo(function ViewportSuggestionPill() {
 
 /**
  * Standalone Error / Completion / Delivered Banner that remains active even when `receptionOpen === true`.
- * Subscribes only to `composerBanner`, `hasFloatingAgentCard`, `canEditActiveCanvas`, and `lastSubmittedPrompt`.
  */
 const StandaloneComposerBanner = memo(function StandaloneComposerBanner({
   receptionOpen,
-  lastFailedText,
   onFocusNode,
   onRetryPrompt,
 }: {
   receptionOpen: boolean;
-  lastFailedText: string | null;
   onFocusNode: (nodeId: string) => void;
-  onRetryPrompt: (info: RetryPromptPayload) => void;
+  onRetryPrompt: (info: SubmittedPrompt) => void;
 }) {
   const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
   const composerBanner = useRuntimeStore((s) => s.composerBanner);
   const setComposerBanner = useRuntimeStore((s) => s.setComposerBanner);
   const hasFloatingAgentCard = useRuntimeStore((s) => Boolean(s.floatingAgentCard));
-  const lastSubmittedPrompt = useRuntimeStore((s) => s.lastSubmittedPrompt);
+  const canvasId = useCanvasStore((s) => s.activeCanvasId);
+  const threads = useCanvasStore((s) => s.threads);
+  const activeThreadId = useCanvasStore((s) => s.activeThreadId);
+  const retryInfo = useRuntimeStore((s) => promptForFailure(s.submittedPrompts, s.composerBanner, canvasId));
   const openSettingsModal = useRuntimeStore((s) => s.openSettingsModal);
 
-  const canRetryLastPrompt = Boolean(
-    canEditActiveCanvas && (lastFailedText || lastSubmittedPrompt),
+  const retryThread = retryInfo && threads.find((t) => t.id === retryInfo.threadId);
+  const retryIsCurrent = retryThread && retryThread.id === (
+    activeThreadId || threads.find((t) => t.role === 'reception_desk')?.id || threads[0]?.id
   );
 
   const errorBannerMeta = useMemo(() => {
@@ -477,14 +467,8 @@ const StandaloneComposerBanner = memo(function StandaloneComposerBanner({
         msg.includes('模型服务配置') ||
         msg.includes('火山') ||
         msg.includes('DeepSeek'));
-    const retryInfo: RetryPromptPayload | null = !canRetryLastPrompt
-      ? null
-      : lastSubmittedPrompt ??
-        (lastFailedText
-          ? { text: lastFailedText, selectedNodeIds: undefined, pointAnchor: undefined }
-          : null);
-    return { isBudget, isKey, retryInfo };
-  }, [canRetryLastPrompt, composerBanner, lastFailedText, lastSubmittedPrompt]);
+    return { isBudget, isKey };
+  }, [composerBanner]);
 
   const showStandaloneBanner = Boolean(
     composerBanner &&
@@ -558,14 +542,20 @@ const StandaloneComposerBanner = memo(function StandaloneComposerBanner({
               调整预算
             </Button>
           )}
-          {canRetryLastPrompt && errorBannerMeta?.retryInfo && (
+          {canEditActiveCanvas && composerBanner.retry && !retryThread && (
+            <span className="text-fg-muted">无法恢复原请求，请在原会话核对后重新发送</span>
+          )}
+          {canEditActiveCanvas && retryThread && retryInfo && (
             <button
               type="button"
-              onClick={() => onRetryPrompt(errorBannerMeta.retryInfo!)}
+              onClick={() => {
+                if (retryIsCurrent) onRetryPrompt(retryInfo);
+                else useCanvasStore.getState().setActiveThreadId(retryThread.id);
+              }}
               className="inline-flex shrink-0 items-center gap-1 font-medium text-fg hover:text-accent cursor-pointer"
             >
               <RotateCcw className="h-3 w-3" />
-              <span>重发</span>
+              <span>{retryIsCurrent ? '重发' : '回原会话'}</span>
             </button>
           )}
         </>
@@ -587,8 +577,7 @@ interface ActiveBottomTaskComposerProps extends BottomTaskComposerProps {
   pendingLaunchByThreadRef: MutableRefObject<Map<string, string>>;
   cancelledLaunchIdsRef: MutableRefObject<Set<string>>;
   uploadedAttachmentsByNodeIdRef: MutableRefObject<Map<string, MessageAttachmentItem>>;
-  lastFailedText: string | null;
-  setLastFailedText: (next: string | null) => void;
+  onRetryPrompt: (info: SubmittedPrompt) => void;
 }
 
 const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
@@ -598,8 +587,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
   pendingLaunchByThreadRef,
   cancelledLaunchIdsRef,
   uploadedAttachmentsByNodeIdRef,
-  lastFailedText,
-  setLastFailedText,
+  onRetryPrompt,
 }: ActiveBottomTaskComposerProps) {
   const activeCanvasId = useCanvasStore((s) => s.activeCanvasId);
   const activeFolderId = useCanvasStore((s) => s.activeFolderId);
@@ -663,7 +651,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
   const setFloatingAgentCard = useRuntimeStore((s) => s.setFloatingAgentCard);
   const waitingApprovalMinimized = useRuntimeStore((s) => s.waitingApprovalMinimized);
   const setWaitingApprovalMinimized = useRuntimeStore((s) => s.setWaitingApprovalMinimized);
-  const setLastSubmittedPrompt = useRuntimeStore((s) => s.setLastSubmittedPrompt);
+  const rememberPrompt = useRuntimeStore((s) => s.rememberPrompt);
   const setPendingByokAction = useRuntimeStore((s) => s.setPendingByokAction);
   const providerStatus = useRuntimeStore((s) => s.providerStatus);
 
@@ -1630,6 +1618,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
         : selIds.length > 1
           ? `基于所选 ${selIds.length} 个参考素材进行画布分析与创作`
           : '');
+    const submissionSession = getSessionGeneration();
     const originCanvasId = useCanvasStore.getState().activeCanvasId || activeCanvasId;
     if (!clean || !originCanvasId) return false;
 
@@ -1668,7 +1657,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
       }
       if (targetRid) {
         const stopRes = await stopReceptionRunApi(originCanvasId, targetRid).catch(() => null);
-        if (useCanvasStore.getState().activeCanvasId === originCanvasId) {
+        if (submissionSession === getSessionGeneration() && useCanvasStore.getState().activeCanvasId === originCanvasId) {
           const landingCount = Number(stopRes?.landing_count ?? 0);
           if (landingCount > 0) {
             const rtAfter = useRuntimeStore.getState();
@@ -1855,7 +1844,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     const syncRuntimeSnapshotSilently = () => {
       void fetchCanvasRuntimeSnapshot(originCanvasId)
         .then((snap) => {
-          if (useCanvasStore.getState().activeCanvasId === originCanvasId) {
+          if (submissionSession === getSessionGeneration() && useCanvasStore.getState().activeCanvasId === originCanvasId) {
             useRuntimeStore
               .getState()
               .hydrateFromSnapshot(snap, undefined, { preserveTransientUi: true });
@@ -1946,7 +1935,8 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
       fallbackPos: getViewportCenter(),
     });
 
-    setLastSubmittedPrompt({
+    rememberPrompt({
+      canvasId: originCanvasId, threadId: targetThreadId, launchId,
       text: clean,
       selectedNodeIds: selIds,
       ...(focusedIds.length > 0 ? { focusedNodeIds: focusedIds } : {}),
@@ -1977,7 +1967,6 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
       setPointAnchor(null);
       setExpanded(false);
     }
-    setLastFailedText(null);
     setComposerBanner({
       kind: 'delivered',
       agentText: 'Agent 已收到你的指令，正在规划处理…',
@@ -1986,6 +1975,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     setSubmittingSendCount((c) => c + 1);
     try {
       await flushPendingNodeMutations();
+      if (submissionSession !== getSessionGeneration()) return false;
       const rtPreFlight = useRuntimeStore.getState();
       if (
         useCanvasStore.getState().activeCanvasId !== originCanvasId ||
@@ -2022,8 +2012,10 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
         ...(explicitCommentIds ? { commentIds: explicitCommentIds } : {}),
         ...(rawAnnotations ? { annotations: rawAnnotations } : {}),
       });
+      if (submissionSession !== getSessionGeneration()) return false;
       const resolvedTid = res.thread_id || targetThreadId;
       const rtNow = useRuntimeStore.getState();
+      rtNow.bindPromptRun(launchId, res);
       const launchCancelled =
         cancelledLaunchIdsRef.current.has(launchId) ||
         rtNow.isPendingLaunchCancelled(launchKey, launchId) ||
@@ -2089,7 +2081,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
       }
       return true;
     } catch (err) {
-      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return false;
+      if (submissionSession !== getSessionGeneration() || useCanvasStore.getState().activeCanvasId !== originCanvasId) return false;
       const errMsg = err instanceof Error ? err.message : '发送失败，请重试';
       if (targetThreadId) {
         if (wasTargetWaitingApproval) {
@@ -2098,9 +2090,8 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
           clearThreadStreaming(targetThreadId, 'pending');
         }
       }
-      setLastFailedText(clean);
       setComposerBanner({
-        kind: 'error',
+        kind: 'error', retry: { launchId },
         text: errMsg,
       });
       if (targetThreadId) {
@@ -2157,7 +2148,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
           if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) {
             continue;
           }
-          const uploaded = await uploadAssetApi(file, resolveActiveCanvasUploadSpace());
+          const uploaded = await uploadAssetApi(file, { ...resolveActiveCanvasUploadSpace(), nodeModality: modality });
           if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) {
             continue;
           }
@@ -2631,22 +2622,6 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     [setMediaQualityTier],
   );
 
-  const handleRetryFromBanner = useCallback((info: RetryPromptPayload) => {
-    void submitTaskToReceptionRef.current(info.text, {
-      fromComposer: false,
-      explicitNodeIds: info.selectedNodeIds ?? [],
-      explicitFocusedNodeIds: info.focusedNodeIds ?? [],
-      explicitAnchor: info.pointAnchor,
-      explicitCharacterIds: info.characterIds,
-      explicitStyleRefs: info.styleRefs,
-      explicitStyleCardIds: info.styleCardIds,
-      explicitStyleTitles: info.styleTitles,
-      explicitCommentIds: info.commentIds,
-      explicitAnnotations: info.rawAnnotations,
-      explicitAttachments: info.attachments,
-    });
-  }, []);
-
   return (
     <>
       <input
@@ -2860,9 +2835,8 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
       {/* 2b. Standalone Error / Completion / Delivered Banner */}
       <StandaloneComposerBanner
         receptionOpen={false}
-        lastFailedText={lastFailedText}
         onFocusNode={onFocusNode}
-        onRetryPrompt={handleRetryFromBanner}
+        onRetryPrompt={onRetryPrompt}
       />
 
       {/* 3. Sleek Lumen Bottom Command Bar (when Right Agent Panel is closed) */}
@@ -3792,15 +3766,13 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
   const pendingLaunchByThreadRef = useRef<Map<string, string>>(new Map());
   const cancelledLaunchIdsRef = useRef<Set<string>>(new Set());
   const uploadedAttachmentsByNodeIdRef = useRef<Map<string, MessageAttachmentItem>>(new Map());
-  const [lastFailedText, setLastFailedText] = useState<string | null>(null);
 
   useEffect(() => {
     uploadedAttachmentsByNodeIdRef.current.clear();
-    setLastFailedText(null);
   }, [activeCanvasId]);
 
-  const handleOpenDrawerRetryPrompt = useCallback(
-    async (info: RetryPromptPayload, bypassByok = false): Promise<void> => {
+  const handleRetryPrompt = useCallback(
+    async (info: SubmittedPrompt, bypassByok = false): Promise<void> => {
       const cvs = useCanvasStore.getState();
       const rt = useRuntimeStore.getState();
       if (!cvs.canEditActiveCanvas) {
@@ -3808,8 +3780,14 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
         return;
       }
       const clean = (info.text || '').trim();
+      const submissionSession = getSessionGeneration();
       const originCanvasId = cvs.activeCanvasId;
-      if (!clean || !originCanvasId) return;
+      if (!clean || !originCanvasId || info.canvasId !== originCanvasId) return;
+      const targetThreadId = info.threadId;
+      if (!targetThreadId || !cvs.threads.some((t) => t.id === targetThreadId)) {
+        rt.showToast('原会话已经移除，无法重发', 'warning');
+        return;
+      }
 
       const curProvider = rt.providerStatus;
       const curAgentModel = usePreferencesStore.getState().agentModel;
@@ -3818,7 +3796,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
         curProvider.loaded &&
         !isAgentProviderConfigured(curAgentModel, curProvider)
       ) {
-        rt.setPendingByokAction(() => handleOpenDrawerRetryPrompt(info, true));
+        rt.setPendingByokAction(() => handleRetryPrompt(info, true));
         rt.showToast(
           isVolcengineAgentModel(curAgentModel)
             ? '请先在设置中配置火山方舟 API Key，保存后将自动发送你的指令'
@@ -3829,13 +3807,6 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
         return;
       }
 
-      const receptionThread =
-        cvs.threads.find((th) => th.role === 'reception_desk') ?? cvs.threads[0];
-      const validActiveTid =
-        cvs.activeThreadId && cvs.threads.some((th) => th.id === cvs.activeThreadId)
-          ? cvs.activeThreadId
-          : '';
-      const targetThreadId = validActiveTid || receptionThread?.id || '';
       const targetRunState = targetThreadId ? rt.activeRunsByThread[targetThreadId] : undefined;
       const targetHasLiveRun = Boolean(
         targetThreadId &&
@@ -3875,6 +3846,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       const launchKey = targetThreadId || '__default__';
       pendingLaunchByThreadRef.current.set(launchKey, launchId);
       rt.clearPendingLaunchCancelled(launchKey);
+      rt.rememberPrompt({ ...info, launchId, runId: undefined });
 
       const tempMsgId = `msg_u_${Date.now()}`;
       if (targetThreadId) {
@@ -3908,7 +3880,6 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
         nodeIds: selIds.length > 0 ? selIds : focusedIds,
         fallbackPos: getViewportCenter(),
       });
-      setLastFailedText(null);
       rt.setComposerBanner({
         kind: 'delivered',
         agentText: 'Agent 已收到你的指令，正在规划处理…',
@@ -3916,9 +3887,11 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
 
       try {
         await flushPendingNodeMutations();
+        if (submissionSession !== getSessionGeneration()) return;
         const rtPreFlight = useRuntimeStore.getState();
         if (
           useCanvasStore.getState().activeCanvasId !== originCanvasId ||
+          !useCanvasStore.getState().threads.some((t) => t.id === targetThreadId) ||
           cancelledLaunchIdsRef.current.has(launchId) ||
           rtPreFlight.isPendingLaunchCancelled(launchKey, launchId)
         ) {
@@ -3950,8 +3923,10 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
           ...(retryCommentIds ? { commentIds: retryCommentIds } : {}),
           ...(rawAnnotations ? { annotations: rawAnnotations } : {}),
         });
+        if (submissionSession !== getSessionGeneration()) return;
         const resolvedTid = res.thread_id || targetThreadId;
         const rtNow = useRuntimeStore.getState();
+        rtNow.bindPromptRun(launchId, res);
         const launchCancelled =
           cancelledLaunchIdsRef.current.has(launchId) ||
           rtNow.isPendingLaunchCancelled(launchKey, launchId) ||
@@ -3998,14 +3973,13 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
           rtNow.setActiveRun(res.run_id, res.status, resolvedTid || undefined);
         }
       } catch (err) {
-        if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+        if (submissionSession !== getSessionGeneration() || useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
         const errMsg = err instanceof Error ? err.message : '发送失败，请重试';
         const rtErr = useRuntimeStore.getState();
         if (targetThreadId && !targetHasLiveRun) {
           rtErr.clearThreadStreaming(targetThreadId, 'pending');
         }
-        setLastFailedText(clean);
-        rtErr.setComposerBanner({ kind: 'error', text: errMsg });
+        rtErr.setComposerBanner({ kind: 'error', retry: { launchId }, text: errMsg });
         if (targetThreadId) {
           rtErr.appendThreadMessage(targetThreadId, {
             id: `msg_u_err_${Date.now()}`,
@@ -4025,11 +3999,11 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
     [getViewportCenter],
   );
 
-  const handleBannerRetryWhenOpen = useCallback(
-    (info: RetryPromptPayload) => {
-      void handleOpenDrawerRetryPrompt(info);
+  const handleBannerRetry = useCallback(
+    (info: SubmittedPrompt) => {
+      void handleRetryPrompt(info);
     },
-    [handleOpenDrawerRetryPrompt],
+    [handleRetryPrompt],
   );
 
   return (
@@ -4044,9 +4018,8 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       {receptionOpen ? (
         <StandaloneComposerBanner
           receptionOpen
-          lastFailedText={lastFailedText}
           onFocusNode={onFocusNode}
-          onRetryPrompt={handleBannerRetryWhenOpen}
+          onRetryPrompt={handleBannerRetry}
         />
       ) : (
         <ActiveBottomTaskComposer
@@ -4056,8 +4029,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
           pendingLaunchByThreadRef={pendingLaunchByThreadRef}
           cancelledLaunchIdsRef={cancelledLaunchIdsRef}
           uploadedAttachmentsByNodeIdRef={uploadedAttachmentsByNodeIdRef}
-          lastFailedText={lastFailedText}
-          setLastFailedText={setLastFailedText}
+          onRetryPrompt={handleBannerRetry}
         />
       )}
     </div>

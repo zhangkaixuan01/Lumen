@@ -861,6 +861,7 @@ async def _xrange_catchup(
     *,
     count: int = 500,
     max_replay: int = 5000,
+    until_id: str = "+",
 ) -> list[tuple[str, dict[str, Any]]]:
     """Run paginated non-blocking XRANGE catch-up strictly after `after_id`."""
     page_size = max(1, int(count))
@@ -873,7 +874,7 @@ async def _xrange_catchup(
     while fetched_total < eff_max_replay:
         req_count = min(page_size, eff_max_replay - fetched_total)
         min_bound = f"({cursor}" if cursor else "-"
-        entries = await redis.xrange(stream_key, min=min_bound, max="+", count=req_count)
+        entries = await redis.xrange(stream_key, min=min_bound, max=until_id, count=req_count)
         if not entries:
             break
         batch_len = len(entries)
@@ -1657,6 +1658,26 @@ async def get_latest_stream_id(canvas_id: str) -> str:
     return "0-0"
 
 
+async def _canvas_catchup(canvas_id: str, stream_key: str, after_id: str) -> list[tuple[str, dict[str, Any]]]:
+    """Replay only to the post-subscribe head. Pub/Sub buffers all later entries.
+
+    MAXLEN ~ 5000 can retain more than 5000 records. A missing cursor, corrupt tail
+    or excessive retention must trigger an explicit snapshot rather than a silent gap.
+    """
+    redis = get_redis()
+    latest = await redis.xrevrange(stream_key, count=1)
+    head = _decode_str(latest[0][0]) if latest else "0-0"
+    if head == after_id:
+        return []
+    resync = {"type": "canvas.patch", "canvas_id": canvas_id, "data": {"resync": True}}
+    if after_id != "0-0" and not await redis.xrange(stream_key, min="-", max=after_id, count=1):
+        return [(head, resync)]
+    entries = await _xrange_catchup(stream_key, after_id, until_id=head, max_replay=10_000)
+    if not entries or entries[-1][0] != head:
+        return [(head, resync)]
+    return entries
+
+
 async def stream_canvas_events(
     canvas_id: str,
     last_event_id: str = "$",
@@ -1737,7 +1758,7 @@ async def stream_canvas_events(
 
         caught_up: list[tuple[str, dict[str, Any]]] = []
         try:
-            raw_entries = await _xrange_catchup(stream_key, high_water_id, count=500, max_replay=5000)
+            raw_entries = await _canvas_catchup(canvas_id, stream_key, high_water_id)
         except Exception:
             queue = None
             await hub._unsubscribe_shielded(channel, q)
@@ -1745,7 +1766,12 @@ async def stream_canvas_events(
 
         for eid, parsed in raw_entries:
             eid_tuple = _parse_stream_id_tuple(eid)
-            if eid_tuple is not None and high_water_tuple is not None and eid_tuple <= high_water_tuple:
+            if (
+                eid_tuple is not None
+                and high_water_tuple is not None
+                and eid_tuple <= high_water_tuple
+                and not (parsed.get("type") == "canvas.patch" and (parsed.get("data") or {}).get("resync"))
+            ):
                 continue
             high_water_id = eid
             if eid_tuple is not None:
@@ -1779,7 +1805,7 @@ async def stream_canvas_events(
 
             if item is _HUB_OVERFLOW_SENTINEL or item is _HUB_RECONNECTED_SENTINEL:
                 try:
-                    raw_entries = await _xrange_catchup(stream_key, high_water_id, count=500, max_replay=5000)
+                    raw_entries = await _canvas_catchup(canvas_id, stream_key, high_water_id)
                 except Exception:
                     old_q = queue
                     queue = None
@@ -1790,7 +1816,12 @@ async def stream_canvas_events(
                     continue
                 for eid, parsed in raw_entries:
                     eid_tuple = _parse_stream_id_tuple(eid)
-                    if eid_tuple is not None and high_water_tuple is not None and eid_tuple <= high_water_tuple:
+                    if (
+                        eid_tuple is not None
+                        and high_water_tuple is not None
+                        and eid_tuple <= high_water_tuple
+                        and not (parsed.get("type") == "canvas.patch" and (parsed.get("data") or {}).get("resync"))
+                    ):
                         continue
                     high_water_id = eid
                     if eid_tuple is not None:

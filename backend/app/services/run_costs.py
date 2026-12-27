@@ -18,7 +18,9 @@ if TYPE_CHECKING:
     from app.agents.deps import RunCostTracker
 
 
-async def refresh_run_cost(db: AsyncSession, run_id: str, cost: RunCostTracker) -> None:
+async def refresh_run_cost(
+    db: AsyncSession, run_id: str, cost: RunCostTracker, *, replacing_task_id: str | None = None
+) -> None:
     """Replace, never increment, audited amounts. A retry resumes the same audit primary key.
 
     Distinct invocations of a task can each incur charges (including failed/cancelled
@@ -72,21 +74,23 @@ async def refresh_run_cost(db: AsyncSession, run_id: str, cost: RunCostTracker) 
             auxiliary += amount
 
     tasks = await db.execute(
-        select(TaskItem.id, TaskItem.status, TaskItem.result_payload).where(TaskItem.run_id == run_id)
+        select(
+            TaskItem.id,
+            TaskItem.status,
+            TaskItem.result_payload["estimated_cny"].as_string(),
+            TaskItem.result_payload["awaiting_approval"].as_boolean(),
+        ).where(TaskItem.run_id == run_id, TaskItem.status.notin_(("failed", "cancelled")))
     )
     unresolved_tasks = False
-    for task_id, status, payload in tasks:
+    for task_id, status, raw_estimate, awaiting_approval in tasks:
         if task_id in settled_tasks:
             continue
-        if status in {"failed", "cancelled"}:
-            continue
         unresolved_tasks = True
-        params = payload or {}
-        estimate = Decimal(str(params.get("estimated_cny") or 0))
+        estimate = Decimal(str(raw_estimate or 0))
         if status == "completed":
             generation += estimate
             estimated |= estimate > 0
-        elif status in ("pending", "ready", "running") and not params.get("awaiting_approval"):
+        elif status in ("pending", "ready", "running") and not awaiting_approval and task_id != replacing_task_id:
             reserved += estimate
 
     # The main turn writes its audit in finally, AFTER the completion message.

@@ -30,7 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core import database as db_mod
 from app.core.client_ip import get_current_client_ip
-from app.core.pricing import calculate_actual_cost_cny
+from app.core.pricing import PRICING_VERSION, calculate_actual_cost_cny
 from app.models.audit import UsageAuditLog
 from app.models.canvas import Canvas, CanvasNode
 from app.models.folder import CanvasFolder
@@ -965,7 +965,7 @@ class AuditHandle:
             sanitized_out = sanitize_audit_value(output_payload, max_str=2000) if output_payload is not None else None
             if sanitized_out is not None and not isinstance(sanitized_out, dict):
                 sanitized_out = {}
-            clean_pricing = sanitize_audit_value(breakdown.pricing_detail, max_str=500)
+            clean_pricing = sanitize_audit_value({"version": PRICING_VERSION, **breakdown.pricing_detail}, max_str=500)
             if not isinstance(clean_pricing, dict):
                 clean_pricing = {}
             trunc_out_summary = _truncate_text(output_summary, 500) if output_summary is not None else None
@@ -1262,9 +1262,11 @@ async def resume_audit_by_vendor_task(
                 now = datetime.now(UTC)
                 row_started = _normalize_utc(row.started_at, now)
                 elapsed_s = max(0.0, (now - row_started).total_seconds())
+                # A resume can fill missing values, never reprice an accepted
+                # request from the current node's mutable settings.
                 merged_params = {
-                    **(row.params if isinstance(row.params, dict) else {}),
                     **(params or {}),
+                    **(row.params if isinstance(row.params, dict) else {}),
                 }
                 if row.status == "success":
                     # Already settled: NEVER reset to 'running' or overwrite settled cost/billing!
@@ -1487,7 +1489,7 @@ async def record_completed_audit(
         clean_usage = sanitize_audit_value(usage or {}, max_str=500)
         if not isinstance(clean_usage, dict):
             clean_usage = {}
-        clean_pricing = sanitize_audit_value(breakdown.pricing_detail, max_str=500)
+        clean_pricing = sanitize_audit_value({"version": PRICING_VERSION, **breakdown.pricing_detail}, max_str=500)
         if not isinstance(clean_pricing, dict):
             clean_pricing = {}
     except Exception as exc:

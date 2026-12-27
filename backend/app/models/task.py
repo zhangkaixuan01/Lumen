@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import ForeignKey, Index, Integer, String, Text, desc
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, Text, desc, event, inspect
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import Base, JSONType, TimestampMixin, generate_id
@@ -36,6 +37,7 @@ class AgentRun(TimestampMixin, Base):
     goal: Mapped[str] = mapped_column(Text, nullable=False)
     # planning | running | waiting_generation | waiting_approval | completed | failed | cancelled
     status: Mapped[str] = mapped_column(String(32), default="planning", nullable=False)
+    failed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True, nullable=True)
     summary: Mapped[str] = mapped_column(Text, default="", nullable=False)
     state: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)
 
@@ -63,6 +65,14 @@ class AgentRun(TimestampMixin, Base):
         lazy="raise",
         passive_deletes=True,
     )
+
+
+@event.listens_for(AgentRun, "before_insert")
+@event.listens_for(AgentRun, "before_update")
+def _record_failure_time(_mapper: Any, _connection: Any, run: AgentRun) -> None:
+    """Do not count late billing, editing or review updates as new failures."""
+    if inspect(run).attrs.status.history.has_changes():
+        run.failed_at = datetime.now(UTC) if run.status == "failed" else None
 
 
 class TaskItem(TimestampMixin, Base):

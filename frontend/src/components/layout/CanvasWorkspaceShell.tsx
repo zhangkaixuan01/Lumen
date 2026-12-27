@@ -188,10 +188,14 @@ export function DraftCleanupToolbarButton() {
       return;
     }
     setRuntimeHoveredDraftNodeIds([]);
-    canvas.removeNodes(current.map((c) => c.id));
+    const deletion = canvas.removeNodes(current.map((c) => c.id), 'cleanup');
     setOpen(false);
     setSelection([]);
-    showToast(`已清理 ${current.length} 个草稿（可按 Ctrl+Z 撤销）`, 'success');
+    void deletion.then((deleted) => {
+      if (deleted && useCanvasStore.getState().activeCanvasId === activeCanvasId) {
+        showToast(`已清理 ${current.length} 个草稿（可按 Ctrl+Z 撤销）`, 'success');
+      }
+    });
   };
 
   return (

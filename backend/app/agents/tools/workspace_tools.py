@@ -345,6 +345,7 @@ async def search_workspace(
             from app.agents.knowledge.catalog import (
                 format_style_search_response,
                 search_style_cards,
+                style_search_page_note,
             )
             from app.services.style_library import load_accessible_user_style_cards
 
@@ -374,15 +375,11 @@ async def search_workspace(
                 kind=inferred_kind,
                 extra_cards=custom_cards,
             )
-            hit_cnt = (
-                style_res.total_matches
-                if style_res.is_listing_mode
-                else len(style_res.full_cards) + len(style_res.summary_cards)
-            )
+            page_note = style_search_page_note(style_res, safe_off)
             await emit_step(
                 deps,
                 tool="search_workspace",
-                summary=f"查阅风格与媒介知识库「{query or eff_style_cat or '全部'}」命中 {hit_cnt} 项",
+                summary=f"查阅风格与媒介知识库「{query or eff_style_cat or '全部'}」{page_note}",
                 tool_call_id=tc_id,
             )
             eff_settings = getattr(deps.models, "settings", None) if deps.models else None
@@ -1723,29 +1720,23 @@ async def search_workspace(
                 "save_template(overwrite_template_id=...) / delete_templates 管理）：\n" + "\n".join(lines)
             )
 
-        hist_hits = await search_thread_history(db, deps.thread_id, query, limit=safe_off + 9)
-        has_more_hist = len(hist_hits) > safe_off + 8
-        page_hist = hist_hits[safe_off : safe_off + 8]
-        shown_count = len(page_hist)
-        hist_cnt_lbl = f"{len(hist_hits) - (1 if has_more_hist else 0)}{'+' if has_more_hist else ''}"
+        rankings = deps.history_rankings
+        page_hist = await search_thread_history(db, deps.thread_id, query, limit=8, offset=safe_off, rankings=rankings)
+        hit_count = len(rankings.get((deps.thread_id or "", query), ()))
         await emit_step(
             deps,
             tool="search_workspace",
-            summary=f"检索历史记忆「{query}」命中 {hist_cnt_lbl} 条",
+            summary=f"检索历史记忆「{query}」命中 {hit_count} 条",
             tool_call_id=tc_id,
         )
-        if not hist_hits:
+        if not hit_count:
             return _with_reminder(f"历史对话中未找到与「{query}」相关的记录。")
-        if not page_hist:
-            return _with_reminder(f"历史原始对话共命中 {len(hist_hits)} 条（offset={safe_off} 已超出末尾）。")
+        if safe_off >= hit_count:
+            return _with_reminder(f"历史原始对话共命中 {hit_count} 条（offset={safe_off} 已超出末尾）。")
         lines = [f"- [{h['time']} {h['role']}]: {h['content']}" for h in page_hist]
-        end_hist = safe_off + shown_count
-        if has_more_hist:
-            header = (
-                f"历史原始对话已展示 {safe_off}..{end_hist}（还有更多匹配记录，可传 offset={end_hist} 继续翻页）：\n"
-            )
-        else:
-            header = f"历史原始对话共命中 {len(hist_hits)} 条（当前展示 {safe_off}..{end_hist}，已全部展示）：\n"
+        end_hist = min(safe_off + 8, hit_count)
+        more = f"可传 offset={end_hist} 继续翻页" if end_hist < hit_count else "已到末尾"
+        header = f"历史原始对话共命中 {hit_count} 条（当前展示 {safe_off + 1}..{end_hist}，{more}）：\n"
         return _with_reminder(header + "\n".join(lines))
 
 

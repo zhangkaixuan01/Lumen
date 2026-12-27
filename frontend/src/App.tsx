@@ -8,7 +8,7 @@ import { GlobalToast } from '@/components/ui/GlobalToast';
 import { useHashRouter } from '@/hooks/useHashRouter';
 import { useI18n } from '@/lib/i18n';
 import { registerStudioPreloader } from '@/lib/preloadStudio';
-import { useAuthStore } from '@/store/useAuthStore';
+import { useAuthStore, watchExternalSession } from '@/store/useAuthStore';
 import { useNavigationStore } from '@/store/useNavigationStore';
 import { useNotificationStore } from '@/store/useNotificationStore';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
@@ -146,23 +146,8 @@ export function App() {
 
   useEffect(() => {
     void hydrateSession();
+    return watchExternalSession();
   }, [hydrateSession]);
-
-  // Listen for global 403 PASSWORD_CHANGE_REQUIRED / WS 4403 and 401 / WS 4401 security triggers
-  useEffect(() => {
-    const onPasswordChangeRequired = () => {
-      useAuthStore.getState().markPasswordChangeRequired();
-    };
-    const onAuthUnauthorized = () => {
-      void useAuthStore.getState().hydrateSession();
-    };
-    window.addEventListener('lumen:password-change-required', onPasswordChangeRequired);
-    window.addEventListener('lumen:auth-unauthorized', onAuthUnauthorized);
-    return () => {
-      window.removeEventListener('lumen:password-change-required', onPasswordChangeRequired);
-      window.removeEventListener('lumen:auth-unauthorized', onAuthUnauthorized);
-    };
-  }, []);
 
   // Real-time Notification SSE Stream (active whenever user is logged in, cleaned up on logout)
   useEffect(() => {

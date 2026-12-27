@@ -1,18 +1,20 @@
 import {
   estimateGenerationCostCny,
   getVideoModelCapabilities,
-  isMiniMaxSpeechModel,
+  audioLengthWarning,
   isSeedanceVideoModel,
   isSpokenAudioRequest,
   isVerbatimTtsAudioTarget,
+  isWan22S2vModel,
   resolveAudioPromptForModelSwitch,
 } from '@/config/models';
 import { coerceParamBool } from '@/lib/mediaParams';
 import { formatCostCny } from './chatHelpers';
 import type { TaskBoardItem } from '@/types/canvas';
 
-export function spokenScriptTooLong(model: string, prompt?: string) {
-  return isMiniMaxSpeechModel(model) && Boolean(prompt && prompt.length > 10_000 && Array.from(prompt).length > 10_000);
+export function spokenScriptTooLong(model: string, prompt?: string, params: Record<string, unknown> = {}) {
+  const purpose = String(params.audio_task_type || params.purpose || '');
+  return Boolean(audioLengthWarning(model, prompt, purpose, true));
 }
 
 export function approvalPrompt(
@@ -30,6 +32,13 @@ export function approvalPrompt(
 }
 
 export function videoEstimateHint(model: string, params: Record<string, unknown>) {
+  if (isWan22S2vModel(model)) {
+    const seconds = Number(params.audio_drive_duration);
+    if (seconds > 20) return `驱动音频 ${seconds} 秒，已按模型上限 20 秒暂估，请核对素材。`;
+    return seconds > 0
+      ? `按驱动音频 ${seconds} 秒估算，以实际用量为准。`
+      : '驱动音频时长未知，当前为暂估价，执行前会重新核价。';
+  }
   const auto = ['-1', 'auto', 'adaptive'].includes(String(params.duration).trim().toLowerCase());
   const mode = String(params.omni_reference_task_type || params.video_mode || '').trim().toLowerCase();
   const hasSource = coerceParamBool(params.video_input) || ['edit', 'extend'].includes(mode) ||
@@ -63,10 +72,11 @@ export function ApprovalContent({ model, prompt, title, purpose, isVideo, videoH
       </p>
     );
   }
-  if (purpose !== 'voice') return null;
+  const lengthWarning = audioLengthWarning(model, prompt, purpose, true);
+  if (purpose !== 'voice' && !lengthWarning) return null;
   const verbatim = isVerbatimTtsAudioTarget(model, purpose);
   const warning = !prompt ? '未填写朗读内容' :
-    spokenScriptTooLong(model, prompt) ? '单次朗读最多 10000 字符，请拆分台词' :
+    lengthWarning ? lengthWarning :
     verbatim && prompt === title.trim() ? '内容与节点标题相同，请核对台词' : '';
   return (
     <div className="mt-1.5 ml-6 rounded-lg bg-control/70 p-2 text-[11px] text-fg-muted">

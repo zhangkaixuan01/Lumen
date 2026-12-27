@@ -15,7 +15,7 @@ import { addEdge, applyEdgeChanges, applyNodeChanges } from '@/lib/xyflowChanges
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import type { LumenEdge, LumenEdgeData, LumenGroupNode, LumenNode } from '@/types/canvas';
 import { makeId, edgeExpected } from './canvasMapping';
-import { canvasModuleBag } from './canvasSession';
+import { canvasModuleBag, getCanvasSessionGeneration } from './canvasSession';
 import { type CanvasStoreState, type CanvasActionContext } from './canvasState';
 
 type Actions = Pick<CanvasStoreState,
@@ -469,6 +469,7 @@ export function createCanvasConnectionActions(context: CanvasActionContext): Act
       if (canvasId) {
         const related = changes(targetNodeMutated ? [tgtId] : [], reSlottedEdgesPayload);
         void enqueueBatchNodeMutation([srcId, tgtId], async () => {
+          const generation = getCanvasSessionGeneration();
           const createdEdge = await createCanvasEdgeApi(canvasId, {
             ...related,
             id: edgeId,
@@ -479,7 +480,7 @@ export function createCanvasConnectionActions(context: CanvasActionContext): Act
             ...(Object.keys(nextMeta).length > 0 ? { edge_meta: nextMeta } : {}),
           });
           if (createdEdge && (createdEdge.id !== edgeId || createdEdge.created_at)) {
-            if (get().activeCanvasId !== canvasId) return;
+            if (generation !== getCanvasSessionGeneration() || get().activeCanvasId !== canvasId) return;
             let edgeFound = false;
             runWithoutTemporalHistory(() => {
               set((state) => {

@@ -1125,7 +1125,7 @@ def test_alembic_0008_upgrade_downgrade_and_reupgrade(tmp_path: Path) -> None:
     # Step 3: re-upgrade head -> idempotent transition through 0008, 0009, 0010, 0011, and 0012
     _run_alembic("upgrade", "head")
     ver_reup, idx_reup = _inspect_db()
-    assert ver_reup == "0015_detach_receipts"
+    assert ver_reup == "0018_stability_state"
     with sqlite3.connect(str(mig_db)) as conn:
         assert conn.execute("PRAGMA foreign_key_list(direct_jobs)").fetchone()[6] == "SET NULL"
     _run_alembic("downgrade", "0014_direct_jobs")

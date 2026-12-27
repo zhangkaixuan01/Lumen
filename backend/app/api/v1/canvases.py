@@ -64,7 +64,7 @@ from app.core.security import (
     verify_token_password_fingerprint,
 )
 from app.models.base import generate_id
-from app.models.canvas import Canvas, CanvasNode
+from app.models.canvas import Canvas, CanvasEditRevision, CanvasNode
 from app.models.collaboration import EditPermissionGrant
 from app.models.folder import CanvasFolder
 from app.models.team import Team, TeamMember
@@ -1443,16 +1443,22 @@ async def get_canvas_bootstrap(
     # Capture Redis Stream cursor BEFORE loading the DB graph so `latest_stream_id`
     # is never newer than the returned `nodes`/`edges` snapshot (P0-7).
     pre_stream_id = await get_latest_stream_id(canvas_id)
+    # Read a lower bound before the graph. A later revision may still need
+    # replay if that edit committed between the node and edge queries.
+    edit_revision = await db.scalar(
+        select(CanvasEditRevision.revision).where(CanvasEditRevision.canvas_id == canvas_id)
+    )
     canvas = await get_accessible_canvas(db, canvas_id, current_user.id, load_graph=True)
     threads = list(
         (await db.scalars(select(Thread).where(Thread.canvas_id == canvas.id).order_by(Thread.created_at.asc()))).all()
     )
-    out = _strip_canvas_timeline_snapshots(CanvasRead.model_validate(canvas))
+    out = CanvasRead.model_validate(canvas)
     out.threads = [ThreadRead.model_validate(t) for t in threads]
     await populate_canvases_access_metadata(db, [canvas], [out], current_user.id)
 
     if not include_versions:
         _trim_node_output_versions_for_bootstrap(out)
+    _strip_canvas_timeline_snapshots(out)
 
     perm_meta = {
         "owner_id": out.owner_id,
@@ -1472,6 +1478,7 @@ async def get_canvas_bootstrap(
         messages_limit=messages_limit,
         pre_captured_stream_id=pre_stream_id,
     )
+    runtime["edit_revision"] = edit_revision or 0
     return {
         "canvas": out,
         "runtime": runtime,

@@ -41,6 +41,7 @@ from sqlalchemy.orm import defer
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.core.config import get_settings
+from app.evals.case_snapshot import frozen_cases, trial_case_id
 from app.evals.graders import compute_run_summary_metrics, evaluate_with_llm_judge
 from app.evals.metering import EvalBudget
 from app.evals.settings_service import (
@@ -149,6 +150,9 @@ def _to_decimal6(val: float) -> Decimal:
 
 
 async def _load_cases_for_run(db: AsyncSession, run: EvalRun) -> list[EvalCase]:
+    snapshot = await frozen_cases(db, run)
+    if snapshot is not None:
+        return list(snapshot.values())
     case_keys = [str(k).strip() for k in list(run.case_keys_json or []) if str(k or "").strip()]
     suites = [str(s).strip() for s in list(run.suites_json or []) if str(s or "").strip()]
 
@@ -448,7 +452,12 @@ async def execute_eval_run(
                 run.total_trials = len(cases) * trials_per_case
                 await db.commit()
             else:
-                cases = list((await db.scalars(select(EvalCase).execution_options(populate_existing=True))).all())
+                snapshot = await frozen_cases(db, run)
+                cases = (
+                    list(snapshot.values())
+                    if snapshot is not None
+                    else list((await db.scalars(select(EvalCase).execution_options(populate_existing=True))).all())
+                )
                 await db.commit()
 
         cases_by_key = {c.case_key: c for c in cases}
@@ -522,7 +531,7 @@ async def execute_eval_run(
                                 if t_row is None:
                                     return
                                 case_obj = cases_by_key.get(case_key)
-                                if case_obj is None and t_row.case_id:
+                                if case_obj is None and t_row.case_id and snapshot is None:
                                     case_obj = await db.get(EvalCase, t_row.case_id)
                                 if (
                                     case_obj is None
@@ -660,7 +669,7 @@ async def execute_eval_run(
                                 db.add(
                                     EvalTrialResult(
                                         eval_run_id=eval_run_id,
-                                        case_id=case_obj.id,
+                                        case_id=trial_case_id(case_obj),
                                         case_key_snapshot=case_obj.case_key,
                                         suite_snapshot=case_obj.suite,
                                         trial_index=trial_idx,
@@ -696,7 +705,7 @@ async def execute_eval_run(
                             db.add(
                                 EvalTrialResult(
                                     eval_run_id=eval_run_id,
-                                    case_id=res["case_id"],
+                                    case_id=trial_case_id(case_obj),
                                     case_key_snapshot=res["case_key_snapshot"],
                                     suite_snapshot=res["suite_snapshot"],
                                     trial_index=res["trial_index"],
@@ -751,7 +760,7 @@ async def execute_eval_run(
                                     err_db.add(
                                         EvalTrialResult(
                                             eval_run_id=eval_run_id,
-                                            case_id=case_obj.id,
+                                            case_id=trial_case_id(case_obj),
                                             case_key_snapshot=case_obj.case_key,
                                             suite_snapshot=case_obj.suite,
                                             trial_index=trial_idx,

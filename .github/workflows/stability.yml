@@ -44,19 +44,21 @@ jobs:
           (cd frontend && npm ci && npx playwright install --with-deps chromium)
       - name: PostgreSQL migrations and contention
         working-directory: backend
+        env:
+          LUMEN_TEST_BACKUP_STORAGE: ${{ runner.temp }}/local-media
         run: |
           uv run --frozen alembic upgrade head
           uv run --frozen alembic check
-          LUMEN_TEST_POSTGRES=1 uv run --frozen pytest -n0 -q tests/test_canvas_stability.py tests/test_media_stability.py tests/test_eval_stability.py tests/test_session_boundaries.py
+          LUMEN_TEST_POSTGRES=1 uv run --frozen pytest -n0 -q tests/test_canvas_stability.py tests/test_media_stability.py tests/test_eval_stability.py tests/test_session_boundaries.py tests/test_generation_budget.py
       - name: Restore PostgreSQL backup into scratch database
         working-directory: backend
         env:
           PG_CONTAINER: ${{ job.services.postgres.id }}
         run: |
-          mkdir -p "$RUNNER_TEMP/local-media"
-          echo fixture > "$RUNNER_TEMP/local-media/probe.txt"
+          test -d "$RUNNER_TEMP/local-media"
           uv run --frozen python -m scripts.lumen_backup create --database lumen_ci --container "$PG_CONTAINER" --root "$RUNNER_TEMP/sets" --storage "$RUNNER_TEMP/local-media"
-          uv run --frozen python -m scripts.lumen_backup verify --container "$PG_CONTAINER" --root "$RUNNER_TEMP/sets"
+          uv run --frozen python -m scripts.lumen_backup verify --container "$PG_CONTAINER" --root "$RUNNER_TEMP/sets" | tee "$RUNNER_TEMP/restore.json"
+          python -c 'import json,sys; assert json.load(open(sys.argv[1]))["active_local_media_checked"] > 0' "$RUNNER_TEMP/restore.json"
       - name: Backend regression
         working-directory: backend
         env:

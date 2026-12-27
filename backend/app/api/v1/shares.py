@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import mimetypes
-from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import func, or_, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.attributes import flag_modified
@@ -38,6 +36,7 @@ from app.models.thread import Thread
 from app.models.user import User
 from app.models.voice_clone import UserVoiceClone
 from app.schemas.canvas import CanvasRead, EdgeRead, NodeRead, ThreadRead
+from app.services.canvas_clone import copy_canvas_media, public_team_asset_keys, remap_derived_links
 from app.services.timeline_spec import remap_timeline_node_ids, strip_timeline_snapshots
 from app.storage import StoredObject, get_storage_provider
 from app.storage.auth import (
@@ -45,9 +44,16 @@ from app.storage.auth import (
     is_internal_storage_url,
     is_storage_object_key_authorized,
 )
-from app.storage.base import StorageObjectTooLargeError, cleanup_orphan_storage_keys
+from app.storage.base import cleanup_orphan_storage_keys
 
 router = APIRouter(prefix="/canvases", tags=["canvas-shares"])
+
+_DERIVED_MEDIA = {
+    "dubbed_video_url": "video",
+    "first_frame_url": "image",
+    "subtitle_srt_url": "text",
+    "subtitle_source_srt_url": "text",
+}
 
 
 def _scrub_private_style_preset_ids(pb: Any) -> Any:
@@ -348,6 +354,9 @@ async def clone_canvas_to_personal(
                             _register_candidate(item_u, media_type=pl_mtype, title=sn.title or plkey)
 
         out_src = sn.output if isinstance(sn.output, dict) else {}
+        for field, kind in _DERIVED_MEDIA.items():
+            if out_src.get(field):
+                _register_candidate(str(out_src[field]), media_type=kind, title=sn.title or kind)
         raw_out_url = str(out_src.get("url") or "").strip()
         raw_out_key = str(out_src.get("object_key") or "").strip() or None
         raw_out_mime = str(out_src.get("mime_type") or "").strip() or None
@@ -381,6 +390,9 @@ async def clone_canvas_to_personal(
             for ver in out_src["versions"]:
                 if not isinstance(ver, dict):
                     continue
+                for field, kind in _DERIVED_MEDIA.items():
+                    if ver.get(field):
+                        _register_candidate(str(ver[field]), media_type=kind, title=sn.title or kind)
                 v_url = str(ver.get("url") or "").strip()
                 v_key = str(ver.get("object_key") or "").strip() or None
                 v_mime = str(ver.get("mime_type") or raw_out_mime or "").strip() or None
@@ -412,72 +424,34 @@ async def clone_canvas_to_personal(
                             _register_candidate(vex_u, media_type="image", title=sn.title or "组图")
 
     # ── Pass 1 (Read / Authorize): authorize every unique source key before releasing DB tx ──
-    asset_canvas_cache: dict[str, Canvas | None] = {}
+    # Fast paths are the same grants as the public-share fallback. Never
+    # impersonate a team editor or bypass private voice restrictions.
+    public_team_assets = (
+        await public_team_asset_keys(db, src_id, src_team_id, list(candidate_media))
+        if is_shared and src_space_type == "team"
+        else set()
+    )
 
     async def _can_clone_storage_key(src_key: str) -> bool:
         if is_cross_user_clone and is_personal_voice_clone_storage_url(src_key):
             return False
-        # 1. Caller themselves is authorized to read this storage key
-        if await is_storage_object_key_authorized(
+        if is_shared:
+            key_lower = src_key.lower()
+            if key_lower.startswith(f"canvas/{src_id.lower()}/"):
+                return True
+            if src_space_type == "personal" and src_user_id and key_lower.startswith(f"users/{src_user_id.lower()}/"):
+                return True
+            if key_lower in public_team_assets:
+                return True
+        return await is_storage_object_key_authorized(
             src_key,
             db=db,
             requester_user_id=current_user.id,
             canvas_id=src_id,
             allow_unauthenticated_same_canvas=False,
-        ):
-            return True
+        )
 
-        # 2. Only publicly shared canvases grant cross-user media cloning beyond caller's own ACL
-        if not is_shared:
-            return False
-
-        key_lower = src_key.lower()
-        # 2a. Media strictly scoped to the shared canvas itself (`canvas/{src_id}/...`)
-        if key_lower.startswith(f"canvas/{src_id.lower()}/"):
-            return True
-
-        # 2b. Personal public canvas: only `src_user_id` could edit it, so owner-scoped uploads
-        #     placed on `src` (`users/{src_user_id}/...`) were legitimately shared by `src_user_id`.
-        if src_space_type == "personal":
-            return bool(src_user_id and key_lower.startswith(f"users/{src_user_id.lower()}/"))
-
-        # 2c. Team public canvas: NEVER impersonate `src_user_id` (other team editors can PATCH
-        #     nodes on `src`). Allow only Assets explicitly bound to `src_id` or saved to `src_team_id`.
-        if src_space_type == "team":
-            matching_assets = (
-                await db.scalars(
-                    select(Asset).where(
-                        or_(
-                            Asset.object_key == src_key,
-                            func.lower(Asset.object_key) == key_lower,
-                        )
-                    )
-                )
-            ).all()
-            for ast in matching_assets:
-                if ast.canvas_id == src_id:
-                    return True
-                ast_meta = dict(ast.meta or {})
-                if (
-                    src_team_id
-                    and ast_meta.get("space_type") == "team"
-                    and bool(ast_meta.get("saved"))
-                    and not ast_meta.get("deleted_from_library")
-                ):
-                    ast_team_id = str(ast_meta.get("team_id") or "").strip() or None
-                    if not ast_team_id and ast.canvas_id:
-                        if ast.canvas_id not in asset_canvas_cache:
-                            asset_canvas_cache[ast.canvas_id] = await db.get(Canvas, ast.canvas_id)
-                        ast_cvs = asset_canvas_cache[ast.canvas_id]
-                        if ast_cvs is not None and ast_cvs.space_type == "team" and ast_cvs.team_id:
-                            ast_team_id = ast_cvs.team_id
-                    if ast_team_id == src_team_id:
-                        return True
-        return False
-
-    key_auth_map: dict[str, bool] = {}
-    for src_key in candidate_media:
-        key_auth_map[src_key] = await _can_clone_storage_key(src_key)
+    authorized = {key: spec for key, spec in candidate_media.items() if await _can_clone_storage_key(key)}
 
     is_same_owner_team_clone = bool(src_space_type == "team" and not is_cross_user_clone)
     owned_vcl_ids: set[str] = set()
@@ -549,34 +523,7 @@ async def clone_canvas_to_personal(
 
     try:
         # Pass 2: strictly tx-free storage copies
-        for src_key, (mtype, mime_hint, mtitle) in candidate_media.items():
-            if not key_auth_map.get(src_key, False):
-                continue
-            try:
-                raw_bytes = await storage.get_bytes(src_key, max_bytes=150 * 1024 * 1024)
-            except (StorageObjectTooLargeError, Exception):
-                continue
-            if raw_bytes is None:
-                continue
-
-            eff_ct = (
-                (mime_hint or "").split(";", 1)[0].strip().lower()
-                or mimetypes.guess_type(src_key)[0]
-                or "application/octet-stream"
-            )
-            dst_key = storage.build_object_key(
-                category=f"canvas/{new_canvas_id}/cloned",
-                filename=Path(src_key).name,
-                content_type=eff_ct,
-            )
-            stored = await storage.put_bytes(raw_bytes, object_key=dst_key, content_type=eff_ct)
-            uploaded_dst_keys.append(stored.object_key)
-            cloned_media_map[src_key] = (
-                stored,
-                generate_id("ast"),
-                mtype if mtype in ("image", "video", "audio", "text") else "image",
-                mtitle or Path(src_key).name,
-            )
+        cloned_media_map = await copy_canvas_media(storage, new_canvas_id, authorized, uploaded_dst_keys)
 
         # Build cloned Canvas, settings, Nodes & Edges in memory using Pass 2 results
         new_cover_url = src_cover_url
@@ -593,6 +540,34 @@ async def clone_canvas_to_personal(
         for sn in src_nodes:
             prefix = "nod_grp" if (sn.config or {}).get("is_group") else "nod"
             id_map[sn.id] = generate_id(prefix)
+
+        edge_map = {
+            edge.id: generate_id("edg")
+            for edge in src_edges
+            if edge.source_node_id in id_map and edge.target_node_id in id_map
+        }
+        if isinstance(cloned_settings.get("comments"), list):
+            comments = []
+            for item in cloned_settings["comments"]:
+                if isinstance(item, dict):
+                    comment = dict(item)
+                    ref = str(comment.pop("node_id", "") or "")
+                    if ref in id_map:
+                        comment["node_id"] = id_map[ref]
+                    comments.append(comment)
+            cloned_settings["comments"] = comments
+
+        def _remap_derivatives(output: dict[str, Any]) -> None:
+            remap_derived_links(output, id_map, edge_map)
+            for field in _DERIVED_MEDIA:
+                url = str(output.get(field) or "").strip()
+                if not url:
+                    continue
+                media = _lookup_cloned(url)
+                if media:
+                    output[field] = media[0].public_url
+                elif _should_strip_uncloned_internal_ref(url) or is_ark_asset_uri(url):
+                    output.pop(field, None)
 
         if isinstance(cloned_settings.get("character_cards"), list):
             source_cards = (
@@ -776,6 +751,7 @@ async def clone_canvas_to_personal(
                     else dict(sn.output or {})
                 )
             )
+            _remap_derivatives(out_copy)
             raw_out_url = str(out_copy.get("url") or "").strip()
             raw_out_key = str(out_copy.get("object_key") or "").strip() or None
             if raw_out_url or raw_out_key:
@@ -829,6 +805,7 @@ async def clone_canvas_to_personal(
                         new_versions.append(ver)
                         continue
                     v_copy = _scrub_same_owner_team_output_dict(ver) if is_same_owner_team_clone else dict(ver)
+                    _remap_derivatives(v_copy)
                     v_url = str(v_copy.get("url") or "").strip()
                     v_key = str(v_copy.get("object_key") or "").strip() or None
                     if v_url or v_key:
@@ -837,6 +814,7 @@ async def clone_canvas_to_personal(
                             v_stored, v_asset_id = cl_v
                             v_copy["url"] = v_stored.public_url
                             v_copy["object_key"] = v_stored.object_key
+                            v_copy["storage_provider"] = v_stored.provider
                             if "asset_id" in v_copy:
                                 v_copy["asset_id"] = v_asset_id
                             if not v_copy.get("thumbnail_url") or v_copy.get("thumbnail_url") == v_url:
@@ -905,7 +883,7 @@ async def clone_canvas_to_personal(
         for se in src_edges:
             if se.source_node_id in id_map and se.target_node_id in id_map:
                 ne = CanvasEdge(
-                    id=generate_id("edg"),
+                    id=edge_map[se.id],
                     canvas_id=new_canvas_id,
                     source_node_id=id_map[se.source_node_id],
                     target_node_id=id_map[se.target_node_id],
@@ -919,7 +897,7 @@ async def clone_canvas_to_personal(
         new_canvas = Canvas(
             id=new_canvas_id,
             user_id=current_user.id,
-            title=f"{src_title} (副本)",
+            title=f"{src_title[:195]} (副本)",
             description=src_description,
             space_type="personal",
             folder_id=None,
@@ -968,8 +946,6 @@ async def clone_canvas_to_personal(
         if uploaded_dst_keys:
             await cleanup_orphan_storage_keys(storage, uploaded_dst_keys)
         raise
-
-    await db.refresh(new_canvas, attribute_names=["created_at", "updated_at"])
 
     cloned_node_reads = [NodeRead.model_validate(n) for n in new_nodes]
     for nr in cloned_node_reads:

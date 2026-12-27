@@ -369,13 +369,16 @@ export function estimateGenerationCostCny(
     const resStr = String(p.resolution || '720p').trim().toLowerCase();
     const hasExplicitDur =
       p.duration !== undefined && p.duration !== null && String(p.duration).trim() !== '';
-    const rawAudioDur = p.audio_drive_duration || p.duration_sec || p.audio_duration || p.estimated_duration;
+    const drive = numericParam(p.audio_drive_duration);
+    const mode = String(p.omni_reference_task_type || p.video_mode || '').trim().toLowerCase();
+    const rawAudioDur = drive > 0 ? (mode === 'first_last' ? undefined : Math.ceil(drive))
+      : p.duration_sec || p.audio_duration || p.estimated_duration;
     const hasRawAudioDur =
       rawAudioDur !== undefined && rawAudioDur !== null && String(rawAudioDur).trim() !== '';
 
     if (isWan22S2vModel(normalizedSpec)) {
       // S2V bills fractional seconds from the driving audio before node duration.
-      const raw = rawAudioDur || p.duration;
+      const raw = 'audio_drive_duration' in p ? p.audio_drive_duration || 5 : rawAudioDur || p.duration;
       const seconds = numericParam(raw);
       const dur = Math.max(1, Math.min(20,
         seconds > 0 ? seconds : coerceDurationSec(raw, 5),
@@ -441,9 +444,7 @@ export function estimateGenerationCostCny(
       } else if (hasRawAudioDur) {
         dur = Math.max(3, Math.min(45, coerceDurationSec(rawAudioDur, 5)));
       }
-      const isDraft45 =
-        draft || resStr.includes('480') ||
-        String(p.kling_mode || p.mode || '').trim().toLowerCase() === 'draft';
+      const isDraft45 = draft || resStr === '480p';
       const rate = isDraft45
         ? ESTIMATED_TARIFF_CNY.kling45PerSec['480p']
         : ESTIMATED_TARIFF_CNY.kling45PerSec['1080p'];

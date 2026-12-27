@@ -1,0 +1,20 @@
+{
+  "splits": [
+    { "speed": 0.5, "hold": 0, "at": 0.15, "ok": false },
+    { "speed": 0.5, "hold": 0, "at": 0.2, "ok": true },
+    { "speed": 1, "hold": 0, "at": 0.125, "ok": false },
+    { "speed": 1, "hold": 0, "at": 3.85, "ok": false },
+    { "speed": 1, "hold": 0.5, "at": 3.85, "ok": true },
+    { "speed": 1, "hold": 0.5, "at": 4.2, "ok": false },
+    { "speed": 2, "hold": 0, "at": 1.85, "ok": false },
+    { "speed": 2, "hold": 0, "at": 1.8, "ok": true }
+  ],
+  "transitions": [
+    { "seconds": 0.03, "total": 8, "voice": 4.5 },
+    { "seconds": 1, "total": 7, "voice": 3.5 }
+  ],
+  "bilingual": "# 翻配双语字幕 (SRT)\n\n## 目标语言字幕\n\n1\n00:00:00,000 --> 00:00:02,000\nHello\n\n## 源语言字幕\n\n1\n00:00:00,000 --> 00:00:02,000\n你好",
+  "multiline": "1\n00:00:00,240 --> 00:00:01,130\n寄给明天\n请看[1-3]页\n2\n00:00:01,380 --> 00:00:03,300\n海[2024-2025]",
+  "residue": ["寄[410-540]给[540-750]明[750-1130]天", "寄[0.41-0.54]给[0.54-0.75]明[0.75-1.13]天", "寄[1-1.5]给"],
+  "project": { "length": 120, "fps": 24, "music": 0.5, "frames": 2880, "repeats": 240 }
+}

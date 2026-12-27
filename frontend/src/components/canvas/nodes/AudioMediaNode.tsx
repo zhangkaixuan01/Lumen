@@ -88,6 +88,7 @@ import {
   isCosyVoiceAudioModel,
   isMiniMaxMusicModel,
   isMiniMaxSpeechModel,
+  audioLengthWarning,
   isNodeModelProviderConfigured,
   isQwen3TtsVcModel,
   isSeedAudio15Model,
@@ -128,8 +129,8 @@ import {
   probeLocalAudioDuration,
 } from './audioNodeRules';
 import { WAVEFORM_BAR_HEIGHTS, formatAudioTime, AudioPlaybackScrubber } from './AudioPlaybackScrubber';
-import { uploadTimedMedia } from './shared/uploadTimedMedia';
-import { isEligibleMediaDrag } from '@/lib/mediaNodeRules';
+import { uploadNodeMedia } from './shared/uploadNodeMedia';
+import { activeMediaVersion, isEligibleMediaDrag, isUploadedMedia } from '@/lib/mediaNodeRules';
 import { captureMediaTarget } from './shared/mediaTarget';
 import { useMediaNodeActions } from './shared/useMediaNodeActions';
 import { MediaComposerToolbar } from './shared/MediaComposerToolbar';
@@ -585,18 +586,9 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     typeof rawOutputMeta?.versions_count === 'number' ? rawOutputMeta.versions_count : undefined;
   const versionsTrimmed = Boolean(rawOutputMeta?.versions_trimmed);
   const activeVersion = data.output?.active_version ?? versions.length;
-  const activeVerItem =
-    versions.find((v) => v.version === activeVersion) ?? versions[versions.length - 1];
+  const activeVerItem = activeMediaVersion(data.output);
 
-  const isUploadedAudio =
-    hasAudio &&
-    (Boolean(data.params?.is_uploaded) ||
-      Boolean(
-        activeVerItem?.prompt &&
-          /^(本地上传|拖入上传|粘贴上传|上传素材):/.test(activeVerItem.prompt),
-      ));
-
-
+  const isUploadedAudio = hasAudio && isUploadedMedia(data);
   const canEditAudioDictation =
     canEditActiveCanvas &&
     !data.locked &&
@@ -629,7 +621,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       ? 'lumen-anim-popover-tl top-full mt-1.5'
       : 'lumen-anim-popover-up-left bottom-full mb-1.5';
 
-  const plannedAudioPromptText = (localPrompt || data.prompt || '').trim();
+  const plannedAudioPromptText = localPrompt.trim();
   const rawAudioDataRec = data as unknown as Record<string, unknown>;
   const rawAudioCfgRec =
     rawAudioDataRec.config && typeof rawAudioDataRec.config === 'object'
@@ -697,7 +689,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       output: rawOutRec,
       params: data.params ?? null,
       title: data.title,
-      prompt: localPrompt || data.prompt,
+      prompt: localPrompt,
     }) ?? purpose;
   const displayPurposeMeta =
     AUDIO_PURPOSE_OPTIONS.find((p) => p.id === displayAudioPurpose) ?? activePurposeMeta;
@@ -1036,7 +1028,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     data.output?.transcript ||
     data.output?.text ||
     activeVerItem?.text ||
-    data.prompt ||
+    (!isUploadedAudio && data.prompt) ||
     ''
   ).trim();
 
@@ -1143,7 +1135,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       });
       return;
     }
-    await uploadTimedMedia(id, data, file, probeLocalAudioDuration);
+    await uploadNodeMedia(id, data, file, probeLocalAudioDuration);
   };
 
   const handleDropFileOnNode = async (e: DragEvent<HTMLDivElement>) => {
@@ -1220,18 +1212,19 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       return;
     }
 
-    const rawPromptToRun = isDubbingMode ? '' : localPrompt.trim() || (data.prompt ?? '').trim();
-    const lyricsToRun =
-      isMiniMaxMusic && !isInstrumental
-        ? localLyricsRef.current.trim() ||
-          (typeof data.params?.lyrics === 'string' ? data.params.lyrics.trim() : '')
-        : '';
+    const rawPromptToRun = isDubbingMode ? '' : localPrompt.trim();
+    const lyricsToRun = isMiniMaxMusic && !isInstrumental ? localLyricsRef.current.trim() : '';
     if (!isDubbingMode && !isSeparateMode) {
       if (isMiniMaxMusic) {
         if (!rawPromptToRun && !lyricsToRun && !isInstrumental) return;
       } else if (!rawPromptToRun) {
         return;
       }
+    }
+    const lengthWarning = audioLengthWarning(selectedModel, rawPromptToRun, purpose);
+    if (lengthWarning) {
+      showToast(lengthWarning, 'warning');
+      return;
     }
     const promptToRun = rawPromptToRun;
 
@@ -2502,7 +2495,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                     setPromptExpanded(false);
                     return;
                   }
-                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                     e.preventDefault();
                     void handleRunGenerate();
                   }
@@ -3855,16 +3848,8 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                   isSeparateMode
                     ? hasUpstreamAudioRef
                     : isMiniMaxMusic
-                      ? Boolean(
-                          localPrompt.trim() ||
-                            (data.prompt ?? '').trim() ||
-                            (!isInstrumental &&
-                              (localLyrics.trim() ||
-                                (typeof data.params?.lyrics === 'string' &&
-                                  data.params.lyrics.trim()))) ||
-                            isInstrumental,
-                        )
-                      : Boolean(localPrompt.trim() || (data.prompt ?? '').trim())
+                      ? Boolean(localPrompt.trim() || localLyrics.trim() || isInstrumental)
+                      : Boolean(localPrompt.trim())
                 }
                 sendTitle={
                   isSeparateMode ? '开始音频分轨 (Enter)' : '生成音频 (Enter)'
@@ -3872,10 +3857,10 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                 onSend={() => void handleRunGenerate()}
                 polishing={polishing}
                 polishDisabled={
-                  isSeparateMode || !(localPrompt.trim() || (data.prompt ?? '').trim())
+                  isSeparateMode || !localPrompt.trim()
                 }
                 onPolish={() => {
-                  const raw = localPrompt.trim() || (data.prompt ?? '').trim();
+                  const raw = localPrompt.trim();
                   if (!raw || isBusy || polishing || !canMutateNode) return;
                   const curStatus = useRuntimeStore.getState().providerStatus;
                   if (

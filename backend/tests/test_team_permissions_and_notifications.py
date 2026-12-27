@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.core.database import get_db, init_db_tables
 from app.main import app
 from app.models import Base
+from app.models.collaboration import UserNotification
 
 
 @pytest.mark.asyncio
@@ -73,6 +75,45 @@ async def test_team_membership_edit_permissions_inheritance_revocation_and_notif
             carol_id, h_carol = await _reg("membercarol01", "分镜小卡", "carol@example.com")
             outsider_id, h_outsider = await _reg("outsiderx01", "路人甲")
             assert outsider_id
+
+            # More than a page shares a timestamp. Unread and unfiltered keysets remain independent.
+            timestamp = datetime.now(UTC)
+            async with session_factory() as inbox:
+                inbox.add_all(
+                    [
+                        UserNotification(
+                            id=f"ntf_page_{i:03}",
+                            recipient_user_id=outsider_id,
+                            kind="edit_request",
+                            title="归档申请",
+                            created_at=timestamp,
+                            is_read=i % 3 == 0,
+                        )
+                        for i in range(80)
+                    ]
+                )
+                await inbox.commit()
+            for unread_only in (False, True):
+                expected = [f"ntf_page_{i:03}" for i in reversed(range(80)) if not unread_only or i % 3]
+                first_page = (
+                    await client.get(
+                        "/api/v1/notifications",
+                        params={"unread_only": unread_only},
+                        headers=h_outsider,
+                    )
+                ).json()
+                assert first_page["unread_count"] == 53
+                assert len(first_page["items"]) == 40
+                second_page = (
+                    await client.get(
+                        "/api/v1/notifications",
+                        params={"unread_only": unread_only, **first_page["next_cursor"]},
+                        headers=h_outsider,
+                    )
+                ).json()
+                assert second_page["next_cursor"] is None
+                assert [row["id"] for row in first_page["items"] + second_page["items"]] == expected
+            assert (await client.get("/api/v1/notifications?before_id=partial", headers=h_outsider)).status_code == 400
 
             # Owner creates default team + project folder + 2 canvases inside folder + 1 root canvas
             owner_teams = (await client.get("/api/v1/teams", headers=h_owner)).json()
@@ -298,6 +339,27 @@ async def test_team_membership_edit_permissions_inheritance_revocation_and_notif
             assert req_c1.status_code == 200
             req_c1_id = req_c1.json()["id"]
 
+            first_request = (await client.get("/api/v1/notifications", headers=h_owner)).json()["items"][0]
+            async with session_factory() as inbox:
+                inbox.add_all(
+                    [
+                        UserNotification(
+                            id=f"ntf_other_{i:03}",
+                            recipient_user_id=owner_id,
+                            kind="edit_request",
+                            title="已处理的申请",
+                            is_read=True,
+                            payload={"request_id": f"other_{i}"},
+                        )
+                        for i in range(510)
+                    ]
+                )
+                await inbox.commit()
+            archive = (await client.get("/api/v1/notifications?limit=200", headers=h_owner)).json()
+            assert len(archive["items"]) == 200
+            assert archive["next_cursor"] is not None
+            assert first_request["id"] not in {n["id"] for n in archive["items"]}
+
             # Re-submitting while pending updates message in place without duplicating pending rows
             req_c1_dup = await client.post(
                 "/api/v1/permissions/requests",
@@ -306,6 +368,9 @@ async def test_team_membership_edit_permissions_inheritance_revocation_and_notif
             )
             assert req_c1_dup.status_code == 200
             assert req_c1_dup.json()["id"] == req_c1_id
+            renewed = (await client.get("/api/v1/notifications", headers=h_owner)).json()["items"][0]
+            assert renewed["id"] == first_request["id"]
+            assert renewed["body"] == "补充机甲设定草图"
 
             owner_unread = (await client.get("/api/v1/notifications/unread-count", headers=h_owner)).json()
             assert owner_unread["unread_count"] == 1
@@ -378,14 +443,79 @@ async def test_team_membership_edit_permissions_inheritance_revocation_and_notif
             snap_pending = (await client.get(f"/api/v1/canvases/{ep1_id}/runtime-snapshot", headers=h_bob)).json()
             assert snap_pending["pending_request_id"] == req_bob_id
 
+            approval_url = f"/api/v1/permissions/requests/{req_bob_id}/resolve"
+            authorization = {"action": "approve", "grant_scope": "folder", "expected_folder_id": fld_id}
+            missing = await client.post(
+                approval_url,
+                headers=h_owner,
+                json={"action": "approve", "grant_scope": "folder"},
+            )
+            assert missing.status_code == 409
+            moved_folder = (
+                await client.post(
+                    "/api/v1/folders",
+                    headers=h_owner,
+                    json={"name": "新项目", "space_type": "team", "team_id": team_id},
+                )
+            ).json()["id"]
+            for target_folder in (moved_folder, None, fld_id):
+                moved = await client.patch(
+                    f"/api/v1/canvases/{ep1_id}",
+                    headers=h_owner,
+                    json={"folder_id": target_folder},
+                )
+                assert moved.status_code == 200
+                if target_folder == fld_id:
+                    break
+                refreshed = (await client.get("/api/v1/notifications", headers=h_owner)).json()["items"][0]
+                assert refreshed["payload"]["folder_id"] == fld_id
+                assert refreshed["payload"]["folder_changed"]
+                assert not refreshed["payload"]["can_grant_folder"]
+                stale = await client.post(approval_url, headers=h_owner, json=authorization)
+                assert stale.status_code == 409
+                assert not (await client.get(f"/api/v1/folders/{moved_folder}", headers=h_bob)).json()["can_edit"]
+                pending = (await client.get(f"/api/v1/canvases/{ep1_id}", headers=h_bob)).json()
+                assert not pending["can_edit"]
+                assert pending["pending_request_id"] == req_bob_id
+
+            # Target deleted while the approval popover was open: no grant and no live actions.
+            ephemeral = (
+                await client.post(
+                    "/api/v1/canvases",
+                    headers=h_owner,
+                    json={"title": "将删除的画布", "folder_id": moved_folder},
+                )
+            ).json()["id"]
+            dismissed = (
+                await client.post(
+                    "/api/v1/permissions/requests",
+                    headers=h_bob,
+                    json={"resource_type": "canvas", "resource_id": ephemeral},
+                )
+            ).json()["id"]
+            assert (await client.delete(f"/api/v1/folders/{moved_folder}", headers=h_owner)).status_code == 204
+            stale_resolve = await client.post(
+                f"/api/v1/permissions/requests/{dismissed}/resolve",
+                headers=h_owner,
+                json={**authorization, "expected_folder_id": moved_folder},
+            )
+            assert stale_resolve.status_code == 404
+            dismissed_notice = (await client.get("/api/v1/notifications", headers=h_owner)).json()["items"][0]
+            assert dismissed_notice["payload"]["request_id"] == dismissed
+            assert dismissed_notice["payload"]["request_status"] == "rejected"
+            assert dismissed_notice["is_read"]
+
             approve_bob_folder = await client.post(
                 f"/api/v1/permissions/requests/{req_bob_id}/resolve",
                 headers=h_owner,
-                json={"action": "approve", "grant_scope": "folder"},
+                json=authorization,
             )
             assert approve_bob_folder.status_code == 200
             assert approve_bob_folder.json()["resolved_scope"] == "folder"
             bob_folder_grant_id = approve_bob_folder.json()["grant_id"]
+            raced = (await client.post(approval_url, headers=h_owner, json={"action": "reject"})).json()
+            assert raced["status"] == "approved"
+            assert raced["grant_scope"] == "folder"
 
             # Both `ep1_id` AND `ep2_id` AND `fld_id` are now editable by Bob!
             for cid in (ep1_id, ep2_id):
@@ -912,11 +1042,24 @@ async def test_ex_member_reassignment_invite_masking_cross_team_assets_move_clea
                         headers=mgr_hdr,
                     )
                 ).json()
-                assert any(r["request_id"] == req_carol_id for r in collabs["pending_requests"])
+                pending = next(r for r in collabs["pending_requests"] if r["request_id"] == req_carol_id)
+                assert pending["can_grant_folder"] is (mgr_hdr != h_bob)
+                assert pending["folder_id"] == fld_f_id
+                n = (await client.get("/api/v1/notifications", headers=mgr_hdr)).json()["items"][0]["payload"]
+                assert n["can_grant_folder"] is (mgr_hdr != h_bob)
+                assert n["can_resolve"]
                 unread = (await client.get("/api/v1/notifications/unread-count", headers=mgr_hdr)).json()[
                     "unread_count"
                 ]
                 assert unread >= 1
+
+            denied_upgrade = await client.post(
+                f"/api/v1/permissions/requests/{req_carol_id}/resolve",
+                headers=h_bob,
+                json={"action": "approve", "grant_scope": "folder", "expected_folder_id": fld_f_id},
+            )
+            assert denied_upgrade.status_code == 403
+            assert not (await client.get(f"/api/v1/canvases/{cvs_sib_id}", headers=h_carol)).json()["can_edit"]
 
             # Folder Owner approves Carol's request -> marks ALL managers' request notifications read!
             res_approve = await client.post(

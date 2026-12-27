@@ -1,3 +1,4 @@
+import { listenForNotifications } from './notificationStream';
 import { create, type StoreApi, type UseBoundStore } from 'zustand';
 import {
   fetchNotificationsApi,
@@ -5,7 +6,8 @@ import {
   markAllNotificationsReadApi,
   markNotificationReadApi,
   resolveEditRequestApi,
-  subscribeNotificationStream,
+  type NotificationCursor,
+  type ResolveEditRequestResponse,
 } from '@/lib/api';
 import { getOrCreateDevSingleton } from '@/store/devSingleton';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
@@ -16,6 +18,11 @@ interface NotificationStoreState {
   unreadCount: number;
   loading: boolean;
   bellOpen: boolean;
+  unreadOnly: boolean;
+  listError: 'refresh' | 'more' | null;
+  nextCursor: NotificationCursor | null;
+  setUnreadOnly: (value: boolean) => Promise<NotificationItem[]>;
+  loadMore: () => Promise<NotificationItem[]>;
   resolvingIds: Record<string, boolean>;
 
   setBellOpen: (open: boolean) => void;
@@ -29,7 +36,8 @@ interface NotificationStoreState {
     requestId: string,
     action: 'approve' | 'reject',
     grantScope?: 'canvas' | 'folder',
-  ) => Promise<void>;
+    expectedFolderId?: string,
+  ) => Promise<ResolveEditRequestResponse | undefined>;
   resetNotifications: () => void;
 }
 
@@ -76,7 +84,9 @@ export const useNotificationStore: UseBoundStore<StoreApi<NotificationStoreState
         notifBag.pendingTrailingRefreshGen = generation;
       };
 
-      const runRefreshNotifications = async (): Promise<NotificationItem[]> => {
+      const runRefreshNotifications = async (more = false): Promise<NotificationItem[]> => {
+        const { nextCursor, loading, unreadOnly } = get();
+        if (more && (!nextCursor || loading)) return get().items;
         const generation = notifBag.activeStreamGeneration;
         if (notifBag.inFlightMutations > 0) {
           deferRefresh(generation);
@@ -86,12 +96,27 @@ export const useNotificationStore: UseBoundStore<StoreApi<NotificationStoreState
         const request = ++listSequence;
         const countRequest = ++countSequence;
         const current = () => generation === notifBag.activeStreamGeneration && request === listSequence;
-        if (!get().items.length) set({ loading: true });
+        set({ loading: true });
         try {
-          const list = await fetchNotificationsApi(40);
+          const depth = more || !get().bellOpen ? 40 : Math.max(40, get().items.length);
+          const list = await fetchNotificationsApi(Math.min(200, depth), {
+            cursor: more ? nextCursor : null, unreadOnly,
+          });
           if (!current()) return get().items;
+          // A read receipt should not collapse an open inbox back to its first 200 rows.
+          while (list.next_cursor && list.items.length < depth && depth > 200) {
+            if (mutation !== notifBag.notifMutationSeq) break;
+            const page = await fetchNotificationsApi(Math.min(200, depth - list.items.length), {
+              cursor: list.next_cursor, unreadOnly,
+            });
+            if (!current()) return get().items;
+            list.next_cursor = page.next_cursor;
+            if (!page.items.length) break;
+            list.items = [...list.items, ...page.items];
+          }
           // Current servers include the total, even for a truncated first page.
-          const items = list.items ?? [];
+          const rows = more ? [...get().items, ...list.items] : list.items;
+          const items = [...new Map(rows.map((n) => [n.id, n])).values()];
           const count = list.unread_count ??
             (await fetchUnreadNotificationCountApi().catch(() => null))?.unread_count ??
             items.filter((n) => !n.is_read).length;
@@ -103,9 +128,13 @@ export const useNotificationStore: UseBoundStore<StoreApi<NotificationStoreState
             }
             return runRefreshNotifications();
           }
-          set({ items, ...(countRequest === countSequence ? { unreadCount: Math.max(0, count) } : {}) });
+          set({
+            items, nextCursor: list.next_cursor ?? null, listError: null,
+            ...(countRequest === countSequence ? { unreadCount: Math.max(0, count) } : {}),
+          });
           return items;
         } catch {
+          if (current()) set({ listError: more ? 'more' : 'refresh' });
           return get().items;
         } finally {
           if (current() && get().loading) set({ loading: false });
@@ -139,7 +168,8 @@ export const useNotificationStore: UseBoundStore<StoreApi<NotificationStoreState
             const decrease = Number(state.items.some((item) => item.id === id && !item.is_read));
             return {
               items: state.items.map((item) => item.is_read || (id && item.id !== id)
-                ? item : { ...item, is_read: true }),
+                ? item : { ...item, is_read: true }).filter((item) => !state.unreadOnly || !item.is_read),
+              ...(!id && state.unreadOnly && { nextCursor: null }),
               unreadCount: id ? Math.max(0, state.unreadCount - decrease) : 0,
             };
           });
@@ -161,6 +191,9 @@ export const useNotificationStore: UseBoundStore<StoreApi<NotificationStoreState
       unreadCount: 0,
       loading: false,
       bellOpen: false,
+      unreadOnly: false,
+      nextCursor: null,
+      listError: null,
       resolvingIds: {},
 
       setBellOpen: (open) => set({ bellOpen: open }),
@@ -180,51 +213,20 @@ export const useNotificationStore: UseBoundStore<StoreApi<NotificationStoreState
           notifBag.streamSubscribers = 0;
           void get().refreshNotifications();
 
-          notifBag.activeStreamUnsub = subscribeNotificationStream((evt) => {
-            if (notifBag.activeStreamGeneration !== streamGen) return;
-            if (evt.type === 'notification.sync') {
-              if (notifBag.inFlightMutations > 0) {
-                deferRefresh(streamGen);
-                return;
-              }
-              if (typeof evt.unread_count === 'number') {
-                countSequence++;
-                set({ unreadCount: Math.max(0, evt.unread_count) });
-              }
-              return;
-            }
-
-            if (evt.type === 'notification.updated' || evt.type === 'notification.new') {
-              const prevUnread = get().unreadCount;
-              const prevKnownIds = new Set(get().items.map((n) => n.id));
-              if (get().bellOpen || evt.type === 'notification.new') {
-                void get()
-                  .refreshNotifications()
-                  .then((latestItems) => {
-                    if (notifBag.activeStreamGeneration !== streamGen) return;
-                    const nextUnread = get().unreadCount;
-                    if (nextUnread > prevUnread || evt.type === 'notification.new') {
-                      const newestUnread =
-                        latestItems.find((n) => !n.is_read && !prevKnownIds.has(n.id)) ??
-                        latestItems.find((n) => !n.is_read);
-                      if (newestUnread?.title) {
-                        useRuntimeStore.getState().showToast(newestUnread.title, 'info');
-                      } else if (nextUnread > prevUnread) {
-                        useRuntimeStore.getState().showToast('收到新的协作通知', 'info');
-                      }
-                    }
-                  });
-              } else {
-                void get()
-                  .refreshUnreadCount()
-                  .then((nextUnread) => {
-                    if (notifBag.activeStreamGeneration !== streamGen) return;
-                    if (nextUnread > prevUnread) {
-                      useRuntimeStore.getState().showToast('收到新的协作通知', 'info');
-                    }
-                  });
-              }
-            }
+          notifBag.activeStreamUnsub = listenForNotifications({
+            current: () => notifBag.activeStreamGeneration === streamGen,
+            state: get,
+            refreshList: () => get().refreshNotifications(),
+            refreshCount: () => get().refreshUnreadCount(),
+            setCount: (count) => {
+              countSequence++;
+              set({ unreadCount: count });
+            },
+            deferIfMutating: () => {
+              if (!notifBag.inFlightMutations) return false;
+              deferRefresh(streamGen);
+              return true;
+            },
           });
         }
 
@@ -244,7 +246,13 @@ export const useNotificationStore: UseBoundStore<StoreApi<NotificationStoreState
         };
       },
 
-      refreshNotifications: runRefreshNotifications,
+      refreshNotifications: () => runRefreshNotifications(),
+      loadMore: () => runRefreshNotifications(true),
+      setUnreadOnly: (value) => {
+        listSequence++;
+        set({ unreadOnly: value, nextCursor: null, items: [], listError: null });
+        return runRefreshNotifications();
+      },
 
       refreshUnreadCount: async () => {
         const genAtStart = notifBag.activeStreamGeneration;
@@ -278,7 +286,7 @@ export const useNotificationStore: UseBoundStore<StoreApi<NotificationStoreState
 
       markAllRead: () => markRead(),
 
-      resolveRequestInline: async (notificationId, requestId, action, grantScope) => {
+      resolveRequestInline: async (notificationId, requestId, action, grantScope, expectedFolderId) => {
         if (!requestId) return;
         const gen = notifBag.activeStreamGeneration;
         const key = notificationId || requestId;
@@ -288,15 +296,17 @@ export const useNotificationStore: UseBoundStore<StoreApi<NotificationStoreState
           resolvingIds: { ...s.resolvingIds, [key]: true },
         }));
 
+        notifBag.notifMutationSeq++;
+        notifBag.inFlightMutations++;
         try {
           const res = await resolveEditRequestApi(requestId, {
             action,
             ...(grantScope ? { grant_scope: grantScope } : {}),
+            ...(expectedFolderId ? { expected_folder_id: expectedFolderId } : {}),
           });
-          const nextStatus = action === 'approve' ? 'approved' : 'rejected';
+          const nextStatus = res.status;
+          const effectiveScope = nextStatus === 'approved' ? res.grant_scope ?? null : null;
           if (notifBag.activeStreamGeneration !== gen) return;
-          notifBag.notifMutationSeq += 1;
-
           let decremented = 0;
           set((s) => {
             const nextItems = s.items.map((item) => {
@@ -306,10 +316,6 @@ export const useNotificationStore: UseBoundStore<StoreApi<NotificationStoreState
               if (!item.is_read) {
                 decremented += 1;
               }
-              const effectiveScope =
-                res.grant_scope ??
-                grantScope ??
-                (item.payload?.resource_type === 'folder' ? 'folder' : 'canvas');
               return {
                 ...item,
                 is_read: true,
@@ -317,38 +323,31 @@ export const useNotificationStore: UseBoundStore<StoreApi<NotificationStoreState
                   ...item.payload,
                   request_status: nextStatus,
                   grant_scope: effectiveScope,
+                  resolved_scope: effectiveScope,
                 },
               };
             });
             const nextResolving = { ...s.resolvingIds };
             delete nextResolving[key];
             return {
-              items: nextItems,
+              items: s.unreadOnly ? nextItems.filter((item) => !item.is_read) : nextItems,
               unreadCount: Math.max(0, s.unreadCount - decremented),
               resolvingIds: nextResolving,
             };
           });
 
-          if (notificationId) {
-            notifBag.inFlightMutations += 1;
-            void markNotificationReadApi(notificationId)
-              .catch(() => {})
-              .finally(() => {
-                if (notifBag.activeStreamGeneration === gen) {
-                  notifBag.inFlightMutations = Math.max(0, notifBag.inFlightMutations - 1);
-                  flushTrailingRefreshIfReady(gen);
-                }
-              });
-          } else {
-            flushTrailingRefreshIfReady(gen);
-          }
+          // The resolution transaction already marks every matching notification read.
           if (typeof window !== 'undefined') {
             window.dispatchEvent(
               new CustomEvent('lumen:permissions-updated', {
-                detail: { request_id: requestId, action, grant_scope: grantScope },
+                detail: {
+                  request_id: requestId, action: nextStatus === 'approved' ? 'approve' : 'reject',
+                  grant_scope: effectiveScope,
+                },
               }),
             );
           }
+          return res;
         } catch (err) {
           if (notifBag.activeStreamGeneration !== gen) return;
           set((s) => {
@@ -357,6 +356,11 @@ export const useNotificationStore: UseBoundStore<StoreApi<NotificationStoreState
             return { resolvingIds: nextResolving };
           });
           throw err;
+        } finally {
+          if (notifBag.activeStreamGeneration === gen) {
+            notifBag.inFlightMutations--;
+            flushTrailingRefreshIfReady(gen);
+          }
         }
       },
 
@@ -368,6 +372,9 @@ export const useNotificationStore: UseBoundStore<StoreApi<NotificationStoreState
           unreadCount: 0,
           loading: false,
           bellOpen: false,
+          unreadOnly: false,
+          nextCursor: null,
+          listError: null,
           resolvingIds: {},
         });
       },

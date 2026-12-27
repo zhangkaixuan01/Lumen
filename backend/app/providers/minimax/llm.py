@@ -23,6 +23,7 @@ from app.core.config import Settings
 from app.providers._async_utils import (
     _close_client_safely,
     _current_loop_id,
+    before_submission,
     retire_replaced_client,
 )
 from app.providers._async_utils import (
@@ -251,6 +252,7 @@ class MiniMaxLLMProvider(LLMProvider):
                 retry_kwargs = dict(base_kwargs)
                 if fallback_extra:
                     retry_kwargs["extra_body"] = fallback_extra
+                await before_submission()
                 response = await client.chat.completions.create(**retry_kwargs)
         except APIStatusError as api_exc:
             err_body = getattr(api_exc, "body", None)
@@ -302,6 +304,11 @@ class MiniMaxLLMProvider(LLMProvider):
         return TextGenerationResult(
             provider=self.provider_name,
             model_id=req.model_id,
+            finish_reason=(
+                first_choice.get("finish_reason")
+                if isinstance(first_choice, dict)
+                else getattr(first_choice, "finish_reason", None)
+            ),
             text=clean_text,
             reasoning=reasoning_text or None,
             usage=usage,

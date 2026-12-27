@@ -46,7 +46,11 @@ async def db_metrics():
                 AgentRun.created_at >= now - timedelta(minutes=15), AgentRun.status == "failed"
             )
         )
+        newly_failed = await db.scalar(
+            select(func.count(AgentRun.id)).where(AgentRun.failed_at >= now - timedelta(minutes=15))
+        )
     return dict(
+        failures_observed_15m=newly_failed,
         sync_wait_s=max(0, int((now - oldest.replace(tzinfo=UTC)).total_seconds())) if oldest else 0,
         failed_runs_15m=failed,
     )
@@ -78,7 +82,13 @@ def local_metrics(root):
 
 
 def alarms(m):
-    limits = {"queue_wait_s": 300, "sync_wait_s": 180, "overdue_jobs": 0, "failed_runs_15m": 4}
+    limits = {
+        "queue_wait_s": 300,
+        "sync_wait_s": 180,
+        "overdue_jobs": 0,
+        "failed_runs_15m": 4,
+        "failures_observed_15m": 4,
+    }
     issues = [k for k, limit in limits.items() if m.get(k, 0) > limit]
     if not m.get("ready"):
         issues.append("not_ready")

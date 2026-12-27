@@ -12,6 +12,7 @@ import httpx
 from sqlalchemy import select
 
 from app.storage.base import StorageProvider, StoredObject, cleanup_orphan_storage_keys
+from app.storage.generation import current_uploads
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +43,11 @@ async def _upload_fresh(
             try:
                 upload = asyncio.create_task(send())
                 try:
-                    return await asyncio.shield(upload)
+                    stored = await asyncio.shield(upload)
+                    journal = current_uploads.get()
+                    if journal and journal.store is store:
+                        journal.keys.add(object_key)
+                    return stored
                 except asyncio.CancelledError:
                     await asyncio.gather(upload, return_exceptions=True)
                     raise

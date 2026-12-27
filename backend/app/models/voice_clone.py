@@ -64,7 +64,7 @@ class UserVoiceClone(TimestampMixin, Base):
     source_asset_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     source_audio_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     source_duration_sec: Mapped[float | None] = mapped_column(Float, nullable=True)
-    # "enrolling" | "ready" | "failed" | "deleted"
+    # "enrolling" | "ready" | "failed" | "deleting" | "delete_pending" | "deleted"
     status: Mapped[str] = mapped_column(String(24), default="enrolling", nullable=False)
     train_count: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     meta: Mapped[dict[str, Any]] = mapped_column(JSONType, default=dict, nullable=False)

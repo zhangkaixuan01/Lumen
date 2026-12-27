@@ -32,6 +32,7 @@ from app.agents.perception import (
 )
 from app.core.database import release_readonly_tx
 from app.core.events import CanvasEvent
+from app.core.media_versions import append_edit
 from app.models.asset import Asset
 from app.models.base import generate_id
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
@@ -44,6 +45,7 @@ from app.services.image_studio import (
     reset_subprocess_cancel_token,
     run_ffmpeg_killable,
 )
+from app.services.timeline_audio import duck_envelope
 from app.services.timeline_spec import (
     MediaRefInfo,
     TimelineBgmSpec,
@@ -292,7 +294,15 @@ def _run_ffmpeg_pipeline_sync(
         has_audio, _ = probed_clips[idx]
         target_seg_dur = planned_clip_durs[idx]
         pad_sec = pad_durations[idx]
-        c_vo_path, _ = per_clip_vo[idx]
+        c_vo_path, voice_duration = per_clip_vo[idx]
+        # Attenuate only the native track, before mixing in either narration bus.
+        # Global narration may already be in progress at a shot boundary.
+        native_filter = ""
+        if has_audio and clip_audio_mode == "duck":
+            start = fallback_dur_sum
+            envelope = duck_envelope([(0, global_vo_dur), (start, start + voice_duration)], offset=start)
+            if envelope:
+                native_filter = f"asetpts=PTS-STARTPTS,{envelope}"
         fallback_dur_sum += target_seg_dur
 
         vf_parts = [base_vf]
@@ -310,7 +320,7 @@ def _run_ffmpeg_pipeline_sync(
         if c_vo_path is not None:
             # Mix or attach per-shot voiceover directly onto this clip (padded cleanly to `target_seg_dur`)
             if has_audio and clip_audio_mode != "mute":
-                clip_vol_filter = "volume=-14dB," if clip_audio_mode == "duck" else ""
+                clip_vol_filter = f"{native_filter}," if native_filter else ""
                 fc = (
                     f"[0:a]{clip_vol_filter}apad=whole_dur={target_seg_dur:.3f}[ca];"
                     f"[1:a]apad=whole_dur={target_seg_dur:.3f}[va];"
@@ -385,8 +395,8 @@ def _run_ffmpeg_pipeline_sync(
                 ]
         elif has_audio and clip_audio_mode != "mute":
             af_parts: list[str] = []
-            if clip_audio_mode == "duck" and has_bgm_track and not has_vo_track:
-                af_parts.append("volume=-14dB")
+            if native_filter:
+                af_parts.append(native_filter)
             if pad_sec > 0.05:
                 af_parts.append(f"apad=whole_dur={target_seg_dur:.3f},atrim=0:{target_seg_dur:.3f}")
             af_args = ["-af", ",".join(af_parts)] if af_parts else []
@@ -526,11 +536,6 @@ def _run_ffmpeg_pipeline_sync(
             if clip_audio_mode == "mute":
                 vo_only_fc = (
                     f"[1:a]apad=whole_dur={timeline_dur:.3f},atrim=0:{timeline_dur:.3f},asetpts=PTS-STARTPTS[aout]"
-                )
-            elif clip_audio_mode == "duck":
-                vo_only_fc = (
-                    "[0:a]volume=-14dB[ca];"
-                    "[ca][1:a]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0[aout]"
                 )
             else:
                 vo_only_fc = "[0:a][1:a]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0[aout]"
@@ -700,17 +705,6 @@ def _run_ffmpeg_pipeline_sync(
                     "asetpts=PTS-STARTPTS,asplit=2[vo_sc][fg];"
                 )
                 fallback_mix_expr = "[1:a][bgm]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0[aout]"
-            elif clip_audio_mode == "duck":
-                fg_stage = (
-                    f"[1:a]apad=whole_dur={timeline_dur:.3f},atrim=0:{timeline_dur:.3f},"
-                    "asetpts=PTS-STARTPTS,asplit=2[vo_sc][vo_main];"
-                    "[0:a]volume=-14dB[ca];"
-                    "[ca][vo_main]amix=inputs=2:duration=longest:dropout_transition=2:normalize=0[fg];"
-                )
-                fallback_mix_expr = (
-                    "[0:a]volume=-14dB[ca];"
-                    "[ca][1:a][bgm]amix=inputs=3:duration=longest:dropout_transition=2:normalize=0[aout]"
-                )
             else:
                 fg_stage = (
                     f"[1:a]apad=whole_dur={timeline_dur:.3f},atrim=0:{timeline_dur:.3f},"
@@ -995,53 +989,21 @@ def apply_timeline_render_version(
     snapshot_dict = spec_to_storage_dict(eff_spec)
 
     cur_out = dict(node.output or {})
-    existing_versions = [dict(v) for v in list(cur_out.get("versions") or []) if isinstance(v, dict)]
-    max_ver = max(
-        (
-            int(v["version"])
-            for v in existing_versions
-            if isinstance(v.get("version"), int) and not isinstance(v.get("version"), bool)
-        ),
-        default=len(existing_versions),
-    )
-    next_ver = max_ver + 1
     now_iso = datetime.now(UTC).isoformat()
     clean_entry = {k: v for k, v in entry.items() if k != "timeline_spec"}
 
     version_item: dict[str, Any] = {
-        "version": next_ver,
         "prompt": prompt_desc,
         "created_at": now_iso,
         **clean_entry,
         "timeline_spec": snapshot_dict,
     }
-    trimmed_versions = [*existing_versions, version_item][-max(1, int(max_versions)) :]
-
-    next_out: dict[str, Any] = {
-        **cur_out,
-        **clean_entry,
-        "active_version": next_ver,
-        "versions": trimmed_versions,
-        "error": None,
-    }
-    for stale_key in (
-        "versions_trimmed",
-        "versions_count",
-        "versions_max_version",
-        "media_caption",
-        "media_caption_url",
-        "media_caption_source",
-    ):
-        next_out.pop(stale_key, None)
-    ver_id = str(clean_entry.get("id") or "").strip()
-    if ver_id:
-        next_out["active_version_id"] = ver_id
-    else:
-        next_out.pop("active_version_id", None)
-
-    node.output = next_out
+    next_ver = append_edit(cur_out, version_item, node.version if cur_out else None, limit=max(1, max_versions))
+    # Preserve render-specific fields unknown to the generic media projector.
+    cur_out.update(clean_entry)
+    node.output = cur_out
     node.status = "done"
-    node.version = int(node.version or 1) + 1
+    node.version = next_ver
     node.updated_at = datetime.now(UTC)
     flag_modified(node, "output")
 

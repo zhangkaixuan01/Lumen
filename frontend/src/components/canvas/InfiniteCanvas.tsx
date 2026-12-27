@@ -1955,7 +1955,7 @@ function CanvasInner() {
   }, [activeCanvasId, sendTeamPresenceHeartbeat, setComposerBanner]);
 
   useCanvasHotkeys({
-    getViewportCenter,
+    getViewportCenter, onFocusNode: focusNodeSmooth,
   });
 
   const layoutTask = useRef<AbortController | null>(null);
@@ -2375,7 +2375,7 @@ function CanvasInner() {
         continue;
       }
       try {
-        const uploaded = await uploadAssetFile(file, resolveActiveCanvasUploadSpace());
+        const uploaded = await uploadAssetFile(file, { ...resolveActiveCanvasUploadSpace(), nodeModality: check.modality });
         if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
         const nid = addNode(
           check.modality,

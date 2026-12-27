@@ -22,13 +22,38 @@ from app.agents.tools.common import (
     emit_step,
 )
 from app.core.database import release_readonly_tx
-from app.core.pricing import VOLCENGINE_WEB_SEARCH_CNY_PER_CALL, calculate_actual_cost_cny
+from app.core.pricing import DEEPSEEK_TOOL_REQUEST_CNY, VOLCENGINE_WEB_SEARCH_CNY_PER_CALL, calculate_actual_cost_cny
 from app.providers.base import TextGenerationRequest
 from app.providers.deepseek.search import call_deepseek_fetch_api, call_deepseek_search_api
 from app.services.usage_audit import begin_audit
 
 _ORIG_CALL_DEEPSEEK_SEARCH_API = call_deepseek_search_api
 _ORIG_CALL_DEEPSEEK_FETCH_API = call_deepseek_fetch_api
+
+
+def web_search_guidance(enabled: bool, settings: Any, sandbox: bool) -> str:
+    """Describe the active route at runtime without changing the cached tool schemas."""
+    prefix = "智能搜索开关状态: "
+    if not enabled:
+        return prefix + "未开启（请勿调用 web_search / web_fetch）"
+    if sandbox or settings is None:
+        return prefix + "已开启（需要最新资讯时可调用 web_search / web_fetch）"
+    if str(getattr(settings, "deepseek_api_key", "") or "").strip():
+        return prefix + f"已开启（DeepSeek 搜索与网页读取，预计每个有效请求 ¥{DEEPSEEK_TOOL_REQUEST_CNY:g}）"
+    if str(getattr(settings, "volcengine_ark_api_key", "") or "").strip():
+        return prefix + (
+            f"已开启（方舟联网搜索，预计每次搜索 ¥{VOLCENGINE_WEB_SEARCH_CNY_PER_CALL:g}。"
+            "web_fetch 仅提供搜索摘要，无法验证指定网页原文）"
+        )
+    return prefix + "未就绪（需配置 DeepSeek 或火山方舟 Key，请勿调用 web_search / web_fetch）"
+
+
+def _add_ark_sources(deps: AgentDeps, sources: list[dict[str, str]]) -> None:
+    seen = {s["url"] for s in deps.search_sources}
+    for src in sources:
+        if src["url"] not in seen and len(deps.search_sources) < 12:
+            seen.add(src["url"])
+            deps.search_sources.append(src)
 
 
 def _get_eval_search_stub() -> Any:
@@ -384,10 +409,9 @@ async def web_search_tool(
     queries: list[str] | None = None,
     need_content: bool = False,
 ) -> str:
-    """使用 DeepSeek 官方搜索引擎检索实时网页（支持单条 query 或最多 5 条并发 queries，
-    仅当用户开启「智能搜索」开关时可用，¥0.005/次）。
+    """检索实时网页（单条 query 或最多 5 条 queries，仅开启「智能搜索」时可用，按当前搜索引擎计价）。
     支持语法：`site:`、`-site:`、`OR`、`after:YYYY-MM-DD`、`lang:zh,en`、`"精确短语"`（单条 ≤128 字符）；
-    设 `need_content=True` 可对前 2 条高分结果直返截断正文，省去额外 `web_fetch`。
+    DeepSeek 模式设 `need_content=True` 可直返前 2 条高分结果的截断正文。方舟模式提供搜索摘要。
     """
     deps = ctx.deps
     tc_id = getattr(ctx, "tool_call_id", None)
@@ -452,11 +476,11 @@ async def web_search_tool(
             _reserve_tool_cost(deps, est_reserve)
         else:
             for idx, q_item in enumerate(q_list, start=1):
-                if deps.cost.can_spend(0.005 * idx):
+                if deps.cost.can_spend(DEEPSEEK_TOOL_REQUEST_CNY * idx):
                     affordable_q.append(q_item)
             if not affordable_q:
                 return "预算不足，已跳过本次联网搜索。"
-            est_reserve = round(0.005 * len(affordable_q), 6)
+            est_reserve = round(DEEPSEEK_TOOL_REQUEST_CNY * len(affordable_q), 6)
             _reserve_tool_cost(deps, est_reserve)
         await release_readonly_tx(deps.db)
 
@@ -551,11 +575,7 @@ async def web_search_tool(
             _release_tool_cost(deps, est_reserve)
             if ark_cost > 0:
                 deps.cost.tools_cny = round(deps.cost.tools_cny + ark_cost, 6)
-            seen = {s["url"] for s in deps.search_sources}
-            for src in ark_sources:
-                if src["url"] not in seen and len(deps.search_sources) < 12:
-                    seen.add(src["url"])
-                    deps.search_sources.append(src)
+            _add_ark_sources(deps, ark_sources)
             if ark_cost > 0:
                 await _emit_cost(deps)
             await emit_step(
@@ -707,7 +727,7 @@ async def web_search_tool(
 
 
 async def web_fetch_tool(ctx: RunContext[AgentDeps], url: str) -> str:
-    """抓取指定网页的 Markdown 正文（仅当用户开启「智能搜索」开关时可用，¥0.005/次）。"""
+    """读取指定网页。仅智能搜索开启时可用，按引擎计价。方舟只提供搜索摘要，不能视为网页正文。"""
     deps = ctx.deps
     tc_id = getattr(ctx, "tool_call_id", None)
     probe_block = check_mid_turn_probe_write_block(deps)
@@ -737,7 +757,7 @@ async def web_fetch_tool(ctx: RunContext[AgentDeps], url: str) -> str:
         and not bool((deps.models.settings.deepseek_api_key or "").strip())
         and bool((deps.models.settings.volcengine_ark_api_key or "").strip())
     )
-    est_fetch_reserve = round(float(VOLCENGINE_WEB_SEARCH_CNY_PER_CALL), 6) if use_ark_fetch_fallback else 0.005
+    est_fetch_reserve = VOLCENGINE_WEB_SEARCH_CNY_PER_CALL if use_ark_fetch_fallback else DEEPSEEK_TOOL_REQUEST_CNY
     async with deps.op_lock:
         if not await current_turn(deps):
             return STALE_TURN
@@ -771,14 +791,14 @@ async def web_fetch_tool(ctx: RunContext[AgentDeps], url: str) -> str:
             clean_fetch_url = (url or "").strip()
             if not clean_fetch_url.startswith(("http://", "https://")):
                 raise ValueError("网页抓取仅支持 http:// 或 https:// 链接")
-            ark_txt, _, cost = await _call_volcengine_ark_native_search(
+            ark_txt, ark_sources, cost = await _call_volcengine_ark_native_search(
                 deps,
                 queries=[clean_fetch_url],
                 count=3,
                 ori_question=f"读取并提炼网页要点：{clean_fetch_url[:100]}",
                 action="web_fetch",
             )
-            page = {"url": clean_fetch_url, "title": clean_fetch_url, "content": ark_txt}
+            page = {"content": ark_txt}
         else:
             page, cost = await call_deepseek_fetch_api(
                 api_key=deps.models.settings.deepseek_api_key,
@@ -808,8 +828,11 @@ async def web_fetch_tool(ctx: RunContext[AgentDeps], url: str) -> str:
         _release_tool_cost(deps, est_fetch_reserve)
         if cost > 0:
             deps.cost.tools_cny = round(deps.cost.tools_cny + cost, 6)
-        if (
-            page.get("content")
+        if use_ark_fetch_fallback:
+            _add_ark_sources(deps, ark_sources)
+        elif (
+            not is_restricted
+            and page.get("content")
             and page.get("url")
             and len(deps.search_sources) < 12
             and not any(s["url"] == page["url"] for s in deps.search_sources)
@@ -824,7 +847,14 @@ async def web_fetch_tool(ctx: RunContext[AgentDeps], url: str) -> str:
             )
         if cost > 0:
             await _emit_cost(deps)
-        if is_restricted:
+        if use_ark_fetch_fallback:
+            await emit_step(
+                deps,
+                tool="web_search",
+                summary="方舟联网搜索摘要，未直接读取目标网页" if ark_txt else "方舟联网搜索未返回摘要",
+                tool_call_id=tc_id,
+            )
+        elif is_restricted:
             await emit_step(
                 deps,
                 tool="web_fetch",
@@ -840,6 +870,14 @@ async def web_fetch_tool(ctx: RunContext[AgentDeps], url: str) -> str:
                 tool_call_id=tc_id,
             )
         await _persist_tool_run_state(deps)
+    if use_ark_fetch_fallback:
+        body = "仅有方舟联网搜索摘要，未直接验证目标网页。不可将摘要当作该页原文或声称已读取该页。"
+        if ark_txt:
+            body += "\n<external_content type='web_search' untrusted='true'>\n"
+            body += _escape_external_content(ark_txt[:6000]) + "\n</external_content>"
+        else:
+            body = "方舟联网搜索未返回可用摘要，未直接验证目标网页。"
+        return f"{body}\n\n{reminder}" if reminder else body
     if is_restricted:
         err_out = f"网页抓取受限（{page_status or 'error'}）：{page_err or '无法读取该网页，请勿重复请求。'}"
         return f"{err_out}\n\n{reminder}" if reminder else err_out

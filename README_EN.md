@@ -118,7 +118,7 @@ For code changes, start with the [architecture map (ZH)](./docs/ARCHITECTURE.md)
 
 ## Upgrades and maintenance
 
-**Before upgrading to `0015_detach_receipts`**, pause submissions, drain outstanding jobs, stop old workers, and back up the database and media. Run the worker, API, and frontend from the same revision after migration. Deleting a node now invalidates its manual generation requests while preserving their request IDs for deduplication throughout the retention period. See the [upgrade and rollback notes (ZH)](./docs/STABILITY.md#升级顺序).
+**Before upgrading to `0018_stability_state`**, pause submissions, drain outstanding jobs, stop old workers, and back up the database and media. Run the worker, API, and frontend from the same revision after migration. Refresh open tabs before editing or approving requests. The migrations add canvas revisions, video polling metadata, evaluation snapshots and run failure timestamps. See the [upgrade and rollback notes (ZH)](./docs/STABILITY.md#升级顺序).
 
 | Resource | Contents |
 | --- | --- |

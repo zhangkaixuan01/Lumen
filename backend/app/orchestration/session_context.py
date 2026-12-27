@@ -34,6 +34,7 @@ from app.agents.knowledge.catalog import get_builtin_style_card
 from app.agents.memory_lookup import is_canvas_memory_question, render_canvas_memory_lookup
 from app.agents.perception import (
     _detect_mime_type,
+    is_vision_capable_agent_model,
 )
 from app.agents.turn_intent import (
     TurnIntent,
@@ -282,17 +283,41 @@ def _is_pure_structural_turn(
     return any(k in low for k in structural_kw) and not any(c in low for c in creative_kw)
 
 
-_STEER_REVIEW_KEYWORDS: tuple[str, ...] = (
-    "/review",
-    "审片",
-    "质检",
-    "review",
-    "检查画面",
-    "检查画布",
-    "审阅",
-    "巡检",
-    "critique",
+_CHARACTER_REVIEW = re.compile(
+    r"(?:(?:看看|查看|核对|检查|比较|对比|描述|分析|确认|说说|辨认|识别|审阅).{0,36}"
+    r"(?:定妆|外[貌观]|长相|五官|妆容|发型|发色|服饰|造型|参考图|头像))"
+    r"|(?:长什么样|长啥样|(?:发色|眼睛|头发|妆容|服饰|造型|外貌).{0,10}(?:什么|如何|怎样|一致吗))"
+    r"|\b(?:inspect|compare|describe|check|review)\b.{0,50}\b(?:appearance|look|outfit|face|hair|portrait|reference)\b"
+    r"|\bwhat does .{1,40} look like\b",
+    re.I,
 )
+
+
+def visual_character_cards(
+    deps: AgentDeps,
+    prompt: str,
+    character_ids: list[str],
+) -> list[dict[str, Any]]:
+    """Enable node-free visual inspection only for explicitly requested, image-backed cards."""
+    if not character_ids or not _CHARACTER_REVIEW.search(prompt):
+        return []
+    if _is_pure_structural_turn(prompt) or re.search(
+        r"不要看|不用看|不看图|无需看|不要读取|do not (?:read|look)", prompt, re.I
+    ):
+        return []
+    wanted = {str(cid).strip() for cid in character_ids}
+    cards = [
+        c
+        for c in deps.character_cards
+        if c.get("id") in wanted and (c.get("reference_image_urls") or c.get("avatar_url") or c.get("source_node_ids"))
+    ]
+    if not cards:
+        return []
+    try:
+        provider, model_id = deps.models.resolve_agent_llm(deps.agent_model)
+    except (AttributeError, KeyError, ValueError):
+        return []
+    return cards if is_vision_capable_agent_model(provider.provider_name, model_id) else []
 
 
 async def build_turn_blackboard(

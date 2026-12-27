@@ -103,6 +103,35 @@ _EVOLVING_EFFORT_MAP: dict[str, str] = {
 }
 
 
+def thinking_settings(provider: str, model_id: str, thinking_effort: str | None) -> dict[str, Any]:
+    """Keep initial and live-steered model settings on the same provider policy."""
+    raw_eff = (thinking_effort or "").strip().lower()
+    is_disabled_eff = raw_eff in ("none", "off", "disabled")
+    effort = "none" if is_disabled_eff else normalize_deepseek_effort(thinking_effort)
+    model_settings: dict[str, Any] = {}
+    if provider == "deepseek":
+        model_settings["openai_reasoning_effort"] = effort
+    elif provider == "volcengine":
+        low_mid = (model_id or "").lower()
+        if effort == "none":
+            extra_body: dict[str, Any] = {"thinking": {"type": "disabled"}}
+        elif "doubao-seed-evolving" in low_mid or "seed-evolving" in low_mid:
+            mapped_eff = _EVOLVING_EFFORT_MAP.get(raw_eff, effort)
+            extra_body = {
+                "thinking": {"type": "enabled"},
+                "reasoning_effort": mapped_eff,
+            }
+        elif "doubao-seed-2" in low_mid:
+            extra_body = {
+                "thinking": {"type": "enabled"},
+                "reasoning_effort": "high" if effort in ("high", "max") else "low",
+            }
+        else:
+            extra_body = {"thinking": {"type": "enabled"}}
+        model_settings["extra_body"] = extra_body
+    return model_settings
+
+
 def build_unified_canvas_agent(
     models: ModelRegistry,
     *,
@@ -120,37 +149,15 @@ def build_unified_canvas_agent(
     it never touches Zone-1 instructions or tool schemas, so the KV prefix cache stays intact.
     """
     del web_search  # Communicated in Zone 4 runtime context, never mutating Zone 1 schemas!
-    raw_eff = (thinking_effort or "").strip().lower()
-    is_disabled_eff = raw_eff in ("none", "off", "disabled")
-    effort = "none" if is_disabled_eff else normalize_deepseek_effort(thinking_effort)
     model_settings: dict[str, Any] = {}
     if override_model is not None:
         ai_model = override_model
     else:
         llm_provider, model_id = models.resolve_agent_llm(model_spec)
         ai_model = llm_provider.build_pydantic_ai_model(model_id)
-        if llm_provider.provider_name == "deepseek":
-            model_settings["openai_reasoning_effort"] = effort
-            if user_cache_key:
-                model_settings["openai_user"] = user_cache_key[:128]
-        elif llm_provider.provider_name == "volcengine":
-            low_mid = (model_id or "").lower()
-            if effort == "none":
-                extra_body: dict[str, Any] = {"thinking": {"type": "disabled"}}
-            elif "doubao-seed-evolving" in low_mid or "seed-evolving" in low_mid:
-                mapped_eff = _EVOLVING_EFFORT_MAP.get(raw_eff, effort)
-                extra_body = {
-                    "thinking": {"type": "enabled"},
-                    "reasoning_effort": mapped_eff,
-                }
-            elif "doubao-seed-2" in low_mid:
-                extra_body = {
-                    "thinking": {"type": "enabled"},
-                    "reasoning_effort": "high" if effort in ("high", "max") else "low",
-                }
-            else:
-                extra_body = {"thinking": {"type": "enabled"}}
-            model_settings["extra_body"] = extra_body
+        model_settings = thinking_settings(llm_provider.provider_name, model_id, thinking_effort)
+        if user_cache_key and llm_provider.provider_name == "deepseek":
+            model_settings["openai_user"] = user_cache_key[:128]
     if max_output_tokens and max_output_tokens > 0:
         model_settings["max_tokens"] = int(max_output_tokens)
     if disable_tools:

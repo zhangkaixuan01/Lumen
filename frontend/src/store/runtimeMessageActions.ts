@@ -1,4 +1,5 @@
 import { registerKnownStyleMeta } from './styleReferences';
+import { pruneApprovalSelections } from './runtimeApprovalActions';
 import { markRunTerminated, useChatStreamStore } from '@/store/useChatStreamStore';
 import { type ReceptionMessage, type TaskBoardItem } from '@/types/canvas';
 import { type NodeRuntimeInfo, type RuntimeStoreState, type RuntimeActionContext } from './runtimeState';
@@ -483,6 +484,7 @@ export function createRuntimeMessageActions(context: RuntimeActionContext): Acti
 
         return {
           messagesByThread: next,
+          submittedPrompts: state.submittedPrompts.filter((entry) => entry.threadId !== threadId),
           messagesHasMoreByThread: nextHasMore,
           messagesOldestIdByThread: nextOldest,
           loadingOlderMessagesByThread: nextLoadingOlder,
@@ -491,6 +493,7 @@ export function createRuntimeMessageActions(context: RuntimeActionContext): Acti
           queuedSteers: nextSteers,
           pendingConfirmations: nextConfs,
           taskBoard: nextTaskBoard,
+          approvalSelections: pruneApprovalSelections(state.approvalSelections, nextTaskBoard),
           awaitingApprovalNodeIds: nextAwaitingApproval,
           runCostByRunId: nextRunCost,
           activeRunId: nextActiveRunId,
@@ -565,7 +568,10 @@ export function createRuntimeMessageActions(context: RuntimeActionContext): Acti
           normalized,
           state.awaitingApprovalNodeIds,
         );
-        return { taskBoard: normalized, awaitingApprovalNodeIds };
+        return {
+          taskBoard: normalized, awaitingApprovalNodeIds,
+          approvalSelections: pruneApprovalSelections(state.approvalSelections, normalized),
+        };
       }),
 
     updateTaskBoardItem: (taskId, patch) =>
@@ -577,7 +583,10 @@ export function createRuntimeMessageActions(context: RuntimeActionContext): Acti
           next,
           state.awaitingApprovalNodeIds,
         );
-        return { taskBoard: next, awaitingApprovalNodeIds };
+        return {
+          taskBoard: next, awaitingApprovalNodeIds,
+          approvalSelections: pruneApprovalSelections(state.approvalSelections, next),
+        };
       }),
   };
 }

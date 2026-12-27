@@ -23,7 +23,7 @@ const node = (id: string, data: Partial<MediaNodeData> = {}): LumenMediaNode => 
 const edge = (source: string, target: string) => ({ id: source + target, source, target });
 const initial = useCanvasStore.getState();
 const runtime = useRuntimeStore.getState();
-const removeNodes = vi.fn();
+const removeNodes = vi.fn(async () => true);
 let root: Root;
 let host: HTMLElement;
 
@@ -143,7 +143,7 @@ it('previews severed edges and preserves the complete voice draft when undoing',
   expect(document.querySelector('[role=dialog]')?.textContent).toContain('海 → 文本 · 配音');
   expect(removeNodes).not.toHaveBeenCalled();
   click('确认删除');
-  expect(removeNodes).toHaveBeenCalledWith(['voice']);
+  expect(removeNodes).toHaveBeenCalledWith(['voice'], 'cleanup');
   const after = { nodes: [source], edges: [] };
   const entry = rememberGraphEdit(form, after);
   expect(prepareHistoryStep(entry, after)).toBe(true);

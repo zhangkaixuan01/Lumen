@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote_to_bytes
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -14,6 +15,36 @@ from app.models.canvas import CanvasNode
 from app.orchestration.media_processing import _b64decode_async
 from app.storage import StorageProvider
 from app.storage.media import upload_media_bytes
+from app.storage.mirror import validate_generated_media
+
+
+def _check_size(size: int, limit: int | None) -> None:
+    if limit is not None and size > limit:
+        raise ValueError("生成结果超过媒体大小限制")
+
+
+async def decode_generated_data_uri(
+    url: str, fallback: str, expected: str, max_bytes: int | None = None
+) -> tuple[bytes, str]:
+    """Apply the same checks to inline results and generated sidecars."""
+    header, sep, payload = url.partition(",")
+    if not sep or not payload:
+        raise ValueError("生成结果缺少媒体数据")
+    mime, *params = header[5:].lower().split(";")
+    mime = mime.strip() or fallback
+    if "base64" in params:
+        if "%" in payload:
+            payload = unquote_to_bytes(payload).decode("ascii")
+        if not payload.isascii() or any(ch in payload for ch in " \n\r\t"):
+            payload = "".join(payload.split())
+        if max_bytes is not None:
+            _check_size(len(payload), 4 * ((max_bytes + 2) // 3))
+        raw = await _b64decode_async(payload, validate=True)
+    else:
+        raw = unquote_to_bytes(payload)
+    _check_size(len(raw), max_bytes)
+    validate_generated_media(raw, mime, expected)
+    return raw, mime
 
 
 async def persist_media_result(
@@ -27,19 +58,15 @@ async def persist_media_result(
     owner_user_id: str | None = None,
     prompt: str = "",
     media_type_override: str | None = None,
+    sandbox_video_preview: bool = False,
     max_mirror_bytes: int | None = None,
     pending_assets: list[Asset] | None = None,
     local_copy_path: Path | None = None,
 ) -> dict[str, Any]:
     """Always mirror vendor/generated media into our configured StorageProvider so URLs never expire."""
+    expected = (media_type_override or node.node_type or "image").strip()
     if media_url and media_url.startswith("data:"):
-        header, _, b64_payload = media_url.partition(",")
-        data_mime = mime_type
-        if ";" in header and header.startswith("data:"):
-            parsed_m = header[5:].split(";", 1)[0].strip()
-            if parsed_m:
-                data_mime = parsed_m
-        raw_data = await _b64decode_async(b64_payload)
+        raw_data, data_mime = await decode_generated_data_uri(media_url, mime_type, expected, max_mirror_bytes)
         key = storage.build_object_key(
             category=f"canvas/{node.canvas_id}",
             content_type=data_mime,
@@ -52,14 +79,19 @@ async def persist_media_result(
         }
         if max_mirror_bytes is not None:
             mirror_kwargs["max_bytes"] = max_mirror_bytes
-        if local_copy_path is not None:
-            mirror_sig = inspect.signature(storage.mirror_from_url).parameters
-            if "local_copy_path" in mirror_sig or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in mirror_sig.values()
-            ):
-                mirror_kwargs["local_copy_path"] = local_copy_path
+        mirror_sig = inspect.signature(storage.mirror_from_url).parameters
+        kwargs_ok = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in mirror_sig.values())
+        if "expected_media_type" in mirror_sig or kwargs_ok:
+            mirror_kwargs["expected_media_type"] = expected
+        if local_copy_path is not None and ("local_copy_path" in mirror_sig or kwargs_ok):
+            mirror_kwargs["local_copy_path"] = local_copy_path
         stored = await storage.mirror_from_url(media_url, **mirror_kwargs)
     elif media_bytes is not None:
+        _check_size(len(media_bytes), max_mirror_bytes)
+        # The offline video simulator creates a local SVG card. Never allow
+        # this exception for a provider URL, data URI or real generation.
+        preview = sandbox_video_preview and expected == "video" and mime_type == "image/svg+xml"
+        validate_generated_media(media_bytes, mime_type, "image" if preview else expected)
         ext = ".svg" if mime_type == "image/svg+xml" else ".wav" if mime_type == "audio/wav" else None
         filename = f"{node.id}{ext}" if ext else None
         key = storage.build_object_key(
@@ -71,7 +103,7 @@ async def persist_media_result(
     else:
         raise RuntimeError("Provider returned neither media_url nor media_bytes.")
 
-    eff_media_type = (media_type_override or node.node_type or "image").strip()
+    eff_media_type = expected
     asset_id = generate_id("ast")
     asset = Asset(
         id=asset_id,

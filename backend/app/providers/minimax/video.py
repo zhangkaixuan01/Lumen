@@ -27,6 +27,8 @@ from app.providers._async_utils import (
     _raise_if_cancelled,
     _safe_progress,
     _sleep_with_cancel,
+    before_submission,
+    reported_duration,
     retire_replaced_client,
 )
 from app.providers.base import (
@@ -362,10 +364,19 @@ class MiniMaxVideoProvider(VideoGenProvider):
         if clean_resume and not raw_task_id:
             raise ValueError(f"无效的 MiniMax 视频恢复任务 ID: {resume_task_id!r}")
 
-        payload = self.build_v2_create_payload(request) if is_v2 else self.build_v1_create_payload(request)
+        payload = (
+            {"resolution": request.resolution}
+            if clean_resume
+            else (self.build_v2_create_payload(request) if is_v2 else self.build_v1_create_payload(request))
+        )
         served_model: str | None = None
         fallback_from: str | None = None
-        if not is_v2 and wire_model == "MiniMax-Hailuo-2.3-Fast" and not payload.get("first_frame_image"):
+        if (
+            not clean_resume
+            and not is_v2
+            and wire_model == "MiniMax-Hailuo-2.3-Fast"
+            and not payload.get("first_frame_image")
+        ):
             fallback_from = "MiniMax-Hailuo-2.3-Fast"
             wire_model = "MiniMax-Hailuo-2.3"
             served_model = "MiniMax-Hailuo-2.3"
@@ -390,6 +401,7 @@ class MiniMaxVideoProvider(VideoGenProvider):
                 create_url = f"{root_url}/v2/video_generation" if is_v2 else f"{root_url}/v1/video_generation"
                 await _safe_progress(on_progress, 8, f"正在提交 MiniMax {wire_model} 视频异步任务...")
                 try:
+                    await before_submission(cancel_check)
                     create_resp = await client.post(create_url, headers=headers, json=payload)
                 except httpx.HTTPError as exc:
                     raise RuntimeError(f"连接 MiniMax 视频服务失败（{root_url}）：{exc}") from exc
@@ -407,6 +419,7 @@ class MiniMaxVideoProvider(VideoGenProvider):
                         served_model = "MiniMax-Hailuo-2.3"
                         payload = {**payload, "model": "MiniMax-Hailuo-2.3"}
                         try:
+                            await before_submission(cancel_check)
                             create_resp = await client.post(create_url, headers=headers, json=payload)
                         except httpx.HTTPError as exc:
                             raise RuntimeError(f"连接 MiniMax 视频服务失败（{root_url}）：{exc}") from exc
@@ -579,11 +592,8 @@ class MiniMaxVideoProvider(VideoGenProvider):
 
                     await _safe_progress(on_progress, 90, "海螺视频生成完成，正在转存至对象存储...")
 
-                    rep_dur_raw = task_obj.get("duration") or content_obj.get("duration") or eff_duration
-                    try:
-                        rep_dur = float(rep_dur_raw)
-                    except (TypeError, ValueError):
-                        rep_dur = float(eff_duration)
+                    measured_dur = reported_duration(task_obj.get("duration"), content_obj.get("duration"))
+                    rep_dur = measured_dur or float(eff_duration)
 
                     if served_model is None:
                         polled_model_raw = str(
@@ -598,11 +608,9 @@ class MiniMaxVideoProvider(VideoGenProvider):
                                 if fallback_from is None:
                                     fallback_from = requested_wire_model
 
-                    usage_meta: dict[str, Any] = {
-                        "video_duration": rep_dur,
-                        "duration": rep_dur,
-                        "resolution": eff_res,
-                    }
+                    usage_meta: dict[str, Any] = {"resolution": eff_res}
+                    if measured_dur is not None:
+                        usage_meta.update(video_duration=measured_dur, duration=measured_dur)
                     meta_out: dict[str, Any] = {
                         "vendor_task_id": vendor_task_id,
                         "task_id": raw_task_id,

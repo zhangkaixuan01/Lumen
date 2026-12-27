@@ -724,7 +724,7 @@ export function FullscreenTextEditor({
   title?: string;
   version?: number;
   versionId?: string | null;
-  onSave: (markdown: string, baseline: TextBaseline) => Promise<void>;
+  onSave: (markdown: string, baseline: TextBaseline) => Promise<TextBaseline | void>;
   onClose: () => void;
 }) {
   const editorRef = useRef<HTMLDivElement | null>(null);
@@ -796,8 +796,8 @@ export function FullscreenTextEditor({
           const baseline = baselineRef.current;
           dirtyRef.current = false;
           if (text === baseline.text) continue;
-          await saveRef.current(text, baseline);
-          baselineRef.current = { ...baseline, text };
+          const receipt = await saveRef.current(text, baseline);
+          baselineRef.current = receipt ?? { ...baseline, text };
         }
         return !dirtyRef.current;
       } catch (err) {

@@ -1008,6 +1008,14 @@ async def test_node_video_clip_endpoint_trim_split_burn_subtitles_and_rbac(
             assert r_viewer_dl.status_code == 200
             assert r_viewer_dl.json()["items"][0]["node_id"] is None
 
+            for end, status in ((0.699, 400), (0.7, 200)):
+                boundary = await client.post(
+                    f"/api/v1/nodes/{vid_nd.id}/video-clip",
+                    headers=h_owner,
+                    json={"mode": "trim", "start_sec": 0.5, "end_sec": end, "save_to_canvas": False},
+                )
+                assert boundary.status_code == status
+
             # 3) `trim` mode -> downstream node at `position_x + 360` + PNG thumbnail + SSE patch
             published_events.clear()
             r_trim = await client.post(
@@ -1048,6 +1056,13 @@ async def test_node_video_clip_endpoint_trim_split_burn_subtitles_and_rbac(
                 json={"mode": "burn_subtitles", "subtitle_srt": "   "},
             )
             assert r_sub_empty.status_code == 400
+            r_sub_late = await client.post(
+                f"/api/v1/nodes/{vid_nd.id}/video-clip",
+                headers=h_owner,
+                json={"mode": "burn_subtitles", "subtitle_srt": "1\n00:00:05,000 --> 00:00:06,000\n超时"},
+            )
+            assert r_sub_late.status_code == 400
+            assert "没有可烧录" in r_sub_late.json()["detail"]
 
             r_sub_ok = await client.post(
                 f"/api/v1/nodes/{vid_nd.id}/video-clip",

@@ -154,27 +154,28 @@ def test_minimax_speech_limit_only_counts_spoken_copy():
     check_spoken_script_length(f"参考 @音频1 的音色，以自然温和的语气说：{script}", MINIMAX)
     with pytest.raises(ValueError, match="10000"):
         check_spoken_script_length(script + "。", "speech-2.8-hd")
-    for model in ("minimax:music-3.0", "music-3", SEED15):
+    for model in ("minimax:music-3.0", "music-3"):
         check_spoken_script_length(script + "。", model)
         check_spoken_script_length("", model)
 
 
-async def test_minimax_speech_overflow_rejected_at_draft_and_approval(speech_case):
+@pytest.mark.parametrize(("model", "limit"), [(MINIMAX, 10000), (SEED10, 3000), (SEED15, 10000)])
+async def test_speech_overflow_rejected_at_draft_and_approval(speech_case, model, limit):
     deps, run, node, target = speech_case
-    too_long = "甲" * 10_001
+    too_long = "甲" * (limit + 1)
     error = await generate(
-        SimpleNamespace(deps=deps, tool_call_id="long"), [{"target": target, "prompt": too_long, "model": MINIMAX}]
+        SimpleNamespace(deps=deps, tool_call_id="long"), [{"target": target, "prompt": too_long, "model": model}]
     )
-    assert "10000" in error
+    assert str(limit) in error
     assert not (await deps.db.scalars(select(TaskItem))).all()
     await generate(
-        SimpleNamespace(deps=deps, tool_call_id="short"), [{"target": target, "prompt": SCRIPT, "model": MINIMAX}]
+        SimpleNamespace(deps=deps, tool_call_id="short"), [{"target": target, "prompt": SCRIPT, "model": model}]
     )
     await deps.db.refresh(run)
     run.status = "waiting_approval"
     node.config = {**node.config, "prompt": too_long}
     await deps.db.commit()
-    with pytest.raises(ValueError, match="10000"):
+    with pytest.raises(ValueError, match=str(limit)):
         await approve_run_pending_generations(db=deps.db, run=run)
 
 

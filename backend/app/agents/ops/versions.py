@@ -13,7 +13,6 @@ from app.agents.ops.batch_rules import _format_missing_node_hint
 from app.agents.ops.event_snapshots import _node_snapshot
 from app.agents.ops.serializers import (
     VALID_PIN_COLORS,
-    VERSIONED_MEDIA_OUTPUT_KEYS,
     _check_node_writable,
     normalize_pin_colors,
 )
@@ -23,6 +22,7 @@ from app.agents.ops.spatial import (
 )
 from app.agents.ops.timeline_rules import _restore_version_timeline_snapshot
 from app.core.canvas_values import _as_str_list, _safe_int
+from app.core.media_versions import activate_version
 from app.models.base import generate_id
 from app.models.canvas import CanvasNode
 
@@ -51,20 +51,9 @@ async def dispatch_set_active_version(batch: BatchContext, idx: int, raw_op: dic
         batch.results_lines.append(f"#{idx + 1} set_active_version 失败: 节点无 v{ver_num} 版本")
         return
     before = copy.deepcopy(_node_snapshot(target))
-    old_url = out.get("url")
-    for k in VERSIONED_MEDIA_OUTPUT_KEYS:
-        if k in chosen:
-            out[k] = chosen[k]
-        else:
-            out.pop(k, None)
-    out["active_version"] = ver_num
+    cfg_sv = activate_version(out, chosen, ver_num, copy.deepcopy(dict(target.config or {})))
     out["error"] = None
-    if out.get("url") != old_url:
-        out.pop("media_caption", None)
-        out.pop("media_caption_url", None)
-        out.pop("media_caption_source", None)
-    cfg_sv = copy.deepcopy(dict(target.config or {}))
-    cfg_dirty_sv = False
+    cfg_dirty_sv = cfg_sv != (target.config or {})
     if str(chosen.get("prompt") or "").strip():
         cfg_sv["prompt"] = str(chosen["prompt"])
         cfg_dirty_sv = True
@@ -161,6 +150,7 @@ def dispatch_split_version(batch: BatchContext, idx: int, raw_op: dict[str, Any]
         summary=f"拆分自 {target.title} v{ver_num}",
         version=1,
     )
+    new_nd.config = activate_version(new_nd.output, chosen, 1, sv_new_cfg)
     batch.db.add(new_nd)
     batch.all_nodes.append(new_nd)
     batch.by_id[new_nd.id] = new_nd

@@ -1,3 +1,4 @@
+import { useProviderCheck } from './useProviderCheck';
 import { type CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
@@ -21,8 +22,6 @@ import {
 import {
   checkKlingConnectionApi,
   checkMinimaxConnectionApi,
-  type KlingCheckResult,
-  type MinimaxCheckResult,
 } from '@/api/settings';
 import { deleteVoiceCloneApi, listVoiceClonesApi, type VoiceCloneRecord } from '@/api/voiceClones';
 import {
@@ -43,15 +42,12 @@ import {
 import {
   checkDashScopeConnectionApi,
   checkVolcengineModelsApi,
-  type DashScopeCheckResult,
-  type DeepSeekBalanceData,
   fetchDeepSeekBalanceApi,
   fetchProviderSettingsApi,
   mapProviderSettingsToRuntimeStatus,
   type ProviderSettingKey,
   type ProviderSettingsData,
   updateProviderSettingsApi,
-  type VolcengineModelCheckResult,
 } from '@/lib/api';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
@@ -144,26 +140,47 @@ export function ProvidersSection({
   const [cleared, setCleared] = useState<Set<ProviderSettingKey>>(new Set());
   const [revealed, setRevealed] = useState<Set<ProviderSettingKey>>(new Set());
 
-  const [balance, setBalance] = useState<DeepSeekBalanceData | null>(null);
-  const [balanceLoading, setBalanceLoading] = useState(false);
-  const [balanceError, setBalanceError] = useState('');
-
-  const [modelCheck, setModelCheck] = useState<VolcengineModelCheckResult | null>(null);
-  const [checkLoading, setCheckLoading] = useState(false);
-  const [checkError, setCheckError] = useState('');
-
-  const [dashCheck, setDashCheck] = useState<DashScopeCheckResult | null>(null);
-  const [dashCheckLoading, setDashCheckLoading] = useState(false);
-  const [dashCheckError, setDashCheckError] = useState('');
-
-  const [minimaxCheck, setMinimaxCheck] = useState<MinimaxCheckResult | null>(null);
-  const [minimaxCheckLoading, setMinimaxCheckLoading] = useState(false);
-  const [minimaxCheckError, setMinimaxCheckError] = useState('');
-
   const [klingAuthMode, setKlingAuthMode] = useState<KlingAuthMode>('api_key');
-  const [klingCheck, setKlingCheck] = useState<KlingCheckResult | null>(null);
-  const [klingCheckLoading, setKlingCheckLoading] = useState(false);
-  const [klingCheckError, setKlingCheckError] = useState('');
+  const {
+    result: balance, loading: balanceLoading, error: balanceError,
+    setError: setBalanceError, run: loadBalance, invalidate: resetBalance,
+  } = useProviderCheck(fetchDeepSeekBalanceApi, '查询余额失败', [
+    data, drafts.deepseek_api_key, cleared.has('deepseek_api_key'),
+  ]);
+  const {
+    result: modelCheck, loading: checkLoading, error: checkError,
+    setError: setCheckError, run: runVolcengineModelCheck, invalidate: resetArk,
+  } = useProviderCheck(checkVolcengineModelsApi, '检测模型开通状态失败', [
+    data?.ark_enabled, drafts.volcengine_ark_api_key, cleared.has('volcengine_ark_api_key'),
+  ]);
+  const {
+    result: dashCheck, loading: dashCheckLoading, error: dashCheckError,
+    setError: setDashCheckError, run: runDashScopeCheck, invalidate: resetDash,
+  } = useProviderCheck(
+    (apiKey?: string, endpoint?: string) => checkDashScopeConnectionApi({ apiKey, endpoint }),
+    '检测阿里云百炼连通状态失败',
+    [data?.dashscope_enabled, data?.dashscope_audio_enabled, drafts.dashscope_api_key,
+      drafts.dashscope_endpoint, cleared.has('dashscope_api_key'), cleared.has('dashscope_endpoint')],
+  );
+  const {
+    result: minimaxCheck, loading: minimaxCheckLoading, error: minimaxCheckError,
+    setError: setMinimaxCheckError, run: runMinimaxCheck, invalidate: resetMinimax,
+  } = useProviderCheck(
+    (apiKey?: string) => checkMinimaxConnectionApi(apiKey ? { apiKey } : {}),
+    '检测 MiniMax 连通状态失败',
+    [data?.fields?.minimax_api_key?.configured, drafts.minimax_api_key, cleared.has('minimax_api_key')],
+  );
+  const {
+    result: klingCheck, loading: klingCheckLoading, error: klingCheckError,
+    setError: setKlingCheckError, run: runKlingCheck, invalidate: resetKling,
+  } = useProviderCheck(checkKlingConnectionApi, '检测快手可灵连通状态失败', [
+    klingAuthMode, drafts.kling_api_key, drafts.kling_access_key, drafts.kling_secret_key,
+    cleared.has('kling_api_key'), cleared.has('kling_access_key'), cleared.has('kling_secret_key'),
+  ]);
+
+  useEffect(() => {
+    if (data?.deepseek_enabled) void loadBalance();
+  }, [data, loadBalance]);
 
   // Volcengine ICL 2.0 collapsible advanced credentials section
   const [iclAdvancedOpen, setIclAdvancedOpen] = useState(false);
@@ -200,11 +217,6 @@ export function ProvidersSection({
     return () => onDirtyChange(false);
   }, [isDirty, onDirtyChange]);
 
-  const balanceReqSeqRef = useRef(0);
-  const volcengineCheckSeqRef = useRef(0);
-  const dashScopeCheckSeqRef = useRef(0);
-  const minimaxCheckSeqRef = useRef(0);
-  const klingCheckSeqRef = useRef(0);
   const voiceClonesReqSeqRef = useRef(0);
 
   const stopCloneAudition = useCallback(() => {
@@ -245,7 +257,7 @@ export function ProvidersSection({
     setVoiceClonesLoading(true);
     setVoiceClonesError('');
     try {
-      const list = await listVoiceClonesApi({ includeEnrolling: true });
+      const list = await listVoiceClonesApi({ includeEnrolling: true, includeCleanup: true });
       if (seq !== voiceClonesReqSeqRef.current) return;
       setVoiceClones(list.filter((r) => r.status !== 'deleted'));
     } catch (err) {
@@ -267,14 +279,20 @@ export function ProvidersSection({
         if (playingCloneId === rec.id) {
           stopCloneAudition();
         }
-        setVoiceClones((prev) => prev.filter((item) => item.id !== rec.id));
+        voiceClonesReqSeqRef.current += 1;
+        setVoiceClonesLoading(false);
+        setVoiceClones((prev) =>
+          res.status === 'delete_pending'
+            ? prev.map((item) => item.id === rec.id ? { ...item, status: res.status } : item)
+            : prev.filter((item) => item.id !== rec.id),
+        );
         setConfirmDeleteCloneId(null);
         const vendorWarn = (res.warning || res.vendor_error || '').trim();
         if (res.vendor_deleted === false) {
           if (vendorWarn) {
             useRuntimeStore
               .getState()
-              .showToast(`已从本地移除音色「${rec.name}」，云端同步提示：${vendorWarn}`, 'warning');
+              .showToast(`「${rec.name}」${vendorWarn}`, 'warning');
           } else if (rec.provider === 'volcengine') {
             useRuntimeStore
               .getState()
@@ -300,11 +318,6 @@ export function ProvidersSection({
 
   useEffect(() => {
     return () => {
-      balanceReqSeqRef.current += 1;
-      volcengineCheckSeqRef.current += 1;
-      dashScopeCheckSeqRef.current += 1;
-      minimaxCheckSeqRef.current += 1;
-      klingCheckSeqRef.current += 1;
       voiceClonesReqSeqRef.current += 1;
       const el = cloneAudioRef.current;
       if (el) {
@@ -314,107 +327,6 @@ export function ProvidersSection({
       }
     };
   }, []);
-
-  const loadBalance = useCallback(async (draftKey?: string) => {
-    const seq = ++balanceReqSeqRef.current;
-    setBalanceLoading(true);
-    setBalanceError('');
-    try {
-      const res = await fetchDeepSeekBalanceApi(draftKey);
-      if (seq !== balanceReqSeqRef.current) return;
-      setBalance(res);
-    } catch (err) {
-      if (seq !== balanceReqSeqRef.current) return;
-      setBalance(null);
-      setBalanceError(err instanceof Error ? err.message : '查询余额失败');
-    } finally {
-      if (seq === balanceReqSeqRef.current) {
-        setBalanceLoading(false);
-      }
-    }
-  }, []);
-
-  const runVolcengineModelCheck = useCallback(async (draftKey?: string) => {
-    const seq = ++volcengineCheckSeqRef.current;
-    setCheckLoading(true);
-    setCheckError('');
-    try {
-      const res = await checkVolcengineModelsApi(draftKey);
-      if (seq !== volcengineCheckSeqRef.current) return;
-      setModelCheck(res);
-    } catch (err) {
-      if (seq !== volcengineCheckSeqRef.current) return;
-      setModelCheck(null);
-      setCheckError(err instanceof Error ? err.message : '检测模型开通状态失败');
-    } finally {
-      if (seq === volcengineCheckSeqRef.current) {
-        setCheckLoading(false);
-      }
-    }
-  }, []);
-
-  const runDashScopeCheck = useCallback(async (draftKey?: string, draftEndpoint?: string) => {
-    const seq = ++dashScopeCheckSeqRef.current;
-    setDashCheckLoading(true);
-    setDashCheckError('');
-    try {
-      const res = await checkDashScopeConnectionApi({
-        apiKey: draftKey,
-        endpoint: draftEndpoint,
-      });
-      if (seq !== dashScopeCheckSeqRef.current) return;
-      setDashCheck(res);
-    } catch (err) {
-      if (seq !== dashScopeCheckSeqRef.current) return;
-      setDashCheck(null);
-      setDashCheckError(err instanceof Error ? err.message : '检测阿里云百炼连通状态失败');
-    } finally {
-      if (seq === dashScopeCheckSeqRef.current) {
-        setDashCheckLoading(false);
-      }
-    }
-  }, []);
-
-  const runMinimaxCheck = useCallback(async (draftKey?: string) => {
-    const seq = ++minimaxCheckSeqRef.current;
-    setMinimaxCheckLoading(true);
-    setMinimaxCheckError('');
-    try {
-      const res = await checkMinimaxConnectionApi(draftKey ? { apiKey: draftKey } : {});
-      if (seq !== minimaxCheckSeqRef.current) return;
-      setMinimaxCheck(res);
-    } catch (err) {
-      if (seq !== minimaxCheckSeqRef.current) return;
-      setMinimaxCheck(null);
-      setMinimaxCheckError(err instanceof Error ? err.message : '检测 MiniMax 连通状态失败');
-    } finally {
-      if (seq === minimaxCheckSeqRef.current) {
-        setMinimaxCheckLoading(false);
-      }
-    }
-  }, []);
-
-  const runKlingCheck = useCallback(
-    async (opts?: { apiKey?: string; accessKey?: string; secretKey?: string }) => {
-      const seq = ++klingCheckSeqRef.current;
-      setKlingCheckLoading(true);
-      setKlingCheckError('');
-      try {
-        const res = await checkKlingConnectionApi(opts ?? {});
-        if (seq !== klingCheckSeqRef.current) return;
-        setKlingCheck(res);
-      } catch (err) {
-        if (seq !== klingCheckSeqRef.current) return;
-        setKlingCheck(null);
-        setKlingCheckError(err instanceof Error ? err.message : '检测快手可灵连通状态失败');
-      } finally {
-        if (seq === klingCheckSeqRef.current) {
-          setKlingCheckLoading(false);
-        }
-      }
-    },
-    [],
-  );
 
   const applyLoaded = useCallback(
     (
@@ -432,43 +344,6 @@ export function ProvidersSection({
       );
       const hasKlingApiKey = Boolean(next.fields?.kling_api_key?.configured);
       setKlingAuthMode(hasKlingAkSk && !hasKlingApiKey ? 'ak_sk' : 'api_key');
-
-      if (next.deepseek_enabled) {
-        void loadBalance();
-      } else {
-        balanceReqSeqRef.current += 1;
-        setBalanceLoading(false);
-        setBalance(null);
-        setBalanceError('');
-      }
-      if (!next.ark_enabled) {
-        volcengineCheckSeqRef.current += 1;
-        setCheckLoading(false);
-        setModelCheck(null);
-        setCheckError('');
-      }
-      if (
-        !next.dashscope_enabled &&
-        !next.dashscope_audio_enabled &&
-        !next.fields?.dashscope_api_key?.configured
-      ) {
-        dashScopeCheckSeqRef.current += 1;
-        setDashCheckLoading(false);
-        setDashCheck(null);
-        setDashCheckError('');
-      }
-      if (!nextStatus.minimaxEnabled && !next.fields?.minimax_api_key?.configured) {
-        minimaxCheckSeqRef.current += 1;
-        setMinimaxCheckLoading(false);
-        setMinimaxCheck(null);
-        setMinimaxCheckError('');
-      }
-      if (!nextStatus.klingEnabled && !hasKlingApiKey && !hasKlingAkSk) {
-        klingCheckSeqRef.current += 1;
-        setKlingCheckLoading(false);
-        setKlingCheck(null);
-        setKlingCheckError('');
-      }
 
       const hasPendingByok = Boolean(useRuntimeStore.getState().pendingByokAction);
       if (!hasPendingByok) {
@@ -503,7 +378,7 @@ export function ProvidersSection({
         }
       }
     },
-    [loadBalance, closeModal],
+    [closeModal],
   );
 
   useEffect(() => {
@@ -586,30 +461,17 @@ export function ProvidersSection({
     }
 
     if (Object.keys(patch).length === 0) return;
-    if ('volcengine_ark_api_key' in patch) {
-      setModelCheck(null);
-      setCheckError('');
-    }
-    if ('dashscope_api_key' in patch || 'dashscope_endpoint' in patch) {
-      setDashCheck(null);
-      setDashCheckError('');
-    }
-    if ('minimax_api_key' in patch) {
-      setMinimaxCheck(null);
-      setMinimaxCheckError('');
-    }
-    if (
-      'kling_api_key' in patch ||
-      'kling_access_key' in patch ||
-      'kling_secret_key' in patch
-    ) {
-      setKlingCheck(null);
-      setKlingCheckError('');
+    if ('deepseek_api_key' in patch) resetBalance();
+    if ('volcengine_ark_api_key' in patch) resetArk();
+    if ('dashscope_api_key' in patch || 'dashscope_endpoint' in patch) resetDash();
+    if ('minimax_api_key' in patch) resetMinimax();
+    if ('kling_api_key' in patch || 'kling_access_key' in patch || 'kling_secret_key' in patch) {
+      resetKling();
     }
     const savedKeys = new Set(Object.keys(patch) as ProviderSettingKey[]);
     const next = await updateProviderSettingsApi(patch);
     applyLoaded(next, { fromSave: true, savedKeys });
-  }, [drafts, cleared, applyLoaded, data, klingAuthMode]);
+  }, [drafts, cleared, applyLoaded, data, klingAuthMode, resetBalance, resetArk, resetDash, resetKling, resetMinimax]);
 
   const canSave = Boolean(data) && !loadError;
 
@@ -701,8 +563,8 @@ export function ProvidersSection({
               <div className="flex items-center gap-2">
                 <span className="text-[14px] font-semibold text-fg">{f.title}</span>
                 {f.tip && <HelpTip label={f.tip} />}
-                <Badge tone={configured ? 'ok' : isCleared ? 'danger' : 'neutral'}>
-                  {configured ? '已配置' : isCleared ? '待清除' : '未配置'}
+                <Badge tone={draftVal.trim() ? 'warn' : configured ? 'ok' : isCleared ? 'danger' : 'neutral'}>
+                  {draftVal.trim() ? '待保存' : configured ? '已配置' : isCleared ? '待清除' : '未配置'}
                 </Badge>
               </div>
               <div className="mt-0.5 text-[11px] text-fg-faint">{f.subtitle}</div>
@@ -881,11 +743,9 @@ export function ProvidersSection({
                     }
                     setDrafts((prev) => ({ ...prev, [f.key]: '' }));
                     if (f.key === 'deepseek_api_key') {
-                      setBalance(null);
                       setBalanceError('');
                     }
                     if (f.key === 'volcengine_ark_api_key') {
-                      setModelCheck(null);
                       setCheckError('');
                     }
                   }}
@@ -915,26 +775,29 @@ export function ProvidersSection({
 
             return (
               <div className="mt-3.5 border-t border-line pt-3">
-                <button
-                  type="button"
-                  onClick={() => setIclAdvancedOpen((v) => !v)}
-                  className="flex w-full items-center justify-between gap-2 text-left text-[12px] font-medium text-fg-muted transition-colors hover:text-fg cursor-pointer"
-                >
-                  <span className="inline-flex min-w-0 items-center gap-1.5">
-                    <span className="truncate">ICL 2.0 声音复刻槽位与训练凭据（可选）</span>
-                    <HelpTip label="每个 S_... 音色槽位限 10 次覆写训练（同音频自动命中缓存不扣次）。仅配 API Key + S_... 可直接合成已训练音色；补填 App ID 与 Access Token 后可在应用内发起训练。" />
-                    {hasAnyIclConfigured && (
-                      <Badge tone="ok" className="shrink-0">
-                        已配置
-                      </Badge>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setIclAdvancedOpen((v) => !v)}
+                    aria-expanded={iclAdvancedOpen}
+                    className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left text-[12px] font-medium text-fg-muted transition-colors hover:text-fg cursor-pointer"
+                  >
+                    <span className="inline-flex min-w-0 items-center gap-1.5">
+                      <span className="truncate">ICL 2.0 声音复刻槽位与训练凭据（可选）</span>
+                      {hasAnyIclConfigured && (
+                        <Badge tone="ok" className="shrink-0">
+                          已配置
+                        </Badge>
+                      )}
+                    </span>
+                    {iclAdvancedOpen ? (
+                      <ChevronUp className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
+                    ) : (
+                      <ChevronDown className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
                     )}
-                  </span>
-                  {iclAdvancedOpen ? (
-                    <ChevronUp className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
-                  ) : (
-                    <ChevronDown className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
-                  )}
-                </button>
+                  </button>
+                  <HelpTip label="每个 S_... 音色槽位限 10 次覆写训练（同音频自动命中缓存不扣次）。仅配 API Key + S_... 可直接合成已训练音色；补填 App ID 与 Access Token 后可在应用内发起训练。" />
+                </div>
 
                 {iclAdvancedOpen && (
                   <div className="mt-3 space-y-3 rounded-[10px] border border-line bg-control/45 p-3">
@@ -1363,6 +1226,19 @@ export function ProvidersSection({
   );
   const selectedBrainReady = isAgentProviderConfigured(currentAgentModel, mappedStatus);
 
+  const changed = (...keys: ProviderSettingKey[]) =>
+    keys.some((key) => Boolean(drafts[key]?.trim()) || cleared.has(key));
+  const deepseekEdited = changed('deepseek_api_key');
+  const arkEdited = changed('volcengine_ark_api_key');
+  const dashEdited = changed('dashscope_api_key', 'dashscope_endpoint');
+  const minimaxEdited = changed('minimax_api_key');
+  const klingEdited = klingAuthMode === 'api_key'
+    ? changed('kling_api_key') : changed('kling_access_key', 'kling_secret_key');
+  const statusColor = (edited: boolean, configured: boolean) =>
+    edited ? 'var(--lm-warn)' : configured ? 'var(--lm-ok)' : 'var(--lm-fg-faint)';
+  const draftLabel = (result: unknown, loading: boolean, error: string, removing: boolean) =>
+    removing ? '待保存 · 清除配置' : loading ? '未保存 · 检测中' : result || error ? '未保存 · 请查看检测结果' : '配置已修改 · 请重新检测';
+
   return (
     <div className="space-y-4">
       {/* Pending Cold-Start BYOK Relay Banner */}
@@ -1385,13 +1261,15 @@ export function ProvidersSection({
           <span
             className="h-2 w-2 shrink-0 rounded-full"
             style={{
-              backgroundColor: data.deepseek_enabled ? 'var(--lm-ok)' : 'var(--lm-fg-faint)',
+              backgroundColor: statusColor(deepseekEdited, data.deepseek_enabled),
             }}
           />
           <div className="min-w-0">
             <div className="text-[12px] font-semibold text-fg">DeepSeek</div>
             <div className="truncate text-[11px] text-fg-faint tabular-nums">
-              {data.deepseek_enabled
+              {deepseekEdited
+                ? draftLabel(balance, balanceLoading, balanceError, cleared.has('deepseek_api_key'))
+                : data.deepseek_enabled
                 ? primaryBalance
                   ? `已连接 · 余额 ${primarySym}${primaryBalance.total_balance}`
                   : '已连接 · 主脑就绪'
@@ -1406,13 +1284,15 @@ export function ProvidersSection({
           <span
             className="h-2 w-2 shrink-0 rounded-full"
             style={{
-              backgroundColor: data.ark_enabled ? 'var(--lm-ok)' : 'var(--lm-fg-faint)',
+              backgroundColor: statusColor(arkEdited, data.ark_enabled),
             }}
           />
           <div className="min-w-0">
             <div className="text-[12px] font-semibold text-fg">火山方舟</div>
             <div className="truncate text-[11px] text-fg-faint tabular-nums">
-              {data.ark_enabled
+              {arkEdited
+                ? draftLabel(modelCheck, checkLoading, checkError, cleared.has('volcengine_ark_api_key'))
+                : data.ark_enabled
                 ? modelCheck
                   ? `${arkAvailableCount} / ${modelCheck.models.length} 个模型已开通`
                   : '已连接 · 全模态与主脑就绪'
@@ -1426,13 +1306,15 @@ export function ProvidersSection({
             className="h-2 w-2 shrink-0 rounded-full"
             style={{
               backgroundColor:
-                dashWorkspaceReady || dashKeyReady ? 'var(--lm-ok)' : 'var(--lm-fg-faint)',
+                statusColor(dashEdited, dashWorkspaceReady || dashKeyReady),
             }}
           />
           <div className="min-w-0">
             <div className="text-[12px] font-semibold text-fg">阿里云百炼</div>
             <div className="truncate text-[11px] text-fg-faint">
-              {dashWorkspaceReady
+              {dashEdited
+                ? draftLabel(dashCheck, dashCheckLoading, dashCheckError, cleared.has('dashscope_api_key'))
+                : dashWorkspaceReady
                 ? '已连接 · 全量模型与专属空间就绪'
                 : dashKeyReady
                   ? '基础能力就绪 · 补专属域名可解锁 HappyWan'
@@ -1447,13 +1329,15 @@ export function ProvidersSection({
           <span
             className="h-2 w-2 shrink-0 rounded-full"
             style={{
-              backgroundColor: minimaxReady ? 'var(--lm-ok)' : 'var(--lm-fg-faint)',
+              backgroundColor: statusColor(minimaxEdited, minimaxReady),
             }}
           />
           <div className="min-w-0">
             <div className="text-[12px] font-semibold text-fg">MiniMax 开放平台</div>
             <div className="truncate text-[11px] text-fg-faint">
-              {minimaxReady ? '已连接 · 语音/配乐/海螺视频就绪' : '未配置 · 可选'}
+              {minimaxEdited
+                ? draftLabel(minimaxCheck, minimaxCheckLoading, minimaxCheckError, cleared.has('minimax_api_key'))
+                : minimaxReady ? '已连接 · 语音/配乐/海螺视频就绪' : '未配置 · 可选'}
             </div>
           </div>
         </div>
@@ -1462,13 +1346,15 @@ export function ProvidersSection({
           <span
             className="h-2 w-2 shrink-0 rounded-full"
             style={{
-              backgroundColor: klingReady ? 'var(--lm-ok)' : 'var(--lm-fg-faint)',
+              backgroundColor: statusColor(klingEdited, klingReady),
             }}
           />
           <div className="min-w-0">
             <div className="text-[12px] font-semibold text-fg">快手可灵开放平台</div>
             <div className="truncate text-[11px] text-fg-faint">
-              {klingReady ? '已连接 · Kling 3.0 / 4.5 就绪' : '未配置 · 可选'}
+              {klingEdited
+                ? draftLabel(klingCheck, klingCheckLoading, klingCheckError, cleared.has('kling_api_key') || cleared.has('kling_access_key'))
+                : klingReady ? '已连接 · Kling 3.0 / 4.5 就绪' : '未配置 · 可选'}
             </div>
           </div>
         </div>
@@ -1548,7 +1434,7 @@ export function ProvidersSection({
                   <HelpTip label="仅填 API Key 即可保存并启用百炼双生图、万相 Wan 3.0、口型视频、全模态理解与声音复刻；若需使用 HappyWan（最长 45s），请同时填写同地域的业务空间专属域名" />
                   <Badge
                     tone={
-                      keyConfigured
+                      keyDraft.trim() ? 'warn' : keyConfigured
                         ? 'ok'
                         : keyCleared
                           ? 'danger'
@@ -1557,7 +1443,7 @@ export function ProvidersSection({
                             : 'neutral'
                     }
                   >
-                    {keyConfigured
+                    {keyDraft.trim() ? 'Key 待保存' : keyConfigured
                       ? 'API Key 已就绪'
                       : keyCleared
                         ? 'Key 待清除'
@@ -1567,7 +1453,7 @@ export function ProvidersSection({
                   </Badge>
                   <Badge
                     tone={
-                      workspaceConfigured
+                      dashEdited ? 'warn' : workspaceConfigured
                         ? 'ok'
                         : epCleared
                           ? 'danger'
@@ -1576,7 +1462,7 @@ export function ProvidersSection({
                             : 'neutral'
                     }
                   >
-                    {workspaceConfigured
+                    {dashEdited ? '空间配置待确认' : workspaceConfigured
                       ? '专属空间已就绪'
                       : epCleared
                         ? '空间待清除'
@@ -1715,7 +1601,6 @@ export function ProvidersSection({
                           toggleSet(setCleared, 'dashscope_api_key', true);
                         }
                         setDrafts((prev) => ({ ...prev, dashscope_api_key: '' }));
-                        setDashCheck(null);
                         setDashCheckError('');
                       }}
                     >
@@ -1802,7 +1687,6 @@ export function ProvidersSection({
                           toggleSet(setCleared, 'dashscope_endpoint', true);
                         }
                         setDrafts((prev) => ({ ...prev, dashscope_endpoint: '' }));
-                        setDashCheck(null);
                         setDashCheckError('');
                       }}
                     >
@@ -1873,9 +1757,9 @@ export function ProvidersSection({
                     <div className="flex items-center gap-2">
                       <span className="text-[14px] font-semibold text-fg">MiniMax 开放平台</span>
                       <Badge
-                        tone={mmConfigured ? 'ok' : mmCleared ? 'danger' : 'neutral'}
+                        tone={mmDraft.trim() ? 'warn' : mmConfigured ? 'ok' : mmCleared ? 'danger' : 'neutral'}
                       >
-                        {mmConfigured ? '已配置' : mmCleared ? '待清除' : '未配置'}
+                        {mmDraft.trim() ? '待保存' : mmConfigured ? '已配置' : mmCleared ? '待清除' : '未配置'}
                       </Badge>
                     </div>
                     <div className="mt-1 flex flex-wrap gap-1 text-[10.5px] text-fg-muted">
@@ -2015,7 +1899,6 @@ export function ProvidersSection({
                             toggleSet(setCleared, 'minimax_api_key', true);
                           }
                           setDrafts((prev) => ({ ...prev, minimax_api_key: '' }));
-                          setMinimaxCheck(null);
                           setMinimaxCheckError('');
                         }}
                       >
@@ -2132,7 +2015,7 @@ export function ProvidersSection({
                       <span className="text-[14px] font-semibold text-fg">快手可灵开放平台</span>
                       <Badge
                         tone={
-                          klConfigured
+                          klingEdited ? 'warn' : klConfigured
                             ? 'ok'
                             : klAnyCleared
                               ? 'danger'
@@ -2141,7 +2024,7 @@ export function ProvidersSection({
                                 : 'neutral'
                         }
                       >
-                        {klConfigured
+                        {klingEdited ? '待保存' : klConfigured
                           ? '已配置'
                           : klAnyCleared
                             ? '待清除'
@@ -2288,7 +2171,6 @@ export function ProvidersSection({
                               toggleSet(setCleared, 'kling_api_key', true);
                             }
                             setDrafts((prev) => ({ ...prev, kling_api_key: '' }));
-                            setKlingCheck(null);
                             setKlingCheckError('');
                           }}
                         >
@@ -2363,7 +2245,6 @@ export function ProvidersSection({
                                 }
                               }
                               setDrafts((prev) => ({ ...prev, kling_access_key: '' }));
-                              setKlingCheck(null);
                               setKlingCheckError('');
                             }}
                           >
@@ -2485,7 +2366,6 @@ export function ProvidersSection({
                                 }
                               }
                               setDrafts((prev) => ({ ...prev, kling_secret_key: '' }));
-                              setKlingCheck(null);
                               setKlingCheckError('');
                             }}
                           >
@@ -2548,7 +2428,7 @@ export function ProvidersSection({
                 </Badge>
               </div>
               <div className="text-[11px] text-fg-faint">
-                管理已缓存的高保真复刻音色；删除百炼音色将同步释放云端配额
+                删除百炼音色会尝试释放云端配额。清理失败时可在这里重试。
               </div>
             </div>
           </div>
@@ -2585,6 +2465,7 @@ export function ProvidersSection({
             <div className="space-y-2">
               {voiceClones.map((rec) => {
                 const isPlaying = playingCloneId === rec.id;
+                const cleanup = rec.status === 'delete_pending' || rec.status === 'deleting';
                 const isConfirmingDel = confirmDeleteCloneId === rec.id;
                 const isDeleting = deletingCloneId === rec.id;
                 const isIcl = isVolcengineIcl20Model(rec.target_model);
@@ -2601,7 +2482,7 @@ export function ProvidersSection({
                     ? '就绪'
                     : rec.status === 'failed'
                       ? '失败'
-                      : '复刻中';
+                      : cleanup ? (rec.status === 'deleting' ? '云端清理中' : '云端待清理') : '复刻中';
 
                 return (
                   <div
@@ -2690,7 +2571,7 @@ export function ProvidersSection({
                             disabled={Boolean(deletingCloneId)}
                             onClick={() => void handleDeleteVoiceClone(rec)}
                           >
-                            确认删除
+                            {cleanup ? '重试云端清理' : '确认删除'}
                           </Button>
                           <Button
                             variant="ghost"
@@ -2705,8 +2586,8 @@ export function ProvidersSection({
                         <IconButton
                           size="sm"
                           tone="danger"
-                          disabled={Boolean(deletingCloneId)}
-                          title="删除复刻音色并释放配额"
+                          disabled={Boolean(deletingCloneId) || rec.status === 'enrolling'}
+                          title={cleanup ? '重试云端清理' : isIcl ? '删除本地音色记录' : '删除复刻音色并释放配额'}
                           onClick={() => setConfirmDeleteCloneId(rec.id)}
                         >
                           <Trash2 className="h-3.5 w-3.5" />

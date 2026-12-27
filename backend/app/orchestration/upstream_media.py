@@ -36,6 +36,7 @@ from app.orchestration.generation_rules import (
 )
 from app.orchestration.input_references import _is_derived_provenance_edge
 from app.orchestration.upstream_text import _has_valid_media_caption, context_line
+from app.orchestration.video_pricing import VideoQuoteChangedError, reference_video_context
 from app.providers.volcengine.audio import is_seed_audio_1_5_model
 from app.storage import StorageProvider
 from app.storage.auth import is_internal_storage_url, normalize_storage_object_key
@@ -466,6 +467,7 @@ async def _collect_slotted_upstream_context(
     raise_on_image_too_large: bool = False,
     inline_budget: _InlinePayloadBudget | None = None,
     skip_av_encoding: bool = False,
+    expected_video_quote: dict[str, Any] | None = None,
 ) -> _SlottedUpstreamContext:
     """Gather upstream text, media captions, and slot-partitioned media refs in deterministic order."""
     ctx = _SlottedUpstreamContext()
@@ -483,6 +485,8 @@ async def _collect_slotted_upstream_context(
     )
     raw_edges = [e for e in raw_edges if not _is_derived_provenance_edge(e)]
     if not raw_edges:
+        if expected_video_quote:
+            raise VideoQuoteChangedError("视频参考素材已发生变化，请核对后重试")
         return ctx
 
     src_ids = list(dict.fromkeys(e.source_node_id for e in raw_edges))
@@ -497,6 +501,16 @@ async def _collect_slotted_upstream_context(
         ).all()
     )
     by_id = {n.id: n for n in rows}
+    if expected_video_quote is not None:
+        # Compare the rows that will actually be encoded, not a second SQL
+        # probe that could race another source version switch.
+        live = reference_video_context(
+            (target_node_id, src.id, edge.edge_meta, (src.output or {}).get("duration"), src.node_type)
+            for edge in raw_edges
+            if (src := by_id.get(edge.source_node_id)) and src.node_type in ("video", "audio")
+        )
+        if live.get(target_node_id, {}) != expected_video_quote:
+            raise VideoQuoteChangedError("视频参考素材已发生变化，请核对后重试")
     edges = sort_incoming_edges_deterministically(raw_edges, by_id)
     await release_readonly_tx(db)
 

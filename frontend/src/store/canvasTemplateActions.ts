@@ -13,7 +13,7 @@ import type {
   TextCardColor,
 } from '@/types/canvas';
 import { resolveUniqueDefaultTitle, makeId } from './canvasMapping';
-import { nodePatchQueue } from './canvasSession';
+import { getCanvasSessionGeneration, nodePatchQueue } from './canvasSession';
 import { buildNewMediaNode } from './canvasNodeFactory';
 import { type CanvasStoreState, type CanvasActionContext } from './canvasState';
 
@@ -342,6 +342,9 @@ export function createCanvasTemplateActions(context: CanvasActionContext): Actio
           for (const nd of state.nodes) {
             if (nd.selected) nd.selected = false;
           }
+          for (const edge of state.edges) {
+            if (edge.selected) edge.selected = false;
+          }
         }
         for (const item of pendingMediaNodes) {
           state.nodes.push(item.node);
@@ -369,12 +372,14 @@ export function createCanvasTemplateActions(context: CanvasActionContext): Actio
             createCanvasNodeApi(canvasId, item.apiPayload),
           );
         }
+        const generation = getCanvasSessionGeneration();
         for (const item of pendingEdges) {
           const newEdgeId = item.edge.id;
           const prevSrcMutation = nodePatchQueue.get(item.source);
           void enqueueNodeMutation(item.target, async () => {
             if (prevSrcMutation) {
               await prevSrcMutation.catch(() => {});
+              if (generation !== getCanvasSessionGeneration()) return;
             }
             const createdEdge = await createCanvasEdgeApi(canvasId, {
               id: newEdgeId,
@@ -385,7 +390,7 @@ export function createCanvasTemplateActions(context: CanvasActionContext): Actio
               ...(Object.keys(item.edgeMeta).length > 0 ? { edge_meta: item.edgeMeta } : {}),
             });
             if (createdEdge && (createdEdge.id !== newEdgeId || createdEdge.created_at)) {
-              if (get().activeCanvasId !== canvasId) return;
+              if (generation !== getCanvasSessionGeneration() || get().activeCanvasId !== canvasId) return;
               let edgeFound = false;
               runWithoutTemporalHistory(() => {
                 set((state) => {

@@ -1,3 +1,4 @@
+import { mediaExtension } from '@/lib/mediaFileRules';
 import { markImageInView } from '@/lib/generationTiming';
 import { type DragEvent, memo, useEffect, useMemo, useRef, useState } from 'react';
 import { NodeToolbar, Position, useStore, type NodeProps } from '@xyflow/react';
@@ -20,8 +21,8 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { polishNodePromptApi, uploadAssetFile } from '@/api';
-import { buildUploadedNodeOutput, downloadMediaFile } from '@/api/library';
+import { polishNodePromptApi } from '@/api';
+import { downloadMediaFile } from '@/api/library';
 import { NodeRefPickOverlay, useNodeRefPickState } from '@/components/canvas/nodes/NodeRefPickOverlay';
 import { NodeErrorBanner } from '@/components/canvas/nodes/shared/NodeErrorBanner';
 import {
@@ -72,7 +73,6 @@ import {
   type ImageResolution,
 } from '@/config/models';
 import { getImageModelSwitchBlockReason } from '@/lib/connectionValidator';
-import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { usePresence } from '@/hooks/usePresence';
 import { useI18n } from '@/lib/i18n';
@@ -83,7 +83,8 @@ import { useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import type { LumenMediaNode, NodeModality, PinColor } from '@/types/canvas';
 import { collectParamImageUrls } from './imageNodeRules';
-import { isEligibleMediaDrag, uploadNodeFields, uploadVersionInfo } from '@/lib/mediaNodeRules';
+import { isEligibleMediaDrag, isUploadedMedia } from '@/lib/mediaNodeRules';
+import { uploadNodeMedia } from './shared/uploadNodeMedia';
 import { captureMediaTarget } from './shared/mediaTarget';
 import { useMediaNodeActions } from './shared/useMediaNodeActions';
 import { MediaComposerToolbar } from './shared/MediaComposerToolbar';
@@ -324,17 +325,9 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     typeof rawOutputMeta?.versions_count === 'number' ? rawOutputMeta.versions_count : undefined;
   const versionsTrimmed = Boolean(rawOutputMeta?.versions_trimmed);
   const activeVersion = data.output?.active_version ?? versions.length;
-  const activeVerItem =
-    versions.find((v) => v.version === activeVersion) ?? versions[versions.length - 1];
   const imageSrc = data.output?.thumbnail_url || data.output?.url || '';
   const hasContent = Boolean(imageSrc);
-  const isUploadedImage =
-    hasContent &&
-    (Boolean(data.params?.is_uploaded) ||
-      Boolean(
-        activeVerItem?.prompt &&
-          /^(本地上传|拖入上传|粘贴上传|上传素材):/.test(activeVerItem.prompt),
-      ));
+  const isUploadedImage = hasContent && isUploadedMedia(data);
   const canEditImageDictation =
     canEditActiveCanvas &&
     !data.locked &&
@@ -355,7 +348,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       ? 'lumen-anim-popover-tl top-full mt-1.5'
       : 'lumen-anim-popover-up-left bottom-full mb-1.5';
 
-  const plannedPromptText = (localPrompt || data.prompt || '').trim();
+  const plannedPromptText = localPrompt.trim();
   const rawImageDataRec = data as unknown as Record<string, unknown>;
   const rawImageCfgRec =
     rawImageDataRec.config && typeof rawImageDataRec.config === 'object'
@@ -488,7 +481,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       candidateParams,
       effectiveRefImgCount,
       {
-        prompt: localPrompt || data.prompt || '',
+        prompt: localPrompt,
         ...(sourceMimeType ? { sourceMimeType } : {}),
       },
     );
@@ -546,50 +539,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       setComposerBanner({ kind: 'error', text: check.error || '请上传常见图片格式 (PNG/JPG/WEBP)' });
       return;
     }
-    const target = captureMediaTarget(id);
-    try {
-      setNodeRuntime(id, { status: 'generating', progress: 40, message: '上传图片中...' });
-      const uploaded = await uploadAssetFile(file, resolveActiveCanvasUploadSpace());
-      const latestNode = target.editable();
-      if (!latestNode) return;
-      const curOutput = latestNode.data.output;
-      const { curVersions, prevCount, nextVer, hasPriorGeneratedVersions } =
-        uploadVersionInfo(curOutput, data.output);
-      const uploadedPatch = buildUploadedNodeOutput(uploaded, {
-        file,
-        mimeType: file.type || uploaded.mime_type || undefined,
-        prompt: `本地上传: ${file.name}`,
-      });
-      const firstVer = uploadedPatch.versions[0];
-      const resolvedRatio = uploadedPatch.ratio ?? ratio;
-      const newVerItem = {
-        ...firstVer,
-        version: nextVer,
-        ...(resolvedRatio ? { ratio: resolvedRatio } : {}),
-      };
-      const saved = await target.save({
-        ...uploadNodeFields(data, latestNode.data, file.name, hasPriorGeneratedVersions, uploadedPatch.ratio),
-        output: {
-          ...curOutput,
-          ...uploadedPatch,
-          ...(resolvedRatio ? { ratio: resolvedRatio } : {}),
-          active_version: nextVer,
-          active_version_id: null,
-          versions: [...curVersions, newVerItem],
-          versions_count: Math.max(prevCount, curVersions.length) + 1,
-          versions_max_version: nextVer,
-        } as LumenMediaNode['data']['output'],
-      });
-      if (!saved) return;
-      setNodeRuntime(id, { status: 'done', progress: 100, message: '' });
-    } catch (err) {
-      if (!target.canReportError()) return;
-      setNodeRuntime(id, {
-        status: 'failed',
-        progress: 0,
-        message: err instanceof Error ? err.message : '上传失败',
-      });
-    }
+    await uploadNodeMedia(id, data, file);
   };
 
   const handleDropFileOnNode = async (e: DragEvent<HTMLDivElement>) => {
@@ -609,14 +559,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     setCtxMenuPos(null);
     const targetUrl = data.output?.url || imageSrc;
     if (!targetUrl) return;
-    const mime = (data.output?.mime_type || '').toLowerCase();
-    const ext = mime.includes('webp')
-      ? 'webp'
-      : mime.includes('jpeg') || mime.includes('jpg') || /\.jpe?g(\?|$)/i.test(targetUrl)
-        ? 'jpg'
-        : mime.includes('gif')
-          ? 'gif'
-          : 'png';
+    const ext = mediaExtension('image', targetUrl, data.output?.mime_type);
     const baseName = `${data.title || 'image'}_v${activeVersion || 1}`.replace(
       /[\\/:*?"<>|]+/g,
       '_',
@@ -677,7 +620,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       openSettingsModal(true, 'providers');
       return;
     }
-    const rawBase = (localPrompt.trim() || (data.prompt ?? '').trim());
+    const rawBase = localPrompt.trim();
     const isBareFilenameOrUpload =
       isUploadedImage ||
       Boolean(data.params?.is_uploaded) ||
@@ -755,7 +698,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     if (!canEditActiveCanvas || data.locked || lockedByAgent) return;
     const target = captureMediaTarget(id);
     stopDictation({ discardPending: true });
-    const promptToRun = localPrompt.trim() || (data.prompt ?? '').trim();
+    const promptToRun = localPrompt.trim();
     if ((!promptToRun && !isLayerDecomp) || isBusy) return;
     const curStatus = useRuntimeStore.getState().providerStatus;
     if (curStatus.loaded && !isNodeModelProviderConfigured('image', selectedModel, curStatus)) {
@@ -811,7 +754,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   };
 
   const handlePolishPrompt = async () => {
-    const raw = localPrompt.trim() || (data.prompt ?? '').trim();
+    const raw = localPrompt.trim();
     if (!raw || isBusy || polishing || !canMutateNode) return;
     const curStatus = useRuntimeStore.getState().providerStatus;
     if (curStatus.loaded && !isNodeModelProviderConfigured('image', selectedModel, curStatus)) {
@@ -1532,7 +1475,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                 }}
                 onKeyDown={(e) => {
                   if (handleMentionKeyDown(e)) return;
-                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                     e.preventDefault();
                     void handleRunGenerate();
                   }
@@ -1605,7 +1548,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                               },
                               effectiveRefImgCount,
                               {
-                                prompt: localPrompt || data.prompt || '',
+                                prompt: localPrompt,
                                 ...(sourceMimeType ? { sourceMimeType } : {}),
                               },
                             );
@@ -1817,7 +1760,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
               dictating={dictating}
               onToggleDictation={toggleDictation}
               isBusy={isBusy}
-              hasPrompt={isLayerDecomp || Boolean(localPrompt.trim() || (data.prompt ?? '').trim())}
+              hasPrompt={isLayerDecomp || Boolean(localPrompt.trim())}
               sendTitle={isLayerDecomp ? '开始图层拆解 (Enter)' : '生成图片 (Enter)'}
               onSend={() => void handleRunGenerate()}
               polishing={polishing}

@@ -33,6 +33,8 @@ from app.providers._async_utils import (
     _raise_if_cancelled,
     _safe_progress,
     _sleep_with_cancel,
+    before_submission,
+    reported_duration,
     retire_replaced_client,
 )
 from app.providers.base import (
@@ -728,7 +730,7 @@ class KlingVideoProvider(VideoGenProvider):
         """POST to Kling with 6-step backoff on HTTP 429 or Kling concurrency queue codes (1302, 1303)."""
         max_retries = len(_KLING_SUBMIT_BACKOFF_SECONDS)
         for retry_idx in range(max_retries + 1):
-            await _raise_if_cancelled(cancel_check)
+            await before_submission(cancel_check)
             token = get_bearer_token()
             headers = {
                 "Authorization": f"Bearer {token}",
@@ -807,11 +809,19 @@ class KlingVideoProvider(VideoGenProvider):
             else ("1080p" if kling_mode == "pro" else "720p")
         )
 
+        # V2 and V1 use the same GET path. Record the actual V1 serving
+        # tier in the local recovery token, never in the wire path or ID.
+        tier_marker = ""
         clean_resume = (resume_task_id or "").strip()
         if clean_resume:
             if ":" in clean_resume:
                 route_part, raw_task_id = clean_resume.split(":", 1)
-                sub_route = route_part.strip().strip("/")
+                sub_route, marked, tier = route_part.strip().strip("/").partition("@")
+                if marked:
+                    if not is_45 or tier not in ("720p", "1080p"):
+                        raise ValueError("无效的可灵视频恢复清晰度")
+                    served_resolution = tier
+                    tier_marker = f"@{tier}"
                 if sub_route not in _ALLOWED_KLING_POLL_SUB_ROUTES:
                     raise ValueError(f"无效的可灵视频任务恢复路由：{route_part!r}")
                 raw_task_id = raw_task_id.strip()
@@ -824,7 +834,7 @@ class KlingVideoProvider(VideoGenProvider):
                 )
                 sub_route = default_sub
                 raw_task_id = clean_resume
-            vendor_task_id = f"{sub_route}:{raw_task_id}"
+            vendor_task_id = f"{sub_route}{tier_marker}:{raw_task_id}"
         else:
             sub_route = ""
             raw_task_id = ""
@@ -853,7 +863,10 @@ class KlingVideoProvider(VideoGenProvider):
                     )
                     v2_code = _parse_kling_code(create_body)
                     if create_resp.status_code == 404 or v2_code == 404:
-                        # Dual-route resilience: seamlessly fall back to V1 route with `model_name: "kling-4.5-preview"`
+                        if served_resolution == "480p":
+                            raise ValueError(
+                                "可灵 4.5 的 480p 通道不可用，备用通道费用更高。请重新选择清晰度并确认费用。"
+                            )
                         v1_sub, v1_payload = self.build_v1_route_and_payload(
                             request,
                             override_model_name="kling-4.5-preview",
@@ -861,6 +874,7 @@ class KlingVideoProvider(VideoGenProvider):
                         )
                         sub_route = v1_sub
                         served_resolution = "1080p" if kling_mode == "pro" else "720p"
+                        tier_marker = f"@{served_resolution}"
                         create_resp, create_body = await self._post_with_concurrency_backoff(
                             client,
                             f"{base_url}/{v1_sub}",
@@ -910,7 +924,7 @@ class KlingVideoProvider(VideoGenProvider):
                     err_no_tid = RuntimeError(f"快手可灵 {wire_model} 提交成功但未返回 task_id")
                     raise _attach_kling_err_meta(err_no_tid, request_id=submit_req_id)
 
-                vendor_task_id = f"{sub_route}:{raw_task_id}"
+                vendor_task_id = f"{sub_route}{tier_marker}:{raw_task_id}"
                 with contextlib.suppress(Exception):
                     await notify_current_audit_vendor_ids(
                         vendor_task_id=vendor_task_id,
@@ -1060,16 +1074,17 @@ class KlingVideoProvider(VideoGenProvider):
 
                     await _safe_progress(on_progress, 90, "可灵视频生成完成，正在转存至对象存储...")
 
-                    raw_rep_dur = (
-                        first_vid.get("duration")
-                        or out_sub.get("duration")
-                        or data_obj.get("duration")
-                        or requested_dur
+                    measured_dur = reported_duration(
+                        first_vid.get("duration"), out_sub.get("duration"), data_obj.get("duration")
                     )
-                    try:
-                        rep_dur = float(raw_rep_dur)
-                    except (TypeError, ValueError):
-                        rep_dur = float(requested_dur)
+                    rep_dur = measured_dur or float(requested_dur)
+                    usage_meta: dict[str, Any] = {
+                        "mode": kling_mode,
+                        "sound": sound,
+                        "resolution": served_resolution,
+                    }
+                    if measured_dur is not None:
+                        usage_meta.update(video_duration=measured_dur, duration=measured_dur)
 
                     return MediaGenerationResult(
                         provider=self.provider_name,
@@ -1087,13 +1102,7 @@ class KlingVideoProvider(VideoGenProvider):
                             "resolution": served_resolution,
                             "duration": rep_dur,
                             "duration_seconds": rep_dur,
-                            "usage": {
-                                "video_duration": rep_dur,
-                                "duration": rep_dur,
-                                "mode": kling_mode,
-                                "sound": sound,
-                                "resolution": served_resolution,
-                            },
+                            "usage": usage_meta,
                         },
                     )
 

@@ -20,9 +20,21 @@ _LOCAL_MEMORY_SOURCE = re.compile(
 _OTHER_MEMORY_TASK = re.compile(
     r"项目|全局|个人|其他画布|其它画布|上张画布|跨画布|历史|对话|会话|节点|分组|选中|参考图|素材|"
     r"未启用|停用|禁用|关闭|如何|怎么|帮我|能否|可以|然后|再帮|并且|并将|并把|再把|@|#|"
-    r"搜索|检索|对比|比较|分析|审片|修改|编辑|新增|删除|写入|保存|替换|设为|改为|生成|创作|制作|出图|画一|"
+    r"搜索|检索|对比|比较|分析|审片|修改|编辑|新增|删除|写入|保存|记住|添加|替换|设为|改为|生成|创作|制作|出图|画一|"
     r"\b(?:project|global|personal|other|history|nodes?|groups?|assets?|search|compare|change|update|"
-    r"edit|remove|add|save|create|generate|make|draw|write|and)\b",
+    r"edit|remove|add|save|remember|create|generate|make|draw|write|and)\b",
+    re.I,
+)
+_ANSWER_ONLY = re.compile(
+    r"(?:(?:若|如果)(?:没有|没|未|为空|无|找不到)(?:有|设置|记录|找到|命中|相关记忆)?[，,]?)?"
+    r"(?:请)?(?:只|仅)(?:回答|返回|输出|答|说)(?:[^，,、]{1,35})"
+    r"|(?:if (?:none|empty|missing|not (?:found|set)),? )?(?:please )?only (?:answer|return|output|say) [^,]{1,50}",
+    re.I,
+)
+_NO_ACTION = re.compile(
+    r"(?:(?:不要|禁止|勿)(?:猜测?|推断|编辑|修改|生成|搜索|检索|调用(?:生成|工具)|补充))"
+    r"(?:(?:、|和|或|及)(?:不要|禁止|勿)?(?:猜测?|推断|编辑|修改|生成|搜索|检索|调用(?:生成|工具)|补充))*"
+    r"|do not (?:guess|edit|generate|search|call tools)",
     re.I,
 )
 
@@ -38,13 +50,18 @@ def is_canvas_memory_question(text: str) -> bool:
         suffix = suffix.strip()
         if not suffix:
             continue
-        if not re.match(r"^(?:(?:请)?只(?:答|输出|回答|返回)|若|如果|不要|禁止|勿|only |if |do not )", suffix, re.I):
-            return False
-        if suffix.startswith(("不要", "禁止", "勿")) and not re.search(r"[,，]|然后|再帮|请|改为|而是", suffix):
+        if _NO_ACTION.fullmatch(suffix):
             continue
-        if _OTHER_MEMORY_TASK.search(suffix):
+        if not _ANSWER_ONLY.fullmatch(suffix) or _OTHER_MEMORY_TASK.search(suffix):
             return False
-    if _OTHER_MEMORY_TASK.search(question):
+    # Commas and English periods can leave an action inside the first
+    # clause. Never route a conditional request to the read-only shortcut.
+    if _OTHER_MEMORY_TASK.search(question) or re.search(
+        r"如果|假如|否则|若(?:没|未|无|为空)|\b(?:if|unless|otherwise|else|then)\b|"
+        r"[,.，]\s*(?:please\s+)?(?:set|store|delete|record|replace|insert|append|erase)\b",
+        question,
+        re.I,
+    ):
         return False
     compact = re.sub(r"\s+", "", question)
     if _LOCAL_MEMORY_SOURCE.match(compact):

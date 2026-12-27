@@ -30,7 +30,7 @@ from sqlalchemy.orm.attributes import flag_modified, set_committed_value
 
 import app.providers.deepseek.llm as _ds_llm
 from app.agents.aliases import AliasRegistry, is_group_node
-from app.agents.canvas_agent import _emit_step, build_unified_canvas_agent
+from app.agents.canvas_agent import _emit_step, build_unified_canvas_agent, thinking_settings
 from app.agents.canvas_ops import summarize_changeset
 from app.agents.character_cards import (
     merge_character_cards,
@@ -46,6 +46,7 @@ from app.agents.context import (
     resolve_compact_spec,
 )
 from app.agents.deps import AgentDeps, RunCostTracker, normalize_generation_mode
+from app.agents.media_selection import is_review_request
 from app.agents.model_hints import append_user_turn_text
 from app.agents.perception import (
     DEFAULT_GENERIC_TITLES,
@@ -53,6 +54,7 @@ from app.agents.perception import (
     select_referenced_media_nodes,
 )
 from app.agents.tools.common import reset_loop_breaker
+from app.agents.tools.search_tools import web_search_guidance
 from app.agents.turn_intent import (
     CHITCHAT_MAX_OUTPUT_TOKENS,
     INTERNAL_PROBE_MAX_OUTPUT_TOKENS,
@@ -97,7 +99,6 @@ from app.orchestration.session_completion import (
 )
 from app.orchestration.session_completion import _set_run_status_clean as _set_run_status_clean
 from app.orchestration.session_context import (
-    _STEER_REVIEW_KEYWORDS,
     _apply_probe_followup_if_needed,
     _classify_drained_steer_probe_or_unsafe,
     _compute_guidance_fingerprint,
@@ -109,13 +110,14 @@ from app.orchestration.session_context import (
     _sanitize_viewport_rect,
     _strip_foreign_thinking_parts,
     build_turn_blackboard,
+    visual_character_cards,
 )
 from app.orchestration.session_context import _extract_unpruned_loaded_skills as _extract_unpruned_loaded_skills
 from app.orchestration.session_context import _format_spatial_annotations as _format_spatial_annotations
 from app.orchestration.session_context import _was_previous_turn_internal_probe as _was_previous_turn_internal_probe
 from app.orchestration.session_meter import PendingMeter
 from app.orchestration.session_meter import finalize_thread_context_meter as _finalize_thread_context_meter
-from app.orchestration.session_policy import after_tools, should_lower_effort
+from app.orchestration.session_policy import after_tools, can_consume_wake, should_lower_effort, should_resume_review
 from app.orchestration.session_progress import plan_wait
 from app.orchestration.session_recovery import (
     _build_configured_media_engines_line as _build_configured_media_engines_line,
@@ -312,6 +314,7 @@ async def run_canvas_agent_session(
     resume_reason: str | None = None,
     allow_sandbox: bool = False,
     override_model: Any = None,
+    expected_epoch: int | None = None,
 ) -> dict[str, Any]:
     """Drive the Unified Canvas Agent via streaming `agent.iter()` with suspend/wake, budget & lease guard."""
     import app.orchestration.agent_runner as _ar
@@ -383,6 +386,10 @@ async def run_canvas_agent_session(
                 return {"status": locked_r.status if locked_r else "not_found", "run_id": run_id}
             prev_run_status = str(locked_r.status or "")
             state = dict(locked_r.state or {})
+            if expected_epoch is not None and not can_consume_wake(
+                prev_run_status, state, resume_reason, expected_epoch
+            ):
+                return superseded()
             lease_epoch = int(state.get("lease_epoch") or 0) + 1
             state["lease_epoch"] = lease_epoch
             state["heartbeat_at"] = datetime.now(UTC).isoformat()
@@ -496,7 +503,7 @@ async def run_canvas_agent_session(
                             run_id,
                             trace_exc,
                         )
-                err_cost = RunCostTracker.from_dict(state.get("cost"))
+                err_cost = RunCostTracker.from_run_state(state)
                 await _recompute_task_costs_ssot(db, run_id, err_cost)
                 err_raw_focused: Any = (
                     state.get("focused_node_ids")
@@ -737,7 +744,7 @@ async def run_canvas_agent_session(
         req_viewport_rect = _sanitize_viewport_rect(run_cfg.get("viewport_rect") or msg_meta.get("viewport_rect"))
         viewport_rect = req_viewport_rect or presence_vp
 
-        cost_tracker = RunCostTracker.from_dict(state.get("cost"), fallback_budget=budget_cny)
+        cost_tracker = RunCostTracker.from_run_state(state, fallback_budget=budget_cny)
         await _recompute_task_costs_ssot(db, run_id, cost_tracker)
 
         init_user_text_parts = [
@@ -821,6 +828,7 @@ async def run_canvas_agent_session(
             dispatched_generation_batches=int(state.get("dispatched_generation_batches") or 0),
             unapproved_spent_cny=float(state.get("unapproved_spent_cny") or 0.0),
             active_generation_task_ids=list(state.get("active_generation_task_ids") or []),
+            promised_review_task_ids=list(state.get("promised_review_task_ids") or []),
             waiting_approval_task_ids=list(state.get("waiting_approval_task_ids") or []),
             approval_plan_note=(
                 ""
@@ -947,17 +955,6 @@ async def run_canvas_agent_session(
                 "quality": f"画质优先（火山方舟未配置，按已配置平台优先选用 {qual_lbl}）",
                 "auto": (f"智能分层（火山方舟未配置；草稿/试动态优先用 {econ_lbl}，角色锚定/多参成片用 {qual_lbl}）"),
             }
-        norm_tier_key = (
-            "economy"
-            if media_tier.strip().lower() in ("economy", "flash", "fast", "省钱")
-            else ("quality" if media_tier.strip().lower() in ("quality", "flagship", "pro", "旗舰") else "auto")
-        )
-        cost_line = (
-            f"本次已花费约 ¥{deps.cost.spent_cny:.2f}"
-            + (f" / 预算上限 ¥{deps.cost.budget_cny:.2f}" if deps.cost.budget_cny is not None else "（预算不限）")
-            + f"；出片档位偏好：{tier_note_map[norm_tier_key]}"
-        )
-
         cache_user_tag = f"lumen_{req_uid or 'anon'}_{run.thread_id or run.canvas_id}"
         compact_spec = resolve_compact_spec(agent_model, settings=models.settings)
 
@@ -979,6 +976,22 @@ async def run_canvas_agent_session(
         if lease_lost.is_set():
             return superseded()
         queued_steers_now = await drain_queued_steers(db, run_id, is_pg=is_pg, lease_epoch=lease_epoch)
+        from app.agents.steer_state import apply_steer_preferences
+
+        apply_steer_preferences(deps, queued_steers_now)
+        gen_mode, media_tier = deps.generation_mode, deps.media_tier
+        thinking_effort, web_search_enabled = deps.thinking_effort, deps.web_search_enabled
+        norm_tier_key = (
+            "economy"
+            if media_tier.strip().lower() in ("economy", "flash", "fast", "省钱")
+            else ("quality" if media_tier.strip().lower() in ("quality", "flagship", "pro", "旗舰") else "auto")
+        )
+        cost_line = (
+            f"本次已花费约 ¥{deps.cost.spent_cny:.2f}"
+            + (f" / 预算上限 ¥{deps.cost.budget_cny:.2f}" if deps.cost.budget_cny is not None else "（预算不限）")
+            + f"；出片档位偏好：{tier_note_map[norm_tier_key]}"
+        )
+
         steer_anns_now: list[dict[str, Any]] = []
         steer_comment_ids_now: list[str] = []
         steer_txts: list[str] = []
@@ -1024,14 +1037,6 @@ async def run_canvas_agent_session(
                 if "focused_node_ids" in qs_item:
                     focused_node_ids = _sanitize_focused_node_ids(qs_item.get("focused_node_ids"))
                     deps.focused_node_ids = focused_node_ids
-                if "mcp_connector_ids" in qs_item:
-                    raw_qs_mcp = qs_item.get("mcp_connector_ids")
-                    mcp_connector_ids = (
-                        [str(x).strip() for x in raw_qs_mcp if str(x or "").strip()][:10]
-                        if isinstance(raw_qs_mcp, list)
-                        else None
-                    )
-                    deps.mcp_connector_ids = mcp_connector_ids
 
         if (
             resume_reason in (None, "", "user_steer", "approval_replaced")
@@ -1067,6 +1072,12 @@ async def run_canvas_agent_session(
             include_scope=True,
         )
         deps.character_cards = merged_char_cards
+        current_cards = [] if resume_reason == "user_steer" else list(msg_meta.get("character_ids") or [])
+        if not resume_reason:
+            current_cards.extend(run_cfg.get("character_ids") or [])
+        for steer in queued_steers_now:
+            current_cards.extend(steer.get("character_ids") or [])
+        visual_cards = visual_character_cards(deps, active_turn_goal, current_cards)
 
         merged_production_bible = merge_production_bible(
             (folder.settings or {}).get("production_bible") if folder is not None else None,
@@ -1185,6 +1196,10 @@ async def run_canvas_agent_session(
                         )
                     )
             wake_parts: list[str] = []
+            if resume_reason in ("approval_replaced", "user_steer"):
+                wake_parts.append(
+                    web_search_guidance(web_search_enabled, getattr(models, "settings", None), allow_sandbox)
+                )
             if resume_reason == "generation_done":
                 review = await review_completed_generations(
                     db=db,
@@ -1321,6 +1336,8 @@ async def run_canvas_agent_session(
                     selected_node_ids=eff_sel_repl,
                     prompt_text=repl_prompt,
                     deps=deps,
+                    notices=wake_parts,
+                    has_other_targets=bool(has_new_repl_atts or current_cards),
                 )
                 perceive_repl: list[CanvasNode] = []
                 seen_repl_ids: set[str] = set()
@@ -1358,7 +1375,7 @@ async def run_canvas_agent_session(
                     thinking_effort,
                     goal=repl_prompt,
                     resume_reason=resume_reason,
-                    has_media_or_attachments=bool(has_new_repl_atts or perceive_repl),
+                    has_media_or_attachments=bool(has_new_repl_atts or perceive_repl or visual_cards),
                     has_attachments=has_new_repl_atts,
                     has_spatial_annotations=turn_has_spatial_annotations,
                     has_assigned_comments=turn_has_assigned_comments,
@@ -1390,7 +1407,7 @@ async def run_canvas_agent_session(
                 )
                 perception_ctx_repl = ""
                 perception_imgs_repl: list[Any] = []
-                if not skip_perception_fast_path and perceive_repl:
+                if not skip_perception_fast_path and (perceive_repl or visual_cards):
                     perc_step_id = None
                     if ref_nodes:
                         perc_step_id = await _emit_step(
@@ -1409,7 +1426,8 @@ async def run_canvas_agent_session(
                         requester_user_id=req_uid,
                         aliases=deps.aliases,
                         spatial_annotations=deps.spatial_annotations,
-                        character_cards=merged_char_cards,
+                        character_cards=merged_char_cards if perceive_repl else visual_cards,
+                        deps=None if perceive_repl else deps,
                         explicit_character_ids=deps.explicit_character_ids,
                     )
                     if perc_step_id is not None:
@@ -1515,8 +1533,7 @@ async def run_canvas_agent_session(
                             "【后台异步生成任务实时状态（未取消的任务仍在后台继续生成）】\n" + "\n".join(bg_lines)
                         )
                 steer_prompt_joined = "\n".join(str(s.get("content") or "") for s in queued_steers_now)
-                low_steer_prompt = steer_prompt_joined.strip().lower()
-                is_steer_review_intent = any(kw in low_steer_prompt for kw in _STEER_REVIEW_KEYWORDS)
+                is_steer_review_intent = is_review_request(steer_prompt_joined, steer=True)
                 steer_cmt_blk, steer_cmt_nids, steer_cmt_pa = _format_assigned_comments_block(
                     steer_comment_ids_now,
                     list(canvas_settings.get("comments") or []),
@@ -1547,15 +1564,10 @@ async def run_canvas_agent_session(
                         prompt_text=steer_prompt_joined,
                         spatial_annotations=steer_anns_now,
                         deps=deps,
+                        notices=wake_parts,
+                        steer=True,
+                        has_other_targets=bool(has_steer_atts or current_cards),
                     )
-                    if is_steer_review_intent and not cand_refs:
-                        cand_refs = select_referenced_media_nodes(
-                            all_nodes=existing_nodes,
-                            selected_node_ids=steer_focus_ids,
-                            prompt_text=f"{steer_prompt_joined}\n/review",
-                            spatial_annotations=steer_anns_now,
-                            deps=deps,
-                        )
                     if (
                         steer_focus_ids
                         or turn_has_spatial_annotations
@@ -1611,7 +1623,7 @@ async def run_canvas_agent_session(
                     thinking_effort,
                     goal=active_turn_goal,
                     resume_reason=resume_reason,
-                    has_media_or_attachments=bool(has_steer_atts or steer_ref_nodes),
+                    has_media_or_attachments=bool(has_steer_atts or steer_ref_nodes or visual_cards),
                     has_attachments=has_steer_atts,
                     has_spatial_annotations=turn_has_spatial_annotations,
                     has_assigned_comments=turn_has_assigned_comments,
@@ -1642,7 +1654,7 @@ async def run_canvas_agent_session(
                     )
                 )
                 steer_perc_imgs: list[Any] = []
-                if not skip_perception_fast_path and steer_ref_nodes:
+                if not skip_perception_fast_path and (steer_ref_nodes or visual_cards):
                     steer_perception = await _call_perceive_media_nodes(
                         db=db,
                         nodes=steer_ref_nodes,
@@ -1652,7 +1664,7 @@ async def run_canvas_agent_session(
                         requester_user_id=req_uid,
                         aliases=deps.aliases,
                         spatial_annotations=deps.spatial_annotations,
-                        character_cards=merged_char_cards,
+                        character_cards=merged_char_cards if steer_ref_nodes else visual_cards,
                         explicit_character_ids=deps.explicit_character_ids,
                         deps=deps,
                     )
@@ -1863,11 +1875,14 @@ async def run_canvas_agent_session(
                 dict.fromkeys([*selected_node_ids, *att_matched_ids, *steer_focus_init, *init_cmt_nids])
             )
             deps.selected_node_ids = eff_sel_init
+            initial_notices: list[str] = []
             ref_nodes = select_referenced_media_nodes(
                 all_nodes=existing_nodes,
                 selected_node_ids=eff_sel_init,
                 prompt_text=active_turn_goal,
                 deps=deps,
+                notices=initial_notices,
+                has_other_targets=bool(attachments or cfg_turn_atts or steer_trans_init or current_cards),
             )
             perceive_init: list[CanvasNode] = []
             seen_init_ids: set[str] = set()
@@ -1910,7 +1925,7 @@ async def run_canvas_agent_session(
                 thinking_effort,
                 goal=active_turn_goal,
                 resume_reason=resume_reason,
-                has_media_or_attachments=bool(has_any_atts or perceive_init),
+                has_media_or_attachments=bool(has_any_atts or perceive_init or visual_cards),
                 has_attachments=has_any_atts,
                 has_spatial_annotations=turn_has_spatial_annotations,
                 has_assigned_comments=turn_has_assigned_comments,
@@ -1942,7 +1957,7 @@ async def run_canvas_agent_session(
             )
             init_perc_ctx = ""
             init_perc_imgs: list[Any] = []
-            if not skip_perception_fast_path and perceive_init:
+            if not skip_perception_fast_path and (perceive_init or visual_cards):
                 perc_step_id = None
                 if ref_nodes:
                     perc_step_id = await _emit_step(
@@ -1961,7 +1976,8 @@ async def run_canvas_agent_session(
                     requester_user_id=req_uid,
                     aliases=deps.aliases,
                     spatial_annotations=deps.spatial_annotations,
-                    character_cards=merged_char_cards,
+                    character_cards=merged_char_cards if perceive_init else visual_cards,
+                    deps=None if perceive_init else deps,
                     explicit_character_ids=deps.explicit_character_ids,
                 )
                 if perc_step_id is not None:
@@ -1977,24 +1993,8 @@ async def run_canvas_agent_session(
                 init_perc_imgs = list(perception.binary_images or [])
                 has_media_context = bool(init_perc_imgs or init_perc_ctx)
             m_cfg_s = getattr(models, "settings", None)
-            has_search_provider_key = (
-                allow_sandbox
-                or m_cfg_s is None
-                or bool(getattr(m_cfg_s, "deepseek_api_key", "") or getattr(m_cfg_s, "volcengine_ark_api_key", ""))
-            )
-            entry_parts = [blackboard_str]
-            entry_parts.append(
-                "智能搜索开关状态: "
-                + (
-                    "已开启（需要最新资讯或抓网页时可调用 web_search / web_fetch）"
-                    if (web_search_enabled and has_search_provider_key)
-                    else (
-                        "未就绪（需配置 DeepSeek 或火山方舟 Key 后才可调用 web_search，请勿调用 web_search）"
-                        if web_search_enabled
-                        else "未开启（请勿调用 web_search / web_fetch）"
-                    )
-                )
-            )
+            entry_parts = [blackboard_str, *initial_notices]
+            entry_parts.append(web_search_guidance(web_search_enabled, m_cfg_s, allow_sandbox))
             if m_cfg_s is not None and not allow_sandbox:
                 entry_parts.append(_build_configured_media_engines_line(m_cfg_s))
             if req_uid and not allow_sandbox:
@@ -2186,7 +2186,7 @@ async def run_canvas_agent_session(
                 "disable_tools": disable_turn_tools,
                 "max_output_tokens": turn_max_output_tokens,
             }
-        turn_audit = await begin_audit(
+        turn_audit_kwargs: dict[str, Any] = dict(
             category="agent_chat",
             provider=turn_provider,
             model_id=turn_model_id,
@@ -2292,6 +2292,13 @@ async def run_canvas_agent_session(
         wrapup_state = {"downgrade_next": False}
 
         def _step_model_settings(_ctx: Any) -> dict[str, Any] | None:
+            if deps.thinking_effort != thinking_effort:
+                live_effort = deps.thinking_effort
+                if live_effort == "auto":
+                    live_effort = _call_resolve_effort(
+                        live_effort, goal=deps.latest_user_text, is_wrapup_step=wrapup_state["downgrade_next"]
+                    )
+                return thinking_settings(turn_provider, turn_model_id, live_effort)
             if is_auto_effort and wrapup_state["downgrade_next"]:
                 if turn_provider == "deepseek":
                     return {
@@ -2409,6 +2416,11 @@ async def run_canvas_agent_session(
                                 # Release any clean read-only PG transaction BEFORE every LLM
                                 # streaming or non-streaming call so no connection idles in tx.
                                 await release_readonly_tx(db)
+                                # A blocked first request must not create a successful
+                                # fallback-priced turn. Later steps share one audit.
+                                if turn_audit is None:
+                                    turn_audit = await begin_audit(**turn_audit_kwargs)
+                                    throttler._audit_handle = turn_audit
                                 try:
                                     hist_ref = agent_run.ctx.state.message_history
                                     if hist_ref:
@@ -2703,7 +2715,9 @@ async def run_canvas_agent_session(
                     # Drop any rogue blocked ToolCallPart response from `all_msgs` before re-parking.
                     all_msgs = list(restored_history)
                     has_active_bg_tasks = False
-                    if resume_reason in ("user_steer", "approval_rejected") and deps.active_generation_task_ids:
+                    if should_resume_review(
+                        resume_reason, deps.active_generation_task_ids, deps.promised_review_task_ids
+                    ):
                         bg_probe_rows = list(
                             (
                                 await db.scalars(
@@ -3097,7 +3111,7 @@ async def run_canvas_agent_session(
             )
             budget_msg = (
                 f"已达到单次任务预算上限（¥{deps.cost.budget_cny:.2f}），"
-                "已完成的部分操作保留在画布上，你可以在「个人设置」中调高或清空预算上限后继续。"
+                "已完成的部分操作保留在画布上，你可以在「个人设置」中调高或清空预算上限后重新发起任务。"
             )
             ctx_u, _, compacted_count = await measure_context(
                 db,

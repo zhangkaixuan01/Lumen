@@ -53,6 +53,7 @@ from app.agents.ops.spatial import (
     get_node_dimensions,
 )
 from app.core.canvas_values import _as_str_list
+from app.core.media_versions import append_edit
 from app.core.model_catalog import format_node_model_label, get_default_node_model_spec, normalize_node_model_spec
 from app.core.model_params import is_enabled_param as _coerce_param_bool
 from app.models.asset import Asset
@@ -1144,29 +1145,15 @@ async def dispatch_update_node(batch: BatchContext, idx: int, raw_op: dict[str, 
         out = dict(target.output or {})
         prev_versions = list(out.get("versions") or [])
         has_prior_text = bool(prev_versions or out.get("text") or out.get("url"))
-        next_ver = (
-            max(
-                int(target.version or 0) if has_prior_text else 0,
-                *(int(v.get("version") or 0) for v in prev_versions),
-                0,
-            )
-            + 1
-        )
-        prev_versions.append(
+        next_ver = append_edit(
+            out,
             {
-                "version": next_ver,
                 "text": new_text_str,
                 "prompt": str(cfg.get("prompt") or target.title),
                 "created_at": datetime.now(UTC).isoformat(),
-            }
-        )
-        out.update(
-            {
-                "text": new_text_str,
-                "active_version": next_ver,
-                "versions": prev_versions,
-                "error": None,
-            }
+            },
+            target.version if has_prior_text else None,
+            keep=("mime_type",),
         )
         target.output = out
         target.version = next_ver

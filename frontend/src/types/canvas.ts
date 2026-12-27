@@ -19,6 +19,9 @@ export type NodeStatus =
 export type ExecutionMode = 'manual' | 'agent';
 
 export interface NodeVersionItem {
+  asset_id?: string;
+  generation_provider?: string;
+  fps?: number;
   id?: string;
   version: number;
   prompt: string;
@@ -478,6 +481,13 @@ export interface UserPreferencesData {
   memories?: CanvasMemoryItem[];
 }
 
+export type DeletionBaseline = {
+  purpose: 'delete' | 'cleanup' | 'history';
+  nodes: Record<string, Record<string, unknown>>;
+  groups: Record<string, string[]>;
+  edges: Record<string, [string, string, string | null]>;
+};
+
 export interface ApiNodeRecord {
   id: string;
   canvas_id: string;
@@ -561,6 +571,8 @@ export interface CollaboratorGrantItem {
 }
 
 export interface PendingEditRequestItem {
+  can_grant_folder?: boolean;
+  folder_id?: string | null;
   request_id: string;
   user_id: string;
   username: string;

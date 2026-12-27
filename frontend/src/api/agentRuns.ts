@@ -1,3 +1,4 @@
+import { getSessionGeneration } from '@/store/useNavigationStore';
 import {
   type AgentModelSpec,
   DEFAULT_AGENT_MODEL,
@@ -7,7 +8,6 @@ import {
   type DeepSeekThinkingEffort,
   type MediaQualityTier,
 } from '@/config/agentPreferences';
-import { safeStorageGet } from '@/lib/safeStorage';
 import { getCanvasStoreState } from '@/store/canvasStoreRegistry';
 import type {
   AccessRole,
@@ -26,7 +26,7 @@ import {
   authHeaders,
   getClientId,
   parseErrorMessage,
-  TOKEN_STORAGE_KEY,
+  currentSessionToken,
 } from './client';
 import { awaitPendingMcpToggles } from './mcpConnectors';
 
@@ -130,6 +130,7 @@ export interface RuntimeSnapshotResponse {
     reverted?: boolean;
   } | null;
   latest_stream_id?: string | null;
+  edit_revision?: number;
   active_run?: RuntimeActiveRunSnapshot | null;
   active_runs?: RuntimeActiveRunSnapshot[] | null;
   pending_confirmations?:
@@ -277,6 +278,16 @@ export interface TriggerCanvasReceptionRunOptions {
   clientId?: string;
 }
 
+// Capture focus with the submission. Re-reading the current selection after a
+// write flush or retry can silently add unrelated nodes to the original action.
+export function resolveRunFocus(selectedIds: string[], explicit?: string[], prefs = getAgentRunDefaults()): string[] {
+  const bound = new Set(selectedIds);
+  const focused = explicit ?? (prefs.autoAttachSelectedNodes ? [] : (getCanvasStoreState()?.nodes ?? [])
+    .filter((n) => !n.hidden && n.selected && n.type !== 'groupNode' && !bound.has(n.id))
+    .map((n) => n.id));
+  return Array.from(new Set(focused.map((id) => id.trim()).filter(Boolean))).slice(0, 24);
+}
+
 export async function triggerReceptionRun(
   canvasId: string,
   message: string,
@@ -289,27 +300,12 @@ export async function triggerReceptionRun(
   message_id?: string | null;
   status: string;
 }> {
+  const submissionSession = getSessionGeneration();
   await awaitPendingMcpToggles();
+  if (submissionSession !== getSessionGeneration()) throw new Error('登录状态已变更，请刷新后重试');
   const prefs = getAgentRunDefaults();
   const selectedIds = options?.selectedNodeIds ?? [];
-  const selectedIdSet = new Set(selectedIds);
-  const rawFocusedIds =
-    options?.focusedNodeIds !== undefined
-      ? options.focusedNodeIds
-      : !prefs.autoAttachSelectedNodes
-        ? (getCanvasStoreState()?.nodes ?? [])
-            .filter(
-              (n) =>
-                !n.hidden &&
-                Boolean(n.selected) &&
-                n.type !== 'groupNode' &&
-                !selectedIdSet.has(n.id),
-            )
-            .map((n) => n.id)
-        : [];
-  const focusedIds = Array.from(
-    new Set(rawFocusedIds.map((id) => id.trim()).filter(Boolean)),
-  ).slice(0, 24);
+  const focusedIds = resolveRunFocus(selectedIds, options?.focusedNodeIds, prefs);
   const cleanStyleCardIds = Array.from(
     new Set((options?.styleCardIds ?? []).map((id) => id.trim()).filter(Boolean)),
   ).slice(0, 3);
@@ -719,7 +715,7 @@ export function subscribeCanvasEvents(
 
   const canAttemptConnect = (): boolean => {
     if (lifecycle?.shouldReconnect && !lifecycle.shouldReconnect()) return false;
-    return Boolean(safeStorageGet(TOKEN_STORAGE_KEY));
+    return Boolean(currentSessionToken());
   };
 
   const scheduleReconnect = (gen: number) => {
@@ -736,7 +732,7 @@ export function subscribeCanvasEvents(
   const connect = async () => {
     if (closedByCaller) return;
     if (lifecycle?.shouldReconnect && !lifecycle.shouldReconnect()) return;
-    const token = safeStorageGet(TOKEN_STORAGE_KEY) || '';
+    const token = currentSessionToken() || '';
     if (!token) return;
 
     const gen = ++connectGen;

@@ -1,3 +1,5 @@
+import { canTransferCanvas } from '@/lib/canvasTransfer';
+import { useAuthStore } from '@/store/useAuthStore';
 import { useEffect, useMemo, useState } from 'react';
 import { Check, Copy, Globe, Link2, Users } from 'lucide-react';
 import { batchCanvasesApi, disableCanvasShareApi, enableCanvasShareApi } from '@/api';
@@ -39,6 +41,9 @@ export function ShareCanvasModal() {
     activeTeamId || teams.find((t) => t.is_default)?.id || teams[0]?.id || '';
 
   const isOwner = activeCanvasAccessRole === 'owner';
+  const activeOwnerId = useCanvasStore((s) => s.activeCanvasOwnerId);
+  const userId = useAuthStore((s) => s.user?.id);
+  const canTransfer = isOwner && canTransferCanvas(activeSpaceType, activeOwnerId ?? activeCanvas?.owner_id, userId);
   const isPublicShared = Boolean(canvasSettings.shared_public);
   const canUsePublicShare = isOwner || isPublicShared;
 
@@ -193,7 +198,7 @@ export function ShareCanvasModal() {
   };
 
   const handleToggleTeamSpace = async () => {
-    if (!activeCanvasId || movingSpace) return;
+    if (!activeCanvasId || movingSpace || !canTransfer) return;
     const nextSpace: SpaceType = activeSpaceType === 'personal' ? 'team' : 'personal';
     if (nextSpace === 'team' && !effectiveTeamId) {
       useRuntimeStore
@@ -355,7 +360,7 @@ export function ShareCanvasModal() {
           </div>
 
           {/* Team Transfer Card */}
-          {activeCanvasAccessRole === 'owner' && (
+          {canTransfer && (
             <div className="flex items-center justify-between gap-3 rounded-[12px] border border-line bg-panel p-3.5">
               <div className="flex min-w-0 items-center gap-3">
                 <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[8px] border border-line bg-control text-fg-muted">

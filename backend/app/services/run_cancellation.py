@@ -49,10 +49,10 @@ async def cancel_agent_run_in_tx(
     The caller holds the run lock from lock_active_runs or the manual stop
     query through commit. Check the requester only after acquiring that lock.
 
-    Cancels pending/ready TaskItems (and running TaskItems unless `graceful_land_running=True`,
-    in which case already-dispatched running vendor calls are marked `stop_after_land=True` so
+    Cancels active TaskItems unless `graceful_land_running=True`, in which case running
+    calls and accepted jobs between polling attempts are marked `stop_after_land=True` so
     their already-paid output still lands on the canvas node without triggering downstream tasks
-    or waking the stopped Agent). Clears queued steers & pending approvals, increments
+    or waking the stopped Agent. Clears queued steers & pending approvals, increments
     `lease_epoch`, recomputes SSOT task costs, and returns SSE events for post-commit publication.
 
     After commit the caller drains pending effects, including task cancellation markers.
@@ -95,29 +95,35 @@ async def cancel_agent_run_in_tx(
     landing_node_ids: set[str] = set()
     cancelled_tasks: list[TaskItem] = []
     unapproved_cancelled_tasks: list[TaskItem] = []
-    landing_tasks: list[TaskItem] = []
-    landing_node_events: list[tuple[CanvasNode, int]] = []
-    # Pass 1: mark in-flight `running` tasks for graceful landing FIRST so any sibling
+    landing_tasks: dict[str, TaskItem] = {}
+    landing_node_events: list[tuple[CanvasNode, int, str]] = []
+    # Pass 1: mark in-flight calls (including polling backoff) FIRST so any sibling
     # `pending`/`ready` task for the same node never resets the landing node to `idle`.
     if graceful_land_running:
         for pt in active_tasks:
-            if pt.status != "running":
-                continue
             pl_land = dict(pt.result_payload or {})
+            if pt.status != "running" and not (
+                pt.status == "ready"
+                and str(pl_land.get("provider_task_id") or "").strip()
+                and not pl_land.get("force_abandoned")
+                and not pl_land.get("awaiting_approval")
+            ):
+                continue
             pl_land["stop_after_land"] = True
             pt.result_payload = pl_land
             flag_modified(pt, "result_payload")
-            landing_tasks.append(pt)
+            landing_tasks[pt.id] = pt
             if pt.target_node_id and pt.target_node_id not in landing_node_ids:
                 nd_land = await db.get(CanvasNode, pt.target_node_id)
                 if nd_land is not None:
                     landing_node_ids.add(nd_land.id)
                     seen_node_ids.add(nd_land.id)
                     if nd_land.status in ("generating", "queued"):
-                        landing_node_events.append((nd_land, int(pt.progress or 50)))
+                        status = nd_land.status if pt.status == "ready" else "generating"
+                        landing_node_events.append((nd_land, int(pt.progress or 50), status))
     # Pass 2: cancel all remaining tasks; skip resetting any node already marked for landing.
     for pt in active_tasks:
-        if graceful_land_running and pt.status == "running":
+        if pt.id in landing_tasks:
             continue
         if bool((pt.result_payload or {}).get("awaiting_approval")):
             unapproved_cancelled_tasks.append(pt)
@@ -241,7 +247,7 @@ async def cancel_agent_run_in_tx(
                 data={"task_id": pt.id, "status": "cancelled", "progress": 0},
             )
         )
-    for lt in landing_tasks:
+    for lt in landing_tasks.values():
         events.append(
             CanvasEvent(
                 type="task.item.updated",
@@ -250,7 +256,7 @@ async def cancel_agent_run_in_tx(
                 node_id=lt.target_node_id,
                 data={
                     "task_id": lt.id,
-                    "status": "running",
+                    "status": lt.status,
                     "progress": int(lt.progress or 50),
                     "graceful_landing": True,
                 },
@@ -272,7 +278,7 @@ async def cancel_agent_run_in_tx(
                 },
             )
         )
-    for nd_land, land_prog in landing_node_events:
+    for nd_land, land_prog, land_status in landing_node_events:
         events.append(
             CanvasEvent(
                 type="node.status",
@@ -280,7 +286,7 @@ async def cancel_agent_run_in_tx(
                 run_id=run.id,
                 node_id=nd_land.id,
                 data={
-                    "status": "generating",
+                    "status": land_status,
                     "progress": land_prog,
                     "message": "已停止后续，等待当前已扣费生成落盘…",
                     "graceful_landing": True,
@@ -330,7 +336,7 @@ async def cancel_agent_run_in_tx(
         stopped_data["reason"] = reason
     if landing_tasks:
         stopped_data["landing_count"] = len(landing_tasks)
-        stopped_data["landing_titles"] = [str(lt.title or "生成任务") for lt in landing_tasks[:6]]
+        stopped_data["landing_titles"] = [str(lt.title or "生成任务") for lt in list(landing_tasks.values())[:6]]
     events.append(
         CanvasEvent(
             type="run.stopped",

@@ -26,6 +26,7 @@ export function captureSnapshotGuard(before: Graph, writes: ReadonlySet<string>)
       for (const n of recordsWithId(data.nodes)) blockedNodes.add(String(n.id));
       for (const e of recordsWithId(data.edges)) blockedEdges.add(String(e.id));
     } else if (type === 'canvas.remove') {
+      for (const n of recordsWithId(data.nodes)) blockedNodes.add(String(n.id));
       if (Array.isArray(data.node_ids)) for (const id of data.node_ids) blockedNodes.add(String(id));
       if (Array.isArray(data.edge_ids)) for (const id of data.edge_ids) blockedEdges.add(String(id));
     }

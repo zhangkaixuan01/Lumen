@@ -40,6 +40,7 @@ from app.agents.perception import (
 )
 from app.core.database import release_readonly_tx
 from app.core.events import CanvasEvent
+from app.core.media_versions import append_edit
 from app.core.user_credentials import resolve_user_registry
 from app.models.asset import Asset
 from app.models.base import generate_id
@@ -47,9 +48,13 @@ from app.models.canvas import CanvasEdge, CanvasNode
 from app.orchestration.audio_subtitles import (
     _build_subtitle_markdown,
     _extract_dialogue_for_subtitle_fallback,
+    editable_linked_subtitle,
+    has_timed_raw_subtitle,
 )
 from app.providers import TextGenerationRequest
 from app.providers.volcengine.audio import is_seed_audio_1_5_model
+from app.services.audio_clip_dialogue import edited_dialogue, is_uploaded_audio
+from app.services.clip_range import valid_clip_span
 from app.services.image_studio import (
     SubprocessCancelToken,
     activate_subprocess_cancel_token,
@@ -164,26 +169,32 @@ def _is_generic_upload_prompt(text: str) -> bool:
     return s.startswith(_GENERIC_UPLOAD_PREFIXES)
 
 
+def _wav_duration(path: Path) -> float:
+    # FFmpeg's human-readable duration rounds to hundredths of a second.
+    if path.suffix.lower() != ".wav":
+        return 0.0
+    try:
+        with wave.open(str(path), "rb") as wf:
+            frames = wf.getnframes()
+            size = frames * wf.getnchannels() * wf.getsampwidth()
+            if wf.getframerate() > 0 and 0 < size <= path.stat().st_size:
+                return frames / wf.getframerate()
+    except (OSError, EOFError, wave.Error):
+        pass
+    return 0.0
+
+
 def probe_audio_duration_sync(ffmpeg_exe: str, audio_path: Path) -> float:
-    """Probe audio duration in seconds via `ffmpeg -i` stderr (with `.wav` header fallback)."""
+    """Prefer exact PCM frame counts and fall back to FFmpeg for other formats."""
+    if duration := _wav_duration(audio_path):
+        return duration
     proc = run_ffmpeg_killable(
         [ffmpeg_exe, "-hide_banner", "-i", str(audio_path)],
         timeout=30,
     )
-    stderr = proc.stderr or ""
-    m = _DURATION_RE.search(stderr)
+    m = _DURATION_RE.search(proc.stderr or "")
     if m:
-        dur = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
-        if dur > 0:
-            return dur
-    if audio_path.suffix.lower() == ".wav":
-        try:
-            with wave.open(str(audio_path), "rb") as wf:
-                rate = wf.getframerate()
-                if rate > 0:
-                    return wf.getnframes() / float(rate)
-        except Exception:
-            pass
+        return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
     return 0.0
 
 
@@ -232,6 +243,7 @@ def _run_audio_process_sync(
     work_dir: Path,
     pitch_semitones: float = 0.0,
     speed: float = 1.0,
+    through_eof: bool = False,
 ) -> tuple[bytes, float]:
     """Execute lossless WAV / 192k MP3 trim + pitch-shift/tempo + gain + loudness + fades in `work_dir`."""
     clip_dur = max(0.2, eff_end - start_sec)
@@ -286,8 +298,7 @@ def _run_audio_process_sync(
             "-hide_banner",
             "-ss",
             f"{start_sec:.3f}",
-            "-to",
-            f"{eff_end:.3f}",
+            *([] if through_eof else ["-to", f"{eff_end:.3f}"]),
             "-i",
             str(in_path.resolve()),
             "-vn",
@@ -344,9 +355,9 @@ def _run_extract_audio_from_video_sync(
     if "Audio:" not in probe_stderr:
         raise ValueError("该视频不包含音轨，无法提取音频")
 
-    probed_in_dur = 0.0
+    probed_in_dur = _wav_duration(in_path)
     m_dur = _DURATION_RE.search(probe_stderr)
-    if m_dur:
+    if not probed_in_dur and m_dur:
         probed_in_dur = int(m_dur.group(1)) * 3600 + int(m_dur.group(2)) * 60 + float(m_dur.group(3))
 
     st = max(0.0, float(start_sec or 0.0))
@@ -355,9 +366,9 @@ def _run_extract_audio_from_video_sync(
         ed = float(eff_end)
         if probed_in_dur > 0:
             ed = min(ed, probed_in_dur)
-        if ed - st < 0.2:
+        if not valid_clip_span(st, ed):
             raise ValueError("提取音轨的有效时长不能少于 0.2 秒，请检查起止时间范围")
-    elif probed_in_dur > 0 and probed_in_dur - st < 0.2:
+    elif probed_in_dur > 0 and not valid_clip_span(st, probed_in_dur):
         raise ValueError("提取音轨的有效时长不能少于 0.2 秒，请检查起止时间范围")
 
     out_fmt: Literal["wav", "mp3"] = "mp3" if str(output_format or "wav").strip().lower() == "mp3" else "wav"
@@ -374,7 +385,7 @@ def _run_extract_audio_from_video_sync(
         af_parts.append("dynaudnorm=f=150:g=15")
 
     cmd: list[str] = [ffmpeg_exe, "-y", "-hide_banner"]
-    if st > 0.001:
+    if round(st, 3) > 0:
         cmd.extend(["-ss", f"{st:.3f}"])
     if ed is not None:
         cmd.extend(["-to", f"{ed:.3f}"])
@@ -529,31 +540,6 @@ def _transcode_audio_to_ark_mp3_sync(
         err_tail = (proc.stderr or "").strip()[-240:]
         raise RuntimeError(f"FFmpeg 音频转码 MP3 失败：{err_tail}")
     return out_path
-
-
-def _has_timed_raw_subtitle(raw_sub: Any) -> bool:
-    entries: list[Any] = []
-    if isinstance(raw_sub, list):
-        entries = raw_sub
-    elif isinstance(raw_sub, dict):
-        entries = list(
-            raw_sub.get("sentences")
-            or raw_sub.get("utterances")
-            or raw_sub.get("segments")
-            or raw_sub.get("list")
-            or []
-        )
-    for item in entries:
-        if not isinstance(item, dict):
-            continue
-        txt = str(item.get("text") or item.get("word") or "").strip()
-        if not txt:
-            continue
-        st = item.get("start_time", item.get("begin_time", item.get("start")))
-        ed = item.get("end_time", item.get("end"))
-        if st is not None and ed is not None:
-            return True
-    return False
 
 
 def _parse_ark_timed_lines_to_srt_markdown(
@@ -1051,6 +1037,12 @@ async def extract_subtitles_via_ark_waterfall(
     hint_txt = (dialogue_hint or "").strip()
     out_txt = str(aout.get("transcript") or aout.get("text") or "").strip()
     cfg_prompt = str(node_cfg.get("prompt") or "").strip()
+    if (
+        aout.get("audio_clip_processed")
+        or is_uploaded_audio(aout, node_cfg)
+        or (cfg_prompt == base_title and "音频精修" in cfg_prompt)
+    ):
+        cfg_prompt = ""
     cfg_params = node_cfg.get("params") if isinstance(node_cfg.get("params"), dict) else {}
     purpose_norm = str(cfg_params.get("purpose") or aout.get("purpose") or "").strip().lower()
     if purpose_norm == "music" and re.match(
@@ -1108,7 +1100,9 @@ async def extract_subtitles_via_ark_waterfall(
             return srt_md, dialogue_text or _extract_subtitle_summary_snippet(srt_md, base_title)
 
         raw_sub = aout.get("subtitle")
-        if _has_timed_raw_subtitle(raw_sub):
+        if isinstance(raw_sub, dict) and raw_sub.get("timing_error"):
+            raise SubtitleTimingError("原生字幕不完整", str(raw_sub["timing_error"]))
+        if has_timed_raw_subtitle(raw_sub):
             srt_md = _build_subtitle_markdown(
                 known_dialogue,
                 raw_subtitle=raw_sub,
@@ -1201,18 +1195,7 @@ async def execute_node_audio_clip(
     aout = dict(node.output or {})
     node_cfg = dict(node.config or {})
     aparams = dict(node_cfg.get("params") or {}) if isinstance(node_cfg.get("params"), dict) else {}
-    aout_source_low = str(aout.get("source") or "").strip().lower()
-    src_is_uploaded = bool(
-        aout_source_low != "generated"
-        and (
-            aout.get("is_uploaded")
-            or aout_source_low == "upload"
-            or node_cfg.get("is_uploaded")
-            or str(node_cfg.get("source") or "").strip().lower() == "upload"
-            or aparams.get("is_uploaded")
-            or str(aparams.get("source") or "").strip().lower() == "upload"
-        )
-    )
+    src_is_uploaded = is_uploaded_audio(aout, node_cfg)
     node_pos_x = float(node.position_x)
     node_pos_y = float(node.position_y)
     node_width = float(node.width or 300.0)
@@ -1308,7 +1291,7 @@ async def execute_node_audio_clip(
                         eff_end = float(payload.end_sec) if payload.end_sec is not None else eff_probed_dur
                         if probed_dur > 0:
                             eff_end = min(eff_end, probed_dur)
-                        if eff_end - start_sec < 0.2:
+                        if not valid_clip_span(start_sec, eff_end):
                             raise HTTPException(
                                 status_code=400,
                                 detail="音频裁剪片段有效时长不能少于 0.2 秒，请检查起止时间范围",
@@ -1320,6 +1303,7 @@ async def execute_node_audio_clip(
                             in_path=src_path,
                             start_sec=start_sec,
                             eff_end=eff_end,
+                            through_eof=payload.end_sec is None,
                             fade_in_sec=float(payload.fade_in_sec or 0.0),
                             fade_out_sec=float(payload.fade_out_sec or 0.0),
                             volume_gain_db=float(payload.volume_gain_db or 0.0),
@@ -1426,7 +1410,15 @@ async def execute_node_audio_clip(
                     (await db.scalars(select(CanvasNode).where(CanvasNode.canvas_id == canvas_id))).all()
                 )
                 dur_round = round(actual_dur, 2)
-                carried_text = str(aout.get("text") or "").strip()
+                dialogue = edited_dialogue(
+                    aout,
+                    start=start_sec,
+                    end=payload.end_sec,
+                    duration=probed_dur,
+                    speed=payload.speed,
+                    output_duration=actual_dur,
+                )
+                carried_text = str(dialogue.get("transcript") or dialogue.get("text") or "").strip()
                 src_purpose = (
                     str(
                         ((node.config or {}).get("params") or {}).get("purpose")
@@ -1474,12 +1466,12 @@ async def execute_node_audio_clip(
                     "asset_id": asset.id,
                     "duration": dur_round,
                     "purpose": eff_purpose,
-                    **({"text": carried_text} if carried_text else {}),
+                    **dialogue,
                     **({"source": "upload", "is_uploaded": True} if src_is_uploaded else {}),
                 }
                 ver_item = {
                     "version": 1,
-                    "prompt": new_title,
+                    "prompt": carried_text,
                     "created_at": now_iso,
                     **base_entry,
                 }
@@ -1495,7 +1487,7 @@ async def execute_node_audio_clip(
                     width=node_width,
                     height=node_height,
                     config={
-                        "prompt": carried_text or new_title,
+                        "prompt": carried_text,
                         "params": {
                             "format": payload.output_format,
                             "duration": max(1, round(actual_dur)),
@@ -1586,51 +1578,15 @@ async def execute_node_audio_clip(
         live_node = await db.get(CanvasNode, node_id)
         if live_node is None:
             raise HTTPException(status_code=404, detail="源音频节点不存在或已被删除")
-        out_edges = list(
-            (
-                await db.scalars(
-                    select(CanvasEdge).where(
-                        CanvasEdge.canvas_id == canvas_id,
-                        CanvasEdge.source_node_id == live_node.id,
-                    )
-                )
-            ).all()
-        )
-        existing_sub: CanvasNode | None = None
-        for oe in out_edges:
-            cand_nd = await db.get(CanvasNode, oe.target_node_id)
-            if (
-                cand_nd is not None
-                and cand_nd.node_type == "text"
-                and "音频字幕" in (cand_nd.title or "")
-                and not bool((cand_nd.config or {}).get("locked"))
-            ):
-                existing_sub = cand_nd
-                break
-
+        existing_sub = await editable_linked_subtitle(db, canvas_id, live_node.id)
         if existing_sub is not None:
-            sub_ver = int(existing_sub.version or 1) + 1
             sub_out = dict(existing_sub.output or {})
-            sub_vers = list(sub_out.get("versions") or [])
-            sub_vers.append(
-                {
-                    "version": sub_ver,
-                    "prompt": "音频字幕提取",
-                    "created_at": now_iso,
-                    "text": srt_md,
-                }
-            )
-            sub_out.update(
-                {
-                    "text": srt_md,
-                    "mime_type": "text/markdown",
-                    "active_version": sub_ver,
-                    "versions": sub_vers,
-                    "error": None,
-                }
+            existing_sub.version = append_edit(
+                sub_out,
+                {"prompt": "音频字幕提取", "created_at": now_iso, "text": srt_md, "mime_type": "text/markdown"},
+                existing_sub.version,
             )
             existing_sub.output = sub_out
-            existing_sub.version = sub_ver
             existing_sub.status = "done"
             existing_sub.summary = f"音频字幕: {dialogue_text[:60]}"
             flag_modified(existing_sub, "output")
@@ -1650,7 +1606,7 @@ async def execute_node_audio_clip(
                 id=sub_id,
                 canvas_id=canvas_id,
                 node_type="text",
-                title=f"{live_node.title or '音频'} · 音频字幕"[:200],
+                title=f"{(live_node.title or '音频')[:193]} · 音频字幕",
                 status="done",
                 execution_mode="manual",
                 position_x=sub_x,

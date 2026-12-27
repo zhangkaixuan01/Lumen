@@ -214,7 +214,9 @@ function mapApiNodeToLumen(r: ApiNodeRecord): LumenNode {
       data: {
         title: r.title || '新建组',
         color: (cfg.group_color as string | undefined) ?? 'slate',
-        memberNodeIds: (cfg.member_node_ids as string[] | undefined) ?? [],
+        memberNodeIds: Array.isArray(cfg.member_node_ids)
+          ? cfg.member_node_ids.map(String)
+          : 'member_node_ids' in cfg ? [] : undefined,
       },
     };
   }
@@ -263,9 +265,11 @@ function mapApiNodeToLumen(r: ApiNodeRecord): LumenNode {
 export function mapApiNodes(records?: ApiNodeRecord[]): LumenNode[] {
   if (!records || records.length === 0) return [];
   const mapped = records.map(mapApiNodeToLumen);
-  // Backfill memberNodeIds once on load for any legacy groupNode saved before member_node_ids existed
+  // Only legacy records without a member field can claim ungrouped nodes.
+  // An empty array means the user explicitly detached the last member.
+  const claimed = new Set(mapped.flatMap(n => n.type === 'groupNode' ? n.data.memberNodeIds ?? [] : []));
   for (const nd of mapped) {
-    if (nd.type === 'groupNode' && (!nd.data.memberNodeIds || nd.data.memberNodeIds.length === 0)) {
+    if (nd.type === 'groupNode' && nd.data.memberNodeIds === undefined) {
       const gw = Number(nd.style?.width ?? 560);
       const gh = Number(nd.style?.height ?? 340);
       nd.data.memberNodeIds = mapped
@@ -273,6 +277,7 @@ export function mapApiNodes(records?: ApiNodeRecord[]): LumenNode[] {
           (m) =>
             m.id !== nd.id &&
             m.type !== 'groupNode' &&
+            !claimed.has(m.id) &&
             !m.hidden &&
             m.position.x >= nd.position.x - 20 &&
             m.position.x <= nd.position.x + gw &&
@@ -280,6 +285,7 @@ export function mapApiNodes(records?: ApiNodeRecord[]): LumenNode[] {
             m.position.y <= nd.position.y + gh,
         )
         .map((m) => m.id);
+      for (const id of nd.data.memberNodeIds) claimed.add(id);
     }
   }
   return mapped;

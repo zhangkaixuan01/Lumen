@@ -9,13 +9,16 @@ from typing import Any
 
 from fastapi import HTTPException
 from sqlalchemy import delete, func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.ops.event_snapshots import serialize_edge_for_sse, serialize_node_for_sse
 from app.agents.ops.frame_slots import frame_slots_conflict
 from app.core.events import CanvasEvent
 from app.core.redis import publish_canvas_event
-from app.models.canvas import Canvas, CanvasDeletion, CanvasEdge, CanvasNode, CanvasSyncRequest
+from app.models.canvas import Canvas, CanvasDeletion, CanvasEdge, CanvasEditRevision, CanvasNode, CanvasSyncRequest
+from app.orchestration.node_status_utils import reset_cancelled_node_status
 from app.services.canvas_delivery import acknowledge_sync, reserve_sync
 
 logger = logging.getLogger(__name__)
@@ -115,20 +118,33 @@ def trim_output_versions(raw_out: dict[str, Any]) -> dict[str, Any]:
 
 
 def _node_event(node: CanvasNode) -> dict[str, Any]:
-    data = serialize_node_for_sse(node)
-    data["output"] = trim_output_versions(data["output"])
-    return data
+    return serialize_node_for_sse(node, output=trim_output_versions(node.output or {}))
+
+
+async def _next_revision(db: AsyncSession, canvas_id: str) -> int:
+    # Acquire the revision row only after the canvas lock. Allocation rolls back
+    # with the graph mutation and doesn't require a read followed by a write.
+    insert = sqlite_insert if db.get_bind().dialect.name == "sqlite" else pg_insert
+    revisions = CanvasEditRevision.__table__
+    stmt = insert(revisions).values(canvas_id=canvas_id, revision=1)
+    stmt = stmt.on_conflict_do_update(
+        index_elements=[revisions.c.canvas_id], set_={"revision": revisions.c.revision + 1}
+    )
+    return (await db.execute(stmt.returning(revisions.c.revision))).scalar_one()
 
 
 async def commit_edit(
-    db: AsyncSession, canvas_id: str, *, nodes=(), edges=(), removed_nodes=(), removed_edges=()
+    db: AsyncSession, canvas_id: str, *, nodes=(), edges=(), removed_nodes=(), removed_edges=(), task_events=()
 ) -> None:
     # A crash between SQL commit and Stream delivery leaves a small, retryable invalidation.
     pending = reserve_sync(db, canvas_id)
     await db.flush()
     removing = bool(removed_nodes or removed_edges)
     data = {"actor": "user", "origin": db.info.get("canvas_origin"), "operation_id": pending.id}
+    data["edit_revision"] = await _next_revision(db, canvas_id)
     if removing:
+        if nodes:
+            data["nodes"] = [_node_event(n) for n in nodes]
         data.update(node_ids=list(removed_nodes), edge_ids=list(removed_edges))
     else:
         data.update(nodes=[_node_event(n) for n in nodes], edges=[serialize_edge_for_sse(e) for e in edges])
@@ -136,6 +152,8 @@ async def commit_edit(
     await db.commit()
     try:
         await publish_canvas_event(canvas_id, event)
+        for task_event in task_events:
+            await publish_canvas_event(canvas_id, task_event)
         await acknowledge_sync(db, pending)
     except Exception:
         await db.rollback()
@@ -196,6 +214,7 @@ def archive_deletion(
     nodes: Sequence[CanvasNode],
     edges: Sequence[CanvasEdge],
     groups: dict[str, list[str]],
+    frame_urls: dict[str, dict[str, str]],
 ) -> None:
     if operation_id:
         db.add(
@@ -207,6 +226,7 @@ def archive_deletion(
                     "nodes": [_snapshot(node) for node in nodes],
                     "edges": [_snapshot(edge) for edge in edges],
                     "groups": groups,
+                    "frame_urls": frame_urls,
                 },
             )
         )
@@ -215,6 +235,47 @@ def archive_deletion(
 async def check_frame_slots(db: AsyncSession, canvas_id: str, edges: list[CanvasEdge]) -> None:
     if await frame_slots_conflict(db, canvas_id, edges):
         raise HTTPException(409, "首帧或尾帧已被占用，请核对连线后重试")
+
+
+async def _check_restored_groups(
+    db: AsyncSession, canvas_id: str, nodes: list[CanvasNode], groups: dict[str, list[str]]
+) -> None:
+    # Only restored groups and groups whose membership changes must be valid.
+    # An unrelated legacy group must not block an otherwise safe undo.
+    restored = {n.id: n for n in nodes}
+    affected = set(groups) | {n.id for n in nodes if n.node_type == "group" or (n.config or {}).get("is_group")}
+    if not affected:
+        return
+    rows = await db.execute(
+        select(
+            CanvasNode.id, CanvasNode.node_type, CanvasNode.config["is_group"], CanvasNode.config["member_node_ids"]
+        ).where(CanvasNode.canvas_id == canvas_id)
+    )
+    existing: set[str] = set(restored)
+    group_members: dict[str, Any] = {}
+    for nid, kind, is_group, members in rows:
+        existing.add(nid)
+        if kind == "group" or is_group:
+            group_members[nid] = members or []
+    for gid, n in restored.items():
+        if gid in affected and (n.node_type == "group" or (n.config or {}).get("is_group")):
+            group_members[gid] = (n.config or {}).get("member_node_ids") or []
+    claimed: set[str] = set()
+    for gid in affected:
+        if gid not in group_members:
+            raise HTTPException(409, "分组已变更，无法安全恢复")
+        members = groups.get(gid, group_members[gid])
+        if not isinstance(members, list):
+            raise HTTPException(409, "分组成员无效，无法安全恢复")
+        for mid in members:
+            if not isinstance(mid, str) or mid in claimed or mid not in existing or mid in group_members:
+                raise HTTPException(409, "分组成员已变更，无法安全恢复")
+            claimed.add(mid)
+    protected = claimed | affected
+    for gid, members in group_members.items():
+        if gid not in affected and isinstance(members, list):
+            if any(isinstance(mid, str) and mid in protected for mid in members):
+                raise HTTPException(409, "节点已加入其他分组，无法安全恢复")
 
 
 async def restore_deletions(db: AsyncSession, canvas: Canvas, user_id: str, operation_ids: list[str]) -> dict[str, Any]:
@@ -242,8 +303,8 @@ async def restore_deletions(db: AsyncSession, canvas: Canvas, user_id: str, oper
     for snap in snapshots:
         for data in snap["nodes"]:
             node = CanvasNode(**{**data, "created_at": datetime.fromisoformat(data["created_at"])})
-            if node.status in ("queued", "planning", "generating"):
-                node.status = "done" if node.output else "idle"
+            if node.status in ("queued", "planning", "generating", "needs_review"):
+                node.status = reset_cancelled_node_status(node)
             nodes.append(node)
         for data in snap["edges"]:
             edges.append(CanvasEdge(**{**data, "created_at": datetime.fromisoformat(data["created_at"])}))
@@ -267,7 +328,23 @@ async def restore_deletions(db: AsyncSession, canvas: Canvas, user_id: str, oper
     ):
         raise HTTPException(409, "节点或连线已变更，请刷新画布")
     await check_frame_slots(db, canvas.id, edges)
+    await _check_restored_groups(db, canvas.id, nodes, groups)
     by_id = existing | {n.id: n for n in nodes}
+    restored_frames: set[str] = set()
+    for snap in snapshots:
+        for nid, frames in snap.get("frame_urls", {}).items():
+            video = by_id[nid]
+            cfg = video.config or {}
+            params = cfg.get("params") or {}
+            if (
+                cfg.get("locked")
+                or video.status in {"planning", "queued", "generating"}
+                or not isinstance(params, dict)
+                or any(params.get(key) not in (None, "", url) for key, url in frames.items())
+            ):
+                raise HTTPException(409, "视频首尾帧已变更，无法安全恢复")
+            video.config = {**cfg, "params": {**params, **frames}}
+            restored_frames.add(nid)
     for group_id, members in groups.items():
         group = by_id[group_id]
         current = (group.config or {}).get("member_node_ids") or []
@@ -281,5 +358,6 @@ async def restore_deletions(db: AsyncSession, canvas: Canvas, user_id: str, oper
             row.snapshot = {"edge_ids": [e["id"] for e in row.snapshot["edges"]]}
     canvas.updated_at = datetime.now(UTC)
     result = {"restored": [serialize_node_for_sse(n) for n in nodes], "edge_ids": [e.id for e in edges]}
-    await commit_edit(db, canvas.id, nodes=[*nodes, *(existing[k] for k in groups if k in existing)], edges=edges)
+    neighbours = [existing[k] for k in sorted(set(groups) | restored_frames) if k in existing]
+    await commit_edit(db, canvas.id, nodes=[*nodes, *neighbours], edges=edges)
     return result

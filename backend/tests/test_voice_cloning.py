@@ -2656,7 +2656,7 @@ async def test_group_a_review_fixes_ws_status_sanitizer_migration_and_video_ref(
         await prov_ds.synthesize_qwen_tts_vc("测试超时携带会话ID", "qwen-vc-1")
     assert getattr(to_exc.value, "vendor_request_id", None) == "sess_timeout_77"
 
-    # usage={"characters": 0} + >5000 chars caps at 5000 and bills CJK=2, ASCII=1
+    # usage={"characters": 0} + 5000 chars bills CJK=2, ASCII=1
     b64_full = base64.b64encode(fake_wav[44:]).decode("ascii")
     monkeypatch.setattr(
         "app.providers.dashscope.audio.websockets.connect",
@@ -2670,8 +2670,10 @@ async def test_group_a_review_fixes_ws_status_sanitizer_migration_and_video_ref(
             ]
         ),
     )
-    overlong_text = ("中" * 4999) + "A" + ("尾" * 200)  # capped[:5000] = 4999*2 + 1 = 9999
-    res_capped = await prov_ds.synthesize_qwen_tts_vc(overlong_text, "qwen-vc-1")
+    boundary = ("中" * 4999) + "A"
+    with pytest.raises(ValueError, match="5000"):
+        await prov_ds.synthesize_qwen_tts_vc(boundary + "尾", "qwen-vc-1")
+    res_capped = await prov_ds.synthesize_qwen_tts_vc(boundary, "qwen-vc-1")
     assert res_capped.metadata["usage"]["characters"] == 9999
 
     # 4. DB + direct_runner integration: legacy list filter, cross-SHA Volcengine stale reap,

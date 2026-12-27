@@ -68,8 +68,10 @@ export function ChangePasswordCard() {
         current_password: currentPassword,
         new_password: newPassword,
       });
-      if (!curToken || useAuthStore.getState().token !== curToken) return;
+      const auth = useAuthStore.getState();
+      if (!curToken || auth.token !== curToken || res.user.id !== auth.user?.id) return;
       setSession(res.access_token, res.user);
+      if (useAuthStore.getState().token !== res.access_token) return;
       setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');

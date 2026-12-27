@@ -1336,6 +1336,7 @@ async def test_graceful_stop_video_poll_transient_retry_terminal_no_rebill_and_s
                     "estimated_cny": 1.0,
                     "stop_after_land": True,
                     "provider_task_id": "vt_vid_term_2",
+                    "model_spec": "volcengine:doubao-seedance-2-5-flash",
                 },
             )
             db_tf.add(t_v2)

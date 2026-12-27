@@ -52,6 +52,7 @@ from app.orchestration.direct_runner import (
     NodeLockLostError,
     execute_node_directly,
 )
+from app.orchestration.generation_budget import accepted_model, approval_quote, lock_submission, replace_reservation
 from app.orchestration.generation_outcomes import generation_outcomes
 from app.orchestration.lease import (
     _fresh_db_scope,
@@ -63,10 +64,11 @@ from app.orchestration.node_status_utils import (
     reset_cancelled_node_status as _reset_cancelled_node_status,
 )
 from app.orchestration.session_policy import dependent_scope
-from app.orchestration.video_pricing import load_video_quote_context
+from app.orchestration.video_pricing import VideoQuoteChangedError, load_video_quote_context
 from app.providers import ModelRegistry
 from app.providers.base import VendorPollingTimeoutError
 from app.services.run_costs import sync_run_reply_cost
+from app.services.task_cancellation import prune_cancelled_approval, prune_task_journal
 from app.storage import StorageProvider, get_storage_provider
 
 _NON_RETRYABLE_STATUS_RE = re.compile(r"\b(?:400|401|402|403|404|412|413|422)\b")
@@ -106,6 +108,8 @@ def _can_replay_generation(
 
 def _is_transient_generation_error(exc: Exception) -> bool:
     """Detect transient cloud/network/storage failures safe for ARQ in-place retry."""
+    if isinstance(exc, VideoQuoteChangedError):
+        return True
     if isinstance(exc, VendorPollingTimeoutError) or isinstance(
         getattr(exc, "__cause__", None), VendorPollingTimeoutError
     ):
@@ -444,16 +448,16 @@ async def _try_wake_run_if_ready(run_id: str, *, expected_epoch: int | None = No
             return False
         state = dict(run.state or {})
         task_ids = list(state.get("active_generation_task_ids") or [])
-        if task_ids:
-            tasks = list(
-                (
-                    await db.scalars(
-                        select(TaskItem).where(TaskItem.id.in_(task_ids)).execution_options(populate_existing=True)
-                    )
-                ).all()
+        if task_ids and await db.scalar(
+            select(TaskItem.id)
+            .where(
+                TaskItem.run_id == run_id,
+                TaskItem.id.in_(task_ids),
+                TaskItem.status.in_(("pending", "ready", "running")),
             )
-            if any(t.status in ("pending", "ready", "running") for t in tasks):
-                return False
+            .limit(1)
+        ):
+            return False
 
         state["pending_wake_reason"] = "generation_done"
         state["heartbeat_at"] = datetime.now(UTC).isoformat()
@@ -473,6 +477,7 @@ async def _try_wake_run_if_ready(run_id: str, *, expected_epoch: int | None = No
             run_id,
             requester_uid,
             "generation_done",
+            expected_epoch=int(state.get("lease_epoch") or 0),
         )
     except Exception:
         # Periodic `recover_orphaned_work` cron sweep will pick up `running` Run with `pending_wake_reason`
@@ -608,85 +613,12 @@ async def _cascade_cancel_dependents_and_sync_cost(
     run_transition_event: CanvasEvent | None = None
     if parent_run is not None:
         st = dict(parent_run.state or {})
-        cost_obj = RunCostTracker.from_dict(st.get("cost"))
+        cost_obj = RunCostTracker.from_run_state(st)
         await _recompute_task_costs_ssot(db, run_id, cost_obj)
         st["cost"] = cost_obj.to_dict()
-        # Authoritative pruning of `waiting_approval_task_ids` under `AgentRun FOR UPDATE`
-        # (removing ALL cascade-cancelled `bad_ids`, not just the root task) and safe exit
-        # from `waiting_approval` when zero approval tasks remain.
-        prev_wait_ids = [str(wid) for wid in list(st.get("waiting_approval_task_ids") or []) if str(wid or "").strip()]
-        active_waiting_approval_set = {
-            t.id
-            for t in all_tasks
-            if t.id not in bad_ids and t.status == "pending" and bool((t.result_payload or {}).get("awaiting_approval"))
-        }
-        remaining_wait_ids = [wid for wid in prev_wait_ids if wid not in bad_ids and wid in active_waiting_approval_set]
-        if bad_ids and (prev_wait_ids or parent_run.status == "waiting_approval"):
-            st["waiting_approval_task_ids"] = remaining_wait_ids
-            if parent_run.status == "waiting_approval" and not remaining_wait_ids and not active_waiting_approval_set:
-                st["approval_plan_note"] = ""
-                remaining_active_tasks = [
-                    t for t in all_tasks if t.id not in bad_ids and t.status in ("pending", "ready", "running")
-                ]
-                req_uid_tr = (st.get("run_config") or {}).get("requester_user_id")
-                if remaining_active_tasks:
-                    live_ids = [t.id for t in remaining_active_tasks]
-                    st["active_generation_task_ids"] = list(
-                        dict.fromkeys([*list(st.get("active_generation_task_ids") or []), *live_ids])
-                    )
-                    parent_run.status = "waiting_generation"
-                    run_transition_event = CanvasEvent(
-                        type="run.waiting_generation",
-                        canvas_id=canvas_id,
-                        run_id=run_id,
-                        thread_id=parent_run.thread_id,
-                        data={
-                            "run_id": run_id,
-                            "thread_id": parent_run.thread_id,
-                            "pending_task_ids": live_ids,
-                            "titles": [t.title for t in remaining_active_tasks],
-                        },
-                    )
-                else:
-                    has_completed_task = any(t.id not in bad_ids and t.status == "completed" for t in all_tasks)
-                    if has_completed_task:
-                        parent_run.status = "completed"
-                        run_transition_event = CanvasEvent(
-                            type="run.completed",
-                            canvas_id=canvas_id,
-                            run_id=run_id,
-                            thread_id=parent_run.thread_id,
-                            data={
-                                "status": "completed",
-                                "run_id": run_id,
-                                "thread_id": parent_run.thread_id,
-                                "requester_user_id": req_uid_tr,
-                            },
-                        )
-                    else:
-                        parent_run.status = "cancelled"
-                        run_transition_event = CanvasEvent(
-                            type="run.stopped",
-                            canvas_id=canvas_id,
-                            run_id=run_id,
-                            thread_id=parent_run.thread_id,
-                            data={
-                                "status": "cancelled",
-                                "run_id": run_id,
-                                "thread_id": parent_run.thread_id,
-                                "requester_user_id": req_uid_tr,
-                                "reason": "approval_tasks_cancelled",
-                            },
-                        )
+        run_transition_event = prune_cancelled_approval(parent_run, st, all_tasks, bad_ids)
         if prune_cancelled_changeset and bad_ids:
-            if st.get("changeset"):
-                st["changeset"] = [
-                    cs
-                    for cs in list(st.get("changeset") or [])
-                    if not (cs.get("kind") in ("generate", "create_edge") and cs.get("task_id") in bad_ids)
-                ]
-            prev_pruned = [str(t) for t in list(st.get("pruned_changeset_task_ids") or []) if str(t or "").strip()]
-            st["pruned_changeset_task_ids"] = list(dict.fromkeys([*prev_pruned, *bad_ids]))[-256:]
+            await prune_task_journal(db, canvas_id, run_id, st, all_tasks, bad_ids, pending_sse)
         node_updates: list[tuple[str, str, int]] = []
         if completed_node_update is not None:
             node_updates.append(completed_node_update)
@@ -835,6 +767,394 @@ async def _cancel_running_generation(
     return {"status": "cancelled", "task_id": task_id}
 
 
+async def _park_expensive_task(
+    db: AsyncSession,
+    *,
+    run_id: str,
+    task_id: str,
+    node: CanvasNode | None,
+    est_cny_check: float,
+    live_est_cny: float,
+    locked: tuple[AgentRun, TaskItem] | None = None,
+) -> dict[str, Any]:
+    """Recheck delivery ownership and park the whole downstream group atomically."""
+    claimed = locked is not None
+    run_row, task = locked or await lock_submission(db, run_id, task_id)
+    if task is None or task.status not in (("running",) if claimed else ("pending", "ready")):
+        return {"status": "skipped", "task_id": task_id}
+    payload = dict(task.result_payload or {})
+    if payload.get("awaiting_approval") or payload.get("provider_task_id"):
+        return {"status": "skipped", "task_id": task_id}
+    # A duplicate delivery may have raced an approval before claim. After
+    # claim we only get here for a missing or invalidated approval receipt.
+    if not claimed and (payload.get("explicitly_approved") or payload.get("high_cost_approved")):
+        return {"status": "skipped", "task_id": task_id}
+    if claimed:
+        task.progress = 0
+        for key in ("started_at", "explicitly_approved", "high_cost_approved", "approved_quote"):
+            payload.pop(key, None)
+
+    if run_row is None or run_row.status in ("completed", "cancelled", "failed"):
+        if live_est_cny > 0:
+            payload["estimated_cny"] = round(est_cny_check, 4)
+        payload["awaiting_approval"] = False
+        task.result_payload = payload
+        flag_modified(task, "result_payload")
+        task.status = "cancelled"
+        cancel_msg = (
+            f"单项预估费用（约 ¥{est_cny_check:.2f}）超过 "
+            f"¥{HIGH_COST_APPROVAL_THRESHOLD_CNY:.0f} 高成本保护阈值，"
+            "后台自动任务已中止；请在节点面板核对参数后手动点击生成"
+        )
+        task.error_message = cancel_msg
+        hc_abort_nodes: list[CanvasNode] = []
+        hc_abort_sse: list[tuple[str, CanvasEvent]] = []
+        if node is not None:
+            if node.status in ("queued", "needs_review", "generating"):
+                node.status = _reset_cancelled_node_status(node)
+                hc_abort_nodes.append(node)
+            hc_abort_sse.append(
+                (
+                    task.canvas_id,
+                    CanvasEvent(
+                        type="node.status",
+                        canvas_id=task.canvas_id,
+                        run_id=run_id,
+                        node_id=node.id,
+                        data={
+                            "status": node.status,
+                            "progress": 0,
+                            "message": cancel_msg,
+                        },
+                    ),
+                )
+            )
+        await _cascade_cancel_dependents_and_sync_cost(
+            db,
+            run_id=run_id,
+            canvas_id=task.canvas_id,
+            failed_or_cancelled_ids={task.id},
+            reason_prefix=f"前置任务「{task.title}」因高成本保护已中止",
+            extra_updated_nodes=hc_abort_nodes or None,
+            deferred_sse_events=hc_abort_sse or None,
+            prune_cancelled_changeset=True,
+        )
+        await _safe_set_task_cancelled(task.id)
+        await _safe_publish(
+            task.canvas_id,
+            CanvasEvent(
+                type="task.item.updated",
+                canvas_id=task.canvas_id,
+                run_id=run_id,
+                node_id=task.target_node_id,
+                data={
+                    "task_id": task.id,
+                    "status": "cancelled",
+                    "progress": 0,
+                    "error": cancel_msg,
+                },
+            ),
+        )
+        return {
+            "status": "cancelled",
+            "task_id": task_id,
+            "reason": "high_cost_terminal_run_aborted",
+        }
+
+    sib_rows_hc = list(
+        (
+            await db.scalars(
+                select(TaskItem)
+                .where(
+                    TaskItem.run_id == run_id,
+                    TaskItem.status.in_(("pending", "ready")),
+                )
+                .order_by(TaskItem.created_at.asc(), TaskItem.id.asc())
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).all()
+    )
+    if all(r.id != task.id for r in sib_rows_hc):
+        sib_rows_hc.insert(0, task)
+    gated_ids_hc = dependent_scope(sib_rows_hc, {task.id})
+    gated_rows_hc = [r_sib for r_sib in sib_rows_hc if r_sib.id in gated_ids_hc]
+    gated_nids_hc = list(dict.fromkeys(str(gr.target_node_id) for gr in gated_rows_hc if gr.target_node_id))
+    gated_nodes_by_id_hc: dict[str, CanvasNode] = {}
+    if node is not None:
+        gated_nodes_by_id_hc[node.id] = node
+    missing_gated_nids_hc = [nid for nid in gated_nids_hc if nid not in gated_nodes_by_id_hc]
+    if missing_gated_nids_hc:
+        gn_rows_hc = list(
+            (
+                await db.scalars(
+                    select(CanvasNode)
+                    .where(CanvasNode.id.in_(missing_gated_nids_hc))
+                    .execution_options(populate_existing=True)
+                )
+            ).all()
+        )
+        for gn_hc in gn_rows_hc:
+            gated_nodes_by_id_hc[gn_hc.id] = gn_hc
+
+    parked_nodes_sse_hc: list[CanvasNode] = []
+    for gr_hc in gated_rows_hc:
+        g_pl_hc = dict(payload) if gr_hc.id == task.id else dict(gr_hc.result_payload or {})
+        if gr_hc.id == task.id:
+            if live_est_cny > 0:
+                g_pl_hc["estimated_cny"] = round(est_cny_check, 4)
+            if node is not None:
+                ncfg_sync_hc = dict(node.config or {})
+                if ncfg_sync_hc.get("model"):
+                    norm_hc_m, _ = normalize_node_model_spec(node.node_type, ncfg_sync_hc.get("model"))
+                    g_pl_hc["model_spec"] = norm_hc_m or ncfg_sync_hc.get("model")
+                if isinstance(ncfg_sync_hc.get("params"), dict) and ncfg_sync_hc.get("params"):
+                    g_pl_hc["params"] = {
+                        **dict(g_pl_hc.get("params") or {}),
+                        **dict(ncfg_sync_hc["params"]),
+                    }
+            g_pl_hc["high_cost_guard"] = True
+            payload = g_pl_hc
+        g_pl_hc["awaiting_approval"] = True
+        gr_hc.result_payload = g_pl_hc
+        gr_hc.status = "pending"
+        flag_modified(gr_hc, "result_payload")
+        if gr_hc.target_node_id:
+            gnd_hc = gated_nodes_by_id_hc.get(str(gr_hc.target_node_id))
+            if gnd_hc is not None and (
+                gnd_hc.status in ("queued", "idle")
+                or (claimed and gr_hc.id == task.id and gnd_hc.status == "generating")
+            ):
+                gnd_hc.status = "needs_review"
+                if gnd_hc not in parked_nodes_sse_hc:
+                    parked_nodes_sse_hc.append(gnd_hc)
+
+    transitioned_run_hc = False
+    cost_dict_hc: dict[str, Any] | None = None
+    wa_event_hc: CanvasEvent | None = None
+    if run_row.status not in ("planning", "running"):
+        transitioned_run_hc = True
+        run_row.status = "waiting_approval"
+        st_hc = dict(run_row.state or {})
+        wa_ids_hc = list(st_hc.get("waiting_approval_task_ids") or [])
+        for gr_hc in gated_rows_hc:
+            if gr_hc.id not in wa_ids_hc:
+                wa_ids_hc.append(gr_hc.id)
+        st_hc["waiting_approval_task_ids"] = wa_ids_hc
+        st_hc["active_generation_task_ids"] = [
+            tid for tid in list(st_hc.get("active_generation_task_ids") or []) if tid not in gated_ids_hc
+        ]
+        hc_note = (
+            f"高成本任务保护：「{task.title}」(约 ¥{est_cny_check:.2f}) "
+            f"单项预估超过 ¥{HIGH_COST_APPROVAL_THRESHOLD_CNY:.0f}，"
+            "已自动转为待确认，请核对时长/模型后确认执行。"
+        )
+        cur_note_hc = str(st_hc.get("approval_plan_note") or "").strip()
+        if not cur_note_hc:
+            st_hc["approval_plan_note"] = hc_note[:240]
+        elif hc_note not in cur_note_hc:
+            st_hc["approval_plan_note"] = f"{hc_note}；{cur_note_hc}"[:240]
+        await db.flush()
+        if parked_nodes_sse_hc:
+            _refresh_changeset_node_timestamps(st_hc, parked_nodes_sse_hc)
+        cost_hc = RunCostTracker.from_run_state(st_hc)
+        await _recompute_task_costs_ssot(db, run_id, cost_hc)
+        cost_dict_hc = cost_hc.to_dict()
+        st_hc["cost"] = cost_dict_hc
+        run_row.state = st_hc
+        flag_modified(run_row, "state")
+
+        a_rows_hc = list(
+            (
+                await db.scalars(
+                    select(TaskItem)
+                    .where(TaskItem.id.in_(wa_ids_hc or [task.id]))
+                    .order_by(TaskItem.created_at.asc(), TaskItem.id.asc())
+                    .execution_options(populate_existing=True)
+                )
+            ).all()
+        )
+        approval_rows_hc = (
+            [
+                t
+                for t in a_rows_hc
+                if t.status in ("pending", "ready") and bool((t.result_payload or {}).get("awaiting_approval"))
+            ]
+            or [t for t in a_rows_hc if t.status in ("pending", "ready")]
+            or gated_rows_hc
+        )
+        req_uid_hc = payload.get("requester_user_id") or (dict(st_hc.get("run_config") or {}).get("requester_user_id"))
+        wa_event_hc = CanvasEvent(
+            type="run.waiting_approval",
+            canvas_id=run_row.canvas_id,
+            run_id=run_id,
+            thread_id=run_row.thread_id,
+            data={
+                "run_id": run_id,
+                "thread_id": run_row.thread_id,
+                "status": "waiting_approval",
+                "requester_user_id": req_uid_hc,
+                "pending_task_ids": [t.id for t in approval_rows_hc],
+                "pending_titles": [t.title for t in approval_rows_hc],
+                "waiting_titles": [t.title for t in approval_rows_hc],
+                "approval_plan_note": str(st_hc.get("approval_plan_note") or ""),
+                "high_cost_warning": any(
+                    requires_high_cost_approval((t.result_payload or {}).get("estimated_cny")) for t in approval_rows_hc
+                ),
+                "estimated_cny": round(
+                    sum(float((t.result_payload or {}).get("estimated_cny") or 0.0) for t in approval_rows_hc),
+                    4,
+                ),
+                "tasks": [
+                    {
+                        "id": t.id,
+                        "run_id": t.run_id,
+                        "thread_id": (t.result_payload or {}).get("thread_id") or run_row.thread_id,
+                        "title": t.title,
+                        "target_node_id": t.target_node_id,
+                        "status": t.status,
+                        "estimated_cny": float((t.result_payload or {}).get("estimated_cny") or 0.0),
+                        "high_cost_warning": requires_high_cost_approval((t.result_payload or {}).get("estimated_cny")),
+                        "modality": (t.result_payload or {}).get("modality")
+                        or (t.assigned_agent or "").removesuffix("_agent")
+                        or None,
+                        "model_spec": (t.result_payload or {}).get("model_spec"),
+                        "params": (
+                            (t.result_payload or {}).get("params")
+                            if isinstance((t.result_payload or {}).get("params"), dict)
+                            else None
+                        ),
+                        "depends_on": list(t.depends_on or []),
+                        "awaiting_approval": bool((t.result_payload or {}).get("awaiting_approval")),
+                    }
+                    for t in approval_rows_hc
+                ],
+            },
+        )
+    await db.commit()
+    for pnd_hc in parked_nodes_sse_hc:
+        await _safe_publish(
+            task.canvas_id,
+            CanvasEvent(
+                type="node.status",
+                canvas_id=task.canvas_id,
+                run_id=run_id,
+                node_id=pnd_hc.id,
+                data={"status": "needs_review", "progress": 0},
+            ),
+        )
+    for gr_hc in gated_rows_hc:
+        gr_pl_hc = dict(gr_hc.result_payload or {})
+        await _safe_publish(
+            gr_hc.canvas_id,
+            CanvasEvent(
+                type="task.item.updated",
+                canvas_id=gr_hc.canvas_id,
+                run_id=run_id,
+                node_id=gr_hc.target_node_id,
+                data={
+                    "task_id": gr_hc.id,
+                    "status": "pending",
+                    "progress": 0,
+                    "awaiting_approval": True,
+                    "estimated_cny": float(gr_pl_hc.get("estimated_cny") or 0.0),
+                },
+            ),
+        )
+    if transitioned_run_hc:
+        if cost_dict_hc is not None:
+            await _safe_publish(
+                run_row.canvas_id,
+                CanvasEvent(
+                    type="run.cost",
+                    canvas_id=run_row.canvas_id,
+                    run_id=run_id,
+                    thread_id=run_row.thread_id,
+                    data={"run_id": run_id, **cost_dict_hc},
+                ),
+            )
+        if wa_event_hc is not None:
+            await _safe_publish(run_row.canvas_id, wa_event_hc)
+    return {
+        "status": "skipped",
+        "task_id": task_id,
+        "reason": "high_cost_approval_required",
+    }
+
+
+async def _reject_generation_budget(
+    db: AsyncSession, task: TaskItem, node: CanvasNode, cost_chk: RunCostTracker, recomputed_est: float
+) -> dict[str, Any]:
+    """Called with the run and running task locked; cascades release all affected reservations."""
+    run_id, task_id = task.run_id, task.id
+    payload = dict(task.result_payload or {})
+    rem_cny = cost_chk.remaining_cny or 0.0
+    budget_err = f"当前生成预估费用（约 ¥{recomputed_est:.2f}）超出单次剩余预算（约 ¥{rem_cny:.2f}），已自动取消执行"
+    task.status = "failed"
+    task.progress = 0
+    task.error_message = budget_err
+    node.status = "failed"
+    node.output = {**dict(node.output or {}), "error": budget_err}
+    flag_modified(node, "output")
+    budget_applied = await _cascade_cancel_dependents_and_sync_cost(
+        db,
+        run_id=run_id,
+        canvas_id=task.canvas_id,
+        failed_or_cancelled_ids={task.id},
+        reason_prefix=f"前置任务「{task.title}」超出预算上限",
+        extra_updated_nodes=[node],
+        deferred_sse_events=[
+            (
+                task.canvas_id,
+                CanvasEvent(
+                    type="node.status",
+                    canvas_id=task.canvas_id,
+                    run_id=run_id,
+                    node_id=node.id,
+                    data={
+                        "status": "failed",
+                        "progress": 0,
+                        "error": budget_err,
+                    },
+                ),
+            )
+        ],
+        guard_running_task_id=task.id,
+    )
+    if not budget_applied:
+        return {"status": "cancelled", "task_id": task_id}
+    await _safe_publish(
+        task.canvas_id,
+        CanvasEvent(
+            type="task.item.updated",
+            canvas_id=task.canvas_id,
+            run_id=run_id,
+            node_id=task.target_node_id,
+            data={
+                "task_id": task.id,
+                "status": "failed",
+                "progress": 0,
+                "error": budget_err,
+                "agent_name": payload.get("agent_name", "Agent"),
+            },
+        ),
+    )
+    await _try_wake_run_if_ready(run_id)
+    return {"status": "failed", "task_id": task_id}
+
+
+async def _lock_queued_cancellation(db: AsyncSession, task: TaskItem) -> bool:
+    """Fence stale deliveries before changing a task that this worker has not claimed."""
+    # populate_existing refreshes the identity-mapped instance in place.
+    target = task.target_node_id
+    receipt = (task.result_payload or {}).get("provider_task_id")
+    _, fresh = await lock_submission(db, task.run_id, task.id)
+    if fresh is None or fresh.status not in ("pending", "ready") or fresh.target_node_id != target:
+        return False
+    current = fresh.result_payload or {}
+    return not current.get("awaiting_approval") and current.get("provider_task_id") == receipt
+
+
 async def execute_generation_task(
     *,
     task_id: str,
@@ -863,8 +1183,8 @@ async def execute_generation_task(
         except (TypeError, ValueError):
             est_cny_check = 0.0
         live_est_cny = 0.0
-        video_quote: dict[str, Any] = {}
-        if node is not None:
+        resuming = bool(str(payload.get("provider_task_id") or "").strip())
+        if node is not None and not resuming and not payload.get("explicitly_approved"):
             node_cfg_hc = dict(node.config or {})
             modality_hc = node.node_type
             eff_model_hc = node_cfg_hc.get("model") or payload.get("model_spec")
@@ -881,325 +1201,29 @@ async def execute_generation_task(
                 video_quote = (await load_video_quote_context(db, task.canvas_id, [node.id])).get(node.id, {})
                 eff_params_hc.update(video_quote)
             live_est_cny, _ = estimate_generation_cost_cny(modality_hc, eff_model_hc, eff_params_hc)
-            est_cny_check = max(est_cny_check, float(live_est_cny))
+            if live_est_cny > 0:
+                est_cny_check = float(live_est_cny)
         if (
             run_id
+            and not resuming
             and est_cny_check > float(HIGH_COST_APPROVAL_THRESHOLD_CNY)
             and not payload.get("explicitly_approved")
             and not payload.get("high_cost_approved")
         ):
-            is_pg_hc = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
-            run_stmt_hc = select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)
-            if is_pg_hc:
-                run_stmt_hc = run_stmt_hc.with_for_update()
-            with db.no_autoflush:
-                run_row = await db.scalar(run_stmt_hc)
-                # A duplicate delivery may have read the old quote before a user
-                # approved, cancelled, or replaced the batch under this run lock.
-                task = await db.scalar(
-                    select(TaskItem)
-                    .where(TaskItem.id == task_id, TaskItem.run_id == run_id)
-                    .with_for_update()
-                    .execution_options(populate_existing=True)
-                )
-                if task is None or task.status not in ("pending", "ready"):
-                    return {"status": "skipped", "task_id": task_id}
-                payload = dict(task.result_payload or {})
-                if any(payload.get(k) for k in ("awaiting_approval", "explicitly_approved", "high_cost_approved")):
-                    return {"status": "skipped", "task_id": task_id}
-
-            if run_row is None or run_row.status in ("completed", "cancelled", "failed"):
-                if live_est_cny > 0:
-                    payload["estimated_cny"] = round(est_cny_check, 4)
-                payload["awaiting_approval"] = False
-                task.result_payload = payload
-                flag_modified(task, "result_payload")
-                task.status = "cancelled"
-                cancel_msg = (
-                    f"单项预估费用（约 ¥{est_cny_check:.2f}）超过 "
-                    f"¥{HIGH_COST_APPROVAL_THRESHOLD_CNY:.0f} 高成本保护阈值，"
-                    "后台自动任务已中止；请在节点面板核对参数后手动点击生成"
-                )
-                task.error_message = cancel_msg
-                hc_abort_nodes: list[CanvasNode] = []
-                hc_abort_sse: list[tuple[str, CanvasEvent]] = []
-                if node is not None:
-                    if node.status in ("queued", "needs_review", "generating"):
-                        node.status = _reset_cancelled_node_status(node)
-                        hc_abort_nodes.append(node)
-                    hc_abort_sse.append(
-                        (
-                            task.canvas_id,
-                            CanvasEvent(
-                                type="node.status",
-                                canvas_id=task.canvas_id,
-                                run_id=run_id,
-                                node_id=node.id,
-                                data={
-                                    "status": node.status,
-                                    "progress": 0,
-                                    "message": cancel_msg,
-                                },
-                            ),
-                        )
-                    )
-                await _cascade_cancel_dependents_and_sync_cost(
-                    db,
-                    run_id=run_id,
-                    canvas_id=task.canvas_id,
-                    failed_or_cancelled_ids={task.id},
-                    reason_prefix=f"前置任务「{task.title}」因高成本保护已中止",
-                    extra_updated_nodes=hc_abort_nodes or None,
-                    deferred_sse_events=hc_abort_sse or None,
-                    prune_cancelled_changeset=True,
-                )
-                await _safe_set_task_cancelled(task.id)
-                await _safe_publish(
-                    task.canvas_id,
-                    CanvasEvent(
-                        type="task.item.updated",
-                        canvas_id=task.canvas_id,
-                        run_id=run_id,
-                        node_id=task.target_node_id,
-                        data={
-                            "task_id": task.id,
-                            "status": "cancelled",
-                            "progress": 0,
-                            "error": cancel_msg,
-                        },
-                    ),
-                )
-                return {
-                    "status": "cancelled",
-                    "task_id": task_id,
-                    "reason": "high_cost_terminal_run_aborted",
-                }
-
-            sib_rows_hc = list(
-                (
-                    await db.scalars(
-                        select(TaskItem)
-                        .where(
-                            TaskItem.run_id == run_id,
-                            TaskItem.status.in_(("pending", "ready")),
-                        )
-                        .order_by(TaskItem.created_at.asc(), TaskItem.id.asc())
-                        .with_for_update()
-                        .execution_options(populate_existing=True)
-                    )
-                ).all()
+            return await _park_expensive_task(
+                db,
+                run_id=run_id,
+                task_id=task_id,
+                node=node,
+                est_cny_check=est_cny_check,
+                live_est_cny=live_est_cny,
             )
-            if all(r.id != task.id for r in sib_rows_hc):
-                sib_rows_hc.insert(0, task)
-            gated_ids_hc = dependent_scope(sib_rows_hc, {task.id})
-            gated_rows_hc = [r_sib for r_sib in sib_rows_hc if r_sib.id in gated_ids_hc]
-            gated_nids_hc = list(dict.fromkeys(str(gr.target_node_id) for gr in gated_rows_hc if gr.target_node_id))
-            gated_nodes_by_id_hc: dict[str, CanvasNode] = {}
-            if node is not None:
-                gated_nodes_by_id_hc[node.id] = node
-            missing_gated_nids_hc = [nid for nid in gated_nids_hc if nid not in gated_nodes_by_id_hc]
-            if missing_gated_nids_hc:
-                gn_rows_hc = list(
-                    (
-                        await db.scalars(
-                            select(CanvasNode)
-                            .where(CanvasNode.id.in_(missing_gated_nids_hc))
-                            .execution_options(populate_existing=True)
-                        )
-                    ).all()
-                )
-                for gn_hc in gn_rows_hc:
-                    gated_nodes_by_id_hc[gn_hc.id] = gn_hc
-
-            parked_nodes_sse_hc: list[CanvasNode] = []
-            for gr_hc in gated_rows_hc:
-                g_pl_hc = dict(payload) if gr_hc.id == task.id else dict(gr_hc.result_payload or {})
-                if gr_hc.id == task.id:
-                    if live_est_cny > 0:
-                        g_pl_hc["estimated_cny"] = round(est_cny_check, 4)
-                    if node is not None:
-                        ncfg_sync_hc = dict(node.config or {})
-                        if ncfg_sync_hc.get("model"):
-                            norm_hc_m, _ = normalize_node_model_spec(node.node_type, ncfg_sync_hc.get("model"))
-                            g_pl_hc["model_spec"] = norm_hc_m or ncfg_sync_hc.get("model")
-                        if isinstance(ncfg_sync_hc.get("params"), dict) and ncfg_sync_hc.get("params"):
-                            g_pl_hc["params"] = {
-                                **dict(g_pl_hc.get("params") or {}),
-                                **dict(ncfg_sync_hc["params"]),
-                            }
-                    g_pl_hc["high_cost_guard"] = True
-                    payload = g_pl_hc
-                g_pl_hc["awaiting_approval"] = True
-                gr_hc.result_payload = g_pl_hc
-                gr_hc.status = "pending"
-                flag_modified(gr_hc, "result_payload")
-                if gr_hc.target_node_id:
-                    gnd_hc = gated_nodes_by_id_hc.get(str(gr_hc.target_node_id))
-                    if gnd_hc is not None and gnd_hc.status in ("queued", "idle"):
-                        gnd_hc.status = "needs_review"
-                        if gnd_hc not in parked_nodes_sse_hc:
-                            parked_nodes_sse_hc.append(gnd_hc)
-
-            transitioned_run_hc = False
-            cost_dict_hc: dict[str, Any] | None = None
-            wa_event_hc: CanvasEvent | None = None
-            if run_row.status not in ("planning", "running"):
-                transitioned_run_hc = True
-                run_row.status = "waiting_approval"
-                st_hc = dict(run_row.state or {})
-                wa_ids_hc = list(st_hc.get("waiting_approval_task_ids") or [])
-                for gr_hc in gated_rows_hc:
-                    if gr_hc.id not in wa_ids_hc:
-                        wa_ids_hc.append(gr_hc.id)
-                st_hc["waiting_approval_task_ids"] = wa_ids_hc
-                st_hc["active_generation_task_ids"] = [
-                    tid for tid in list(st_hc.get("active_generation_task_ids") or []) if tid not in gated_ids_hc
-                ]
-                hc_note = (
-                    f"高成本任务保护：「{task.title}」(约 ¥{est_cny_check:.2f}) "
-                    f"单项预估超过 ¥{HIGH_COST_APPROVAL_THRESHOLD_CNY:.0f}，"
-                    "已自动转为待确认，请核对时长/模型后确认执行。"
-                )
-                cur_note_hc = str(st_hc.get("approval_plan_note") or "").strip()
-                if not cur_note_hc:
-                    st_hc["approval_plan_note"] = hc_note[:240]
-                elif hc_note not in cur_note_hc:
-                    st_hc["approval_plan_note"] = f"{hc_note}；{cur_note_hc}"[:240]
-                await db.flush()
-                if parked_nodes_sse_hc:
-                    _refresh_changeset_node_timestamps(st_hc, parked_nodes_sse_hc)
-                cost_hc = RunCostTracker.from_dict(st_hc.get("cost"))
-                await _recompute_task_costs_ssot(db, run_id, cost_hc)
-                cost_dict_hc = cost_hc.to_dict()
-                st_hc["cost"] = cost_dict_hc
-                run_row.state = st_hc
-                flag_modified(run_row, "state")
-
-                a_rows_hc = list(
-                    (
-                        await db.scalars(
-                            select(TaskItem)
-                            .where(TaskItem.id.in_(wa_ids_hc or [task.id]))
-                            .order_by(TaskItem.created_at.asc(), TaskItem.id.asc())
-                            .execution_options(populate_existing=True)
-                        )
-                    ).all()
-                )
-                approval_rows_hc = (
-                    [
-                        t
-                        for t in a_rows_hc
-                        if t.status in ("pending", "ready") and bool((t.result_payload or {}).get("awaiting_approval"))
-                    ]
-                    or [t for t in a_rows_hc if t.status in ("pending", "ready")]
-                    or gated_rows_hc
-                )
-                req_uid_hc = payload.get("requester_user_id") or (
-                    dict(st_hc.get("run_config") or {}).get("requester_user_id")
-                )
-                wa_event_hc = CanvasEvent(
-                    type="run.waiting_approval",
-                    canvas_id=run_row.canvas_id,
-                    run_id=run_id,
-                    thread_id=run_row.thread_id,
-                    data={
-                        "run_id": run_id,
-                        "thread_id": run_row.thread_id,
-                        "status": "waiting_approval",
-                        "requester_user_id": req_uid_hc,
-                        "pending_task_ids": [t.id for t in approval_rows_hc],
-                        "pending_titles": [t.title for t in approval_rows_hc],
-                        "waiting_titles": [t.title for t in approval_rows_hc],
-                        "approval_plan_note": str(st_hc.get("approval_plan_note") or ""),
-                        "high_cost_warning": any(
-                            requires_high_cost_approval((t.result_payload or {}).get("estimated_cny"))
-                            for t in approval_rows_hc
-                        ),
-                        "estimated_cny": round(
-                            sum(float((t.result_payload or {}).get("estimated_cny") or 0.0) for t in approval_rows_hc),
-                            4,
-                        ),
-                        "tasks": [
-                            {
-                                "id": t.id,
-                                "run_id": t.run_id,
-                                "thread_id": (t.result_payload or {}).get("thread_id") or run_row.thread_id,
-                                "title": t.title,
-                                "target_node_id": t.target_node_id,
-                                "status": t.status,
-                                "estimated_cny": float((t.result_payload or {}).get("estimated_cny") or 0.0),
-                                "high_cost_warning": requires_high_cost_approval(
-                                    (t.result_payload or {}).get("estimated_cny")
-                                ),
-                                "modality": (t.result_payload or {}).get("modality")
-                                or (t.assigned_agent or "").removesuffix("_agent")
-                                or None,
-                                "model_spec": (t.result_payload or {}).get("model_spec"),
-                                "params": (
-                                    (t.result_payload or {}).get("params")
-                                    if isinstance((t.result_payload or {}).get("params"), dict)
-                                    else None
-                                ),
-                                "depends_on": list(t.depends_on or []),
-                                "awaiting_approval": bool((t.result_payload or {}).get("awaiting_approval")),
-                            }
-                            for t in approval_rows_hc
-                        ],
-                    },
-                )
-            await db.commit()
-            for pnd_hc in parked_nodes_sse_hc:
-                await _safe_publish(
-                    task.canvas_id,
-                    CanvasEvent(
-                        type="node.status",
-                        canvas_id=task.canvas_id,
-                        run_id=run_id,
-                        node_id=pnd_hc.id,
-                        data={"status": "needs_review", "progress": 0},
-                    ),
-                )
-            for gr_hc in gated_rows_hc:
-                gr_pl_hc = dict(gr_hc.result_payload or {})
-                await _safe_publish(
-                    gr_hc.canvas_id,
-                    CanvasEvent(
-                        type="task.item.updated",
-                        canvas_id=gr_hc.canvas_id,
-                        run_id=run_id,
-                        node_id=gr_hc.target_node_id,
-                        data={
-                            "task_id": gr_hc.id,
-                            "status": "pending",
-                            "progress": 0,
-                            "awaiting_approval": True,
-                            "estimated_cny": float(gr_pl_hc.get("estimated_cny") or 0.0),
-                        },
-                    ),
-                )
-            if transitioned_run_hc:
-                if cost_dict_hc is not None:
-                    await _safe_publish(
-                        run_row.canvas_id,
-                        CanvasEvent(
-                            type="run.cost",
-                            canvas_id=run_row.canvas_id,
-                            run_id=run_id,
-                            thread_id=run_row.thread_id,
-                            data={"run_id": run_id, **cost_dict_hc},
-                        ),
-                    )
-                if wa_event_hc is not None:
-                    await _safe_publish(run_row.canvas_id, wa_event_hc)
-            return {
-                "status": "skipped",
-                "task_id": task_id,
-                "reason": "high_cost_approval_required",
-            }
         req_uid = payload.get("requester_user_id")
         allow_sandbox = bool(payload.get("allow_sandbox", False))
 
         if node is None:
+            if not await _lock_queued_cancellation(db, task):
+                return {"status": "skipped", "task_id": task_id}
             task.status = "cancelled"
             task.error_message = "目标节点已被删除"
             await _cascade_cancel_dependents_and_sync_cost(
@@ -1215,6 +1239,12 @@ async def execute_generation_task(
 
         run_cancelled_pre = await _ar.is_run_cancelled(run_id)
         task_cancelled_pre = await is_task_cancelled(task_id)
+        if run_cancelled_pre and resuming and not task_cancelled_pre:
+            # A stop can commit after the initial task read but before the Redis probe.
+            fresh = await db.get(TaskItem, task_id, populate_existing=True)
+            if fresh is None or fresh.status != "ready":
+                return {"status": "skipped", "task_id": task_id}
+            payload = dict(fresh.result_payload or {})
         allow_graceful_resume_pre = (
             task.status == "ready"
             and run_cancelled_pre
@@ -1223,12 +1253,15 @@ async def execute_generation_task(
             and bool(str(payload.get("provider_task_id") or "").strip())
         )
         if (run_cancelled_pre and not allow_graceful_resume_pre) or task_cancelled_pre:
+            if not await _lock_queued_cancellation(db, task):
+                return {"status": "skipped", "task_id": task_id}
+            node = await db.get(CanvasNode, node.id, populate_existing=True, with_for_update=True)
             cancel_pre_msg = "任务已手动停止" if run_cancelled_pre else "任务已取消"
             task.status = "cancelled"
             task.error_message = task.error_message or cancel_pre_msg
             pre_cancel_nodes: list[CanvasNode] = []
             pre_cancel_sse: list[tuple[str, CanvasEvent]] = []
-            if node.status in ("queued", "needs_review"):
+            if node is not None and node.status in ("queued", "needs_review"):
                 node.status = _reset_cancelled_node_status(node)
                 pre_cancel_nodes.append(node)
                 pre_cancel_sse.append(
@@ -1258,7 +1291,17 @@ async def execute_generation_task(
                 await _try_wake_run_if_ready(run_id)
             return {"status": "cancelled", "task_id": task_id}
 
-        await db.refresh(node)
+        node = await db.get(CanvasNode, node.id, populate_existing=True)
+        if node is None:
+            return {"status": "skipped", "task_id": task_id}
+        if bool((node.config or {}).get("locked")):
+            if not await _lock_queued_cancellation(db, task):
+                return {"status": "skipped", "task_id": task_id}
+            node = await db.get(CanvasNode, node.id, populate_existing=True, with_for_update=True)
+            if node is None:
+                return {"status": "skipped", "task_id": task_id}
+            if not (node.config or {}).get("locked"):
+                await db.commit()
         if bool((node.config or {}).get("locked")):
             lock_msg = "节点在排队期间被用户锁定，已自动跳过生成"
             task.status = "cancelled"
@@ -1310,7 +1353,11 @@ async def execute_generation_task(
             return {"status": "cancelled", "task_id": task_id}
 
         conc_scope = str(req_uid or task.canvas_id or "anon")
-        raw_model_spec_pre = (node.config or {}).get("model") or payload.get("model_spec")
+        raw_model_spec_pre = (
+            await accepted_model(db, task, payload)
+            if resuming
+            else (node.config or {}).get("model") or payload.get("model_spec")
+        )
         norm_spec_pre, norm_err_pre = normalize_node_model_spec(node.node_type, raw_model_spec_pre)
         effective_model_spec_pre = (
             norm_spec_pre
@@ -1402,12 +1449,15 @@ async def execute_generation_task(
                 return {"status": "skipped", "task_id": task_id}
 
             claim_payload = dict(fresh_claim_row.result_payload or {})
+            if claim_payload.get("provider_task_id") != payload.get("provider_task_id"):
+                await db.rollback()
+                return {"status": "skipped", "task_id": task_id}
             claim_payload["provider_key"] = provider_key
             # Retries resume this task. A fresh dispatch has its own TaskItem.
             if not claim_payload.get("started_at"):
                 claim_payload["started_at"] = started_at_iso
             claimed_progress = max(15, min(99, fresh_claim_row.progress))
-            if effective_model_spec_pre:
+            if effective_model_spec_pre and raw_model_spec_pre and (resuming or not claim_payload.get("model_spec")):
                 claim_payload["model_spec"] = effective_model_spec_pre
 
             # Atomic conditional claim (`pending`/`ready` -> `running`) under lock!
@@ -1513,6 +1563,14 @@ async def execute_generation_task(
 
             # Honor any user edits to `node.config` (prompt, params, AND model!) made before approval!
             node_cfg = dict(node.config or {})
+            if resuming:
+                if not raw_model_spec_pre:
+                    raise ValueError("原供应商任务缺少模型记录，已停止自动续查。请凭原任务号在供应商控制台核实结果。")
+                node_cfg = {
+                    "model": raw_model_spec_pre,
+                    "params": payload.get("params") or {},
+                    "prompt": payload.get("prompt", task.instruction),
+                }
             params_to_run = {
                 **dict(payload.get("params") or {}),
                 **dict(node_cfg.get("params") or {}),
@@ -1541,7 +1599,6 @@ async def execute_generation_task(
                 prompt_to_run = str(node_cfg.get("prompt", task.instruction) or "").strip()
                 if not prompt_to_run:
                     raise ValueError("朗读原文为空，请填写台词并重新确认生成")
-                check_spoken_script_length(prompt_to_run, model_spec)
             elif allows_empty_generation_prompt(node.node_type, model_spec, params_to_run):
                 if "prompt" in node_cfg and node_cfg.get("prompt") is not None:
                     prompt_to_run = str(node_cfg.get("prompt")).strip()
@@ -1557,246 +1614,58 @@ async def execute_generation_task(
                 dict(payload["ephemeral_inpaint"]) if isinstance(payload.get("ephemeral_inpaint"), dict) else None
             )
 
-            # If user upgraded model/params in UI while queued, recompute estimate & verify budget before execution!
-            est_params_to_run = (
-                {**params_to_run, "prompt": prompt_to_run}
-                if (node.node_type == "audio" and prompt_to_run)
-                else params_to_run
-            )
-            if node.node_type == "video" and video_quote:
-                est_params_to_run = {**params_to_run, **video_quote}
-            recomputed_est, _ = estimate_generation_cost_cny(node.node_type, model_spec, est_params_to_run)
-            old_est = float(payload.get("estimated_cny") or 0.0)
-            if abs(recomputed_est - old_est) > 1e-6 or model_spec != payload.get("model_spec"):
-                if recomputed_est > old_est + 1e-6:
-                    parent_run_chk = await db.scalar(
-                        select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)
-                    )
-                    if parent_run_chk is not None:
-                        cost_chk = RunCostTracker.from_dict((parent_run_chk.state or {}).get("cost"))
-                        await _recompute_task_costs_ssot(db, run_id, cost_chk)
-                        delta_est = recomputed_est - old_est
-                        if not cost_chk.can_spend(delta_est):
-                            task_cancelled_b = await is_task_cancelled(task_id)
-                            run_cancelled_b = await _ar.is_run_cancelled(run_id)
-                            await db.refresh(task)
-                            is_stop_after_land_b = bool((task.result_payload or {}).get("stop_after_land"))
-                            if (
-                                task_cancelled_b
-                                or run_cancelled_b
-                                or parent_run_chk.status == "cancelled"
-                                or is_stop_after_land_b
-                            ):
-                                cancel_b_msg = "任务已手动停止"
-                                task.status = "cancelled"
-                                task.progress = 0
-                                task.error_message = cancel_b_msg
-                                budget_cancel_nodes: list[CanvasNode] = []
-                                budget_cancel_sse: list[tuple[str, CanvasEvent]] = []
-                                prev_node_st = node.status
-                                if prev_node_st in ("queued", "needs_review", "generating"):
-                                    node.status = _reset_cancelled_node_status(node)
-                                    budget_cancel_nodes.append(node)
-                                if prev_node_st in ("queued", "needs_review", "generating") or is_stop_after_land_b:
-                                    budget_cancel_sse.append(
-                                        (
-                                            task.canvas_id,
-                                            CanvasEvent(
-                                                type="node.status",
-                                                canvas_id=task.canvas_id,
-                                                run_id=run_id,
-                                                node_id=node.id,
-                                                data={
-                                                    "status": node.status,
-                                                    "progress": 0,
-                                                    "message": cancel_b_msg,
-                                                },
-                                            ),
-                                        )
-                                    )
-                                await _cascade_cancel_dependents_and_sync_cost(
-                                    db,
-                                    run_id=run_id,
-                                    canvas_id=task.canvas_id,
-                                    failed_or_cancelled_ids={task.id},
-                                    reason_prefix=cancel_b_msg,
-                                    extra_updated_nodes=budget_cancel_nodes or None,
-                                    deferred_sse_events=budget_cancel_sse or None,
-                                    prune_cancelled_changeset=True,
-                                    guard_running_task_id=task.id,
-                                    allow_cancelled_parent_for_graceful_land=(
-                                        is_stop_after_land_b or run_cancelled_b or parent_run_chk.status == "cancelled"
-                                    ),
-                                )
-                                await _safe_set_task_cancelled(task.id)
-                                await _safe_publish(
-                                    task.canvas_id,
-                                    CanvasEvent(
-                                        type="task.item.updated",
-                                        canvas_id=task.canvas_id,
-                                        run_id=run_id,
-                                        node_id=task.target_node_id,
-                                        data={
-                                            "task_id": task.id,
-                                            "status": "cancelled",
-                                            "progress": 0,
-                                            "error": cancel_b_msg,
-                                            "agent_name": payload.get("agent_name", "Agent"),
-                                        },
-                                    ),
-                                )
-                                if not (run_cancelled_b or parent_run_chk.status == "cancelled"):
-                                    await _try_wake_run_if_ready(run_id)
-                                return {"status": "cancelled", "task_id": task_id}
+            if node.node_type == "audio" and not resuming:
+                check_spoken_script_length(prompt_to_run, model_spec, params_to_run)
 
-                            rem_cny = cost_chk.remaining_cny or 0.0
-                            budget_err = (
-                                f"节点模型或参数升级后预估费用（约 ¥{recomputed_est:.2f}）"
-                                f"超出单次剩余预算（约 ¥{rem_cny:.2f}），已自动取消执行"
-                            )
-                            task.status = "failed"
-                            task.progress = 0
-                            task.error_message = budget_err
-                            node.status = "failed"
-                            node.output = {**dict(node.output or {}), "error": budget_err}
-                            flag_modified(node, "output")
-                            budget_applied = await _cascade_cancel_dependents_and_sync_cost(
-                                db,
-                                run_id=run_id,
-                                canvas_id=task.canvas_id,
-                                failed_or_cancelled_ids={task.id},
-                                reason_prefix=f"前置任务「{task.title}」超出预算上限",
-                                extra_updated_nodes=[node],
-                                deferred_sse_events=[
-                                    (
-                                        task.canvas_id,
-                                        CanvasEvent(
-                                            type="node.status",
-                                            canvas_id=task.canvas_id,
-                                            run_id=run_id,
-                                            node_id=node.id,
-                                            data={
-                                                "status": "failed",
-                                                "progress": 0,
-                                                "error": budget_err,
-                                            },
-                                        ),
-                                    )
-                                ],
-                                guard_running_task_id=task.id,
-                            )
-                            if not budget_applied:
-                                task_after_rb = await db.scalar(
-                                    select(TaskItem)
-                                    .where(TaskItem.id == task_id)
-                                    .execution_options(populate_existing=True)
-                                )
-                                if (
-                                    task_after_rb is not None
-                                    and task_after_rb.status == "running"
-                                    and bool((task_after_rb.result_payload or {}).get("stop_after_land"))
-                                ):
-                                    cancel_rb_msg = "任务已手动停止"
-                                    task_after_rb.status = "cancelled"
-                                    task_after_rb.progress = 0
-                                    task_after_rb.error_message = cancel_rb_msg
-                                    node_rb = await db.scalar(
-                                        select(CanvasNode)
-                                        .where(CanvasNode.id == node_id_str)
-                                        .execution_options(populate_existing=True)
-                                    )
-                                    rb_nodes: list[CanvasNode] = []
-                                    rb_sse: list[tuple[str, CanvasEvent]] = []
-                                    if node_rb is not None:
-                                        if node_rb.status in (
-                                            "queued",
-                                            "needs_review",
-                                            "generating",
-                                        ):
-                                            node_rb.status = _reset_cancelled_node_status(node_rb)
-                                            rb_nodes.append(node_rb)
-                                        rb_sse.append(
-                                            (
-                                                task_after_rb.canvas_id,
-                                                CanvasEvent(
-                                                    type="node.status",
-                                                    canvas_id=task_after_rb.canvas_id,
-                                                    run_id=run_id,
-                                                    node_id=node_rb.id,
-                                                    data={
-                                                        "status": node_rb.status,
-                                                        "progress": 0,
-                                                        "message": cancel_rb_msg,
-                                                    },
-                                                ),
-                                            )
-                                        )
-                                    await _cascade_cancel_dependents_and_sync_cost(
-                                        db,
-                                        run_id=run_id,
-                                        canvas_id=task_after_rb.canvas_id,
-                                        failed_or_cancelled_ids={task_after_rb.id},
-                                        reason_prefix=cancel_rb_msg,
-                                        extra_updated_nodes=rb_nodes or None,
-                                        deferred_sse_events=rb_sse or None,
-                                        prune_cancelled_changeset=True,
-                                        guard_running_task_id=task_after_rb.id,
-                                        allow_cancelled_parent_for_graceful_land=True,
-                                    )
-                                    await _safe_set_task_cancelled(task_after_rb.id)
-                                    await _safe_publish(
-                                        task_after_rb.canvas_id,
-                                        CanvasEvent(
-                                            type="task.item.updated",
-                                            canvas_id=task_after_rb.canvas_id,
-                                            run_id=run_id,
-                                            node_id=task_after_rb.target_node_id,
-                                            data={
-                                                "task_id": task_after_rb.id,
-                                                "status": "cancelled",
-                                                "progress": 0,
-                                                "error": cancel_rb_msg,
-                                                "agent_name": payload.get("agent_name", "Agent"),
-                                            },
-                                        ),
-                                    )
-                                elif not await _ar.is_run_cancelled(run_id):
-                                    await _try_wake_run_if_ready(run_id)
-                                return {"status": "cancelled", "task_id": task_id}
-                            await _safe_publish(
-                                task.canvas_id,
-                                CanvasEvent(
-                                    type="task.item.updated",
-                                    canvas_id=task.canvas_id,
-                                    run_id=run_id,
-                                    node_id=task.target_node_id,
-                                    data={
-                                        "task_id": task.id,
-                                        "status": "failed",
-                                        "progress": 0,
-                                        "error": budget_err,
-                                        "agent_name": payload.get("agent_name", "Agent"),
-                                    },
-                                ),
-                            )
-                            await _try_wake_run_if_ready(run_id)
-                            return {"status": "failed", "task_id": task_id}
-                est_stmt = select(TaskItem).where(TaskItem.id == task_id).execution_options(populate_existing=True)
-                if db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql":
-                    est_stmt = est_stmt.with_for_update()
-                fresh_task_est = await db.scalar(est_stmt)
-                if fresh_task_est is not None:
-                    merged_est_pl = {
-                        **dict(fresh_task_est.result_payload or {}),
-                        "estimated_cny": recomputed_est,
-                        "model_spec": model_spec,
-                        "provider_key": _resolve_task_provider_key(node.node_type, model_spec),
-                    }
-                    fresh_task_est.result_payload = merged_est_pl
-                    flag_modified(fresh_task_est, "result_payload")
-                    payload = dict(merged_est_pl)
-                    task = fresh_task_est
-                    await db.commit()
+            if not resuming:
+                # Price the exact request after claim. An unchanged quote can
+                # still exceed the budget after a sibling's final bill lands.
+                est_params_to_run = dict(params_to_run)
+                if node.node_type == "audio":
+                    est_params_to_run["prompt"] = prompt_to_run
+                elif node.node_type == "video":
+                    refs = await load_video_quote_context(db, task.canvas_id, [node.id])
+                    attempt.video_quote = refs.get(node.id, {})
+                    est_params_to_run.update(attempt.video_quote)
+                recomputed_est, _ = estimate_generation_cost_cny(node.node_type, model_spec, est_params_to_run)
+                parent, fresh = await lock_submission(db, run_id, task_id)
+                if fresh is None or fresh.status != "running":
+                    return {"status": "skipped", "task_id": task_id}
+                task = fresh
+                payload = dict(task.result_payload or {})
+                if parent is None or parent.status == "cancelled" or payload.get("stop_after_land"):
+                    return await _cancel_running_generation(
+                        db,
+                        task,
+                        run_id=run_id,
+                        node_id=node.id,
+                        message="任务已手动停止",
+                        agent_name=payload.get("agent_name", "Agent"),
+                    )
+                if requires_high_cost_approval(recomputed_est) and (
+                    not payload.get("high_cost_approved")
+                    or payload.get("approved_quote")
+                    != approval_quote(node.node_type, model_spec, est_params_to_run, recomputed_est)
+                ):
+                    return await _park_expensive_task(
+                        db,
+                        run_id=run_id,
+                        task_id=task_id,
+                        node=node,
+                        locked=(parent, task),
+                        est_cny_check=recomputed_est,
+                        live_est_cny=recomputed_est,
+                    )
+                denial = await replace_reservation(db, parent, task_id, recomputed_est)
+                if denial is not None:
+                    return await _reject_generation_budget(db, task, node, denial, recomputed_est)
+                payload.update(
+                    estimated_cny=recomputed_est,
+                    model_spec=model_spec or DEFAULT_NODE_MODELS.get(node.node_type),
+                    provider_key=_resolve_task_provider_key(node.node_type, model_spec),
+                )
+                task.result_payload = dict(payload)
+                await db.commit()
 
             last_db_cancel_check = time.monotonic()
 
@@ -1826,11 +1695,28 @@ async def execute_generation_task(
                 except Exception:
                     return False
 
-            async def _persist_provider_task_id(provider_task_id: str) -> None:
+            async def _persist_provider_task_id(
+                provider_task_id: str, *, snapshot: dict[str, Any] | None = None
+            ) -> None:
                 clean_ptid = str(provider_task_id or "").strip()
                 if not clean_ptid:
                     return
-                payload["provider_task_id"] = clean_ptid
+                accepted: dict[str, Any] = {
+                    "provider_task_id": clean_ptid,
+                    "model_spec": model_spec or DEFAULT_NODE_MODELS.get(node.node_type),
+                    "provider_key": _resolve_task_provider_key(node.node_type, model_spec),
+                }
+                if snapshot and snapshot.get("provider") and snapshot.get("model_id"):
+                    # The provider may have resolved an alias or the registry
+                    # default. Store the real route and URL-free request.
+                    accepted.update(
+                        model_spec=f"{snapshot['provider']}:{snapshot['model_id']}",
+                        provider_key=snapshot["provider"],
+                        _video_poll_snapshot=snapshot,
+                    )
+                else:
+                    accepted.update(params=dict(params_to_run), prompt=prompt_to_run)
+                payload.update(accepted)
                 async with _fresh_db_scope(db) as pdb:
                     pt_stmt = select(TaskItem).where(TaskItem.id == task_id).execution_options(populate_existing=True)
                     if pdb.bind is not None and getattr(pdb.bind.dialect, "name", "") == "postgresql":
@@ -1838,7 +1724,7 @@ async def execute_generation_task(
                     pt_row = await pdb.scalar(pt_stmt)
                     if pt_row is not None:
                         pl_new = dict(pt_row.result_payload or {})
-                        pl_new["provider_task_id"] = clean_ptid
+                        pl_new.update(accepted)
                         pt_row.result_payload = pl_new
                         flag_modified(pt_row, "result_payload")
                         await pdb.commit()
@@ -1952,7 +1838,12 @@ async def execute_generation_task(
             if existing_provider_task_id:
                 # Never downgrade a resume to a new submission if signature inspection fails.
                 exec_kwargs["resume_provider_task_id"] = existing_provider_task_id
+                if payload.get("_video_poll_snapshot") is not None:
+                    exec_kwargs["poll_snapshot"] = payload["_video_poll_snapshot"]
             output = await execute_node_directly(**exec_kwargs)
+            # Read the committed landing decision AFTER observing any stop signal.
+            run_stopped = await _ar.is_run_cancelled(run_id)
+            task_stopped = await is_task_cancelled(task_id)
             task = await db.scalar(
                 select(TaskItem).where(TaskItem.id == task_id).execution_options(populate_existing=True)
             )
@@ -1960,18 +1851,12 @@ async def execute_generation_task(
                 return {"status": "skipped", "task_id": task_id}
             task_pl_after = dict(task.result_payload or {})
             is_graceful_land = (
-                bool(task_pl_after.get("stop_after_land"))
-                and task.status != "cancelled"
-                and not await is_task_cancelled(task_id)
+                bool(task_pl_after.get("stop_after_land")) and task.status != "cancelled" and not task_stopped
             )
             # Re-check cancellation (both Redis flag and DB status) BEFORE committing task completion/cost!
             # Already-paid vendor calls marked `stop_after_land` by `manual_stop` gracefully land their
             # finished media on the canvas node without unlocking downstream tasks or waking the Agent.
-            if (
-                (await _ar.is_run_cancelled(run_id) and not is_graceful_land)
-                or task.status == "cancelled"
-                or await is_task_cancelled(task_id)
-            ):
+            if (run_stopped and not is_graceful_land) or task.status == "cancelled" or task_stopped:
                 return await _cancel_running_generation(
                     db,
                     task,
@@ -1983,6 +1868,7 @@ async def execute_generation_task(
             if task.status != "running" or task.run_id != run_id or task.target_node_id != node_id_str:
                 return {"status": task.status, "task_id": task_id}
             derived_edges = output.pop("_derived_edges", {}) if isinstance(output, dict) else {}
+            sub_edit = output.pop("_subtitle_edit", None) if isinstance(output, dict) else None
             sub_grp_before = output.pop("_updated_subtitle_group_before", None) if isinstance(output, dict) else None
             layer_grp_before = output.pop("_updated_layer_group_before", None) if isinstance(output, dict) else None
             audio_derived_grp_before = (
@@ -2007,7 +1893,12 @@ async def execute_generation_task(
                     sub_nd = await db.get(CanvasNode, str(output["spawned_subtitle_node_id"]))
                     sub_ts = sub_nd.updated_at.isoformat() if sub_nd and sub_nd.updated_at else ""
                     sub_ver = int(sub_nd.version or 1) if sub_nd else 1
-                    if output.get("spawned_subtitle_edge_id") or sub_ver <= 1:
+                    if isinstance(sub_edit, dict) and sub_edit.get("node_id") == output["spawned_subtitle_node_id"]:
+                        extra_node_upds.append(
+                            (sub_edit["node_id"], sub_edit["after_updated_at"], sub_edit["after_version"])
+                        )
+                        extra_sub_cs.append(sub_edit)
+                    elif output.get("spawned_subtitle_edge_id") or sub_ver <= 1:
                         extra_sub_cs.append(
                             {
                                 "kind": "create_node",
@@ -2281,16 +2172,19 @@ async def execute_generation_task(
             raise
         except Exception as exc:
             await db.rollback()
-            task = await db.scalar(
-                select(TaskItem).where(TaskItem.id == task_id).execution_options(populate_existing=True)
-            )
+            task_cancelled_retry = await is_task_cancelled(task_id)
+            run_cancelled_retry = await _ar.is_run_cancelled(run_id)
+            # Serialize retry writes with /stop. A stale payload must not erase
+            # stop_after_land when the accepted job goes back to ready.
+            parent, task = await lock_submission(db, run_id, task_id)
+            run_cancelled_retry = run_cancelled_retry or (parent is not None and parent.status == "cancelled")
             if task is None or task.status in ("cancelled", "completed"):
                 return {
                     "status": task.status if task is not None else "skipped",
                     "task_id": task_id,
                 }
             is_graceful_land_exc = bool((task.result_payload or {}).get("stop_after_land"))
-            if await is_task_cancelled(task_id) or (await _ar.is_run_cancelled(run_id) and not is_graceful_land_exc):
+            if task_cancelled_retry or (run_cancelled_retry and not is_graceful_land_exc):
                 if task.status == "running":
                     task.status = "cancelled"
                     task.progress = 0
@@ -2385,8 +2279,6 @@ async def execute_generation_task(
                 getattr(exc, "_vendor_task_terminal", False)
                 or getattr(getattr(exc, "__cause__", None), "_vendor_task_terminal", False)
             )
-            task_cancelled_retry = await is_task_cancelled(task_id)
-            run_cancelled_retry = await _ar.is_run_cancelled(run_id)
             can_retry_after_cancel = (not run_cancelled_retry and not task_cancelled_retry) or (
                 is_graceful_land_exc and bool(saved_ptid) and not is_vendor_task_terminal and not task_cancelled_retry
             )
@@ -2409,6 +2301,8 @@ async def execute_generation_task(
                         f"（第 {transient_retries + 1}/{MAX_TRANSIENT_GENERATION_RETRIES} 次）..."
                     )
                 )
+                if isinstance(exc, VideoQuoteChangedError):
+                    retry_stage = f"视频参考素材已变化，将在 {defer_sec}s 后重新核价"
                 payload.update(stage=retry_stage, status_message=retry_stage)
                 tr_upd = await db.execute(
                     update(TaskItem)

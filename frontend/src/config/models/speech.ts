@@ -1,4 +1,7 @@
-import { isMiniMaxMusicModel, isMiniMaxSpeechModel, isVoiceCloneAudioModel } from './names';
+import {
+  isMiniMaxMusicModel, isMiniMaxSpeechModel, isVoiceCloneAudioModel, isSeedAudio15Model,
+  isVolcengineIcl20Model, isCosyVoiceAudioModel, isQwen3TtsVcModel,
+} from './names';
 import { tryNormalizeNodeModel } from './normalization';
 
 /* ==========================================================================
@@ -324,4 +327,22 @@ export function resolveAudioPromptForModelSwitch(
     }
   }
   return { nextPrompt: currentPrompt, action: 'unchanged' };
+}
+
+/** The server performs the final check after replacing dynamic card labels. */
+export function audioLengthWarning(model: string, prompt = '', purpose?: string, sanitized = false): string {
+  if (prompt.length <= 3000) return '';
+  const id = tryNormalizeNodeModel('audio', model) ?? model;
+  const seed15 = isSeedAudio15Model(id);
+  if (seed15 && (purpose === 'dubbing' || prompt.includes('@'))) return '';
+  const limit = isVolcengineIcl20Model(id) || id === 'volcengine:seed-audio-1.0' ? 3000
+    : isQwen3TtsVcModel(id) || isCosyVoiceAudioModel(id) || id === 'deepseek:deepseek-tts' ? 5000
+    : seed15 || isMiniMaxSpeechModel(id) ? 10000 : 0;
+  if (!limit || prompt.length <= limit) return '';
+  const text = sanitized ? prompt.trim() : resolveAudioPromptForModelSwitch('', id, purpose, prompt).nextPrompt.trim();
+  if (text.startsWith('@') && isVerbatimTtsAudioTarget(id, purpose)) return '';
+  const count = Array.from(text).length;
+  if (count <= limit) return '';
+  const action = isVerbatimTtsAudioTarget(id, purpose) ? '单次朗读' : '单次输入';
+  return action + '最多 ' + limit + ' 字符，当前 ' + count + ' 字符，请拆分后重试';
 }

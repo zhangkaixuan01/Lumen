@@ -68,6 +68,7 @@ export function ForceChangePasswordModal() {
       return;
     }
 
+    const token = useAuthStore.getState().token;
     setSubmitting(true);
     let res: Awaited<ReturnType<typeof changePasswordApi>>;
     try {
@@ -81,9 +82,14 @@ export function ForceChangePasswordModal() {
       return;
     }
 
+    if (!token || useAuthStore.getState().token !== token || res.user.id !== user?.id) {
+      setSubmitting(false);
+      return;
+    }
     useAuthStore.getState().setCompletingPostAuth(true);
     try {
       setSession(res.access_token, res.user);
+      if (useAuthStore.getState().token !== res.access_token) return;
       showToast('密码已更新，欢迎使用 Lumen', 'success');
 
       if (typeof window !== 'undefined' && window.location.hash.startsWith('#canvas/')) {

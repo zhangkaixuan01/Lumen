@@ -15,6 +15,17 @@ import {
 } from '@/api/mcpConnectors';
 import { getAuthState } from './authAccess';
 
+// Responses may be delivered in reverse commit order. The API emits UTC ISO
+// timestamps from the same database, including microseconds when present.
+function mergeSaved(current: McpConnectorItem, saved: McpConnectorItem) {
+  if (current.id !== saved.id) return current;
+  const stamp = (s: string) => s.replace(/(Z|\+00:00)$/, '');
+  if (current.updated_at && saved.updated_at && stamp(current.updated_at) > stamp(saved.updated_at)) {
+    return current;
+  }
+  return saved;
+}
+
 interface McpConnectorsState {
   connectors: McpConnectorItem[];
   presets: McpConnectorPreset[];
@@ -40,6 +51,9 @@ interface McpConnectorsState {
 let inFlightLoadPromise: Promise<void> | null = null;
 let inFlightUserId: string | null = null;
 let inFlightLoadSeq = 0;
+// Only the latest list request can commit. Keep its confirmed local writes
+// until that response arrives, including deletions made while it was in flight.
+let writesDuringLoad: Set<string> | null = null;
 let sessionGeneration = 0;
 
 function captureConnectorSession() {
@@ -97,13 +111,29 @@ export const useMcpConnectorsStore = create<McpConnectorsState>((set, get) => ({
 
     set({ loading: true, error: null });
     const loadSeq = ++inFlightLoadSeq;
+    const written = new Set<string>();
+    writesDuringLoad = written;
     inFlightUserId = uid;
     const runPromise = (async () => {
       try {
         const res = await fetchMcpConnectorsApi();
         if (inFlightLoadSeq !== loadSeq || getAuthState()?.user?.id !== uid) return;
+        const { connectors, togglingIds } = get();
+        const rows = new Map(res.connectors.map((row) => [row.id, row]));
+        for (const id of written) {
+          if (!connectors.some((c) => c.id === id)) rows.delete(id);
+        }
+        for (const current of connectors) {
+          const remote = rows.get(current.id);
+          if (remote) {
+            const latest = mergeSaved(current, remote);
+            rows.set(current.id, togglingIds[current.id] ? { ...latest, is_enabled: current.is_enabled } : latest);
+          } else if (written.has(current.id)) {
+            rows.set(current.id, current);
+          }
+        }
         set({
-          connectors: res.connectors,
+          connectors: [...rows.values()],
           presets: res.presets,
           limits: res.limits,
           loadedForUserId: uid,
@@ -118,6 +148,7 @@ export const useMcpConnectorsStore = create<McpConnectorsState>((set, get) => ({
         });
       } finally {
         if (inFlightLoadSeq === loadSeq) {
+          writesDuringLoad = null;
           inFlightLoadPromise = null;
           inFlightUserId = null;
         }
@@ -143,12 +174,13 @@ export const useMcpConnectorsStore = create<McpConnectorsState>((set, get) => ({
         if (!isCurrent()) {
           return updated;
         }
+        writesDuringLoad?.add(connectorId);
         set((s) => {
           const nextToggling = { ...s.togglingIds };
           delete nextToggling[connectorId];
           return {
             togglingIds: nextToggling,
-            connectors: s.connectors.map((c) => (c.id === connectorId ? updated : c)),
+            connectors: s.connectors.map((c) => mergeSaved(c, updated)),
           };
         });
         return updated;
@@ -182,8 +214,11 @@ export const useMcpConnectorsStore = create<McpConnectorsState>((set, get) => ({
     const isCurrent = captureConnectorSession();
     const created = await createMcpConnectorApi(payload);
     if (!isCurrent()) return created;
+    writesDuringLoad?.add(created.id);
     set((s) => ({
-      connectors: [...s.connectors, created],
+      connectors: s.connectors.some((c) => c.id === created.id)
+        ? s.connectors.map((c) => mergeSaved(c, created))
+        : [...s.connectors, created],
     }));
     return created;
   },
@@ -192,8 +227,9 @@ export const useMcpConnectorsStore = create<McpConnectorsState>((set, get) => ({
     const isCurrent = captureConnectorSession();
     const updated = await updateMcpConnectorApi(connectorId, payload);
     if (!isCurrent()) return updated;
+    writesDuringLoad?.add(connectorId);
     set((s) => ({
-      connectors: s.connectors.map((c) => (c.id === connectorId ? updated : c)),
+      connectors: s.connectors.map((c) => mergeSaved(c, updated)),
     }));
     return updated;
   },
@@ -202,8 +238,9 @@ export const useMcpConnectorsStore = create<McpConnectorsState>((set, get) => ({
     const isCurrent = captureConnectorSession();
     const updated = await syncMcpConnectorToolsApi(connectorId);
     if (!isCurrent()) return updated;
+    writesDuringLoad?.add(connectorId);
     set((s) => ({
-      connectors: s.connectors.map((c) => (c.id === connectorId ? updated : c)),
+      connectors: s.connectors.map((c) => mergeSaved(c, updated)),
     }));
     return updated;
   },
@@ -212,6 +249,7 @@ export const useMcpConnectorsStore = create<McpConnectorsState>((set, get) => ({
     const isCurrent = captureConnectorSession();
     await deleteMcpConnectorApi(connectorId);
     if (!isCurrent()) return;
+    writesDuringLoad?.add(connectorId);
     set((s) => ({
       connectors: s.connectors.filter((c) => c.id !== connectorId),
     }));
@@ -220,6 +258,7 @@ export const useMcpConnectorsStore = create<McpConnectorsState>((set, get) => ({
   reset: () => {
     sessionGeneration += 1;
     inFlightLoadSeq += 1;
+    writesDuringLoad = null;
     inFlightLoadPromise = null;
     inFlightUserId = null;
     clearPendingMcpToggles();

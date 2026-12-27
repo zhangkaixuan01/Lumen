@@ -174,6 +174,7 @@ async def job_run_reception(
     user_id: str | None = None,
     resume_reason: str | None = None,
     busy_retry: int = 0,
+    expected_epoch: int | None = None,
 ) -> dict[str, Any]:
     factory = get_session_factory()
     async with factory() as db:
@@ -182,6 +183,13 @@ async def job_run_reception(
             return {"status": "not_found", "run_id": run_id}
         if run.status in TERMINAL_RUN_STATUSES:
             return {"status": run.status, "run_id": run_id}
+        from app.orchestration.session_policy import can_consume_wake
+
+        if expected_epoch is None:
+            # Initial jobs always own epoch zero. Legacy wake jobs still have to match their wake reason.
+            expected_epoch = int((run.state or {}).get("lease_epoch") or 0) if resume_reason else 0
+        if not can_consume_wake(run.status, run.state or {}, resume_reason, expected_epoch):
+            return {"status": "lease_superseded", "run_id": run_id}
         run_cfg = dict((run.state or {}).get("run_config") or {})
         req_uid = user_id or run_cfg.get("requester_user_id")
         run_client_ip = (run.state or {}).get("client_ip")
@@ -201,6 +209,7 @@ async def job_run_reception(
                     storage=get_storage_provider(),
                     requester_user_id=req_uid,
                     resume_reason=resume_reason,
+                    expected_epoch=expected_epoch,
                     allow_sandbox=False,
                 )
             # If a wake-up job briefly collided with a releasing lease, retry gently up to 4 times
@@ -213,6 +222,7 @@ async def job_run_reception(
                         req_uid,
                         resume_reason,
                         busy_retry + 1,
+                        expected_epoch=expected_epoch,
                         _defer_by=2,
                     )
                 except Exception:
@@ -236,6 +246,11 @@ async def job_run_reception(
                 if fresh_run.status in TERMINAL_RUN_STATUSES:
                     return {"status": fresh_run.status, "run_id": run_id, "error": err_summary}
 
+                if (
+                    fresh_run.status != "running"
+                    or int((fresh_run.state or {}).get("lease_epoch") or 0) != expected_epoch + 1
+                ):
+                    return {"status": "lease_superseded", "run_id": run_id}
                 stranded_tasks = list(
                     (
                         await db.scalars(
@@ -474,8 +489,11 @@ async def job_execute_node_direct(
     client_ip: str | None = None,
     exec_nonce: str | None = None,
     direct_job_id: str | None = None,
+    poll_only: bool = False,
 ) -> dict[str, Any]:
     """Manual fast-path execution ('自己写提示词') — executes prompt verbatim without Agent rewrite."""
+    if poll_only and not direct_job_id:
+        return {"status": "skipped", "node_id": node_id}
     created_at = None
     if direct_job_id:
         async with get_session_factory()() as db:
@@ -529,8 +547,25 @@ async def job_execute_node_direct(
                 return {"status": "not_found", "node_id": node_id}
             canvas_id = node.canvas_id
             try:
+                video_options: dict[str, Any] = {}
                 if direct_job_id:
-                    await direct_jobs.check_inputs(db, direct_job_id, node_id, preparing=True)
+                    receipt = await db.get(DirectJob, direct_job_id)
+                    snapshot = receipt.poll_snapshot if receipt else None
+                    await direct_jobs.check_inputs(db, direct_job_id, node_id, preparing=snapshot is None)
+                    if snapshot is not None or poll_only:
+                        if not isinstance(snapshot, dict) or not str(snapshot.get("task_id") or "").strip():
+                            raise ValueError("视频续查缺少原任务编号，已停止以免重复生成")
+                        prompt = str((node.config or {}).get("prompt") or "")
+                        video_options = {"resume_provider_task_id": snapshot["task_id"], "poll_snapshot": snapshot}
+                    elif node.node_type == "video":
+
+                        async def remember(task_id: str, *, snapshot: dict[str, Any]) -> None:
+                            if snapshot.get("task_id") != task_id.strip():
+                                raise ValueError("原视频任务编号不匹配")
+                            async with factory() as save:
+                                await direct_jobs.remember_video(save, direct_job_id, node_id, snapshot)
+
+                        video_options["on_provider_task_created"] = remember
                 models = await resolve_user_registry(db, user_id)
                 with audit_scope(
                     user_id=user_id,
@@ -552,6 +587,7 @@ async def job_execute_node_direct(
                         inject_upstream_text=True,
                         cancel_check=_direct_cancel_check,
                         direct_job_id=direct_job_id,
+                        **video_options,
                         direct_job_created_at=created_at,
                         client_ip=client_ip,
                     )
@@ -629,7 +665,8 @@ async def job_execute_node_direct(
         if direct_job_id and not settled:
             # Only interrupted jobs need cleanup. Normal success commits atomically.
             async with get_session_factory()() as cleanup:
-                await direct_jobs.terminate(cleanup, node_id, direct_job_id, "生成中断，请核对结果后重试")
+                if not await direct_jobs.interrupt_poll(cleanup, direct_job_id, node_id):
+                    await direct_jobs.terminate(cleanup, node_id, direct_job_id, "生成中断，请核对结果后重试")
         if clean_nonce:
             with contextlib.suppress(Exception):
                 rds = get_redis()

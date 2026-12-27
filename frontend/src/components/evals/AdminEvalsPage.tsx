@@ -102,6 +102,7 @@ import { useNavigationStore } from '@/store/useNavigationStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import { EvalCompareDrawer } from './EvalCompareDrawer';
 import { EvalDiffViewer } from './EvalDiffViewer';
+import { EvalMembershipCases } from './EvalMembershipCases';
 
 type AdminEvalsTab = 'versions' | 'runs' | 'datasets';
 type CaseCompareFilter =
@@ -3596,49 +3597,10 @@ export function AdminEvalsPage() {
                     ) : compareError ? (
                       <div className="p-5 text-[12.5px] text-danger">{compareError}</div>
                     ) : caseCompareFilter === 'diff_membership' && comparison ? (
-                      <div className="grid grid-cols-1 gap-4 p-5 md:grid-cols-2">
-                        <div className="rounded-[12px] border border-line bg-control/35 p-4">
-                          <div className="mb-2 text-[12.5px] font-semibold text-ok">
-                            对比版新增用例 ({comparison.added_cases.length})
-                          </div>
-                          {comparison.added_cases.length === 0 ? (
-                            <div className="text-[12px] text-fg-faint">无新增</div>
-                          ) : (
-                            <div className="space-y-1.5">
-                              {comparison.added_cases.map((ck) => (
-                                <button
-                                  key={ck}
-                                  type="button"
-                                  onClick={() => setDrawerCaseKey(ck)}
-                                  className="flex w-full items-center justify-between rounded-[8px] border border-line bg-panel px-3 py-2 text-left font-mono text-[12px] text-fg hover:border-line-strong cursor-pointer"
-                                >
-                                  <span>{ck}</span>
-                                  <ArrowUpRight className="h-3.5 w-3.5 text-fg-faint" />
-                                </button>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                        <div className="rounded-[12px] border border-line bg-control/35 p-4">
-                          <div className="mb-2 text-[12.5px] font-semibold text-fg-muted">
-                            基准版独有 / 已移除用例 ({comparison.removed_cases.length})
-                          </div>
-                          {comparison.removed_cases.length === 0 ? (
-                            <div className="text-[12px] text-fg-faint">无移除</div>
-                          ) : (
-                            <div className="space-y-1.5">
-                              {comparison.removed_cases.map((ck) => (
-                                <div
-                                  key={ck}
-                                  className="rounded-[8px] border border-line bg-panel px-3 py-2 font-mono text-[12px] text-fg-muted"
-                                >
-                                  {ck}
-                                </div>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      </div>
+                      <EvalMembershipCases
+                        key={JSON.stringify([comparison.baseline_run_id, comparison.candidate_run_id])}
+                        comparison={comparison}
+                      />
                     ) : displayedCompareRows.length === 0 ? (
                       <EmptyState
                         icon={<Activity className="h-4 w-4" />}
@@ -4142,7 +4104,6 @@ export function AdminEvalsPage() {
         candidateRunLabel={
           candidateRun ? `${candidateRun.name} (${candidateRun.spec_version_tag || candidateRun.candidate_model_spec})` : '对比 Run B'
         }
-        existingReview={drawerCaseKey ? reviewsByCase[drawerCaseKey] ?? null : null}
         onClose={() => setDrawerCaseKey(null)}
         onReviewSaved={(rv) => {
           setReviewsByCase((prev) => ({ ...prev, [rv.case_key]: rv }));

@@ -241,6 +241,7 @@ class DashScopeLLMProvider(LLMProvider):
         root_url = resolve_dashscope_flexible_base_url(self.settings.dashscope_base_url)
         text_parts: list[str] = []
         reasoning_parts: list[str] = []
+        finish_reason = None
         final_usage: dict[str, Any] = {}
         vendor_request_id: str | None = None
 
@@ -256,6 +257,13 @@ class DashScopeLLMProvider(LLMProvider):
                         chunk.get("choices") if isinstance(chunk, dict) else getattr(chunk, "choices", None)
                     ) or []
                     for choice in choices:
+                        reason = (
+                            choice.get("finish_reason")
+                            if isinstance(choice, dict)
+                            else getattr(choice, "finish_reason", None)
+                        )
+                        if reason:
+                            finish_reason = str(reason)
                         delta = choice.get("delta") if isinstance(choice, dict) else getattr(choice, "delta", None)
                         if delta is None:
                             continue
@@ -306,6 +314,7 @@ class DashScopeLLMProvider(LLMProvider):
         return TextGenerationResult(
             provider=self.provider_name,
             model_id=req.model_id,
+            finish_reason=finish_reason,
             text="".join(text_parts),
             reasoning="".join(reasoning_parts) or None,
             usage=final_usage,

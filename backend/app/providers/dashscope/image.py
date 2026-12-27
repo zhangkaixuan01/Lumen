@@ -26,6 +26,7 @@ from app.providers._async_utils import (
     _raise_if_cancelled,
     _safe_progress,
     _sleep_with_cancel,
+    before_submission,
     retire_replaced_client,
 )
 from app.providers.base import (
@@ -437,6 +438,7 @@ class DashScopeImageProvider(ImageGenProvider):
                         def_ext = ".webp"
                     else:
                         def_ext = ".png"
+                    await before_submission(cancel_check)
                     item["image"] = await upload_data_uri_to_dashscope_oss(
                         client,
                         api_key=api_key,
@@ -453,6 +455,7 @@ class DashScopeImageProvider(ImageGenProvider):
                 headers["X-DashScope-OssResourceResolve"] = "enable"
 
             try:
+                await before_submission(cancel_check)
                 resp = await client.post(url, headers=headers, json=payload)
             except httpx.HTTPError as exc:
                 raise RuntimeError(f"连接阿里云百炼生图服务失败（{base_url}）：{exc}") from exc

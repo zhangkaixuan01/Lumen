@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import release_readonly_tx
 from app.models.canvas import CanvasNode
 from app.providers import ModelRegistry
+from app.providers._async_utils import submission_guard
 from app.providers.base import ProgressCallback
 from app.services.usage_audit import AuditHandle, resume_audit_by_vendor_task
 from app.storage import StorageProvider
@@ -24,6 +25,7 @@ class GenerationAttempt:
 
     started: bool = False
     received: bool = False
+    video_quote: dict[str, Any] | None = None
 
     @contextlib.contextmanager
     def dispatch(self):
@@ -107,8 +109,15 @@ class Dispatch:
             raise
 
     @contextlib.contextmanager
-    def submit(self, audit: AuditHandle, *, wait_for_task_id: bool = False):
+    def submit(self, audit: AuditHandle, *, wait_for_task_id: bool = False, poll_only: bool = False):
+        async def reject_creation() -> None:
+            raise ValueError("续查已有视频时禁止创建新任务")
+
         self.dispatched = not wait_for_task_id
-        with audit.bind(), self.attempt.dispatch():
-            yield
+        token = submission_guard.set(reject_creation if poll_only else self.guard)
+        try:
+            with audit.bind(), self.attempt.dispatch():
+                yield
+        finally:
+            submission_guard.reset(token)
         self.dispatched = True

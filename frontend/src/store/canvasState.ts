@@ -1,3 +1,4 @@
+import type { RemovalIntent } from './canvasDeletion';
 import type { Connection, EdgeChange, NodeChange } from '@xyflow/react';
 import { type StateCreator } from 'zustand';
 import { type EdgeSlotKind } from '@/lib/connectionValidator';
@@ -203,7 +204,7 @@ export interface CanvasStoreState {
   updateGroupData: (nodeId: string, patch: Partial<GroupNodeData>) => void;
   duplicateNode: (nodeId: string) => string | null;
   splitVersionToNewNode: (nodeId: string, versionItem: NodeVersionItem) => string | null;
-  switchNodeActiveVersion: (nodeId: string, versionNumber: number) => void;
+  switchNodeActiveVersion: (nodeId: string, versionNumber: number) => Promise<boolean>;
   hasPendingNodeMutation: (nodeId: string) => boolean;
   updateNodeData: (
     nodeId: string,
@@ -217,8 +218,8 @@ export interface CanvasStoreState {
   ) => void;
   applyServerRemovals: (nodeIds: string[], edgeIds: string[]) => void;
   removeEdge: (edgeId: string) => void;
-  removeNodes: (nodeIds: string[]) => void;
-  removeNodesAndEdges: (nodeIds: string[], edgeIds: string[]) => void;
+  removeNodes: (nodeIds: string[], intent?: RemovalIntent) => Promise<boolean>;
+  removeNodesAndEdges: (nodeIds: string[], edgeIds: string[], intent?: RemovalIntent) => Promise<boolean>;
   groupSelectedNodes: (
     nodeIds: string[],
     opts?: { title?: string; color?: string; allowSingle?: boolean },

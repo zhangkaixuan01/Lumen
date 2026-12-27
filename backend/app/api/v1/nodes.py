@@ -12,6 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.aliases import is_group_node
+from app.agents.audio_guardrails import check_spoken_script_length
 from app.agents.character_cards import (
     classify_image_studio_char_card_policy,
     match_character_cards_in_prompt,
@@ -2073,6 +2074,11 @@ async def execute_node_direct_endpoint(
             eff_model_for_cred = smart_m
             enqueue_model = smart_m
 
+    if node.node_type == "audio":
+        try:
+            check_spoken_script_length(payload.prompt, eff_model_for_cred, payload.params)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
     require_user_credentials_for_generation(current_user, modality=node.node_type, model_spec=eff_model_for_cred)
 
     busy = await is_node_locked(node.id, default_on_error=False)

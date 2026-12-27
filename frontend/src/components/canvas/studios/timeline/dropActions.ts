@@ -105,7 +105,8 @@ export function buildDropAction(
         if (!node) return { error: '找不到该文本节点' };
         if (layout.clips.length === 0) return { error: '请先添加视频镜头再导入字幕' };
         const body = getTextNodeBody(node);
-        const cues = cuesFromTextNodeBody(body, layout, collectAllIds(spec));
+        let confirmation: string | undefined;
+        const cues = cuesFromTextNodeBody(body, layout, collectAllIds(spec), notice => { confirmation = notice; });
         if (cues.length === 0) return { error: '未能从该文本解析出字幕（支持 SRT 或逐行台词）' };
         return {
           spec: {
@@ -117,6 +118,7 @@ export function buildDropAction(
               cues,
             },
           },
+          confirmation,
           select: { kind: 'cue', id: cues[0].id },
           message: `已导入 ${cues.length} 条字幕（可 Ctrl+Z 撤销）`,
         };

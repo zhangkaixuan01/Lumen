@@ -1,3 +1,5 @@
+import { invalidCaption } from './subtitleImport';
+import { audioOverruns, extendLastToFitAudio } from './timelineAudio';
 import { useTimelineJobPolling } from './useTimelineJobPolling';
 import { useEffect, useMemo, useState } from 'react';
 import {
@@ -80,6 +82,7 @@ import {
   round2,
   round3,
   serializeCuesToSrt,
+  splitProblem,
   validateSpecForRender,
 } from './timelineMath';
 import { useTimelineStudio } from './TimelineStudioContext';
@@ -295,6 +298,19 @@ export function ClipInspectorPanel({
       ? spec.video_clips.findIndex((c) => c.clip_id === selection.id)
       : -1;
   const selectedVideo = selectedVideoIdx >= 0 ? spec.video_clips[selectedVideoIdx] : null;
+  // The playback clock does not rerender the inspector on every frame.
+  // Subscribe only to transitions between legal and illegal cut positions.
+  const [splitWarning, setSplitWarning] = useState<string | null>('请先选择镜头');
+  useEffect(() => {
+    const lay = selectedVideo && layout.by_id[selectedVideo.clip_id];
+    if (!selectedVideo || !lay) return;
+    let last: string | null | undefined;
+    return playback.subscribe(t => {
+      const issue = splitProblem(selectedVideo, t - lay.start_sec);
+      if (issue !== last) setSplitWarning(issue);
+      last = issue;
+    });
+  }, [selectedVideo, layout, playback]);
   const selectedVoice =
     selection?.kind === 'voice'
       ? spec.voice_clips.find((c) => c.clip_id === selection.id) ?? null
@@ -315,6 +331,10 @@ export function ClipInspectorPanel({
     const cues = spec.subtitle?.cues ?? [];
     if (cues.length === 0) {
       notify('当前时间轴没有字幕条可导出', 'warning');
+      return;
+    }
+    if (cues.some(c => invalidCaption(c.text))) {
+      notify('字幕正文含残留时间码，请修正后再导出', 'warning');
       return;
     }
     if (!canvasId || !isAuthenticated) {
@@ -340,11 +360,19 @@ export function ClipInspectorPanel({
 
   const handleExportBundle = async () => {
     if (!canvasId || !isAuthenticated || bundleBusy) return;
+    if (spec.subtitle?.cues.some(c => invalidCaption(c.text))) {
+      notify('字幕正文含残留时间码，请修正后再导出', 'warning');
+      return;
+    }
     const issues = validateSpecForRender(spec, layout);
     if (issues.length > 0) {
       notify(issues[0], 'warning');
       return;
     }
+    const over = audioOverruns(spec, layout.total_duration_sec);
+    if (over.length && !window.confirm(
+      over.map(item => item.message).join('\n') + '\n按当前片长继续导出工程包吗？取消后可在导出面板延长末镜。',
+    )) return;
     if (offlineList.length > 0) {
       notify('存在离线片段，将在 FCPXML 中以 <gap> 空隙占位导出', 'info');
     }
@@ -671,12 +699,7 @@ export function ClipInspectorPanel({
       TIMELINE_LIMITS.IMAGE_DURATION[1],
     );
     const curMotion: TimelineImageMotion = clip.motion ?? 'ken_burns_in';
-    const playhead = playback.getTime();
-    const splitMargin = isImage ? TIMELINE_LIMITS.IMAGE_DURATION[0] : TIMELINE_LIMITS.MIN_SOURCE_SPAN;
-    const canSplitHere =
-      Boolean(lay) &&
-      playhead > lay.start_sec + splitMargin &&
-      playhead < lay.start_sec + lay.play_duration_sec - splitMargin;
+    const canSplitHere = lay && !splitWarning;
 
     return (
       <div className="space-y-3">
@@ -726,6 +749,11 @@ export function ClipInspectorPanel({
           <>
             <div className="space-y-2 rounded-[10px] border border-line bg-control/35 p-2.5">
               <FieldLabel label="停留时长" hint="0.4s ~ 30s" />
+              {clip.hold_sec > 0 && (
+                <p className="text-[11px] text-fg-muted">
+                  另有 {clip.hold_sec} 秒尾部延长。手动设置停留时长会取消延长。
+                </p>
+              )}
               <div className="grid grid-cols-[1fr_76px] items-center gap-2">
                 <Slider
                   min={TIMELINE_LIMITS.IMAGE_DURATION[0]}
@@ -1254,10 +1282,16 @@ export function ClipInspectorPanel({
             runAction((s) => splitAtPlayhead(s, clip.clip_id, playback.getTime()))
           }
           icon={<Scissors className="h-3.5 w-3.5" />}
-          title={canSplitHere ? '在当前播放头处将此镜头一分为二' : '请先将播放头移入本镜画面区间内'}
+          title={splitWarning ?? '在当前播放头处将此镜头一分为二'}
         >
           在播放头处切分此镜头 (S)
         </Button>
+        {lay && (
+          <Button size="sm" className="w-full" variant="ghost"
+            onClick={() => { playback.pause(); playback.seek(lay.start_sec); }}>
+            定位到镜头起点 · {formatTimecode(lay.start_sec)}
+          </Button>
+        )}
       </div>
     );
   };
@@ -1641,12 +1675,17 @@ export function ClipInspectorPanel({
         </div>
 
         <div>
-          <FieldLabel label="字幕内容" hint={`${cue.text.length}/500`} />
+          <FieldLabel label="字幕内容" hint={`${Array.from(cue.text).length}/500`} />
           <Textarea
             rows={2}
-            maxLength={500}
             value={cue.text}
-            onChange={(e) => patchCueItem({ text: e.target.value }, `cuetext:${cue.id}`)}
+            onChange={(e) => {
+              if (Array.from(e.target.value).length > 500) {
+                notify('每条字幕最多 500 字，请分段后再输入', 'warning');
+                return;
+              }
+              patchCueItem({ text: e.target.value }, `cuetext:${cue.id}`);
+            }}
             placeholder="输入台词内容"
             className="!px-2.5 !py-1.5 !text-[12px]"
           />
@@ -1766,6 +1805,7 @@ export function ClipInspectorPanel({
     renderStarting || Boolean(renderJob && !isTerminalTimelineJobStatus(renderJob.status));
 
   const renderExportPanel = () => {
+    const overruns = audioOverruns(spec, layout.total_duration_sec);
     const saveModeOptions: { value: TimelineSaveMode; label: string; disabled?: boolean; title?: string }[] = [
       {
         value: 'update_node',
@@ -1945,6 +1985,17 @@ export function ClipInspectorPanel({
           </div>
         )}
 
+        {overruns.length > 0 && (
+          <div className="space-y-1 rounded-[10px] border border-warn/35 bg-warn/10 p-2 text-[11px] text-warn">
+            <div className="font-semibold">音频超过片尾</div>
+            {overruns.map(item => <div key={item.id}>{item.message}</div>)}
+            <Button size="sm" variant="secondary" disabled={renderBusy}
+              onClick={() => runAction(extendLastToFitAudio)}>
+              延长末镜，保留完整音频
+            </Button>
+          </div>
+        )}
+
         {/* Primary Render Action & Live Job Progress */}
         {renderBusy ? (
           <div className="space-y-2 rounded-[10px] border border-accent/35 bg-accent-soft/45 p-2.5">
@@ -2020,9 +2071,13 @@ export function ClipInspectorPanel({
                     <summary className="cursor-pointer">核对源视频与导出规格</summary>
                     {renderJob.result.qc.video_sources.map((source, i) => (
                       <div key={i} className="mt-1 tabular-nums">
-                        源视频 {i + 1} · {formatVideoMeasurement(source)}
+                        源视频 {i + 1}{source.title || source.clip_id ? ` · ${source.title || source.clip_id}` : ''} · {formatVideoMeasurement(source)}
+                        {source.requested_in_sec != null && source.requested_out_sec != null &&
+                          (source.requested_in_sec !== source.in_sec || source.requested_out_sec !== source.out_sec) && (
+                            <div className="text-warn">原取段 {formatTimecode(source.requested_in_sec)} – {formatTimecode(source.requested_out_sec)}</div>
+                          )}
                         {source.in_sec != null && source.out_sec != null && (
-                          <div>取段 {formatTimecode(source.in_sec)} – {formatTimecode(source.out_sec)}</div>
+                          <div>实际取段 {formatTimecode(source.in_sec)} – {formatTimecode(source.out_sec)}</div>
                         )}
                       </div>
                     ))}
@@ -2041,12 +2096,18 @@ export function ClipInspectorPanel({
                       自检提示：检测到 {renderJob.result.qc.unexpected_silences.length} 段超过 2s 的静音区间
                     </div>
                   )}
-                {Array.isArray(renderJob.result.qc.warnings) &&
-                  renderJob.result.qc.warnings.slice(0, 2).map((w, i) => (
-                    <div key={i} className="text-fg-faint">
-                      · {w}
-                    </div>
-                  ))}
+                {typeof renderJob.result.qc.duration_drift_sec === 'number' && (
+                  <div>成片时长偏差 {renderJob.result.qc.duration_drift_sec.toFixed(3)} 秒</div>
+                )}
+                {renderJob.result.qc.warnings?.slice(0, 2).map((w, i) => (
+                  <div key={i} className="text-warn">{w}</div>
+                ))}
+                {renderJob.result.qc.warnings && renderJob.result.qc.warnings.length > 2 && (
+                  <details>
+                    <summary className="cursor-pointer">其余 {renderJob.result.qc.warnings.length - 2} 条提示</summary>
+                    {renderJob.result.qc.warnings.slice(2).map((w, i) => <div key={i}>{w}</div>)}
+                  </details>
+                )}
               </div>
             )}
 
@@ -2115,14 +2176,17 @@ export function ClipInspectorPanel({
                   disabled={!srtDraft.trim() || spec.video_clips.length === 0}
                   onClick={() => {
                     const ok = runAction((s) => {
+                      let confirmation: string | undefined;
                       const cues = parseSrtToCues(
                         srtDraft,
                         layout.total_duration_sec,
                         layout,
                         collectAllIds(s),
+                        notice => { confirmation = notice; },
                       );
                       if (cues.length === 0) return { error: '未能解析出有效的时间码字幕' };
                       return {
+                        confirmation,
                         spec: {
                           ...s,
                           subtitle: {

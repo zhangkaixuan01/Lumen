@@ -24,6 +24,9 @@ from pydantic import (
     model_validator,
 )
 
+from app.services.subtitle_timing import validate_caption_body
+from app.services.timeline_audio import music_segments
+
 if TYPE_CHECKING:  # pragma: no cover - typing only (avoid importing heavy rough_cut at runtime)
     from app.services.rough_cut import RoughCutExportRequest
 
@@ -178,7 +181,10 @@ def _normalize_cue_text(value: Any) -> str:
     s = _XML_CTRL_CHARS_RE.sub("", str(value))
     s = s.replace("\r\n", "\n").replace("\r", "\n")
     s = _BLANK_LINES_RE.sub("\n", s)
-    return s.strip()[:500].strip()
+    s = s.strip()
+    if len(s) > 500:
+        raise ValueError(f"字幕正文有 {len(s)} 字，单条上限 500 字，请分段后重试")
+    return s
 
 
 # ---------------------------------------------------------------------------
@@ -758,9 +764,13 @@ def split_video_clip(
             deep=True,
         )
     else:
-        src = clip.in_sec + local * clip.speed
+        src = _r3(clip.in_sec + local * clip.speed)
         if src < clip.in_sec + MIN_SOURCE_SPAN - 1e-6 or src > clip.out_sec - MIN_SOURCE_SPAN + 1e-6:
             raise ValueError(f"切分点 {at:.2f}s 距离片段 {clip_id} 的边界过近（需 ≥0.1s 素材）")
+        left_play = (src - clip.in_sec) / clip.speed
+        right_play = (clip.out_sec - src) / clip.speed + clip.hold_sec
+        if min(left_play, right_play) < MIN_CLIP_SEC - 1e-6:
+            raise ValueError("切分点距离边界过近，每段播放时长至少为 0.2 秒")
         first = clip.model_copy(update={"out_sec": _r3(src), "hold_sec": 0.0}, deep=True)
         second = clip.model_copy(
             update={
@@ -1003,7 +1013,7 @@ def normalize_timeline_spec(raw: dict | TimelineSpec) -> tuple[TimelineSpec, lis
             if cue.start_sec > MAX_TOTAL_SEC:
                 warnings.append(f"字幕 {cue.id} 开始时间超过上限 {MAX_TOTAL_SEC:g}s，已钳制")
             cue.start_sec = _r3(_clamp(cue.start_sec, 0.0, MAX_TOTAL_SEC))
-            if cue.end_sec < cue.start_sec + 0.05:
+            if cue.end_sec < cue.start_sec + 0.05 - 1e-6:
                 warnings.append(f"字幕 {cue.id} 结束时间早于开始时间，已改为持续 0.5s")
                 cue.end_sec = cue.start_sec + 0.5
             if cue.end_sec > max_cue_end:
@@ -2362,9 +2372,9 @@ def _op_set_subtitle(ctx: _OpCtx, op: Mapping[str, Any]) -> None:
         new_cues = []
     elif _op_str(op, "srt", "text"):
         text = _op_str(op, "srt", "text") or ""
-        new_cues = parse_srt_to_cues(text, layout.total_duration_sec)
+        new_cues = parse_srt_to_cues(text, layout.total_duration_sec, strict=True)
         if not new_cues:
-            ctx.warnings.append("字幕文本解析结果为空")
+            raise ValueError("没有可上轨的字幕，请检查时间码和成片时长")
     elif isinstance(raw_cues_list, list):
         new_cues = []
         used: set[str] = set()
@@ -2404,6 +2414,8 @@ def _op_set_subtitle(ctx: _OpCtx, op: Mapping[str, Any]) -> None:
     if new_cues is not None:
         if len(new_cues) > MAX_SUB_CUES:
             raise ValueError(f"字幕条数量超过上限（{MAX_SUB_CUES}）")
+        for item in new_cues:
+            validate_caption_body(item.text)
         if auto_anchor:
             _auto_anchor_cues(layout, new_cues)
         else:
@@ -2704,13 +2716,13 @@ def serialize_cues_to_srt(cues: Iterable[TimelineSubtitleCue | Mapping[str, Any]
     return "\n\n".join(blocks) + "\n" if blocks else ""
 
 
-def parse_srt_to_cues(text: str, total_duration_sec: float) -> list[TimelineSubtitleCue]:
+def parse_srt_to_cues(text: str, total_duration_sec: float, *, strict: bool = False) -> list[TimelineSubtitleCue]:
     """Parse SRT (or plain dialogue lines, auto-timed across the duration) into unanchored cues.
     Reuses `video_clip.build_normalized_srt` for normalization."""
     from app.services.video_clip import build_normalized_srt  # lazy: avoid heavy import cycle
 
     total = float(total_duration_sec) if _is_finite_number(total_duration_sec) else 0.0
-    total = max(0.4, total)
+    total = total if total > 0.0 else 0.4
     norm = build_normalized_srt(text or "", total)
     cues: list[TimelineSubtitleCue] = []
     for blk in re.split(r"\n\s*\n", norm.strip()):
@@ -2725,14 +2737,14 @@ def parse_srt_to_cues(text: str, total_duration_sec: float) -> list[TimelineSubt
         g = m.groups()
         st = int(g[0]) * 3600 + int(g[1]) * 60 + int(g[2]) + int(g[3].ljust(3, "0")[:3]) / 1000
         ed = int(g[4]) * 3600 + int(g[5]) * 60 + int(g[6]) + int(g[7].ljust(3, "0")[:3]) / 1000
-        if st >= total - 0.05:
+        if strict and (ed > total + 0.0005 or ed - st < 0.05 - 1e-6):
+            raise ValueError(f"字幕超出成片或不足 50 毫秒，请调整时间后再上轨：{body[:70]}")
+        if st > total - 0.05 + 1e-6:
             continue
-        ed = min(ed, total)
-        if ed < st + 0.05:
-            ed = min(total, st + 0.5)
+        ed = max(st + 0.05, min(ed, total))
         cues.append(TimelineSubtitleCue(id=f"sub_{len(cues) + 1:02d}", start_sec=_r3(st), end_sec=_r3(ed), text=body))
-        if len(cues) >= MAX_SUB_CUES:
-            break
+        if len(cues) > MAX_SUB_CUES:
+            raise ValueError(f"有效字幕超过 {MAX_SUB_CUES} 条，请分段或精简后再导入")
     return cues
 
 
@@ -2880,7 +2892,7 @@ def build_initial_timeline_spec(
     )
     if subtitle_text and subtitle_text.strip():
         layout = compute_timeline_layout(spec)
-        cues = parse_srt_to_cues(subtitle_text, layout.total_duration_sec)
+        cues = parse_srt_to_cues(subtitle_text, layout.total_duration_sec, strict=True)
         if cues:
             _auto_anchor_cues(layout, cues)
             spec.subtitle = TimelineSubtitleSpec(source_node_id=subtitle_node_id, cues=cues)
@@ -3154,8 +3166,8 @@ def export_timeline_to_fcpxml(
         if rid is None or not spine_items:
             return
         t_start = q(t_start)
-        dur = min(dur, total - t_start)
-        if dur < 1 / fps:
+        dur = q(min(total, t_start + dur)) - t_start
+        if dur < 1 / fps - 1e-6:
             return
         parent = spine_items[-1]
         for sp in spine_items:
@@ -3209,15 +3221,8 @@ def export_timeline_to_fcpxml(
         if bdur is None or bdur <= b.in_sec:
             _attach(0.0, total, key, b.in_sec, lane, name, "music", b.volume_db, b.muted)
         else:
-            cursor, src_in, seg = 0.0, b.in_sec, 0
-            while cursor < total - 1e-6 and seg < 200:
-                length = min(bdur - src_in, total - cursor)
+            for cursor, length, src_in in music_segments(total, bdur, b.in_sec, fps, b.loop):
                 _attach(cursor, length, key, src_in, lane, name, "music", b.volume_db, b.muted)
-                cursor += length
-                src_in = 0.0
-                seg += 1
-                if not b.loop:
-                    break
     ET.indent(root, space="  ")
     body = ET.tostring(root, encoding="unicode")
     return '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE fcpxml>\n' + body + "\n"

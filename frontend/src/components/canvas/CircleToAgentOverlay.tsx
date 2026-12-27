@@ -1,3 +1,5 @@
+import { resolveRunFocus } from '@/api/agentRuns';
+import { getSessionGeneration } from '@/store/useNavigationStore';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useReactFlow, useStore } from '@xyflow/react';
 import {
@@ -680,7 +682,7 @@ export function CircleToAgentOverlay({
   const setActiveRun = useRuntimeStore((s) => s.setActiveRun);
   const startThreadStreaming = useRuntimeStore((s) => s.startThreadStreaming);
   const clearThreadStreaming = useRuntimeStore((s) => s.clearThreadStreaming);
-  const setLastSubmittedPrompt = useRuntimeStore((s) => s.setLastSubmittedPrompt);
+  const rememberPrompt = useRuntimeStore((s) => s.rememberPrompt);
   const dismissFloatingAgentCard = useRuntimeStore((s) => s.dismissFloatingAgentCard);
   const appendThreadMessage = useRuntimeStore((s) => s.appendThreadMessage);
 
@@ -862,6 +864,7 @@ export function CircleToAgentOverlay({
         return;
       }
       if (marks.length === 0 || !activeCanvasId || submitting) return;
+      const submissionSession = getSessionGeneration();
       const originCanvasId = activeCanvasId;
 
       const { providerStatus, openSettingsModal, setPendingByokAction, showToast } =
@@ -944,6 +947,7 @@ export function CircleToAgentOverlay({
               normPolygon,
               `region_mask_${m.id}.png`,
             );
+            if (submissionSession !== getSessionGeneration()) return;
             bboxByMarkId.set(m.id, bboxPct);
             const uploaded = await uploadAssetFile(maskFile, {
               ...resolveActiveCanvasUploadSpace(),
@@ -964,6 +968,7 @@ export function CircleToAgentOverlay({
     );
 
     if (
+      submissionSession !== getSessionGeneration() ||
       !isActiveRef.current ||
       submitTokenRef.current !== submitToken ||
       useCanvasStore.getState().activeCanvasId !== originCanvasId
@@ -1103,8 +1108,11 @@ export function CircleToAgentOverlay({
       nodeIds: mergedNodeIds,
     });
 
-    setLastSubmittedPrompt({
+    const focusedNodeIds = resolveRunFocus(mergedNodeIds);
+    rememberPrompt({
+      canvasId: originCanvasId, threadId: targetThread?.id || '', launchId,
       text: composedPrompt,
+      focusedNodeIds,
       selectedNodeIds: mergedNodeIds,
       pointAnchor: primaryAnchor ? { x: primaryAnchor.x, y: primaryAnchor.y } : undefined,
       ...(resolvedCharacterIds.length > 0 ? { characterIds: resolvedCharacterIds } : {}),
@@ -1122,7 +1130,7 @@ export function CircleToAgentOverlay({
       await flushPendingNodeMutations();
       const canvasAfterFlush = useCanvasStore.getState();
       const rtAfterFlush = useRuntimeStore.getState();
-      if (canvasAfterFlush.activeCanvasId !== originCanvasId) {
+      if (submissionSession !== getSessionGeneration() || canvasAfterFlush.activeCanvasId !== originCanvasId) {
         return;
       }
       if (rtAfterFlush.isPendingLaunchCancelled(launchKey, launchId)) {
@@ -1142,6 +1150,7 @@ export function CircleToAgentOverlay({
       );
       const res = await triggerReceptionRun(originCanvasId, composedPrompt, {
         threadId: targetThread?.id,
+        focusedNodeIds,
         selectedNodeIds: mergedNodeIds,
         generationMode,
         pointAnchor: primaryAnchor ? { x: primaryAnchor.x, y: primaryAnchor.y } : null,
@@ -1149,8 +1158,10 @@ export function CircleToAgentOverlay({
         annotations: annotationsPayload,
         ...(resolvedCharacterIds.length > 0 ? { characterIds: resolvedCharacterIds } : {}),
       });
+      if (submissionSession !== getSessionGeneration()) return;
       const resolvedTid = res.thread_id || targetThread?.id;
       const rtNow = useRuntimeStore.getState();
+      rtNow.bindPromptRun(launchId, res);
       const launchCancelled =
         rtNow.isPendingLaunchCancelled(launchKey, launchId) ||
         Boolean(
@@ -1203,7 +1214,7 @@ export function CircleToAgentOverlay({
         setActiveRun(res.run_id, res.status, resolvedTid);
       }
     } catch (err) {
-      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+      if (submissionSession !== getSessionGeneration() || useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
       const errMsg = err instanceof Error ? err.message : '发送批注失败';
       useRuntimeStore
         .getState()
@@ -1212,7 +1223,7 @@ export function CircleToAgentOverlay({
         clearThreadStreaming(targetThread.id, 'pending');
       }
       setComposerBanner({
-        kind: 'error',
+        kind: 'error', retry: { launchId },
         text: errMsg,
       });
       if (targetThread) {
@@ -1238,7 +1249,7 @@ export function CircleToAgentOverlay({
     setActiveRun,
     setCanvasToolMode,
     setComposerBanner,
-    setLastSubmittedPrompt,
+    rememberPrompt,
     startThreadStreaming,
     stopVoiceDictation,
     submitting,

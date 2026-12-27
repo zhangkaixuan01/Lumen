@@ -8,6 +8,7 @@ type Axis = (typeof axes)[number];
 type Snapshot = Partial<Record<Axis, number | null>> & {
   model?: unknown;
   node_type?: ApiNodeRecord['node_type'];
+  missingGroupMembers?: boolean;
 };
 type Patch = Partial<Record<Axis, number | null>> & {
   expected?: Record<string, unknown>;
@@ -31,6 +32,9 @@ export function observeNode(canvasId: string, node: Partial<ApiNodeRecord>, writ
     next.model = node.config.model ?? null;
     next.node_type = node.node_type;
   }
+  if (node.config?.is_group && (!written || written.config?.member_node_ids !== undefined)) {
+    next.missingGroupMembers = !('member_node_ids' in node.config);
+  }
   confirmed.set(id, next);
 }
 
@@ -42,13 +46,18 @@ export function guardNode<T extends Patch>(canvasId: string, nodeId: string, pay
     if (field in payload && field in prev && !(field in expected)) expected[field] = prev[field];
   }
   const config = expected.config as Record<string, unknown> | undefined;
+  if (prev.missingGroupMembers && config && 'member_node_ids' in config) {
+    // The geometry inferred during legacy load was never stored. The first
+    // membership change must compare against the actual database default.
+    expected.config = { ...config, member_node_ids: [] };
+  }
   if (
     config &&
     'model' in config &&
     prev.node_type &&
     (tryNormalizeNodeModel(prev.node_type, prev.model) ?? null) === config.model
   ) {
-    expected.config = { ...config, model: prev.model };
+    expected.config = { ...(expected.config as Record<string, unknown>), model: prev.model };
   }
   return Object.keys(expected).length ? { ...payload, expected } : payload;
 }

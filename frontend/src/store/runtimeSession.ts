@@ -13,6 +13,7 @@ interface RuntimeStoreSingletonBag {
   pendingPanelWidths: { sidebarWidth: number; receptionWidth: number } | null;
   lastCanvasInteractionAt: number;
   latestStreamId: string | null;
+  editRevision: number;
   cursorFadeTimer: number | null;
   toastClearTimer: number | null;
   composerBannerTimer: number | null;
@@ -31,6 +32,7 @@ export const runtimeBag = getOrCreateDevSingleton<RuntimeStoreSingletonBag>(
     pendingPanelWidths: null,
     lastCanvasInteractionAt: 0,
     latestStreamId: null,
+    editRevision: 0,
     cursorFadeTimer: null,
     toastClearTimer: null,
     composerBannerTimer: null,
@@ -49,6 +51,17 @@ export function markCanvasInteraction(): void {
 
 export function getLastCanvasInteractionAt(): number {
   return runtimeBag.lastCanvasInteractionAt;
+}
+
+// Redis delivery order can differ from SQL commit order. Advance even for
+// echoes of our own edits, and fetch the full graph if an edit was skipped.
+export function acceptEditRevision(revision: unknown, reconcile: () => void): boolean {
+  if (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 1) return true;
+  const previous = runtimeBag.editRevision ?? 0;
+  if (revision <= previous) return false;
+  runtimeBag.editRevision = revision;
+  if (revision > previous + 1) reconcile();
+  return true;
 }
 
 export function getLatestStreamId(): string | null {

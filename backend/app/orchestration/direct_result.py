@@ -87,6 +87,8 @@ class StagedOutput:
         # Undo snapshots belong only to the worker, never to the stored output or SSE.
         result = dict(self.output)
         if include_edges:
+            if self.changes.subtitle_edit:
+                result["_subtitle_edit"] = self.changes.subtitle_edit
             edges = [*self.changes.spawned_layer_edges, *self.changes.spawned_audio_derived_edges]
             if self.changes.spawned_sub_edge is not None:
                 edges.append(self.changes.spawned_sub_edge)

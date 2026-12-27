@@ -163,6 +163,8 @@ class EvalRun(TimestampMixin, Base):
 
     suites_json: Mapped[list[str]] = mapped_column(JSONType, default=list, nullable=False)
     case_keys_json: Mapped[list[str]] = mapped_column(JSONType, default=list, nullable=False)
+    # Avoid loading all prompts, assets and rubrics on list, progress and heartbeat queries.
+    case_snapshot_json: Mapped[dict[str, Any] | None] = mapped_column(JSONType, nullable=True, deferred=True)
     candidate_model_spec: Mapped[str] = mapped_column(String(128), nullable=False)
     judge_model_spec: Mapped[str | None] = mapped_column(String(128), nullable=True)
     enable_judge: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)

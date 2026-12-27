@@ -26,6 +26,7 @@ import {
 } from 'lucide-react';
 import {
   type EvalCaseComparisonItem,
+  type EvalCaseTrialsResponse,
   type EvalCaseSummaryMetrics,
   type EvalHumanReviewItem,
   type EvalHumanReviewVerdict,
@@ -43,6 +44,7 @@ import { Badge, Button, IconButton, Input, SegmentedControl, Skeleton } from '@/
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { usePresence } from '@/hooks/usePresence';
 import { LAYERS } from '@/lib/layers';
+import { useAuthStore } from '@/store/useAuthStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 
 const REMARK_PLUGINS = [remarkGfm];
@@ -832,7 +834,7 @@ export interface EvalCompareDrawerProps {
   baselineRunLabel: string;
   candidateRunId: string | null;
   candidateRunLabel: string;
-  existingReview?: EvalHumanReviewItem | null;
+  singleRunLabel?: string;
   onClose: () => void;
   onReviewSaved?: (review: EvalHumanReviewItem) => void;
 }
@@ -848,7 +850,7 @@ export function EvalCompareDrawer({
   baselineRunLabel,
   candidateRunId,
   candidateRunLabel,
-  existingReview,
+  singleRunLabel,
   onClose,
   onReviewSaved,
 }: EvalCompareDrawerProps) {
@@ -857,6 +859,12 @@ export function EvalCompareDrawer({
   const showToast = useRuntimeStore((s) => s.showToast);
 
   const hasBaselineSide = Boolean(baselineRunId && baselineRunId !== candidateRunId);
+  const reviewerId = useAuthStore((s) => s.user?.id);
+  const [reviewContext, setReviewContext] = useState<{
+    review?: EvalHumanReviewItem;
+    meta?: EvalCaseTrialsResponse['case_meta'];
+  } | null>(null);
+  const existingReview = reviewContext?.review;
 
   const [leftTrials, setLeftTrials] = useState<EvalTrialResultItem[]>([]);
   const [rightTrials, setRightTrials] = useState<EvalTrialResultItem[]>([]);
@@ -864,6 +872,7 @@ export function EvalCompareDrawer({
   const [rightLoading, setRightLoading] = useState(false);
   const [leftError, setLeftError] = useState('');
   const [rightError, setRightError] = useState('');
+  const reviewPending = !reviewContext || leftLoading || rightLoading || Boolean(leftError || rightError);
   const [leftIdx, setLeftIdx] = useState(0);
   const [rightIdx, setRightIdx] = useState(0);
   const [mobileSide, setMobileSide] = useState<'baseline' | 'candidate'>('candidate');
@@ -874,6 +883,7 @@ export function EvalCompareDrawer({
   const [savingReview, setSavingReview] = useState(false);
   const dirtyRef = useRef(false);
   const reviewEditSeqRef = useRef(0);
+  const reviewSession = useRef<AbortSignal | null>(null);
   const reviewContextKeyRef = useRef('');
   const backdropPointerDownRef = useRef(false);
 
@@ -944,6 +954,13 @@ export function EvalCompareDrawer({
     if (!isOpen || !caseKey || !candidateRunId) return;
     const controller = new AbortController();
 
+    reviewSession.current = controller.signal;
+    setReviewContext(null);
+    setSavingReview(false);
+    const findReview = (res: EvalCaseTrialsResponse) => res.reviews?.find((row) =>
+      row.case_key === caseKey && row.candidate_run_id === candidateRunId &&
+      row.baseline_run_id === (hasBaselineSide ? baselineRunId : null) && row.reviewer_user_id === reviewerId
+    );
     setRightLoading(true);
     setRightError('');
     setRightTrials([]);
@@ -951,7 +968,11 @@ export function EvalCompareDrawer({
       .then((res) => {
         if (controller.signal.aborted) return;
         setRightTrials(res.trials);
-        setRightIdx(pickDefaultTrialIndex(res.trials));
+        // Always restore the current reviewer's own trials, even in a two-sided comparison.
+        const review = findReview(res);
+        setReviewContext({ review, meta: res.case_meta });
+        const reviewed = res.trials.findIndex((trial) => trial.id === review?.right_trial_id);
+        setRightIdx(reviewed >= 0 ? reviewed : pickDefaultTrialIndex(res.trials));
       })
       .catch((err) => {
         if (controller.signal.aborted) return;
@@ -969,7 +990,9 @@ export function EvalCompareDrawer({
         .then((res) => {
           if (controller.signal.aborted) return;
           setLeftTrials(res.trials);
-          setLeftIdx(pickDefaultTrialIndex(res.trials));
+          const review = findReview(res);
+          const reviewed = res.trials.findIndex((trial) => trial.id === review?.left_trial_id);
+          setLeftIdx(reviewed >= 0 ? reviewed : pickDefaultTrialIndex(res.trials));
         })
         .catch((err) => {
           if (controller.signal.aborted) return;
@@ -985,11 +1008,13 @@ export function EvalCompareDrawer({
     }
 
     return () => controller.abort();
-  }, [isOpen, caseKey, baselineRunId, candidateRunId, hasBaselineSide]);
+  }, [isOpen, caseKey, baselineRunId, candidateRunId, hasBaselineSide, singleRunLabel, reviewerId]);
 
   const handleSaveReview = async () => {
-    if (!caseKey || savingReview) return;
+    if (!caseKey || savingReview || reviewPending) return;
     const editSeqAtStart = reviewEditSeqRef.current;
+    const signal = reviewSession.current;
+    if (!signal || signal.aborted) return;
     setSavingReview(true);
     try {
       const leftTrial = leftTrials[leftIdx];
@@ -1004,23 +1029,27 @@ export function EvalCompareDrawer({
         human_score: existingReview?.human_score ?? null,
         notes: notes.trim(),
       });
+      if (signal.aborted) return;
       if (reviewEditSeqRef.current === editSeqAtStart) {
         dirtyRef.current = false;
       }
+      setReviewContext((prev) => ({ ...prev, review: saved }));
       onReviewSaved?.(saved);
       showToast('人工复核标注已保存', 'success');
     } catch (err) {
+      if (signal.aborted) return;
       showToast(err instanceof Error ? err.message : '保存人工复核失败', 'warning');
     } finally {
-      setSavingReview(false);
+      if (!signal.aborted) setSavingReview(false);
     }
   };
 
   if (!presence.mounted || typeof document === 'undefined') return null;
 
   const statusMeta = getComparisonStatusBadge(comparisonItem?.status ?? '');
-  const effSuite = suite || comparisonItem?.suite || '';
-  const effSeverity = severity || comparisonItem?.severity || comparisonItem?.candidate?.severity || '';
+  const displayTitle = reviewContext?.meta?.title || caseTitle;
+  const effSuite = reviewContext?.meta?.suite || suite || comparisonItem?.suite || '';
+  const effSeverity = reviewContext?.meta?.severity || severity || comparisonItem?.severity || comparisonItem?.candidate?.severity || '';
 
   return createPortal(
     <div
@@ -1072,8 +1101,8 @@ export function EvalCompareDrawer({
                 )}
                 {comparisonItem && <Badge tone={statusMeta.tone}>{statusMeta.label}</Badge>}
               </div>
-              {caseTitle && (
-                <div className="mt-1 truncate text-[12.5px] text-fg-muted">{caseTitle}</div>
+              {displayTitle && (
+                <div className="mt-1 truncate text-[12.5px] text-fg-muted">{displayTitle}</div>
               )}
             </div>
 
@@ -1136,7 +1165,7 @@ export function EvalCompareDrawer({
             </div>
           ) : (
             <TrialColumnView
-              sideLabel="当前运行"
+              sideLabel={singleRunLabel || '当前运行'}
               runLabel={candidateRunLabel}
               summary={comparisonItem?.candidate}
               trials={rightTrials}
@@ -1163,6 +1192,7 @@ export function EvalCompareDrawer({
                   return (
                     <button
                       key={opt.value}
+                      disabled={reviewPending}
                       type="button"
                       onClick={() => {
                         dirtyRef.current = true;
@@ -1185,6 +1215,7 @@ export function EvalCompareDrawer({
             <div className="min-w-[180px] flex-1">
               <Input
                 value={notes}
+                disabled={reviewPending}
                 onChange={(e) => {
                   dirtyRef.current = true;
                   reviewEditSeqRef.current += 1;
@@ -1203,6 +1234,7 @@ export function EvalCompareDrawer({
             <Button
               variant="primary"
               size="sm"
+              disabled={reviewPending}
               loading={savingReview}
               icon={savingReview ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : undefined}
               onClick={() => void handleSaveReview()}

@@ -29,6 +29,7 @@ from app.agents.character_cards import (
     merge_character_cards,
 )
 from app.agents.deps import AgentDeps, normalize_generation_mode
+from app.agents.generation_targets import BUSY_TARGET_STATUSES, generation_snapshot, lock_generation_targets
 from app.agents.model_hints import (
     _NEGATED_SPOKEN_DIALOGUE_RE,
     _PURE_MUSIC_SFX_NODE_KEYWORDS,
@@ -923,7 +924,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
             if nd.id in deps.active_node_ids:
                 errors.append(f"节点「{nd.title}」正由用户编辑中，暂不可生成")
                 continue
-            if nd.status in ("generating", "queued") or nd.id in locked_node_ids:
+            if nd.status in BUSY_TARGET_STATUSES or nd.id in locked_node_ids:
                 errors.append(f"节点「{nd.title}」已在生成队列中")
                 continue
             if deps.node_retry_counts.get(nd.id, 0) >= MAX_NODE_AUTO_RETRIES:
@@ -957,6 +958,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
         if not resolved_items:
             return "无法派发生成：" + "；".join(errors or ["参数列表为空"]) + overflow_notice
 
+        validated_targets = {nd.id: generation_snapshot(nd) for _, nd in resolved_items}
         upstream_by_target: dict[str, set[str]] = {}
         edge_slots_by_target: dict[str, list[tuple[str, str]]] = {}
         cvs_edges_all = list((await db.scalars(select(CanvasEdge).where(CanvasEdge.canvas_id == deps.canvas_id))).all())
@@ -994,9 +996,9 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
         # Reuse the graph already loaded for model selection. These are
         # quote-only inputs and must never be saved as generation parameters.
         video_quotes = reference_video_context(
-            (edge.target_node_id, src.id, edge.edge_meta, (src.output or {}).get("duration"))
+            (edge.target_node_id, src.id, edge.edge_meta, (src.output or {}).get("duration"), src.node_type)
             for edge in cvs_edges_all
-            if (src := upstream_nodes_by_id.get(edge.source_node_id)) and src.node_type == "video"
+            if (src := upstream_nodes_by_id.get(edge.source_node_id)) and src.node_type in ("video", "audio")
         )
         batch_mod_counts: dict[str, int] = {}
         for _, nd in resolved_items:
@@ -1306,6 +1308,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
         if eff_gen_mode == "manual":
             updated_nodes: list[CanvasNode] = []
             manual_changesets: list[dict[str, Any]] = []
+            manual_configs: list[dict[str, Any]] = []
             manual_mask_keys: list[str] = []
             try:
                 for raw, nd in resolved_items:
@@ -1413,10 +1416,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                     if item_manual_cids:
                         merged_manual_p["_explicit_character_ids"] = list(item_manual_cids)
                     cfg["params"] = merged_manual_p
-                    nd.config = cfg
-                    nd.status = _reset_cancelled_node_status(nd)
-                    nd.execution_mode = "manual"
-                    flag_modified(nd, "config")
+                    manual_configs.append(cfg)
                     updated_nodes.append(nd)
                     manual_changesets.append(
                         {
@@ -1430,12 +1430,18 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                     )
                 validate_audio_batch(
                     (
-                        (nd, nd.config.get("model"), nd.config.get("params") or {}, nd.config.get("prompt") or "")
-                        for nd in updated_nodes
+                        (nd, cfg.get("model"), cfg.get("params") or {}, cfg.get("prompt") or "")
+                        for nd, cfg in zip(updated_nodes, manual_configs, strict=True)
                     ),
                     script_request,
                 )
                 await lock_turn(deps)
+                await lock_generation_targets(db, deps.canvas_id, validated_targets)
+                for nd, cfg in zip(updated_nodes, manual_configs, strict=True):
+                    nd.config = cfg
+                    nd.status = _reset_cancelled_node_status(nd)
+                    nd.execution_mode = "manual"
+                    flag_modified(nd, "config")
                 await db.commit()
             except BaseException as exc:
 
@@ -2324,6 +2330,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
 
         try:
             await lock_turn(deps)
+            await lock_generation_targets(db, deps.canvas_id, validated_targets)
             existing_edges_all = [e for e in cvs_edges_all if not _is_derived_provenance_edge(e)]
             all_raw_edge_pairs: set[tuple[str, str]] = {(e.source_node_id, e.target_node_id) for e in cvs_edges_all}
             edge_pairs: set[tuple[str, str]] = {(e.source_node_id, e.target_node_id) for e in existing_edges_all}
@@ -3181,6 +3188,7 @@ async def await_generations(ctx: RunContext[AgentDeps]) -> Any:
     deps = ctx.deps
     tc_id = getattr(ctx, "tool_call_id", None)
     async with deps.op_lock:
+        deps.promised_review_task_ids = list(deps.active_generation_task_ids)
         if deps.waiting_approval_task_ids:
             deps.suspend_reason = "waiting_approval"
             return (

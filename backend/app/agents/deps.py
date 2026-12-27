@@ -9,6 +9,7 @@ from typing import Any, Literal
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.aliases import AliasRegistry
+from app.agents.history_search import HistoryRankings
 from app.providers import ModelRegistry
 from app.storage import StorageProvider
 
@@ -75,6 +76,16 @@ class RunCostTracker:
         }
 
     @classmethod
+    def from_run_state(cls, state: dict[str, Any], *, fallback_budget: float | None = None) -> RunCostTracker:
+        """A legacy reconciliation may have written a null limit despite a capped launch."""
+        config = state.get("run_config") or {}
+        raw_limit = config.get("budget_cny")
+        tracker = cls.from_dict(state.get("cost"), fallback_budget=None if "budget_cny" in config else fallback_budget)
+        if tracker.budget_cny is None and raw_limit is not None and float(raw_limit) > 0:
+            tracker.budget_cny = float(raw_limit)
+        return tracker
+
+    @classmethod
     def from_dict(cls, data: dict[str, Any] | None, fallback_budget: float | None = None) -> RunCostTracker:
         d = dict(data or {})
         bd = dict(d.get("breakdown") or {})
@@ -118,6 +129,7 @@ class AgentDeps:
     allow_sandbox: bool = False
     learn_from_generations: bool = True
     latest_user_text: str = ""
+    tool_steer_receipts: dict[str, str] = field(default_factory=dict)
     goal: str = ""
 
     # Live context inputs
@@ -143,6 +155,7 @@ class AgentDeps:
     steps: list[dict[str, Any]] = field(default_factory=list)
     pending_confirmations: list[dict[str, Any]] = field(default_factory=list)
     search_sources: list[dict[str, str]] = field(default_factory=list)
+    history_rankings: HistoryRankings = field(default_factory=dict)
     suggestions: list[str] = field(default_factory=list)
     client_actions: list[dict[str, Any]] = field(default_factory=list)
     cost: RunCostTracker = field(default_factory=RunCostTracker)
@@ -151,6 +164,7 @@ class AgentDeps:
     dispatched_generation_batches: int = 0
     unapproved_spent_cny: float = 0.0
     active_generation_task_ids: list[str] = field(default_factory=list)
+    promised_review_task_ids: list[str] = field(default_factory=list)
     waiting_approval_task_ids: list[str] = field(default_factory=list)
     approval_plan_note: str = ""
     node_retry_counts: dict[str, int] = field(default_factory=dict)

@@ -23,12 +23,12 @@ from app.api.deps import (
 )
 from app.core.database import get_db
 from app.core.events import CanvasEvent
+from app.core.media_versions import activate_version
 from app.core.model_catalog import normalize_node_model_spec
 from app.core.security import get_current_user
 from app.models.asset import Asset
 from app.models.base import generate_id
 from app.models.canvas import CanvasDeletion, CanvasEdge, CanvasNode
-from app.models.task import AgentRun, TaskItem
 from app.models.thread import Message, Thread
 from app.models.user import User
 from app.schemas.canvas import (
@@ -49,6 +49,7 @@ from app.schemas.canvas import (
     ThreadRead,
     ThreadUpdate,
 )
+from app.services.canvas_deletion import check_deletion, detach_deleted_frames
 from app.services.canvas_edits import (
     archive_deletion,
     assert_expected_fields,
@@ -62,6 +63,7 @@ from app.services.library_ops import (
     is_team_asset_visible,
 )
 from app.services.run_cancellation import lock_active_runs
+from app.services.task_cancellation import cancel_deleted_targets, lock_target_runs
 from app.services.timeline_spec import (
     normalize_timeline_spec,
     resolve_timeline_anchors,
@@ -111,75 +113,6 @@ async def _safe_set_task_cancelled(task_id: str) -> None:
             await fn(task_id)
     except Exception:
         pass
-
-
-async def _publish_cancelled_tasks_and_sync_run_costs(
-    db: AsyncSession,
-    *,
-    canvas_id: str,
-    cancelled_task_events: list[CanvasEvent],
-    affected_run_ids: set[str],
-) -> None:
-    """Post-commit SSE notification + clean follow-up tx cost sync in canonical `AgentRun` lock order."""
-    if not cancelled_task_events and not affected_run_ids:
-        return
-    import app.api.v1.canvases as _canvases_api
-
-    for ev in cancelled_task_events:
-        try:
-            await _canvases_api.publish_canvas_event(canvas_id, ev)
-        except Exception:
-            pass
-
-    if not affected_run_ids:
-        return
-
-    from app.agents.deps import RunCostTracker
-    from app.orchestration.lease import _recompute_task_costs_ssot
-
-    cost_events: list[CanvasEvent] = []
-    try:
-        is_pg = _is_postgres(db)
-        sorted_rids = sorted(affected_run_ids)
-        r_stmt = (
-            select(AgentRun)
-            .where(AgentRun.id.in_(sorted_rids))
-            .order_by(AgentRun.id.asc())
-            .execution_options(populate_existing=True)
-        )
-        if is_pg:
-            r_stmt = r_stmt.with_for_update()
-        affected_runs = list((await db.scalars(r_stmt)).all())
-        for ar in affected_runs:
-            st = dict(ar.state or {})
-            cost_obj = RunCostTracker.from_dict(st.get("cost"))
-            await _recompute_task_costs_ssot(db, ar.id, cost_obj)
-            st["cost"] = cost_obj.to_dict()
-            ar.state = st
-            flag_modified(ar, "state")
-            cost_events.append(
-                CanvasEvent(
-                    type="run.cost",
-                    canvas_id=ar.canvas_id,
-                    run_id=ar.id,
-                    thread_id=ar.thread_id,
-                    data={"run_id": ar.id, **cost_obj.to_dict()},
-                )
-            )
-        if cost_events:
-            await db.commit()
-        elif db.in_transaction():
-            await db.rollback()
-    except Exception:
-        with contextlib.suppress(Exception):
-            await db.rollback()
-        cost_events = []
-
-    for cev in cost_events:
-        try:
-            await _canvases_api.publish_canvas_event(cev.canvas_id, cev)
-        except Exception:
-            pass
 
 
 def _coerce_int_version(val: Any) -> int | None:
@@ -410,41 +343,79 @@ def _merge_node_output(existing_output: dict[str, Any] | None, incoming_output: 
 
 
 _NULLABLE_NODE_PATCH_FIELDS = frozenset({"width", "height"})
-_VERSION_MEDIA_SYNC_KEYS = (
-    "text",
-    "prompt",
-    "model_id",
-    "is_draft",
-    "vendor_task_id",
-    "track_type",
-    "track_description",
-    "dubbed_video_url",
-    "output_format",
-    "seed",
-    "last_frame_url",
-    "transcript",
-    "subtitle_srt",
-    "subtitle_source_srt",
-    "subtitle_text",
-    "url",
-    "thumbnail_url",
-    "object_key",
-    "mime_type",
-    "size_bytes",
-    "asset_id",
-    "duration",
-    "ratio",
-    "resolution",
-    "width",
-    "height",
-    "extra_image_urls",
-)
+
+
+def _save_active_text(output: dict[str, Any], fallback_version: int | None) -> None:
+    versions = output.get("versions")
+    if not isinstance(versions, list) or not versions:
+        return
+    active = _coerce_int_version(output.get("active_version"))
+    key = str(output.get("active_version_id") or "").strip()
+    if active is None and not key:
+        active = fallback_version
+    for index in range(len(versions) - 1, -1, -1):
+        item = versions[index]
+        if not isinstance(item, dict):
+            continue
+        if active is not None and _coerce_int_version(item.get("version")) != active:
+            continue
+        if key and active is None and str(item.get("id") or "").strip() != key:
+            continue
+        # Copy only the edited entry. Older clients can leave an obsolete ID
+        # paired with the correct active number, just as in slim bootstraps.
+        new_versions = list(versions)
+        new_versions[index] = {**item, "text": output["text"]}
+        output["versions"] = new_versions
+        if item.get("id"):
+            output["active_version_id"] = item["id"]
+        else:
+            output.pop("active_version_id", None)
+        return
+    raise HTTPException(409, "正文版本已变更，请同步后重试")
+
+
+def _validate_initial_upload_undo(node: CanvasNode, previous: Any, updates: dict[str, Any]) -> None:
+    """Only a matching, single imported version may be cleared by history."""
+    output = node.output or {}
+    versions = output.get("versions")
+    if (
+        not isinstance(previous, dict)
+        or updates.get("output") != {}
+        or updates.get("status") != "idle"
+        or (node.config or {}).get("locked")
+        or node.status not in {"idle", "done", "failed"}
+        or output.get("active_version") != 1
+        or not isinstance(versions, list)
+        or len(versions) != 1
+        or not isinstance(versions[0], dict)
+        or versions[0].get("source") != "upload"
+        or versions[0].get("version") != 1
+    ):
+        raise HTTPException(409, "无法撤销首次导入，请同步最新内容后重试")
+    # A rapid undo may still hold the optimistic view. Ignore only display
+    # counters and the fields projected by activate_version on first import.
+    reviewed = dict(previous)
+    for key in ("versions_trimmed", "versions_count", "versions_max_version"):
+        reviewed.pop(key, None)
+    if reviewed.get("active_version_id") is None:
+        reviewed.pop("active_version_id", None)
+    if "prompt" in versions[0]:
+        reviewed.setdefault("prompt", versions[0]["prompt"])
+    if reviewed.get("is_draft") is False and "is_draft" not in versions[0]:
+        reviewed.pop("is_draft")
+    if reviewed != output:
+        raise HTTPException(409, "导入内容已变化，请同步最新内容后重试")
 
 
 def _apply_node_patch_updates(node: CanvasNode, updates: dict[str, Any]) -> bool:
     """Apply node patch fields safely, skipping `None` on non-nullable columns."""
     changed = False
-    assert_expected_fields(node, updates.pop("expected", None) or {})
+    expected = dict(updates.pop("expected", None) or {})
+    undo_upload = "initial_upload" in expected
+    if undo_upload:
+        _validate_initial_upload_undo(node, expected.pop("initial_upload"), updates)
+    assert_expected_fields(node, expected)
+    locked = bool((node.config or {}).get("locked"))
     expected_revision = updates.pop("expected_revision", None)
     explicit_timeline_spec_in_cfg = False
     if "config" in updates:
@@ -521,13 +492,15 @@ def _apply_node_patch_updates(node: CanvasNode, updates: dict[str, Any]) -> bool
                         selected_num = _coerce_int_version(candidates[-1].get("version"))
                         if selected_num is not None:
                             raw_out["active_version"] = selected_num
-            merged_out = _merge_node_output(node.output, raw_out)
+            merged_out = {} if undo_upload else _merge_node_output(node.output, raw_out)
             next_active_ver = _coerce_int_version(merged_out.get("active_version"))
             next_active_vid = str(merged_out.get("active_version_id") or "").strip() or None
             switched_active = ("active_version" in raw_out or "active_version_id" in raw_out) and (
                 (next_active_ver is not None and next_active_ver != prev_active_ver)
                 or (next_active_vid is not None and next_active_vid != prev_active_vid)
             )
+            if switched_active and locked:
+                raise HTTPException(409, "节点已锁定，请先解锁再切换版本")
             if switched_active:
                 final_versions = [v for v in list(merged_out.get("versions") or []) if isinstance(v, dict)]
                 matched_ver: dict[str, Any] | None = None
@@ -557,12 +530,15 @@ def _apply_node_patch_updates(node: CanvasNode, updates: dict[str, Any]) -> bool
                         mv_num = _coerce_int_version(matched_ver.get("version"))
                         if mv_num is not None:
                             merged_out["active_version"] = mv_num
-                    for mkey in _VERSION_MEDIA_SYNC_KEYS:
-                        if mkey not in raw_out:
-                            if mkey in matched_ver:
-                                merged_out[mkey] = matched_ver[mkey]
-                            else:
-                                merged_out.pop(mkey, None)
+                    # Check caches against the actual previous media, even
+                    # when a full upload patch already overwrote the URL.
+                    merged_out["url"] = prev_out.get("url")
+                    number = _coerce_int_version(matched_ver.get("version"))
+                    new_config = activate_version(merged_out, matched_ver, number, node.config or {})
+                    if new_config != (node.config or {}):
+                        node.config = new_config
+                    if number is not None:
+                        node.version = number
                     snap = matched_ver.get("timeline_spec")
                     if (not explicit_timeline_spec_in_cfg) and isinstance(snap, dict):
                         cur_cfg = dict(node.config or {})
@@ -585,6 +561,8 @@ def _apply_node_patch_updates(node: CanvasNode, updates: dict[str, Any]) -> bool
                         node.config = cur_cfg
                         flag_modified(node, "config")
 
+            if node.node_type == "text" and "text" in raw_out and not switched_active:
+                _save_active_text(merged_out, node.version)
             node.output = merged_out
             flag_modified(node, "output")
             changed = True
@@ -889,9 +867,7 @@ async def create_node(
     )
     canvas.updated_at = datetime.now(UTC)
     db.add(node)
-    await commit_edit(db, canvas_id, nodes=[node])
-    await db.refresh(node)
-    return _node_read_stripped(node)
+    return await _commit_node(db, canvas_id, node)
 
 
 @router.patch("/{canvas_id}/nodes/batch", response_model=BatchNodePatchResponse)
@@ -957,16 +933,23 @@ async def batch_delete_nodes(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> BatchNodeDeleteResponse:
-    """Batch-delete canvas nodes, cancel active tasks, clean group references & emit 1 SSE event."""
+    """Delete the graph and cancel active generation in one transaction."""
 
+    req_ids = list(dict.fromkeys(nid.strip() for nid in payload.node_ids if nid and nid.strip()))
+    is_pg = _is_postgres(db)
+    if is_pg:
+        await get_editable_canvas(db, canvas_id, current_user.id, not_found_detail="Canvas not found")
+        runs = await lock_target_runs(db, canvas_id, req_ids)
     canvas = await get_editable_canvas(
         db, canvas_id, current_user.id, for_update=True, not_found_detail="Canvas not found"
     )
-    if payload.operation_id and await db.get(CanvasDeletion, payload.operation_id) is not None:
-        raise HTTPException(409, "删除操作已处理，请同步最新画布")
-    req_ids = list(dict.fromkeys(nid.strip() for nid in payload.node_ids if nid and nid.strip()))
     if not req_ids:
         return BatchNodeDeleteResponse(deleted_ids=[], skipped_locked_ids=[])
+    if not is_pg:
+        # SQLite needs the canvas write transaction before reading run state.
+        runs = await lock_target_runs(db, canvas_id, req_ids)
+    if payload.operation_id and await db.get(CanvasDeletion, payload.operation_id) is not None:
+        raise HTTPException(409, "删除操作已处理，请同步最新画布")
 
     target_nodes = list(
         (
@@ -981,6 +964,8 @@ async def batch_delete_nodes(
             )
         ).all()
     )
+    if payload.expected and len(target_nodes) != len(req_ids):
+        raise HTTPException(409, "所选节点已变化，请重新确认")
     if not target_nodes:
         return BatchNodeDeleteResponse(deleted_ids=[], skipped_locked_ids=[])
 
@@ -992,47 +977,12 @@ async def batch_delete_nodes(
         else:
             del_ids.append(nd.id)
 
+    if payload.expected and skipped_locked_ids:
+        raise HTTPException(409, "节点已锁定，请重新确认")
     if not del_ids:
         raise HTTPException(status_code=409, detail="节点已锁定，请先解锁后再删除")
 
     del_id_set = set(del_ids)
-    is_pg = _is_postgres(db)
-
-    # Cancel active TaskItems targeting any deleted node so billing stops immediately
-    active_tasks = list(
-        (
-            await db.scalars(
-                select(TaskItem).where(
-                    TaskItem.target_node_id.in_(del_ids),
-                    TaskItem.status.in_(("pending", "ready", "running")),
-                )
-            )
-        ).all()
-    )
-    cancelled_task_ids: list[str] = []
-    cancelled_task_events: list[CanvasEvent] = []
-    affected_run_ids: set[str] = set()
-    for pt in active_tasks:
-        pt.status = "cancelled"
-        pt.error_message = pt.error_message or "目标节点已删除"
-        cancelled_task_ids.append(pt.id)
-        if pt.run_id:
-            affected_run_ids.add(pt.run_id)
-        cancelled_task_events.append(
-            CanvasEvent(
-                type="task.item.updated",
-                canvas_id=canvas_id,
-                run_id=pt.run_id,
-                node_id=pt.target_node_id,
-                data={
-                    "task_id": pt.id,
-                    "status": "cancelled",
-                    "progress": 0,
-                    "error": pt.error_message,
-                },
-            )
-        )
-
     linked_edges = list(
         (
             await db.scalars(
@@ -1046,15 +996,6 @@ async def batch_delete_nodes(
             )
         ).all()
     )
-    del_edge_ids = [edge.id for edge in linked_edges]
-    if del_edge_ids:
-        await db.execute(
-            delete(CanvasEdge).where(
-                CanvasEdge.canvas_id == canvas_id,
-                CanvasEdge.id.in_(del_edge_ids),
-            )
-        )
-
     group_nodes = (
         await db.scalars(
             select(CanvasNode).where(
@@ -1064,13 +1005,31 @@ async def batch_delete_nodes(
             )
         )
     ).all()
+    if payload.expected:
+        await check_deletion(db, canvas, payload.expected, target_nodes, group_nodes, linked_edges)
+    deleted = [nd for nd in target_nodes if nd.id in del_id_set]
+    changed_frames, frame_urls = await detach_deleted_frames(db, canvas_id, deleted, linked_edges)
+
+    del_edge_ids = [edge.id for edge in linked_edges]
+    if del_edge_ids:
+        await db.execute(
+            delete(CanvasEdge).where(
+                CanvasEdge.canvas_id == canvas_id,
+                CanvasEdge.id.in_(del_edge_ids),
+            )
+        )
+
+    # Incident edges belong to graph undo. After they have been removed,
+    # cancel dependent work and prune any remaining task-owned automatic links.
+    cancelled_task_ids, task_events, wake_runs = await cancel_deleted_targets(db, canvas_id, del_ids, runs)
+
     original_groups = {}
     for g in group_nodes:
         gcfg = dict(g.config or {})
         mids = gcfg.get("member_node_ids")
-        if isinstance(mids, list) and any(m in del_id_set for m in mids):
+        if isinstance(mids, list) and any(isinstance(m, str) and m in del_id_set for m in mids):
             original_groups[g.id] = mids
-            gcfg["member_node_ids"] = [m for m in mids if m not in del_id_set]
+            gcfg["member_node_ids"] = [m for m in mids if not isinstance(m, str) or m not in del_id_set]
             g.config = gcfg
             flag_modified(g, "config")
 
@@ -1079,9 +1038,10 @@ async def batch_delete_nodes(
         payload.operation_id,
         canvas_id,
         current_user.id,
-        [nd for nd in target_nodes if nd.id in del_id_set],
+        deleted,
         linked_edges,
         original_groups,
+        frame_urls,
     )
     await db.execute(
         delete(CanvasNode).where(
@@ -1090,16 +1050,25 @@ async def batch_delete_nodes(
         )
     )
     canvas.updated_at = datetime.now(UTC)
-    await commit_edit(db, canvas_id, removed_nodes=del_ids, removed_edges=del_edge_ids)
+    changed_groups = [g for g in group_nodes if g.id in original_groups]
+    await commit_edit(
+        db,
+        canvas_id,
+        nodes=[*changed_frames, *changed_groups],
+        removed_nodes=del_ids,
+        removed_edges=del_edge_ids,
+        task_events=task_events,
+    )
 
     for tid in cancelled_task_ids:
         await _safe_set_task_cancelled(tid)
-    await _publish_cancelled_tasks_and_sync_run_costs(
-        db,
-        canvas_id=canvas_id,
-        cancelled_task_events=cancelled_task_events,
-        affected_run_ids=affected_run_ids,
-    )
+    if wake_runs:
+        from app.orchestration.task_executor import _try_wake_run_if_ready
+
+        for run_id in wake_runs:
+            # Worker recovery also handles a failed wake after commit.
+            with contextlib.suppress(Exception):
+                await _try_wake_run_if_ready(run_id)
 
     return BatchNodeDeleteResponse(
         deleted_ids=del_ids,
@@ -1149,8 +1118,7 @@ async def update_node(
     updates = payload.model_dump(exclude_unset=True)
     if _apply_node_patch_updates(node, updates):
         canvas.updated_at = datetime.now(UTC)
-        await commit_edit(db, canvas_id, nodes=[node])
-        await db.refresh(node)
+        return await _commit_node(db, canvas_id, node)
     return _node_read_stripped(node)
 
 
@@ -1192,9 +1160,18 @@ def _assert_edge_expected(edge: CanvasEdge, expected: dict[str, Any] | None) -> 
         raise HTTPException(409, "连线已被其他编辑修改，请同步后重试")
 
 
+async def _commit_node(db: AsyncSession, canvas_id: str, node: CanvasNode) -> NodeRead:
+    # Publication may yield long enough for a subsequent edit to replace or
+    # delete this row. Return the result of this request, captured under lock.
+    await db.flush()
+    result = _node_read_stripped(node)
+    await commit_edit(db, canvas_id, nodes=[node])
+    return result
+
+
 async def _commit_connection(
     db: AsyncSession, canvas_id: str, edge: CanvasEdge, payload: ConnectionChanges, old_target: str | None = None
-) -> None:
+) -> EdgeRead:
     """Commit a reconnect, frame swap and related target settings as a single edit."""
     nodes = []
     edges = [edge]
@@ -1225,7 +1202,10 @@ async def _commit_connection(
         other.edge_meta = {**(other.edge_meta or {}), "slot": slot}
         edges.append(other)
     await check_frame_slots(db, canvas_id, edges)
+    await db.flush()
+    result = EdgeRead.model_validate(edge)
     await commit_edit(db, canvas_id, nodes=nodes, edges=edges)
+    return result
 
 
 @router.post("/{canvas_id}/edges", response_model=EdgeRead, status_code=status.HTTP_201_CREATED)
@@ -1273,9 +1253,7 @@ async def create_edge(
     )
     canvas.updated_at = datetime.now(UTC)
     db.add(edge)
-    await _commit_connection(db, canvas_id, edge, payload)
-    await db.refresh(edge)
-    return EdgeRead.model_validate(edge)
+    return await _commit_connection(db, canvas_id, edge, payload)
 
 
 @router.patch("/{canvas_id}/edges/{edge_id}", response_model=EdgeRead)
@@ -1333,9 +1311,7 @@ async def update_edge(
     for field_name, value in updates.items():
         setattr(edge, field_name, value)
     canvas.updated_at = datetime.now(UTC)
-    await _commit_connection(db, canvas_id, edge, payload, old_target)
-    await db.refresh(edge)
-    return EdgeRead.model_validate(edge)
+    return await _commit_connection(db, canvas_id, edge, payload, old_target)
 
 
 @router.delete("/{canvas_id}/edges/{edge_id}", status_code=status.HTTP_204_NO_CONTENT)

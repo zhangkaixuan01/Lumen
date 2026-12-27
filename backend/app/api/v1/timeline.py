@@ -56,6 +56,7 @@ from app.services.rough_cut import (
     build_timeline_node_config,
 )
 from app.services.sfx_catalog import resolve_sfx, resolve_sfx_path
+from app.services.subtitle_timing import validate_caption_body
 from app.services.timeline_jobs import (
     create_and_enqueue_timeline_job,
     get_timeline_job_state,
@@ -122,10 +123,13 @@ class TimelineExportProjectRequest(BaseModel):
     title: str | None = Field(default=None, max_length=200)
 
 
-def _parse_and_resolve_spec(raw_spec: dict[str, Any]) -> TimelineSpec:
+def _parse_and_resolve_spec(raw_spec: dict[str, Any], *, exporting: bool = False, srt: bool = False) -> TimelineSpec:
     try:
         spec, _ = normalize_timeline_spec(raw_spec)
         spec, _ = resolve_timeline_anchors(spec)
+        if spec.subtitle and (srt or (exporting and spec.subtitle.enabled)):
+            for cue in spec.subtitle.cues:
+                validate_caption_body(cue.text)
         return spec
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -353,7 +357,7 @@ async def enqueue_canvas_timeline_render(
     else:
         await get_accessible_canvas(db, canvas_id, current_user.id)
 
-    spec = _parse_and_resolve_spec(payload.timeline_spec)
+    spec = _parse_and_resolve_spec(payload.timeline_spec, exporting=True)
 
     target_nid = (payload.target_node_id or "").strip() or None
     if payload.quality != "proxy" and payload.save_mode == "update_node" and not target_nid:
@@ -810,7 +814,8 @@ async def export_canvas_timeline_project(
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     await get_accessible_canvas(db, canvas_id, current_user.id)
-    spec = _parse_and_resolve_spec(payload.timeline_spec)
+    # Both bundle and standalone exports include the SRT, even when preview subtitles are hidden.
+    spec = _parse_and_resolve_spec(payload.timeline_spec, exporting=True, srt=True)
 
     if payload.format == "srt":
         await release_readonly_tx(db)

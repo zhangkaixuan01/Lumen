@@ -21,6 +21,7 @@ from pydantic_ai.models.openai import OpenAIResponsesModel
 from pydantic_ai.providers.deepseek import DeepSeekProvider
 
 from app.core.config import Settings
+from app.providers._async_utils import before_submission
 from app.providers.base import (
     LLMProvider,
     TextGenerationRequest,
@@ -573,6 +574,14 @@ class DeepSeekLLMProvider(LLMProvider):
             input_payload={"image_count": len(valid_urls), "image_urls": valid_urls},
             params={"reasoning_effort": "none", "max_output_tokens": 512},
         )
+        # The nested audit may wait on SQL. A rejected dispatch must stop
+        # both the paid caption request and the subsequent text request.
+        try:
+            await before_submission()
+        except (Exception, asyncio.CancelledError) as exc:
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await audit.finish(status="cancelled", error=exc)
+            raise
         try:
             flash_content: list[dict[str, Any]] = [{"type": "input_image", "image_url": u} for u in valid_urls]
             flash_content.append(
@@ -668,6 +677,7 @@ class DeepSeekLLMProvider(LLMProvider):
                 effective_prompt = f"[上游参考图视觉摘要]\n{vision_summary}\n\n{req.prompt}"
         user_content.append({"type": "input_text", "text": effective_prompt})
 
+        await before_submission()
         response = await self._get_client().responses.create(
             model=req.model_id,
             instructions=req.system_prompt or None,
@@ -696,9 +706,16 @@ class DeepSeekLLMProvider(LLMProvider):
         usage_obj = getattr(response, "usage", None)
         usage = usage_obj.model_dump() if hasattr(usage_obj, "model_dump") else {}
 
+        details = (
+            response.get("incomplete_details")
+            if isinstance(response, dict)
+            else getattr(response, "incomplete_details", None)
+        )
+        reason = details.get("reason") if isinstance(details, dict) else getattr(details, "reason", None)
         return TextGenerationResult(
             provider=self.provider_name,
             model_id=req.model_id,
+            finish_reason=coerce_enum_str(reason) or None,
             text=out_text,
             reasoning="\n".join(p for p in reasoning_parts if p) or None,
             usage=usage,

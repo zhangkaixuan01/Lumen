@@ -1,4 +1,5 @@
 import { safeStorageGet } from '@/lib/safeStorage';
+import { getAuthState } from '@/store/authAccess';
 
 export { getClientId } from '@/lib/clientId';
 
@@ -13,8 +14,22 @@ export function wsBaseUrl(): string {
   return `${proto}//${window.location.host}${API_BASE}`;
 }
 
+export function storedSessionToken(): string | null {
+  const value = safeStorageGet(TOKEN_STORAGE_KEY);
+  return value?.trim() ? value : null;
+}
+
+// Storage belongs to the whole origin. A tab must never borrow another tab's
+// identity while its own forms, queues and streams still belong to the old one.
+export function currentSessionToken(): string | null | undefined {
+  const session = getAuthState();
+  const token = storedSessionToken();
+  return session && session.token !== token ? undefined : token;
+}
+
 export function authHeaders(extra?: Record<string, string>): Record<string, string> {
-  const token = safeStorageGet(TOKEN_STORAGE_KEY);
+  const token = currentSessionToken();
+  if (token === undefined) throw new Error('登录状态已变更，请刷新后重试');
   return {
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
     ...extra,

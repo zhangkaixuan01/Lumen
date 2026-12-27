@@ -20,14 +20,15 @@ from urllib.parse import urlparse
 
 import httpx
 
+from app.core.audio_limits import MINIMAX_SPEECH
 from app.core.config import Settings
-from app.core.model_catalog import MINIMAX_SPEECH_MAX_CHARACTERS
 from app.core.pricing import estimate_minimax_speech_characters
 from app.providers._async_utils import (
     _close_client_safely,
     _current_loop_id,
     _parse_bool,
     _safe_progress,
+    before_submission,
     retire_replaced_client,
 )
 from app.providers._async_utils import (
@@ -599,8 +600,7 @@ class MiniMaxAudioProvider(AudioProvider):
         clean_text = str(req.text or "").strip()
         if not clean_text:
             raise ValueError("MiniMax Speech 2.8 语音合成文本不能为空")
-        if len(clean_text) > MINIMAX_SPEECH_MAX_CHARACTERS:
-            raise ValueError(f"MiniMax Speech 单次朗读最多 {MINIMAX_SPEECH_MAX_CHARACTERS} 字符，请拆分台词后重试。")
+        MINIMAX_SPEECH.check(clean_text)
 
         params = dict(req.params or {})
         eff_voice_id = resolve_minimax_voice_id(req.voice_id or str(params.get("voice_id") or ""))
@@ -677,6 +677,7 @@ class MiniMaxAudioProvider(AudioProvider):
 
         async with self._borrow_http_client(timeout=300.0) as client:
             try:
+                await before_submission()
                 resp = await client.post(url, headers=headers, json=payload)
             except httpx.HTTPError as exc:
                 raise RuntimeError(f"连接 MiniMax 音乐生成服务失败（{root_url}）：{exc}") from exc
@@ -698,6 +699,7 @@ class MiniMaxAudioProvider(AudioProvider):
                 ):
                     fallback_payload = {**payload, "model": "music-2.5"}
                     try:
+                        await before_submission()
                         resp = await client.post(url, headers=headers, json=fallback_payload)
                     except httpx.HTTPError as exc:
                         raise RuntimeError(f"连接 MiniMax 音乐生成服务失败（{root_url}）：{exc}") from exc
@@ -783,6 +785,7 @@ class MiniMaxAudioProvider(AudioProvider):
 
         async with self._borrow_http_client(timeout=180.0) as client:
             try:
+                await before_submission()
                 resp = await client.post(url, headers=headers, json=payload)
             except httpx.HTTPError as exc:
                 raise RuntimeError(f"连接 MiniMax 语音合成服务失败（{root_url}）：{exc}") from exc

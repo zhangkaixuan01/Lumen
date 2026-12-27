@@ -295,10 +295,13 @@ async def test_reopened_metered_vendor_poll_does_not_erase_or_double_charge(ledg
         db.add(task("r", "t", "running", 0.48))
         await db.commit()
     context = dict(category="video", provider="volcengine", model_id="doubao-seedance-2-5-flash", task_item_id="t")
-    handle = await usage_audit.begin_audit(**context, run_id="r")
+    handle = await usage_audit.begin_audit(**context, run_id="r", params={"duration": 4})
     await handle.finish(status="failed", vendor_task_id="v", usage={"completion_tokens": 38830})
     for outcome in ("failed", "success"):
-        resumed = await usage_audit.resume_audit_by_vendor_task(**context, vendor_task_id="v", run_id="r")
+        resumed = await usage_audit.resume_audit_by_vendor_task(
+            **context, vendor_task_id="v", run_id="r", params={"duration": 30}
+        )
+        assert resumed.params["duration"] == 4
         assert resumed.audit_id == handle.audit_id
         async with ledger() as db:
             cost = RunCostTracker()
@@ -310,6 +313,7 @@ async def test_reopened_metered_vendor_poll_does_not_erase_or_double_charge(ledg
             row = (await db.scalars(select(UsageAuditLog))).one()
             assert row.status == outcome
             assert row.vendor_usage == {"completion_tokens": 38830}
+            assert row.pricing_detail["version"] == usage_audit.PRICING_VERSION
             assert row.cost_cny == Decimal("1.43671") and row.cost_basis == "exact_usage"
 
 
@@ -379,3 +383,31 @@ async def test_background_completion_replaces_pending_counts_in_reply_and_live_e
             == {"completed": 1}
         )
         assert "生成成功 1" in meta["folded_action_log"] and "未结束" not in meta["folded_action_log"]
+
+
+async def test_long_run_projects_only_billing_fields_and_skips_one_reservation(ledger):
+    from sqlalchemy import event
+
+    async with ledger() as db:
+        db.add(AgentRun(id="many", canvas_id="c", goal="test"))
+        await db.flush()
+        for index in range(200):
+            db.add(task("many", str(index), "ready", 1, awaiting_approval=index % 2 == 1, debug="x" * 8192))
+        await db.commit()
+
+    queries = []
+    async with ledger() as db:
+
+        def collect(conn, cursor, statement, params, ctx, many):
+            queries.append(statement)
+
+        event.listen(db.bind.sync_engine, "before_cursor_execute", collect)
+        cost = RunCostTracker()
+        try:
+            await refresh_run_cost(db, "many", cost, replacing_task_id="0")
+        finally:
+            event.remove(db.bind.sync_engine, "before_cursor_execute", collect)
+        assert cost.reserved_cny == 99
+        assert len(queries) == 2
+        assert queries[1].upper().count("JSON_EXTRACT") == 2
+        assert "result_payload AS" not in queries[1]

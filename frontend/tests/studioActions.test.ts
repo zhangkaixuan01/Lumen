@@ -5,7 +5,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { executeNodeDirect, readDirectJobs, UnconfirmedSubmission } from '@/api/canvasElements';
 import { uploadAssetFile } from '@/api';
 import { prepareDraftUpscale } from '@/components/canvas/nodes/videoDraftActions';
-import { uploadTimedMedia } from '@/components/canvas/nodes/shared/uploadTimedMedia';
+import { uploadNodeMedia } from '@/components/canvas/nodes/shared/uploadNodeMedia';
 import { fetchCanvasDetail } from '@/api/workspace';
 import { queueNodeWrites, waitForNodeWrites } from '@/store/canvasMutationQueue';
 import { canvasModuleBag, nodePatchQueue } from '@/store/canvasSession';
@@ -276,7 +276,7 @@ it.each(['audio', 'video'] as const)('preserves the %s upload across an idle sna
     mock.state.nodes[0].data = { ...initial, title: 'remote', output: { active_version: 2 } };
     return { id: 'item', url: '/media', thumbnail_url: '/thumb', duration: 3 };
   });
-  await uploadTimedMedia('n', initial, new File(['data'], 'source'), modality === 'audio' ? async () => 5 : undefined);
+  await uploadNodeMedia('n', initial, new File(['data'], 'source'), modality === 'audio' ? async () => 5 : undefined);
   expect(mock.state.updateNodeData).toHaveBeenCalledExactlyOnceWith('n', expect.objectContaining({
     output: expect.objectContaining({ active_version: 3, duration: modality === 'audio' ? 5 : 3 }),
   }), true, { rethrow: true });
@@ -293,9 +293,9 @@ it.each(['audio', 'video'] as const)('never saves an older %s upload after a new
     await wait;
     return { id: 'old', url: '/old', thumbnail_url: '/old-thumb', duration: 3 };
   }).mockResolvedValueOnce({ id: 'new', url: '/new', thumbnail_url: '/thumb', duration: 3 });
-  const first = uploadTimedMedia('n', initial, new File(['a'], 'old'));
+  const first = uploadNodeMedia('n', initial, new File(['a'], 'old'));
   mock.runtime.nodeRuntime = { n: { status: 'idle', progress: 0 } };
-  await uploadTimedMedia('n', initial, new File(['b'], 'new'));
+  await uploadNodeMedia('n', initial, new File(['b'], 'new'));
   resume();
   await first;
   expect(mock.state.updateNodeData).toHaveBeenCalledTimes(1);
@@ -367,7 +367,7 @@ it.each(['permission', 'reopen'])('discards a late video upload after %s', async
     else canvasModuleBag.canvasEpoch += 2;
     return { id: 'late', url: '/late', thumbnail_url: '/thumb', duration: 3 };
   });
-  await uploadTimedMedia('n', data, new File(['data'], 'late.mp4'));
+  await uploadNodeMedia('n', data, new File(['data'], 'late.mp4'));
   expect(mock.state.updateNodeData).not.toHaveBeenCalled();
 });
 
@@ -376,7 +376,7 @@ it('clears the active paid task on upload while keeping prior video versions', a
   const earlier = { version: 1, prompt: 'p', created_at: 'today', vendor_task_id: 'source' };
   mock.state.nodes[0].data = { ...data, output: { ...data.output, versions: [earlier] } };
   vi.mocked(uploadAssetFile).mockResolvedValueOnce({ id: 'new', url: '/new', thumbnail_url: '/thumb', duration: 3 });
-  await uploadTimedMedia('n', data, new File(['a'], 'new.mp4'));
+  await uploadNodeMedia('n', data, new File(['a'], 'new.mp4'));
   const patch = mock.state.updateNodeData.mock.calls[0][1];
   expect(patch.params).not.toHaveProperty('draft_task_id');
   expect(patch.output).not.toHaveProperty('vendor_task_id');
@@ -410,4 +410,32 @@ it('allows retry only for a restored upscale with the same sample and model', ()
   expect(attempt.canRetry()).toBe(false);
   mock.state.nodes[0].data = { ...restored, output: { ...saved.output, active_version: 3, vendor_task_id: 'other' } };
   expect(attempt.canRetry()).toBe(false);
+});
+
+it.each(['image', 'video', 'audio'] as const)('isolates %s upload metadata from every earlier version', async modality => {
+  const first = {
+    version: 1, created_at: 'today', prompt: 'old prompt', url: '/old',
+    source: 'generated', asset_id: 'old', last_frame_url: '/old.png', object_key: 'old',
+    duration: 9, fps: 60, transcript: 'old transcript', subtitle_text: 'old captions',
+    track_type: 'voice', voice_clone_id: 'old-voice', vendor_task_id: 'old-task',
+  };
+  const initial = {
+    title: 'node', prompt: '', modality, executionMode: 'manual' as const,
+    output: { ...first, active_version: 1, versions: [first], versions_trimmed: true, versions_count: 8 },
+  };
+  mock.state.nodes[0].data = initial;
+  vi.mocked(uploadAssetFile).mockResolvedValueOnce({
+    id: 'new', url: '/new', thumbnail_url: '/thumb', width: 900, height: 1600,
+  });
+  await uploadNodeMedia('n', initial, new File(['x'], 'new'));
+  const output = mock.state.updateNodeData.mock.calls[0][1].output;
+  expect(output).toMatchObject({ active_version: 9, versions_trimmed: true, asset_id: 'new', url: '/new' });
+  expect(output.versions[0]).toEqual(first);
+  expect(output.versions[1]).toMatchObject({
+    source: 'upload', version: 9, asset_id: 'new', width: 900, height: 1600, ratio: '9:16',
+  });
+  for (const key of ['object_key','last_frame_url','transcript','subtitle_text','track_type','duration','fps','voice_clone_id','vendor_task_id']) {
+    expect(output).not.toHaveProperty(key);
+    expect(output.versions[1]).not.toHaveProperty(key);
+  }
 });

@@ -71,6 +71,7 @@ export function AuthPage() {
       }
     }
 
+    const previousToken = useAuthStore.getState().token;
     setSubmitting(true);
     let authRes: Awaited<ReturnType<typeof loginUser>>;
     try {
@@ -90,7 +91,15 @@ export function AuthPage() {
       return;
     }
 
+    if (useAuthStore.getState().token !== previousToken) {
+      setSubmitting(false);
+      return;
+    }
     setSession(authRes.access_token, authRes.user);
+    if (useAuthStore.getState().token !== authRes.access_token) {
+      setSubmitting(false);
+      return;
+    }
 
     // If initial password change is required, preserve pendingIntent and defer protected APIs
     // until ForceChangePasswordModal completes.

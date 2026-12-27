@@ -1,4 +1,5 @@
-import { stopReceptionRunApi, triggerReceptionRun } from '@/api/agentRuns';
+import { getSessionGeneration } from '@/store/useNavigationStore';
+import { resolveRunFocus, stopReceptionRunApi, triggerReceptionRun } from '@/api/agentRuns';
 import {
   isAgentProviderConfigured,
   isVolcengineAgentModel,
@@ -101,6 +102,7 @@ export async function dispatchCommentsToAgent(
     rt.showToast('当前画布为只读浏览模式', 'warning');
     return { dispatched: false };
   }
+  const submissionSession = getSessionGeneration();
   const originCanvasId = canvasState.activeCanvasId;
   if (!originCanvasId) return { dispatched: false };
 
@@ -187,8 +189,11 @@ export async function dispatchCommentsToAgent(
         hasQueuedOnThread),
   );
 
-  rt.setLastSubmittedPrompt({
+  const focusedNodeIds = resolveRunFocus(selectedNodeIds);
+  rt.rememberPrompt({
+    canvasId: originCanvasId, threadId: targetTid, launchId,
     text: promptText,
+    focusedNodeIds,
     selectedNodeIds,
     pointAnchor: pointAnchor ?? undefined,
     commentIds,
@@ -222,7 +227,7 @@ export async function dispatchCommentsToAgent(
     await flushPendingNodeMutations(selectedNodeIds.length > 0 ? selectedNodeIds : undefined);
     const canvasAfterFlush = useCanvasStore.getState();
     const rtAfterFlush = useRuntimeStore.getState();
-    if (canvasAfterFlush.activeCanvasId !== originCanvasId) {
+    if (submissionSession !== getSessionGeneration() || canvasAfterFlush.activeCanvasId !== originCanvasId) {
       return { dispatched: false };
     }
     if (rtAfterFlush.isPendingLaunchCancelled(launchKey, launchId)) {
@@ -244,6 +249,7 @@ export async function dispatchCommentsToAgent(
     );
     const res = await triggerReceptionRun(originCanvasId, promptText, {
       threadId: targetTid || undefined,
+      focusedNodeIds,
       selectedNodeIds,
       generationMode,
       commentIds,
@@ -251,8 +257,10 @@ export async function dispatchCommentsToAgent(
       viewportRect,
     });
 
+    if (submissionSession !== getSessionGeneration()) return { dispatched: false };
     const resolvedTid = res.thread_id || targetTid;
     const rtNow = useRuntimeStore.getState();
+    rtNow.bindPromptRun(launchId, res);
     const launchCancelled =
       rtNow.isPendingLaunchCancelled(launchKey, launchId) ||
       Boolean(
@@ -317,7 +325,7 @@ export async function dispatchCommentsToAgent(
       status: res.status,
     };
   } catch (err) {
-    if (useCanvasStore.getState().activeCanvasId !== originCanvasId) {
+    if (submissionSession !== getSessionGeneration() || useCanvasStore.getState().activeCanvasId !== originCanvasId) {
       return { dispatched: false };
     }
     const rtErr = useRuntimeStore.getState();
@@ -329,7 +337,7 @@ export async function dispatchCommentsToAgent(
     }
     const msg = err instanceof Error ? err.message : '交给 Agent 处理失败';
     rtErr.showToast(msg, 'warning');
-    rtErr.setComposerBanner({ kind: 'error', text: msg });
+    rtErr.setComposerBanner({ kind: 'error', retry: { launchId }, text: msg });
     return { dispatched: false };
   } finally {
     onFinish?.();

@@ -80,6 +80,7 @@ from app.core.canvas_values import _safe_float as _safe_float
 from app.core.canvas_values import _safe_int as _safe_int
 from app.core.canvas_values import _safe_opt_float as _safe_opt_float
 from app.core.events import CanvasEvent
+from app.core.media_versions import VERSIONED_MEDIA_OUTPUT_KEYS as VERSIONED_MEDIA_OUTPUT_KEYS
 from app.core.model_catalog import _ALL_MODEL_LABELS as _ALL_MODEL_LABELS
 from app.core.model_catalog import _ALLOWED_PROVIDER_PREFIXES_BY_MODALITY as _ALLOWED_PROVIDER_PREFIXES_BY_MODALITY
 from app.core.model_catalog import _KLING_RATIO_CLAMP_MAP as _KLING_RATIO_CLAMP_MAP
@@ -155,44 +156,6 @@ PIN_COLOR_SYNONYMS: dict[str, str] = {
     "待返工": "rose",
     "作废": "rose",
 }
-VERSIONED_MEDIA_OUTPUT_KEYS = (
-    "url",
-    "thumbnail_url",
-    "object_key",
-    "asset_id",
-    "last_frame_url",
-    "extra_image_urls",
-    "prompt",
-    "text",
-    "transcript",
-    "mime_type",
-    "model_id",
-    "ratio",
-    "resolution",
-    "duration",
-    "width",
-    "height",
-    "size_bytes",
-    "seed",
-    "vendor_task_id",
-    "is_draft",
-    "track_type",
-    "track_description",
-    "dubbed_video_url",
-    "subtitle",
-    "subtitle_srt",
-    "subtitle_source_srt",
-    "web_search_calls",
-    "layers_manifest",
-    "z_index",
-    "layer_name",
-    "layer_description",
-    "bounding_box",
-    "text_recognition",
-    "source",
-    "generation_provider",
-    "voice_clone_id",
-)
 
 
 def normalize_pin_colors(raw_colors: Any) -> tuple[list[str], list[str]]:

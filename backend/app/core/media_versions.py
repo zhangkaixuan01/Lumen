@@ -1,0 +1,147 @@
+"""Project an immutable version onto the active output in every editing path."""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from app.core.canvas_values import _safe_int
+
+VERSIONED_MEDIA_OUTPUT_KEYS = (
+    "url",
+    "thumbnail_url",
+    "object_key",
+    "asset_id",
+    "last_frame_url",
+    "extra_image_urls",
+    "prompt",
+    "text",
+    "transcript",
+    "mime_type",
+    "model_id",
+    "ratio",
+    "resolution",
+    "duration",
+    "width",
+    "height",
+    "size_bytes",
+    "seed",
+    "vendor_task_id",
+    "is_draft",
+    "track_type",
+    "track_description",
+    "dubbed_video_url",
+    "subtitle",
+    "subtitle_error",
+    "subtitle_srt",
+    "subtitle_source_srt",
+    "subtitle_text",
+    "subtitle_srt_url",
+    "subtitle_source_srt_url",
+    "audio_clip_processed",
+    "transcript_reference",
+    "web_search_calls",
+    "layers_manifest",
+    "z_index",
+    "layer_name",
+    "layer_description",
+    "bounding_box",
+    "text_recognition",
+    "source",
+    "generation_provider",
+    "voice_clone_id",
+    "is_uploaded",
+    "output_format",
+    "first_frame_url",
+    "reasoning",
+    "storage_provider",
+    "fps",
+)
+
+
+def _version_source(chosen: dict[str, Any]) -> str | None:
+    source = chosen.get("source")
+    if source in ("upload", "generated"):
+        return source
+    if isinstance(chosen.get("is_uploaded"), bool):
+        return "upload" if chosen["is_uploaded"] else "generated"
+    if re.match(r"^(本地上传|拖入上传|粘贴上传|上传素材|本地导入)\s*[:：]", str(chosen.get("prompt") or "")):
+        return "upload"
+    if chosen.get("generation_provider") or chosen.get("model_id") or chosen.get("vendor_task_id"):
+        return "generated"
+    return None
+
+
+def _project_version(output: dict[str, Any], chosen: dict[str, Any], number: int | None) -> str | None:
+    """The selected version owns file metadata. Keep node-wide associations intact."""
+    old_url = output.get("url")
+    for key in VERSIONED_MEDIA_OUTPUT_KEYS:
+        if key in chosen:
+            output[key] = chosen[key]
+        else:
+            output.pop(key, None)
+    if number is not None:
+        output["active_version"] = number
+    version_id = str(chosen.get("id") or "").strip()
+    if version_id:
+        output["active_version_id"] = version_id
+    else:
+        output.pop("active_version_id", None)
+    output.pop("error", None)
+    if old_url != output.get("url"):
+        for key in ("media_caption", "media_caption_url", "media_caption_source"):
+            output.pop(key, None)
+    source = _version_source(chosen)
+    if source:
+        output["source"] = source
+    return source
+
+
+def append_edit(
+    output: dict[str, Any],
+    entry: dict[str, Any],
+    previous: int | None,
+    *,
+    keep: tuple[str, ...] = (),
+    limit: int | None = None,
+) -> int:
+    """Append above the whole history, even after selecting an older version.
+
+    A local edit has no claim on a previous paid task, draft ID or cached
+    subtitle. Callers may explicitly carry over unchanged track/layer metadata.
+    """
+    history = [v for v in output.get("versions") or [] if isinstance(v, dict)]
+    number = 1 + max(
+        previous or 0, _safe_int(output.get("active_version"), 0), *(_safe_int(v.get("version"), 0) for v in history)
+    )
+    for key in keep:
+        if key in output:
+            entry.setdefault(key, output[key])
+    entry["version"] = number
+    history.append(entry)
+    _project_version(output, entry, number)
+    output["versions"] = history[-limit:] if limit and limit > 0 else history
+    output["error"] = None
+    for key in ("versions_trimmed", "versions_count", "versions_max_version"):
+        output.pop(key, None)
+    return number
+
+
+def activate_version(
+    output: dict[str, Any], chosen: dict[str, Any], number: int | None, config: dict[str, Any]
+) -> dict[str, Any]:
+    """Update a *copy* of output in place, returning the corresponding config."""
+    source = _project_version(output, chosen, number)
+    if not source:
+        return config
+    config = dict(config)
+    params = dict(config["params"]) if isinstance(config.get("params"), dict) else {}
+    for target in (params, config):
+        target.pop("source", None)
+        target.pop("is_uploaded", None)
+    if source == "upload":
+        params.update(source="upload", is_uploaded=True)
+        params.pop("draft_task_id", None)
+    if params or "params" in config:
+        config["params"] = params
+    return config

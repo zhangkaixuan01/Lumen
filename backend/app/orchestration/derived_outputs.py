@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -23,6 +24,7 @@ from app.orchestration.media_processing import _ratio_to_aspect_float
 from app.providers.volcengine.audio import (
     SEED_AUDIO_1_5_MODEL_ID,
 )
+from app.services.subtitle_timing import SubtitleTimingError, timed_cues
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +35,7 @@ class DerivedChanges:
     spawned_sub_edge: CanvasEdge | None = None
     updated_group_for_sub: CanvasNode | None = None
     pushed_nodes_for_sub: list[CanvasNode] = field(default_factory=list)
+    subtitle_edit: dict[str, Any] = field(default_factory=dict)
     updated_subtitle_group_before: dict[str, Any] | None = None
     spawned_layer_nodes: list[CanvasNode] = field(default_factory=list)
     spawned_layer_edges: list[CanvasEdge] = field(default_factory=list)
@@ -61,16 +64,29 @@ async def stage_subtitle(
     is_ark_audio_15: bool,
 ) -> CanvasNode:
     sub_source_text = str(result_entry.get("transcript") or "").strip() or prompt
-    sub_text = (
-        raw_audio_subtitle_srt
-        if raw_audio_subtitle_srt
-        else _build_subtitle_markdown(
+    try:
+        sub_text = raw_audio_subtitle_srt or _build_subtitle_markdown(
             sub_source_text,
             raw_subtitle=raw_audio_subtitle,
             total_duration=raw_audio_duration,
             strip_stage_directions=is_ark_audio_15,
         )
-    )
+        # Both language tracks start at zero, so validate them separately.
+        for track in re.split(r"(?m)^## (?:目标|源)语言字幕[ \t]*$", sub_text):
+            if track.strip() == "# 翻配双语字幕 (SRT)":
+                continue
+            if not timed_cues(track, _safe_num(raw_audio_duration, 0)):
+                raise SubtitleTimingError("缺少有效时间码", track)
+    except SubtitleTimingError as exc:
+        # A bad auxiliary track must not roll back a paid audio generation.
+        merged_output["subtitle_error"] = str(exc)
+        for version in merged_output.get("versions") or []:
+            if version.get("version") == merged_output.get("active_version"):
+                version["subtitle_error"] = str(exc)
+        node.output = dict(merged_output)
+        flag_modified(node, "output")
+        return node
+    merged_output.pop("subtitle_error", None)
     (
         node,
         changes.spawned_sub_node,
@@ -78,7 +94,7 @@ async def stage_subtitle(
         changes.updated_group_for_sub,
         changes.pushed_nodes_for_sub,
         changes.updated_subtitle_group_before,
-    ) = await _persist_audio_subtitle(db, node, merged_output, prompt, sub_text)
+    ) = await _persist_audio_subtitle(db, node, merged_output, prompt, sub_text, edit=changes.subtitle_edit)
     return node
 
 

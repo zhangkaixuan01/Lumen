@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import Float, ForeignKey, Index, Integer, String, Text, desc
+from sqlalchemy import BigInteger, Float, ForeignKey, Index, Integer, String, Text, desc
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import Base, JSONType, TimestampMixin, generate_id
@@ -158,4 +158,16 @@ class CanvasSyncRequest(TimestampMixin, Base):
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=lambda: generate_id("sync"))
     canvas_id: Mapped[str] = mapped_column(ForeignKey("canvases.id", ondelete="CASCADE"))
-    __table_args__ = (Index("ix_canvas_sync_requests_created_at", "created_at"),)
+    __table_args__ = (
+        Index("ix_canvas_sync_requests_created_at", "created_at"),
+        Index("ix_canvas_sync_requests_canvas_created", "canvas_id", "created_at"),
+    )
+
+
+class CanvasEditRevision(Base):
+    """Last manual graph edit committed per canvas. No row means revision zero."""
+
+    __tablename__ = "canvas_edit_revisions"
+
+    canvas_id: Mapped[str] = mapped_column(ForeignKey("canvases.id", ondelete="CASCADE"), primary_key=True)
+    revision: Mapped[int] = mapped_column(BigInteger, nullable=False)

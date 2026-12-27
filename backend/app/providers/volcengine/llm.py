@@ -16,6 +16,7 @@ from pydantic_ai.profiles.openai import OpenAIModelProfile
 from pydantic_ai.providers.openai import OpenAIProvider
 
 from app.core.config import Settings
+from app.providers._async_utils import before_submission
 from app.providers.base import (
     LLMProvider,
     TextGenerationRequest,
@@ -382,6 +383,7 @@ class VolcengineLLMProvider(LLMProvider):
             already_translated = False
             stream_request_id: str | None = None
             try:
+                await before_submission()
                 stream_resp = await self._get_ark().responses.create(**kwargs, stream=True)
                 if hasattr(stream_resp, "__aiter__"):
                     text_deltas: list[str] = []
@@ -643,6 +645,7 @@ class VolcengineLLMProvider(LLMProvider):
                     return TextGenerationResult(
                         provider=self.provider_name,
                         model_id=req.model_id,
+                        finish_reason=(inc_reason_str or "incomplete") if incomplete_response is not None else None,
                         text=text_out,
                         reasoning=reasoning_out or None,
                         usage=stream_usage,
@@ -661,6 +664,7 @@ class VolcengineLLMProvider(LLMProvider):
                 raise
         else:
             try:
+                await before_submission()
                 response = await self._get_ark().responses.create(**kwargs)
             except Exception as exc:
                 friendly = translate_volcengine_error(exc, model_id=req.model_id)
@@ -715,6 +719,7 @@ class VolcengineLLMProvider(LLMProvider):
         return TextGenerationResult(
             provider=self.provider_name,
             model_id=req.model_id,
+            finish_reason=(inc_reason_str or "incomplete") if status_low == "incomplete" else None,
             text=out_text,
             reasoning="\n".join(p for p in reasoning_parts if p) or None,
             usage=usage,

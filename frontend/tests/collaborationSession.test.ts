@@ -156,3 +156,138 @@ it('refresh requests during marks are merged and reconciled after commit', async
   await vi.waitFor(() => expect(inbox.getState().unreadCount).toBe(1));
   expect(fetch).toHaveBeenCalledOnce();
 });
+
+it('keeps the actual approval and scope on a stale reject and exposes both to listeners', async () => {
+  const n = { ...notice('ask'), payload: { resource_type: 'canvas', request_id: 'req' } };
+  inbox.setState({ items: [n], unreadCount: 1 });
+  vi.spyOn(api, 'resolveEditRequestApi').mockResolvedValue({
+    request_id: 'req', status: 'approved', grant_scope: 'folder',
+  });
+  const listener = vi.fn();
+  window.addEventListener('lumen:permissions-updated', listener, { once: true });
+  const actual = await inbox.getState().resolveRequestInline(n.id, 'req', 'reject');
+  expect(actual?.status).toBe('approved');
+  expect(inbox.getState().items[0].payload).toMatchObject({
+    request_status: 'approved', grant_scope: 'folder', resolved_scope: 'folder',
+  });
+  expect(inbox.getState().unreadCount).toBe(0);
+  expect(listener.mock.calls[0][0].detail).toMatchObject({ action: 'approve', grant_scope: 'folder' });
+});
+
+it('binds an upgrade to the displayed folder and does not infer a grant when already rejected', async () => {
+  inbox.setState({ items: [notice('ask')], unreadCount: 1 });
+  const post = vi.spyOn(api, 'resolveEditRequestApi').mockResolvedValue({
+    request_id: 'req', status: 'rejected', grant_scope: null,
+  });
+  await inbox.getState().resolveRequestInline('ask', 'req', 'approve', 'folder', 'original');
+  expect(post).toHaveBeenCalledWith('req', {
+    action: 'approve', grant_scope: 'folder', expected_folder_id: 'original',
+  });
+  expect(inbox.getState().items[0].payload).toMatchObject({
+    request_status: 'rejected', grant_scope: null, resolved_scope: null,
+  });
+});
+
+it('loads history and retries failed pages without losing the earlier page or double-counting it', async () => {
+  const cursor = { before_id: 'n', before_created_at: '2026-10-10T05:00:00Z' };
+  const page = vi.spyOn(api, 'fetchNotificationsApi')
+    .mockResolvedValueOnce({ items: [notice('a')], next_cursor: cursor, unread_count: 2 })
+    .mockRejectedValueOnce(new Error('offline'))
+    .mockResolvedValueOnce({ items: [notice('a'), notice('b')], unread_count: 2 });
+  await inbox.getState().refreshNotifications();
+  await inbox.getState().loadMore();
+  expect(inbox.getState()).toMatchObject({ items: [notice('a')], listError: 'more', nextCursor: cursor });
+  await inbox.getState().loadMore();
+  expect(page).toHaveBeenLastCalledWith(40, { cursor, unreadOnly: false });
+  expect(inbox.getState()).toMatchObject({ items: [notice('a'), notice('b')], listError: null, nextCursor: null });
+  vi.spyOn(api, 'markNotificationReadApi').mockResolvedValue(undefined);
+  await inbox.getState().markRead('b');
+  expect(inbox.getState().items[1].is_read).toBe(true);
+  expect(inbox.getState().unreadCount).toBe(1);
+});
+
+it('discards a late page when switching filters and removes read items from unread-only view', async () => {
+  const more = Promise.withResolvers<api.NotificationsListResponse>();
+  inbox.setState({ nextCursor: { before_id: 'n', before_created_at: '2026-10-10T05:00:00Z' } });
+  vi.spyOn(api, 'fetchNotificationsApi').mockReturnValueOnce(more.promise)
+    .mockResolvedValueOnce({ items: [notice('unread')], unread_count: 1 });
+  const old = inbox.getState().loadMore();
+  await inbox.getState().setUnreadOnly(true);
+  more.resolve({ items: [notice('stale')], unread_count: 2 });
+  await old;
+  expect(inbox.getState().items).toEqual([notice('unread')]);
+  vi.spyOn(api, 'markAllNotificationsReadApi').mockResolvedValue(undefined);
+  await inbox.getState().markAllRead();
+  expect(inbox.getState().items).toEqual([]);
+});
+
+it('coalesces team and permission frames, reuses counts and cancels pending refresh on logout', async () => {
+  vi.useFakeTimers();
+  const list = vi.spyOn(api, 'fetchNotificationsApi').mockResolvedValue({ items: [], unread_count: 0 });
+  const count = vi.spyOn(api, 'fetchUnreadNotificationCountApi').mockResolvedValue({ unread_count: 7 });
+  const load = vi.spyOn(api, 'fetchTeamsApi').mockResolvedValue([team('remaining')]);
+  const stream = vi.spyOn(api, 'subscribeNotificationStream').mockReturnValue(() => {});
+  const listener = vi.fn();
+  window.addEventListener('lumen:permissions-updated', listener);
+  try {
+    inbox.getState().startNotificationStream('a');
+    const emit = stream.mock.calls[0][0];
+    emit({ type: 'notification.sync', unread_count: 0 });
+    for (const reason of ['team_member_removed', 'team_deleted', 'edit_permission_revoked']) {
+      emit({ type: 'notification.updated', unread_count: 6, reason });
+    }
+    await vi.advanceTimersByTimeAsync(120);
+    expect(inbox.getState().unreadCount).toBe(6);
+    expect(count).not.toHaveBeenCalled();
+    expect(list).toHaveBeenCalledOnce();
+    expect(listener).toHaveBeenCalledOnce();
+    expect(load).toHaveBeenCalledOnce();
+    expect(teams.getState().activeTeamId).toBe('remaining');
+    emit({ type: 'notification.updated' });
+    emit({ type: 'notification.updated' });
+    await vi.advanceTimersByTimeAsync(120);
+    expect(count).toHaveBeenCalledOnce();
+    expect(inbox.getState().unreadCount).toBe(7);
+    emit({ type: 'notification.updated', reason: 'team_deleted' });
+    inbox.getState().resetNotifications();
+    await vi.advanceTimersByTimeAsync(120);
+    expect(load).toHaveBeenCalledOnce();
+    expect(listener).toHaveBeenCalledOnce();
+  } finally {
+    window.removeEventListener('lumen:permissions-updated', listener);
+    vi.useRealTimers();
+  }
+});
+
+it('preserves open history past 200 notifications when reconciling read receipts', async () => {
+  const items = Array.from({ length: 240 }, (_, i) => notice('item' + i));
+  inbox.setState({ items, unreadCount: items.length, bellOpen: true });
+  const cursor = { before_id: 'item199', before_created_at: '2026-11-01T03:00:00Z' };
+  const get = vi.spyOn(api, 'fetchNotificationsApi')
+    .mockResolvedValueOnce({ items: items.slice(0, 200), unread_count: 239, next_cursor: cursor })
+    .mockResolvedValueOnce({ items: items.slice(200).map((n) => n.id === 'item239' ? { ...n, is_read: true } : n) });
+  await inbox.getState().refreshNotifications();
+  expect(inbox.getState().items).toHaveLength(240);
+  expect(inbox.getState().items[239].is_read).toBe(true);
+  expect(get).toHaveBeenLastCalledWith(40, { cursor, unreadOnly: false });
+  expect(inbox.getState().unreadCount).toBe(239);
+});
+
+it('reconciles authoritative stream frames during a resolution without decrementing twice', async () => {
+  const pending = Promise.withResolvers<api.ResolveEditRequestResponse>();
+  const subscription = vi.spyOn(api, 'subscribeNotificationStream').mockReturnValue(() => {});
+  vi.spyOn(api, 'resolveEditRequestApi').mockReturnValueOnce(pending.promise);
+  const n = notice('ask');
+  vi.spyOn(api, 'fetchNotificationsApi')
+    .mockResolvedValueOnce({ items: [n], unread_count: 4 })
+    .mockResolvedValueOnce({ items: [{ ...n, is_read: true }], unread_count: 3 });
+  inbox.getState().startNotificationStream('a');
+  await vi.waitFor(() => expect(inbox.getState().unreadCount).toBe(4));
+  const approval = inbox.getState().resolveRequestInline('ask', 'req', 'approve');
+  subscription.mock.calls[0][0]({ type: 'notification.updated', unread_count: 3, reason: 'request_approved' });
+  pending.resolve({ request_id: 'req', status: 'approved', grant_scope: 'canvas' });
+  await approval;
+  expect(inbox.getState().unreadCount).toBe(3);
+  await Promise.resolve();
+  expect(inbox.getState().unreadCount).toBe(3);
+});

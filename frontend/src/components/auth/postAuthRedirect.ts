@@ -3,6 +3,7 @@ import {
   isVolcengineAgentModel,
 } from '@/config/agentPreferences';
 import { fetchProviderSettingsApi, mapProviderSettingsToRuntimeStatus } from '@/lib/api';
+import { captureProviderSession } from '@/api/settings';
 import { useAuthStore } from '@/store/useAuthStore';
 import { useNavigationStore } from '@/store/useNavigationStore';
 import { type AgentModelSpec, usePreferencesStore } from '@/store/usePreferencesStore';
@@ -24,6 +25,8 @@ export interface ContinueAfterAuthOptions {
  * and `ForceChangePasswordModal` (after clearing `must_change_password`).
  */
 export async function continueAfterAuth(opts: ContinueAfterAuthOptions = {}): Promise<void> {
+  const current = captureProviderSession();
+  if (!current()) return;
   const untitledCanvasTitle = opts.untitledCanvasTitle || '未命名画布';
   const createFailedToast = opts.createFailedToast || '创建画布失败，请重试';
 
@@ -43,6 +46,7 @@ export async function continueAfterAuth(opts: ContinueAfterAuthOptions = {}): Pr
     if (intent?.type === 'submit_prompt') {
       const runPromptContinuation = async () => {
         const { continuePromptIntoCanvas } = await import('@/lib/continueToCanvas');
+        if (!current()) return;
         await continuePromptIntoCanvas({
           prompt: intent.prompt,
           attachedName: intent.attachedName,
@@ -69,6 +73,7 @@ export async function continueAfterAuth(opts: ContinueAfterAuthOptions = {}): Pr
       let agentProviderReady = true;
       try {
         const prov = await fetchProviderSettingsApi();
+        if (!current()) return;
         const mapped = mapProviderSettingsToRuntimeStatus(prov);
         useRuntimeStore.getState().setProviderStatus(mapped);
         usePreferencesStore.getState().syncAgentModelForProviderStatus(mapped);
@@ -77,6 +82,7 @@ export async function continueAfterAuth(opts: ContinueAfterAuthOptions = {}): Pr
           : usePreferencesStore.getState().agentModel;
         agentProviderReady = isAgentProviderConfigured(effectiveAgentModel, mapped);
       } catch {
+        if (!current()) return;
         agentProviderReady = true;
       }
 
@@ -85,6 +91,7 @@ export async function continueAfterAuth(opts: ContinueAfterAuthOptions = {}): Pr
           try {
             await runPromptContinuation();
           } catch (err) {
+            if (!current()) return;
             useRuntimeStore
               .getState()
               .showToast(
@@ -131,6 +138,7 @@ export async function continueAfterAuth(opts: ContinueAfterAuthOptions = {}): Pr
         try {
           await openCanvasInWorkspace(intent.canvasId);
         } catch {
+          if (!current()) return;
           await createAndOpenCanvas({
             title: untitledCanvasTitle,
             spaceType: 'personal',
@@ -157,6 +165,7 @@ export async function continueAfterAuth(opts: ContinueAfterAuthOptions = {}): Pr
       }
     }
   } catch (err) {
+    if (!current()) return;
     useRuntimeStore
       .getState()
       .showToast(err instanceof Error ? err.message : createFailedToast, 'warning');

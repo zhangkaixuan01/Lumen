@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import math
 import re
 from datetime import UTC, datetime
 from typing import Any
@@ -14,11 +15,15 @@ from sqlalchemy.orm import load_only
 from sqlalchemy.orm.attributes import flag_modified
 from sqlalchemy.orm.exc import StaleDataError
 
+from app.agents.ops.event_snapshots import _node_snapshot
+from app.core.media_versions import append_edit
 from app.models.base import generate_id
 from app.models.canvas import CanvasEdge, CanvasNode
 from app.orchestration.generation_rules import _MAX_NODE_VERSIONS, _safe_num
 from app.orchestration.media_processing import _SUBTITLE_SRT_EXCERPT_CHARS, _SUBTITLE_SRT_INLINE_LIMIT_BYTES
+from app.services.subtitle_timing import SubtitleTimingError, _format_srt_ts
 from app.storage import StorageProvider
+from app.storage.media import upload_media_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -41,20 +46,12 @@ async def _maybe_offload_large_srt(
             filename=f"{node_id}_{suffix}.srt",
             content_type="text/plain; charset=utf-8",
         )
-        stored = await storage.put_bytes(raw_bytes, object_key=key, content_type="text/plain; charset=utf-8")
+        stored = await upload_media_bytes(storage, raw_bytes, object_key=key, content_type="text/plain; charset=utf-8")
         excerpt = srt_text[:_SUBTITLE_SRT_EXCERPT_CHARS].rstrip() + "\n\n... (完整 SRT 字幕已转存至 subtitle_srt_url)"
         return excerpt, stored.public_url
     except Exception as srt_exc:
         logger.warning("Failed offloading large SRT for node %s: %s", node_id, srt_exc)
         return srt_text[:_SUBTITLE_SRT_EXCERPT_CHARS], None
-
-
-def _format_srt_ts(sec: float) -> str:
-    total_ms = max(0, int(round(max(0.0, float(sec)) * 1000.0)))
-    h, rem_ms = divmod(total_ms, 3_600_000)
-    m, rem_ms = divmod(rem_ms, 60_000)
-    s, ms = divmod(rem_ms, 1_000)
-    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
 _SA15_CONSTRAINT_LINE_RE = re.compile(r"【[^】]*(?:录音约束|约束|朗读规则|整体要求)[^】]*】[^\n]*")
@@ -235,39 +232,53 @@ def _extract_dialogue_for_subtitle_fallback(text: str, *, force_strip: bool = Fa
     return "\n".join(stripped_lines).strip() or cleaned.strip() or raw
 
 
+def _subtitle_entries(raw: Any) -> list[Any]:
+    entries = (
+        (raw.get("sentences") or raw.get("utterances") or raw.get("segments") or raw.get("list"))
+        if isinstance(raw, dict)
+        else raw
+    )
+    return entries if isinstance(entries, list) else []
+
+
+def has_timed_raw_subtitle(raw: Any) -> bool:
+    return any(
+        isinstance(row, dict)
+        and str(row.get("text") or row.get("word") or "").strip()
+        and any(k in row for k in ("start_time", "begin_time", "end_time", "start", "end"))
+        for row in _subtitle_entries(raw)
+    )
+
+
 def _compact_audio_subtitle_payload(raw_subtitle: Any) -> dict[str, Any] | None:
-    """Persist a compact, version-safe `{"sentences": [...]}` payload from raw vendor subtitle metadata."""
-    entries: list[Any] = []
-    from_ms_key = False
-    if isinstance(raw_subtitle, list):
-        entries = raw_subtitle
-    elif isinstance(raw_subtitle, dict):
-        if raw_subtitle.get("sentences"):
-            entries = list(raw_subtitle["sentences"])
-            from_ms_key = True
-        elif raw_subtitle.get("utterances"):
-            entries = list(raw_subtitle["utterances"])
-            from_ms_key = True
-        else:
-            entries = list(raw_subtitle.get("segments") or raw_subtitle.get("list") or [])
+    """Keep incomplete native timings detectable after storage, without persisting invalid JSON."""
+    if not has_timed_raw_subtitle(raw_subtitle):
+        return None
+    from_ms_key = isinstance(raw_subtitle, dict) and (raw_subtitle.get("sentences") or raw_subtitle.get("utterances"))
     compact: list[dict[str, Any]] = []
-    for item in entries[:400]:
+
+    def stamp(value: Any) -> Any:
+        if isinstance(value, (int, float, str)) and not isinstance(value, bool):
+            if math.isfinite(_safe_num(value, math.nan)):
+                return value
+        return None
+
+    for item in _subtitle_entries(raw_subtitle):
         if not isinstance(item, dict):
             continue
         txt = str(item.get("text") or item.get("word") or "").strip()
         if not txt:
             continue
+        if len(compact) >= 400 or len(txt) > 400:
+            # Keep bounded metadata, never present a partial sentence list as a complete track.
+            return {"timing_error": "原生字幕过长，缓存不完整，请使用完整字幕或补充台词"}
         has_ms_field = any(k in item for k in ("start_time", "begin_time", "end_time"))
-        st = item.get("start_time", item.get("begin_time", item.get("start")))
-        ed = item.get("end_time", item.get("end"))
-        if st is None or ed is None:
-            continue
+        st = stamp(item.get("start_time", item.get("begin_time", item.get("start"))))
+        ed = stamp(item.get("end_time", item.get("end")))
         if from_ms_key or has_ms_field:
-            compact.append({"text": txt[:400], "start_time": st, "end_time": ed})
+            compact.append({"text": txt, "start_time": st, "end_time": ed})
         else:
-            compact.append({"text": txt[:400], "start": st, "end": ed})
-    if not compact:
-        return None
+            compact.append({"text": txt, "start": st, "end": ed})
     return {"sentences": compact} if (from_ms_key or "start_time" in compact[0]) else {"segments": compact}
 
 
@@ -291,19 +302,13 @@ def _build_subtitle_markdown(
     """Build timecoded SRT subtitle lines, preferring real Volcengine TTS sentence/utterance timestamps."""
     lines = ["# 音频字幕 (SRT 时间轴)\n"]
     segments: list[tuple[float, float, str]] = []
-    utterances: list[Any] = []
-    if isinstance(raw_subtitle, list):
-        utterances = raw_subtitle
-    elif isinstance(raw_subtitle, dict):
-        if raw_subtitle.get("sentences"):
-            utterances = list(raw_subtitle["sentences"])
-        elif raw_subtitle.get("utterances"):
-            utterances = list(raw_subtitle["utterances"])
-        else:
-            utterances = list(raw_subtitle.get("segments") or raw_subtitle.get("list") or [])
+    utterances = _subtitle_entries(raw_subtitle)
 
     tot_dur_hint = _safe_num(total_duration, 0.0)
 
+    # Validate *before* any lossy transformations. A malformed native track
+    # must not publish a credible-looking subset of the spoken words.
+    timed = has_timed_raw_subtitle(raw_subtitle)
     raw_entries: list[tuple[float, float, str, bool, bool]] = []
     for utt in utterances:
         if not isinstance(utt, dict):
@@ -314,12 +319,20 @@ def _build_subtitle_markdown(
         has_ms_field = any(k in utt for k in ("start_time", "begin_time", "end_time"))
         raw_start = utt.get("start_time", utt.get("begin_time", utt.get("start")))
         raw_end = utt.get("end_time", utt.get("end"))
-        if raw_start is not None and raw_end is not None:
-            st_f = _safe_num(raw_start, 0.0)
-            ed_f = _safe_num(raw_end, 0.0)
-            if ed_f > st_f:
-                is_int_pair = _is_raw_int_ts(raw_start) and _is_raw_int_ts(raw_end)
-                raw_entries.append((st_f, ed_f, seg_txt, has_ms_field, is_int_pair))
+        if timed:
+            st_f, ed_f = _safe_num(raw_start, -1.0), _safe_num(raw_end, -1.0)
+            if (
+                isinstance(raw_start, bool)
+                or isinstance(raw_end, bool)
+                or not math.isfinite(st_f)
+                or not math.isfinite(ed_f)
+                or st_f < 0
+                or ed_f <= st_f
+                or (raw_entries and st_f < raw_entries[-1][0])
+            ):
+                raise SubtitleTimingError("原生字幕起止时间无效或倒序", f"[{raw_start}-{raw_end}] {seg_txt}")
+            is_int_pair = _is_raw_int_ts(raw_start) and _is_raw_int_ts(raw_end)
+            raw_entries.append((st_f, ed_f, seg_txt, has_ms_field, is_int_pair))
 
     if raw_entries:
         max_raw_ts = max(max(st, ed) for st, ed, _, _, _ in raw_entries)
@@ -338,8 +351,9 @@ def _build_subtitle_markdown(
             if use_ms:
                 st_f /= 1000.0
                 ed_f /= 1000.0
-            if ed_f > st_f:
-                segments.append((st_f, ed_f, seg_txt))
+            if round(st_f * 1000) >= round(ed_f * 1000) or (tot_dur_hint > 0 and ed_f > tot_dur_hint + 0.05):
+                raise SubtitleTimingError("原生字幕时长无效", f"[{st_f}-{ed_f}] {seg_txt}")
+            segments.append((st_f, ed_f, seg_txt))
 
     if segments:
         for idx, (st_s, ed_s, seg_txt) in enumerate(segments, start=1):
@@ -379,8 +393,36 @@ def _build_subtitle_markdown(
     return "\n".join(lines)
 
 
+async def editable_linked_subtitle(db: AsyncSession, canvas_id: str, node_id: str) -> CanvasNode | None:
+    """Manual extraction and generation can update only an unlocked, idle subtitle on this canvas."""
+    rows = await db.scalars(
+        select(CanvasNode)
+        .join(CanvasEdge, CanvasEdge.target_node_id == CanvasNode.id)
+        .where(
+            CanvasEdge.canvas_id == canvas_id,
+            CanvasEdge.source_node_id == node_id,
+            CanvasNode.canvas_id == canvas_id,
+            CanvasNode.node_type == "text",
+            CanvasNode.title.contains("音频字幕"),
+        )
+        .order_by(CanvasNode.id)
+        .with_for_update(of=CanvasNode)
+        .execution_options(populate_existing=True)
+    )
+    for subtitle in rows:
+        if not (subtitle.config or {}).get("locked") and subtitle.status not in ("queued", "planning", "generating"):
+            return subtitle
+    return None
+
+
 async def _persist_audio_subtitle(
-    db: AsyncSession, node: CanvasNode, merged_output: dict[str, Any], prompt: str, sub_text: str
+    db: AsyncSession,
+    node: CanvasNode,
+    merged_output: dict[str, Any],
+    prompt: str,
+    sub_text: str,
+    *,
+    edit: dict[str, Any] | None = None,
 ) -> tuple[
     CanvasNode, CanvasNode | None, CanvasEdge | None, CanvasNode | None, list[CanvasNode], dict[str, Any] | None
 ]:
@@ -388,42 +430,32 @@ async def _persist_audio_subtitle(
     canvas_id, node_id = node.canvas_id, node.id
     spawned_sub_node = spawned_sub_edge = updated_group_for_sub = updated_subtitle_group_before = None
     pushed_nodes_for_sub = []
-    out_edges = list(
-        (
-            await db.scalars(
-                select(CanvasEdge).where(
-                    CanvasEdge.canvas_id == canvas_id,
-                    CanvasEdge.source_node_id == node_id,
-                )
-            )
-        ).all()
-    )
-    existing_sub: CanvasNode | None = None
-    for oe in out_edges:
-        cand_nd = await db.get(CanvasNode, oe.target_node_id)
-        if cand_nd and cand_nd.node_type == "text" and "音频字幕" in (cand_nd.title or ""):
-            existing_sub = cand_nd
-            break
-
+    existing_sub = await editable_linked_subtitle(db, canvas_id, node_id)
     if existing_sub is not None:
-        sub_ver = int(existing_sub.version or 1) + 1
+        snapshot = _node_snapshot(existing_sub)
         sub_out = dict(existing_sub.output or {})
-        sub_vers = list(sub_out.get("versions") or [])
-        sub_vers.append(
-            {
-                "version": sub_ver,
-                "prompt": "音频自动字幕",
-                "created_at": datetime.now(UTC).isoformat(),
-                "text": sub_text,
-            }
+        existing_sub.version = append_edit(
+            sub_out,
+            {"prompt": "音频自动字幕", "created_at": datetime.now(UTC).isoformat(), "text": sub_text},
+            existing_sub.version,
+            limit=_MAX_NODE_VERSIONS,
         )
-        sub_vers = sub_vers[-_MAX_NODE_VERSIONS:]
-        sub_out.update({"text": sub_text, "active_version": sub_ver, "versions": sub_vers})
         existing_sub.output = sub_out
-        existing_sub.version = sub_ver
         existing_sub.status = "done"
         existing_sub.summary = f"音频字幕: {prompt[:60]}"
         flag_modified(existing_sub, "output")
+        if edit is not None:
+            # Capture the guard before releasing the row lock. A subsequent
+            # collaborator's write must never become our undo baseline.
+            existing_sub.updated_at = datetime.now(UTC)
+            edit.update(
+                kind="update_node",
+                node_id=existing_sub.id,
+                title=existing_sub.title,
+                before=snapshot,
+                after_updated_at=existing_sub.updated_at.isoformat(),
+                after_version=existing_sub.version,
+            )
         spawned_sub_node = existing_sub
         merged_output["spawned_subtitle_node_id"] = existing_sub.id
         node.output = merged_output
@@ -467,7 +499,7 @@ async def _persist_audio_subtitle(
             id=sub_id,
             canvas_id=canvas_id,
             node_type="text",
-            title=f"{node.title or '音频'} · 音频字幕",
+            title=f"{(node.title or '音频')[:193]} · 音频字幕",
             status="done",
             execution_mode="manual",
             position_x=sub_x,

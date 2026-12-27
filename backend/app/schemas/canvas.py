@@ -7,7 +7,7 @@ import re
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 NodeType = Literal["text", "image", "video", "audio"]
 NodeStatus = Literal["idle", "queued", "planning", "generating", "needs_review", "done", "failed"]
@@ -137,10 +137,33 @@ class RestoreNodesRequest(BaseModel):
     operation_ids: list[str] = Field(min_length=1, max_length=100)
 
 
+class DeletionBaseline(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    purpose: Literal["delete", "cleanup", "history"]
+    nodes: dict[str, dict[str, Any]]
+    groups: dict[str, list[str]]
+    edges: dict[str, tuple[str, str, str | None]]
+
+
 class BatchNodeDeleteRequest(BaseModel):
     operation_id: str | None = Field(default=None, min_length=8, max_length=64)
-    node_ids: list[str] = Field(..., min_length=1, max_length=500)
+    node_ids: list[str] = Field(..., min_length=1, max_length=5000)
     force: bool = False
+    expected: DeletionBaseline | None = None
+
+    @model_validator(mode="after")
+    def validate_baseline(self) -> BatchNodeDeleteRequest:
+        if self.expected is None:
+            if len(self.node_ids) > 500:
+                raise ValueError("单次批量删除最多 500 个节点")
+        elif (
+            self.force
+            or set(self.node_ids) != set(self.expected.nodes)
+            or any(not nid or nid.strip() != nid for nid in self.node_ids)
+        ):
+            raise ValueError("删除条件必须与所选节点一致，且不可强制执行")
+        return self
 
 
 class BatchNodeDeleteResponse(BaseModel):

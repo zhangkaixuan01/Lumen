@@ -15,6 +15,7 @@ from typing import Any
 
 from app.core.config import Settings
 from app.core.model_params import parse_provider_flag as _parse_bool
+from app.providers._async_utils import before_submission
 from app.providers.base import (
     ImageGenerationRequest,
     ImageGenProvider,
@@ -491,6 +492,7 @@ class VolcengineImageProvider(ImageGenProvider):
         if on_progress:
             await on_progress(15, f"正在调用火山方舟 {req.model_id} 生图...")
 
+        await before_submission()
         kwargs = self.build_request_kwargs(req)
         try:
             response = await self._get_ark().images.generate(**kwargs)

@@ -6,7 +6,9 @@ import asyncio
 import contextlib
 import inspect
 import logging
+import math
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from typing import Any
 
 from app.core.model_params import parse_provider_flag
@@ -27,6 +29,19 @@ async def _raise_if_cancelled(
         from app.orchestration.direct_runner import ExecutionCancelledError
 
         raise ExecutionCancelledError(message)
+
+
+# Set by the orchestration layer. A normal poll may be allowed to land after
+# stop, but a new paid request (including a model fallback) never is.
+submission_guard: ContextVar[Callable[[], Awaitable[None]] | None] = ContextVar("submission_guard", default=None)
+
+
+async def before_submission(cancel_check: Callable[[], Awaitable[bool]] | None = None) -> None:
+    guard = submission_guard.get()
+    if guard is not None:
+        await guard()
+    else:
+        await _raise_if_cancelled(cancel_check)
 
 
 async def _safe_progress(
@@ -110,3 +125,17 @@ def retire_replaced_client(*clients: Any, owner_loop_id: int | None = None) -> N
                 res = fn()
                 if inspect.iscoroutine(res):
                     res.close()
+
+
+def reported_duration(*candidates: Any) -> float | None:
+    """Read a provider's duration, without passing request hints off as usage."""
+    for raw in candidates:
+        if raw is None or isinstance(raw, bool):
+            continue
+        try:
+            seconds = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(seconds) and seconds > 0:
+            return seconds
+    return None

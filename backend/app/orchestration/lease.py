@@ -7,12 +7,12 @@ import inspect
 import logging
 import re
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter
+from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter, ToolReturnPart
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
@@ -303,24 +303,13 @@ async def drain_queued_steers(
             if sdb is not db and sdb.in_transaction():
                 await sdb.rollback()
             return []
-        prior_in_flight = [dict(s) for s in list(sst.get("in_flight_steers") or []) if isinstance(s, dict)]
-        fresh_queued = [dict(s) for s in list(sst.get("queued_steers") or []) if isinstance(s, dict)]
-        if prior_in_flight or fresh_queued:
-            seen_mids: set[str] = set()
-            merged_steers: list[dict[str, Any]] = []
-            for item in [*prior_in_flight, *fresh_queued]:
-                mid = str(item.get("message_id") or "").strip()
-                if mid:
-                    if mid in seen_mids:
-                        continue
-                    seen_mids.add(mid)
-                merged_steers.append(item)
-            queued_steers_now = merged_steers
+        if sst.get("in_flight_steers") or sst.get("queued_steers"):
+            from app.agents.steer_state import claim_steers
+
+            queued_steers_now = claim_steers(sst, recover=True)
             canvas_id = sr.canvas_id
             thread_id = sr.thread_id
-            if fresh_queued or sst.get("in_flight_steers") != merged_steers:
-                sst["queued_steers"] = []
-                sst["in_flight_steers"] = merged_steers
+            if sst != sr.state:
                 sr.state = sst
                 flag_modified(sr, "state")
                 await sdb.commit()
@@ -592,6 +581,7 @@ async def _persist_run_state(
     approval_gate: ApprovalGate | None = None,
     meter: PendingMeter | None = None,
     make_reply: Callable[[AgentRun], Message | None] | None = None,
+    stage_followup: Callable[[AsyncSession, AgentRun], Awaitable[None]] | None = None,
     new_status: str | None = None,
     new_summary: str | None = None,
     throttler: DeltaStreamThrottler | None = None,
@@ -616,8 +606,20 @@ async def _persist_run_state(
         "waiting_generation",
         *TERMINAL_RUN_STATUSES,
     )
+    acked_tool_steers: set[str] = set()
     if not prune_messages and messages is not None:
         pruned = _call_prune_observations_for_deps(messages, deps)
+        receipts = getattr(deps, "tool_steer_receipts", None) or {}
+        if receipts:
+            returns = [
+                part.content
+                for message in pruned
+                for part in message.parts
+                if isinstance(part, ToolReturnPart) and isinstance(part.content, str)
+            ]
+            acked_tool_steers = {
+                mid for mid, suffix in receipts.items() if suffix and any(suffix in text for text in returns)
+            }
         dumped_messages_json = await asyncio.to_thread(_dump_messages_json_sync, pruned)
         if lease_epoch is not None and not persist_messages_to_db:
             new_cp_token = uuid.uuid4().hex[:16]
@@ -637,6 +639,14 @@ async def _persist_run_state(
     should_cleanup_orphan = saved_checkpoint_to_redis and bool(new_cp_token)
     try:
         async with _fresh_db_scope(deps.db) as sdb:
+            if stage_followup is not None:
+                # Match admission lock order. Concurrent messages either queue here or see the successor.
+                from app.models.thread import Thread
+                from app.services.canvas_lock import begin_sqlite_canvas_write
+
+                await begin_sqlite_canvas_write(sdb, deps.canvas_id)
+                thread_id = select(AgentRun.thread_id).where(AgentRun.id == run_id).scalar_subquery()
+                await sdb.scalar(select(Thread.id).where(Thread.id == thread_id).with_for_update())
             stmt = select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)
             if sdb.bind is not None and getattr(sdb.bind.dialect, "name", "") == "postgresql":
                 stmt = stmt.with_for_update()
@@ -832,6 +842,9 @@ async def _persist_run_state(
             )
             state["unapproved_spent_cny"] = round(float(getattr(deps, "unapproved_spent_cny", 0.0) or 0.0), 6)
             state["active_generation_task_ids"] = deps.active_generation_task_ids
+            state["promised_review_task_ids"] = [
+                tid for tid in getattr(deps, "promised_review_task_ids", ()) if tid in deps.active_generation_task_ids
+            ]
             state["waiting_approval_task_ids"] = deps.waiting_approval_task_ids
             state["node_retry_counts"] = deps.node_retry_counts
             state["node_aesthetic_reroll_counts"] = dict(getattr(deps, "node_aesthetic_reroll_counts", {}) or {})
@@ -848,9 +861,15 @@ async def _persist_run_state(
             state["repeat_tool_key"] = deps.repeat_tool_key
             state["repeat_tool_count"] = deps.repeat_tool_count
             state["latest_user_text"] = (deps.latest_user_text or "")[-4000:]
-            state["pending_wake_reason"] = None
-            state.pop("resume_prompt", None)
-            state.pop("in_flight_steers", None)
+            # A metadata-only tool checkpoint has not persisted its return or the live steer suffix.
+            if prune_messages or (messages and dumped_messages_json is not None):
+                state["pending_wake_reason"] = None
+                state.pop("resume_prompt", None)
+                pending = set(getattr(deps, "tool_steer_receipts", {}) or {}) - acked_tool_steers
+                in_flight = state.pop("in_flight_steers", None) or []
+                missing = [item for item in in_flight if item.get("message_id") in pending]
+                if missing and not prune_messages:
+                    state["in_flight_steers"] = missing
             if extra_state:
                 for k, v in extra_state.items():
                     if k == "queued_steers":
@@ -895,6 +914,9 @@ async def _persist_run_state(
                     if meter is not None:
                         await meter.stage(sdb, fresh.canvas_id, reply.thread_id)
                     sdb.add(reply)
+            if stage_followup is not None and state.get("queued_steers"):
+                await stage_followup(sdb, fresh)
+                state = fresh.state
             if lease_lost is not None and lease_lost.is_set():
                 await sdb.rollback()
                 return False, {}
@@ -911,6 +933,8 @@ async def _persist_run_state(
             except Exception:
                 pass
 
+    for mid in acked_tool_steers:
+        deps.tool_steer_receipts.pop(mid, None)
     seen_del_cps: set[tuple[int | None, str | None]] = set()
     for old_ep, old_tok in checkpoints_to_delete_after_commit:
         pair = (old_ep, old_tok)

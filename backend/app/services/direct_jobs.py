@@ -1,7 +1,9 @@
 """Ownership and recovery of manual jobs. Redis transports work, SQL owns the outcome."""
 
+import asyncio
 import hashlib
 import json
+import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -23,6 +25,8 @@ from app.orchestration.upstream_text import context_line
 from app.services.canvas_access import READONLY_CANVAS_DETAIL, find_accessible_node, resolve_canvas_access
 from app.services.canvas_delivery import reserve_sync
 
+logger = logging.getLogger(__name__)
+MAX_POLL_RESUMES = 2
 ACTIVE = ("queued", "running")
 QUEUE_TTL = timedelta(minutes=15)
 RETENTION = timedelta(days=7)
@@ -281,7 +285,7 @@ async def finish(db: AsyncSession, node: CanvasNode, job_id: str) -> bool:
             DirectJob.node_id == node.id,
             DirectJob.status == "running",
         )
-        .values(status="done", result_hash=output_key(node))
+        .values(status="done", result_hash=output_key(node), poll_snapshot=None)
         .execution_options(synchronize_session=False)
     )
     return result.rowcount == 1
@@ -308,7 +312,10 @@ async def terminate(
         guard.append(DirectJob.deadline <= expired_at)
     outcome = "cancelled" if cancel else "failed"
     result = await db.execute(
-        update(DirectJob).where(*guard).values(status=outcome).execution_options(synchronize_session=False)
+        update(DirectJob)
+        .where(*guard)
+        .values(status=outcome, poll_snapshot=None)
+        .execution_options(synchronize_session=False)
     )
     if not result.rowcount:
         await db.rollback()
@@ -323,24 +330,156 @@ async def terminate(
     return status
 
 
+async def remember_video(db: AsyncSession, job_id: str, node_id: str, snapshot: dict[str, Any]) -> None:
+    """A callback may arrive after cancellation or deletion. Never restore ownership."""
+    await db.execute(
+        update(DirectJob)
+        .where(
+            DirectJob.id == job_id,
+            DirectJob.node_id == node_id,
+            DirectJob.status == "running",
+            DirectJob.poll_snapshot.is_(None),
+        )
+        .values(poll_snapshot=snapshot)
+    )
+    await db.commit()
+
+
+async def interrupt_poll(db: AsyncSession, job_id: str, node_id: str) -> bool:
+    """Hand a submitted video to the sweeper on worker interruption, never on a user stop."""
+    changed = await db.execute(
+        update(DirectJob)
+        .where(
+            DirectJob.id == job_id,
+            DirectJob.node_id == node_id,
+            DirectJob.status == "running",
+            DirectJob.poll_snapshot.is_not(None),
+        )
+        .values(deadline=datetime.now(UTC))
+    )
+    await db.commit()
+    return bool(changed.rowcount)
+
+
+async def _queue_poll(db: AsyncSession, job_id: str, node_id: str, now: datetime) -> bool:
+    from app.core.redis import get_arq_pool
+
+    node = await locked_node(db, node_id)
+    row = await db.scalar(
+        select(DirectJob)
+        .where(
+            DirectJob.id == job_id,
+            DirectJob.node_id == node_id,
+            DirectJob.status.in_(ACTIVE),
+            DirectJob.deadline <= now,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    snapshot = row.poll_snapshot if row else None
+    if (
+        row is None
+        or node is None
+        or node.node_type != "video"
+        or not isinstance(snapshot, dict)
+        or not str(snapshot.get("task_id") or "").strip()
+        or snapshot.get("provider") not in {"volcengine", "dashscope", "minimax", "kling"}
+        or snapshot.get("version") != 1
+        or not isinstance(snapshot.get("attempts", 0), int)
+        or snapshot.get("attempts", 0) >= MAX_POLL_RESUMES
+    ):
+        await db.rollback()
+        return False
+    attempts = snapshot.get("attempts", 0) + 1
+    user_id = row.user_id
+    row.poll_snapshot = {**snapshot, "attempts": attempts}
+    row.status = "queued"
+    row.deadline = now + QUEUE_TTL
+    await db.commit()
+    try:
+        pool = await get_arq_pool()
+        await pool.enqueue_job(
+            "job_execute_node_direct",
+            node_id,
+            "",
+            user_id=user_id,
+            direct_job_id=job_id,
+            poll_only=True,
+            _job_id=f"{job_id}:poll:{attempts}",
+        )
+    except Exception:
+        # Ambiguous enqueue: the queued receipt can only be claimed once.
+        # Sweep it again after the deadline. It must never become a new POST.
+        logger.exception("Could not confirm video poll delivery for %s", job_id)
+    return True
+
+
+async def _expire_unowned_polls(db: AsyncSession, now: datetime) -> None:
+    """Recover a hard crash when the Redis lease expires, without waiting the full render timeout."""
+    from app.core.redis import is_node_locked
+
+    candidates = (
+        await db.execute(
+            select(DirectJob.id, DirectJob.node_id, DirectJob.updated_at)
+            .where(
+                DirectJob.status == "running",
+                DirectJob.node_id.is_not(None),
+                DirectJob.poll_snapshot.is_not(None),
+                DirectJob.updated_at < now - timedelta(seconds=90),
+                DirectJob.deadline > now,
+            )
+            .order_by(DirectJob.deadline)
+            .limit(100)
+        )
+    ).all()
+    if not candidates:
+        return
+    await db.commit()
+    leases = await asyncio.gather(
+        *(is_node_locked(node_id, default_on_error=True) for _, node_id, _ in candidates), return_exceptions=True
+    )
+    for (job_id, node_id, seen), held in zip(candidates, leases, strict=True):
+        if held is not False:
+            continue
+        await db.execute(
+            update(DirectJob)
+            .where(
+                DirectJob.id == job_id,
+                DirectJob.node_id == node_id,
+                DirectJob.status == "running",
+                DirectJob.updated_at == seen,
+                DirectJob.poll_snapshot.is_not(None),
+            )
+            .values(deadline=now)
+            .execution_options(synchronize_session=False)
+        )
+    await db.commit()
+
+
 async def recover(db: AsyncSession) -> int:
     now = datetime.now(UTC)
+    await _expire_unowned_polls(db, now)
     expired = (
         await db.execute(
-            select(DirectJob.node_id, DirectJob.id)
+            select(DirectJob.node_id, DirectJob.id, DirectJob.poll_snapshot.is_not(None))
             .where(DirectJob.node_id.is_not(None), DirectJob.status.in_(ACTIVE), DirectJob.deadline <= now)
             .order_by(DirectJob.deadline)
             .limit(100)
         )
     ).all()
     count = 0
-    for node_id, job_id in expired:
+    for node_id, job_id, can_poll in expired:
+        if can_poll and await _queue_poll(db, job_id, node_id, now):
+            count += 1
+            continue
         if await terminate(db, node_id, job_id, "生成任务中断或超时，请核对结果后再操作", expired_at=now):
             count += 1
     # Detached jobs cannot be claimed or finished. Keep their request keys
     # through the normal retention period without touching a restored node.
     await db.execute(
-        update(DirectJob).where(DirectJob.node_id.is_(None), DirectJob.status.in_(ACTIVE)).values(status="cancelled")
+        update(DirectJob)
+        .where(DirectJob.node_id.is_(None), DirectJob.status.in_(ACTIVE))
+        .values(status="cancelled", poll_snapshot=None)
     )
     old = select(DirectJob.id).where(~DirectJob.status.in_(ACTIVE), DirectJob.updated_at < now - RETENTION).limit(500)
     await db.execute(delete(DirectJob).where(DirectJob.id.in_(old)).execution_options(synchronize_session=False))

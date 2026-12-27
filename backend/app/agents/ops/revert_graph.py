@@ -13,6 +13,7 @@ from app.agents.ops.frame_slots import frame_slots_conflict
 from app.agents.ops.revert_plan import RevertBatch
 from app.agents.ops.serializers import VERSIONED_MEDIA_OUTPUT_KEYS
 from app.core.canvas_values import _safe_int
+from app.core.media_versions import activate_version
 from app.models.canvas import CanvasEdge, CanvasNode
 
 
@@ -294,19 +295,9 @@ async def undo_generation(batch: RevertBatch, kind: str, entry: dict[str, Any]) 
                 None,
             )
             if chosen is not None:
-                old_url = out.get("url")
-                for k in VERSIONED_MEDIA_OUTPUT_KEYS:
-                    if k in chosen:
-                        out[k] = chosen[k]
-                    else:
-                        out.pop(k, None)
+                nd.config = activate_version(out, chosen, prev_ver_int, nd.config or {})
                 out["versions"] = versions
-                out["active_version"] = prev_ver_int
                 out["error"] = entry.get("before_error") if before_status_val == "failed" else None
-                if out.get("url") != old_url:
-                    out.pop("media_caption", None)
-                    out.pop("media_caption_url", None)
-                    out.pop("media_caption_source", None)
                 nd.output = out
                 nd.version = prev_ver_int
                 nd.status = "failed" if before_status_val == "failed" else "done"
@@ -318,6 +309,7 @@ async def undo_generation(batch: RevertBatch, kind: str, entry: dict[str, Any]) 
                 nd.status = "failed"
                 nd.version = max(1, prev_ver_int)
                 out["active_version"] = 0
+                out.pop("active_version_id", None)
                 out["versions"] = versions if before_vlen is not None else []
                 for k in VERSIONED_MEDIA_OUTPUT_KEYS:
                     out.pop(k, None)
@@ -336,6 +328,7 @@ async def undo_generation(batch: RevertBatch, kind: str, entry: dict[str, Any]) 
             nd.status = before_status_val
             nd.version = 1
             out["active_version"] = 0
+            out.pop("active_version_id", None)
             out["versions"] = versions if before_vlen is not None else []
             for k in VERSIONED_MEDIA_OUTPUT_KEYS:
                 out.pop(k, None)

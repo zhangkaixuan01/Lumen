@@ -7,8 +7,9 @@ from collections.abc import Iterable
 from typing import Any
 
 from app.agents.character_cards import VOICE_PRESET_MAP
-from app.agents.model_policy import is_voice_clone_audio_model
-from app.core.model_catalog import MINIMAX_SPEECH_MAX_CHARACTERS, normalize_node_model_spec
+from app.agents.model_policy import is_voice_clone_audio_model, resolve_seed_audio_1_5_task
+from app.core.audio_limits import audio_text_limit
+from app.core.model_catalog import normalize_node_model_spec
 from app.models.canvas import CanvasNode
 from app.providers.volcengine.audio import is_seed_audio_1_5_model
 from app.services.tts_prompt_sanitizer import extract_spoken_script_for_verbatim_tts
@@ -279,17 +280,26 @@ def is_spoken_request(model: str | None, params: dict[str, Any]) -> bool:
     )
 
 
-def check_spoken_script_length(prompt: str, model: str | None) -> None:
-    """Apply the provider limit before accepting the task."""
-    if len(prompt) <= MINIMAX_SPEECH_MAX_CHARACTERS or not model:
+def check_spoken_script_length(prompt: str, model: str | None, params: dict[str, Any] | None = None) -> None:
+    """Reject oversized requests early. The adapter also checks after dynamic slot resolution."""
+    if not model:
         return
     normalized = normalize_node_model_spec("audio", model)[0] or model
-    if normalized.startswith("minimax:speech-"):
+    limit = audio_text_limit(normalized)
+    if not limit or len(prompt) <= limit.maximum:
+        return
+    if resolve_seed_audio_1_5_task(normalized, params) == "dubbing":
+        return
+    script = prompt
+    if is_verbatim_tts_audio_target("audio", normalized, params):
         script, _ = extract_spoken_script_for_target(prompt, normalized)
-        if len(script.strip()) > MINIMAX_SPEECH_MAX_CHARACTERS:
-            raise ValueError(
-                f"MiniMax Speech 单次朗读最多 {MINIMAX_SPEECH_MAX_CHARACTERS} 字符，请拆分台词以免被截断。"
-            )
+        if script.lstrip().startswith("@"):
+            # Only the resolved character cards can distinguish speaker labels from literal copy.
+            return
+    elif is_seed_audio_1_5_model(normalized) and "@" in script:
+        # Long labels may get shorter when converted to provider reference slots.
+        return
+    limit.check(script.strip())
 
 
 def prepare_agent_audio(
@@ -313,13 +323,14 @@ def validate_audio_batch(
     items: Iterable[tuple[CanvasNode, str | None, dict[str, Any], str]], user_text: str
 ) -> list[int]:
     """Only other spoken tasks can make a quoted instruction ambiguous."""
-    spoken = [
-        (idx, node.title, prompt, model, is_verbatim_tts_audio_target("audio", model, params))
-        for idx, (node, model, params, prompt) in enumerate(items)
-        if node.node_type == "audio" and is_spoken_request(model, params)
-    ]
-    for _, title, prompt, model, verbatim in spoken:
-        check_spoken_script_length(prompt, model)
+    spoken = []
+    for idx, (node, model, params, prompt) in enumerate(items):
+        if node.node_type != "audio":
+            continue
+        check_spoken_script_length(prompt, model, params)
+        if is_spoken_request(model, params):
+            spoken.append((idx, node.title, prompt, is_verbatim_tts_audio_target("audio", model, params)))
+    for _, title, prompt, verbatim in spoken:
         problem = validate_spoken_script(prompt, title, user_text, single_voice=len(spoken) == 1, verbatim=verbatim)
         if problem:
             raise ValueError(f"配音节点「{title}」{problem}")

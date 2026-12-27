@@ -58,6 +58,7 @@ from app.storage.auth import (
     is_storage_object_key_authorized,
 )
 from app.storage.base import (
+    MAX_VIDEO_BYTES,
     StorageObjectTooLargeError,
     cleanup_orphan_storage_keys,
     create_ssrf_safe_async_client,
@@ -70,7 +71,6 @@ router = APIRouter(prefix="/assets", tags=["assets"])
 # Per-modality upload size limits
 MAX_IMAGE_BYTES = 30 * 1024 * 1024  # 30 MB
 MAX_AUDIO_BYTES = 50 * 1024 * 1024  # 50 MB
-MAX_VIDEO_BYTES = 500 * 1024 * 1024  # 500 MB
 MAX_DOC_BYTES = 20 * 1024 * 1024  # 20 MB
 MAX_BATCH_ZIP_BYTES = 200 * 1024 * 1024  # 200 MB
 UPLOAD_READ_CHUNK_BYTES = 1024 * 1024  # 1 MB

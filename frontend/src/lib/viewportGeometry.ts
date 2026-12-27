@@ -1,5 +1,5 @@
 import type { WheelEvent as ReactWheelEvent } from 'react';
-import { fitNaturalMediaDims, MAX_MEDIA_CARD_SIZE, nodeSize } from './flowGeometry';
+import { fitNaturalMediaDims, MAX_MEDIA_CARD_SIZE, mediaNodeSize, nodeSize } from './flowGeometry';
 import type { LumenNode, MediaNodeData, NodeModality } from '@/types/canvas';
 
 /**
@@ -165,6 +165,11 @@ function getNodeAabb(node: LumenNode): { left: number; right: number; top: numbe
     top: y - HEADER_ABOVE_CLEARANCE,
     bottom: y + cardH + FOOTER_BELOW_CLEARANCE,
   };
+}
+
+export function placeEmptyNode(base: { x: number; y: number }, nodes: LumenNode[], modality: NodeModality) {
+  const { width, height } = mediaNodeSize({ modality });
+  return findNonOverlappingPosition(base, nodes, { w: width, h: height });
 }
 
 /**

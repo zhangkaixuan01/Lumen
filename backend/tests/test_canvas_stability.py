@@ -54,6 +54,14 @@ async def graph(tmp_path, monkeypatch):
             yield c, base, factory, events, user
     finally:
         await engine.dispose()
+        # Files written by the image and video fixtures must travel with their
+        # rows when the CI PostgreSQL database is restored into a scratch DB.
+        fixture_dir = os.getenv("LUMEN_TEST_BACKUP_STORAGE")
+        assets = tmp_path / "assets"
+        if os.getenv("LUMEN_TEST_POSTGRES") == "1" and fixture_dir and assets.is_dir():
+            import shutil
+
+            shutil.copytree(assets, fixture_dir, dirs_exist_ok=True)
 
 
 async def _canvas(c):
@@ -1219,8 +1227,8 @@ async def test_manual_generation_boundaries(manual, monkeypatch, interrupt):
         assert (await db.get(CanvasSyncRequest, pending[0].id) is not None) == (interrupt in ("publish", "ack"))
 
 
-@pytest.mark.parametrize("rollback", [False, True])
-async def test_manual_image_and_asset_share_the_completion_transaction(manual, monkeypatch, tmp_path, rollback):
+@pytest.mark.parametrize("interruption", ["none", "cancel", "commit_failed", "ack_lost"])
+async def test_manual_image_and_asset_share_the_completion_transaction(manual, monkeypatch, tmp_path, interruption):
     from contextlib import nullcontext
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
@@ -1267,7 +1275,17 @@ async def test_manual_image_and_asset_share_the_completion_transaction(manual, m
         await db.flush()
         asset = await db.get(Asset, node.output["asset_id"])
         observed.append((asset.id, asset.meta["user_id"], asset.meta["source_node_id"]))
-        return ok and not rollback
+        if interruption in ("commit_failed", "ack_lost"):
+            original = db.commit
+
+            async def interrupt_commit():
+                db.commit = original
+                if interruption == "ack_lost":
+                    await original()
+                raise ConnectionError("lost commit response")
+
+            db.commit = interrupt_commit
+        return ok and interruption != "cancel"
 
     monkeypatch.setattr(direct_jobs, "finish", record_finish)
     response = await m.c.post(
@@ -1278,14 +1296,16 @@ async def test_manual_image_and_asset_share_the_completion_transaction(manual, m
     assert len(observed) == 1 and observed[0][1:] == (m.user, m.node)
     provider.generate_image.assert_awaited_once()
     assert audit.finish.await_args.kwargs["status"] == "success"
-    assert result["status"] == ("cancelled" if rollback else "done")
-    assert [c.args[1].type for c in publish.await_args_list].count("node.output") == (0 if rollback else 1)
+    rollback = interruption in ("cancel", "commit_failed")
+    assert result["status"] == {"cancel": "cancelled", "commit_failed": "failed"}.get(interruption, "done")
+    assert [c.args[1].type for c in publish.await_args_list].count("node.output") == int(interruption == "none")
     async with m.factory() as db:
         node = await db.get(CanvasNode, m.node)
         assets = list(await db.scalars(select(Asset.id).where(Asset.canvas_id == canvas_id)))
         canvas = await db.get(Canvas, canvas_id)
-        assert (canvas.cover_url or None) == (None if rollback else node.output["url"])
+        assert (canvas.cover_url or None) == (node.output["url"] if interruption == "none" else None)
         assert assets == ([] if rollback else [observed[0][0]])
+        assert len([p for p in storage.root.rglob("*") if p.is_file()]) == (0 if rollback else 1)
         assert node.output.get("asset_id") == (None if rollback else observed[0][0])
 
 
@@ -2178,3 +2198,387 @@ async def test_sharing_and_concurrent_settings_preserve_both_writes(graph, monke
     assert settings["media_tier"] == "quality"
     assert settings["shared_public"] is enable
     assert (await c.get(base + "/shared")).status_code == (200 if enable else 404)
+
+
+def _reviewed_selection(*node_ids, purpose="cleanup"):
+    return {
+        "node_ids": list(node_ids),
+        "operation_id": uuid.uuid4().hex,
+        "expected": {
+            "purpose": purpose,
+            "nodes": {
+                nid: {
+                    "title": "start",
+                    "execution_mode": "manual",
+                    "config": {"prompt": "", "params": {}, "pin_colors": [], "model": None},
+                    "timeline_revision": 0,
+                    "output": {
+                        "url": "",
+                        "thumbnail_url": "",
+                        "asset_id": "",
+                        "text": "",
+                        "transcript": "",
+                        "active_version": None,
+                        "active_version_id": None,
+                        "versions_count": 0,
+                    },
+                }
+                for nid in node_ids
+            },
+            "groups": {},
+            "edges": {},
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"config": {"locked": True}},
+        {"config": {"prompt": "other editor"}},
+        {"config": {"params": {"speed": 1.2}}},
+        {"config": {"pin_colors": ["amber"]}},
+        {"output": {"text": "finished"}},
+        {"status": "generating"},
+        {"status": "needs_review"},
+    ],
+)
+async def test_canvas_delete_stale_selection_is_atomic(graph, change):
+    c, base, factory, events, _ = graph
+    a, b = [(await _node(c, base))["id"] for _ in range(2)]
+    payload = _reviewed_selection(a, b)
+    (await c.patch(base + "/nodes/" + b, json=change)).raise_for_status()
+    count = len(events)
+    response = await c.post(base + "/nodes/batch-delete", json=payload)
+    assert response.status_code == 409, response.text
+    assert len(events) == count
+    async with factory() as db:
+        assert await db.get(CanvasNode, a) and await db.get(CanvasNode, b)
+        assert not await db.get(CanvasDeletion, payload["operation_id"])
+
+
+async def test_canvas_delete_reviewed_membership_edges_and_confirmation(graph):
+    c, base, _, _, _ = graph
+    a, b = [(await _node(c, base))["id"] for _ in range(2)]
+    path = base + "/nodes/batch-delete"
+    payload = _reviewed_selection(a)
+    assert (await c.post(path, json={**payload, "force": True})).status_code == 422
+    assert (await c.post(path, json={**payload, "node_ids": [b]})).status_code == 422
+    group = (await _node(c, base, config={"is_group": True, "member_node_ids": [a, b]}))["id"]
+    assert (await c.post(path, json=payload)).status_code == 409
+    payload["expected"]["groups"] = {group: [a, b]}
+    edge = (await c.post(base + "/edges", json={"source_node_id": a, "target_node_id": b})).raise_for_status().json()
+    assert (await c.post(path, json=payload)).status_code == 409
+    payload["expected"]["edges"] = {edge["id"]: [a, b, None]}
+    response = await c.post(path, json=payload)
+    assert response.raise_for_status().json()["deleted_ids"] == [a]
+    assert (await c.post(path, json=_reviewed_selection(a))).status_code == 409
+    (await c.post(base + "/nodes/restore", json={"operation_ids": [payload["operation_id"]]})).raise_for_status()
+
+
+async def test_canvas_delete_draft_new_timeline_reference_and_explicit_removal(graph):
+    c, base, _, _, _ = graph
+    a = (await _node(c, base, node_type="image"))["id"]
+    payload = _reviewed_selection(a)
+    await _node(c, base, node_type="video", config={"params": {"timeline_spec": {"video_clips": [{"node_id": a}]}}})
+    path = base + "/nodes/batch-delete"
+    assert (await c.post(path, json=payload)).status_code == 409
+    payload["expected"]["purpose"] = "delete"
+    assert (await c.post(path, json=payload)).raise_for_status().json()["deleted_ids"] == [a]
+
+
+@pytest.mark.parametrize("slot", ["first_frame", "last_frame"])
+async def test_canvas_delete_frame_parameters_detach_restore_and_conflict(graph, slot):
+    c, base, factory, events, _ = graph
+    key = f"{slot}_url"
+    src = (await _node(c, base, node_type="image", output={"url": "original.png"}))["id"]
+    group = (await _node(c, base, config={"is_group": True, "member_node_ids": [src]}))["id"]
+    videos = []
+    for url in ["original.png", "other.png"]:
+        dst = (await _node(c, base, node_type="video", config={"params": {key: url, "duration": 5}}))["id"]
+        videos.append(dst)
+        data = {"source_node_id": src, "target_node_id": dst, "edge_meta": {"slot": slot}}
+        (await c.post(base + "/edges", json=data)).raise_for_status()
+    op = uuid.uuid4().hex
+    data = {"node_ids": [src, group], "operation_id": op}
+    (await c.post(base + "/nodes/batch-delete", json=data)).raise_for_status()
+    assert events[-1].data["nodes"][0]["config"]["params"] == {"duration": 5}
+    async with factory() as db:
+        assert (await db.get(CanvasNode, videos[0])).config["params"] == {"duration": 5}
+        assert (await db.get(CanvasNode, videos[1])).config["params"][key] == "other.png"
+    url = base + "/nodes/" + videos[0]
+    (await c.patch(url, json={"config": {"params": {key: "replacement.png"}}})).raise_for_status()
+    path = base + "/nodes/restore"
+    assert (await c.post(path, json={"operation_ids": [op]})).status_code == 409
+    async with factory() as db:
+        assert await db.get(CanvasNode, src) is None
+        assert (await db.get(CanvasNode, videos[0])).config["params"][key] == "replacement.png"
+    (await c.patch(url, json={"config": {"params": {"duration": 6}}})).raise_for_status()
+    (await c.post(path, json={"operation_ids": [op]})).raise_for_status()
+    async with factory() as db:
+        assert (await db.get(CanvasNode, videos[0])).config["params"] == {key: "original.png", "duration": 6}
+        assert (await db.get(CanvasNode, videos[1])).config["params"][key] == "other.png"
+
+
+@pytest.mark.parametrize("action", ["resume", "crash", "cancel", "revoke", "missing_id", "wrong_provider"])
+async def test_manual_video_interrupted_after_acceptance_only_polls(manual, tmp_path, monkeypatch, action):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app.core import redis
+    from app.core.config import Settings
+    from app.models.direct_job import DirectJob
+    from app.models.user import User
+    from app.orchestration import direct_dispatch, direct_runner, direct_video
+    from app.providers import MediaGenerationResult, ModelRegistry
+    from app.services import direct_jobs
+    from app.storage.local import LocalStorageProvider
+    from app.workers import arq_worker
+
+    m = manual
+    async with m.factory() as db:
+        node = await db.get(CanvasNode, m.node)
+        node.node_type = "video"
+        await db.commit()
+    calls = []
+    model = "doubao-seedance-2-5-260628"
+
+    async def render(req, *, on_task_created, resume_task_id=None, **kw):
+        calls.append((resume_task_id, req.model_id, req.duration_seconds, req.resolution))
+        if not resume_task_id:
+            await on_task_created("paid-id")
+            raise asyncio.CancelledError
+        return MediaGenerationResult(
+            "volcengine",
+            model,
+            media_bytes=b"\x00\x00\x00\x18ftypmp42",
+            mime_type="video/mp4",
+            vendor_task_id=resume_task_id,
+        )
+
+    settings = Settings(volcengine_ark_api_key="fake", storage_local_root=str(tmp_path / "assets"))
+    registry = ModelRegistry(settings)
+    provider = SimpleNamespace(provider_name="volcengine", generate_video=render)
+    monkeypatch.setattr(registry, "resolve_video", lambda spec: (provider, model))
+    monkeypatch.setattr(arq_worker, "resolve_user_registry", AsyncMock(return_value=registry))
+    storage = LocalStorageProvider(settings)
+    monkeypatch.setattr(arq_worker, "get_storage_provider", lambda: storage)
+    audit = SimpleNamespace(bind=nullcontext, finish=AsyncMock(), attach_vendor_ids=AsyncMock())
+    monkeypatch.setattr(direct_runner, "begin_audit", AsyncMock(return_value=audit))
+    resumed = AsyncMock(return_value=audit)
+    monkeypatch.setattr(direct_dispatch, "resume_audit_by_vendor_task", resumed)
+    monkeypatch.setattr(direct_runner, "_safe_publish", AsyncMock(return_value=True))
+    monkeypatch.setattr(direct_video, "_maybe_extract_video_poster", AsyncMock())
+    monkeypatch.setattr(direct_video, "_maybe_extract_video_last_frame", AsyncMock())
+    monkeypatch.setattr(redis, "get_arq_pool", AsyncMock(return_value=m.pool))
+    response = await m.c.post(
+        f"nodes/{m.node}/execute-direct",
+        json={
+            "model": f"volcengine:{model}",
+            "request_id": "first",
+            "prompt": "secret draft",
+            "params": {"duration": 6, "resolution": "720p", "unknown": "secret extra"},
+        },
+    )
+    receipt = response.raise_for_status().json()
+    with pytest.raises(asyncio.CancelledError):
+        await m.run()
+    assert len(calls) == 1
+    async with m.factory() as db:
+        job = await db.get(DirectJob, receipt["job_id"])
+        assert job.status == "running" and job.poll_snapshot["task_id"] == "paid-id"
+        assert "secret" not in repr(job.poll_snapshot)
+        node = await db.get(CanvasNode, m.node)
+        node.config = {"prompt": "next", "model": "minimax:MiniMax-H3", "params": {"duration": 12}}
+        if action == "cancel":
+            await direct_jobs.terminate(db, m.node, job.id, "stop", cancel=True)
+        if action == "crash":
+            # Hard-killed process cannot run interrupt_poll. Wait for node lease expiry only.
+            job.deadline = datetime.now(UTC) + timedelta(minutes=30)
+            job.updated_at = datetime.now(UTC) - timedelta(minutes=6)
+            await db.commit()
+            monkeypatch.setattr(redis, "is_node_locked", AsyncMock(return_value=True))
+            await direct_jobs.recover(db)
+            assert m.pool.enqueue_job.await_count == 1
+            monkeypatch.setattr(redis, "is_node_locked", AsyncMock(return_value=False))
+        if action == "missing_id":
+            job.poll_snapshot = {**job.poll_snapshot, "task_id": ""}
+        if action == "wrong_provider":
+            job.poll_snapshot = {**job.poll_snapshot, "provider": "minimax"}
+        if action == "revoke":
+            (await db.get(User, m.user)).is_active = False
+        await db.commit()
+        await direct_jobs.recover(db)
+    if action in {"cancel", "missing_id"}:
+        assert (await m.run())["status"] == "skipped"
+        assert len(calls) == 1 and m.pool.enqueue_job.await_count == 1
+        return
+    assert m.pool.enqueue_job.await_count == 2
+    skipped = AsyncMock(side_effect=AssertionError("should not read expired sources"))
+    monkeypatch.setattr(direct_runner, "_collect_slotted_upstream_context", skipped)
+    monkeypatch.setattr(direct_runner, "_collect_cards", skipped)
+    result = await m.run(1)
+    skipped.assert_not_awaited()
+    if action not in {"resume", "crash"}:
+        assert len(calls) == 1 and result["status"] == "failed"
+        return
+    assert result["status"] == "done"
+    assert calls == [(None, model, 6, "720p"), ("paid-id", model, 6, "720p")]
+    assert resumed.await_args.kwargs["vendor_task_id"] == "paid-id"
+    assert (await m.run(1))["status"] == "skipped"
+    async with m.factory() as db:
+        node = await db.get(CanvasNode, m.node)
+        assert node.config["prompt"] == "next" and node.output["prompt"] != "next"
+        assert node.config["model"] == "minimax:MiniMax-H3" and node.output["model_id"] == model
+        job = await db.get(DirectJob, receipt["job_id"])
+        assert job.status == "done" and not job.poll_snapshot
+
+
+async def test_canvas_delete_history_preserves_new_output_and_legacy_force(graph):
+    c, base, factory, _, _ = graph
+    nid = (await _node(c, base))["id"]
+    payload = _reviewed_selection(nid, purpose="history")
+    (await c.patch(base + "/nodes/" + nid, json={"output": {"text": "remote"}})).raise_for_status()
+    assert (await c.post(base + "/nodes/batch-delete", json=payload)).status_code == 409
+    async with factory() as db:
+        assert (await db.get(CanvasNode, nid)).output["text"] == "remote"
+    (await c.patch(base + "/nodes/" + nid, json={"config": {"locked": True}})).raise_for_status()
+    assert (await c.delete(base + "/nodes/" + nid)).status_code == 409
+    (await c.delete(base + "/nodes/" + nid, params={"force": True})).raise_for_status()
+
+
+async def test_canvas_delete_guarded_group_and_history_normalized_video(graph):
+    c, base, _, _, _ = graph
+    model = "kling:kling-4.5-preview"
+    video = await _node(c, base, node_type="video", config={"model": model, "params": {}})
+    assert video["config"]["params"]["resolution"] == "1080p"
+    nid = video["id"]
+    gid = (await _node(c, base, config={"is_group": True, "member_node_ids": [nid]}))["id"]
+    payload = _reviewed_selection(nid, gid, purpose="history")
+    expected = payload["expected"]
+    expected["nodes"][gid] = {"title": "start"}
+    expected["nodes"][nid]["config"]["model"] = video["config"]["model"]
+    expected["groups"][gid] = [nid]
+    res = await c.post(base + "/nodes/batch-delete", json=payload)
+    assert set(res.raise_for_status().json()["deleted_ids"]) == {nid, gid}
+
+
+async def test_canvas_delete_provenance_does_not_own_a_frame(graph):
+    c, base, factory, _, _ = graph
+    src = (await _node(c, base, node_type="image", output={"url": "same.png"}))["id"]
+    dst = (await _node(c, base, node_type="video", config={"params": {"first_frame_url": "same.png"}}))["id"]
+    body = {
+        "source_node_id": src,
+        "target_node_id": dst,
+        "edge_meta": {"slot": "first_frame", "relation": "derived"},
+    }
+    (await c.post(base + "/edges", json=body)).raise_for_status()
+    (await c.delete(base + "/nodes/" + src)).raise_for_status()
+    async with factory() as db:
+        assert (await db.get(CanvasNode, dst)).config["params"]["first_frame_url"] == "same.png"
+
+
+async def test_manual_oversize_speech_rejected_before_enqueuing(manual):
+    m = manual
+    async with m.factory() as db:
+        node = await db.get(CanvasNode, m.node)
+        node.node_type = "audio"
+        await db.commit()
+    payload = {
+        "model": "volcengine:seed-audio-1.0",
+        "request_id": "first",
+        "prompt": "声" * 3000 + "尾",
+        "params": {"purpose": "voice"},
+    }
+    response = await m.c.post(f"nodes/{m.node}/execute-direct", json=payload)
+    assert response.status_code == 400 and "3000" in response.json()["detail"]
+    m.pool.enqueue_job.assert_not_awaited()
+    payload["prompt"] = "声" * 2999 + "尾"
+    response = await m.c.post(f"nodes/{m.node}/execute-direct", json=payload)
+    assert response.status_code == 202
+    assert m.pool.enqueue_job.await_args.args[2].endswith("尾")
+
+
+def _import_output(modality, number):
+    media = {"text": "import"} if modality == "text" else {"url": f"/{number}", "asset_id": f"asset-{number}"}
+    item = {"source": "upload", "is_uploaded": True, **media}
+    return {
+        **item,
+        "versions": [{**item, "version": number, "prompt": "import", "created_at": "today"}],
+        "active_version": number,
+        "active_version_id": None,
+        "versions_count": number,
+        "versions_max_version": number,
+        **({"is_draft": False} if modality == "video" else {}),
+    }
+
+
+@pytest.mark.parametrize("modality", ["image", "audio", "video", "text"])
+async def test_initial_upload_undo_redo(graph, modality):
+    client, base, *_ = graph
+    node = (await _node(client, base, node_type=modality))["id"]
+    path = base + "/nodes/" + node
+    upload = _import_output(modality, 1)
+    redo = {"output": upload, "expected": {"active_version": None, "active_version_id": None}}
+    saved = (await client.patch(path, json=redo)).raise_for_status().json()["output"]
+    assert saved["source"] == "upload"
+    # Ordinary empty PATCH retains every version.
+    assert (await client.patch(path, json={"output": {}})).json()["output"] == saved
+    for snapshot in [upload, saved]:
+        undo = {
+            "output": {},
+            "status": "idle",
+            "config": {"params": {}},
+            "expected": {"active_version": 1, "active_version_id": None, "initial_upload": snapshot},
+        }
+        cleared = (await client.patch(path, json=undo)).raise_for_status().json()
+        assert cleared["output"] == {} and cleared["status"] == "idle"
+        assert (await client.get(path + "/versions")).json()["total"] == 0
+        assert (await client.patch(path, json=redo)).raise_for_status().json()["output"] == saved
+
+
+@pytest.mark.parametrize(
+    "later",
+    [
+        {"output": {"url": "/changed"}},
+        {"output": {"transcript": "new edit"}},
+        {"output": {"versions": [{"version": 2, "url": "/new"}]}},
+        {"status": "generating"},
+        {"status": "needs_review"},
+        {"config": {"locked": True}},
+    ],
+)
+async def test_initial_upload_undo_refuses_concurrent_changes(graph, later):
+    client, base, *_ = graph
+    path = base + "/nodes/" + (await _node(client, base, node_type="image"))["id"]
+    saved = (await client.patch(path, json={"output": _import_output("image", 1)})).raise_for_status().json()
+    changed = (await client.patch(path, json=later)).raise_for_status().json()
+    undo = {
+        "status": "idle",
+        "output": {},
+        "config": {"params": {}},
+        "expected": {"initial_upload": saved["output"], "active_version": 1},
+    }
+    assert (await client.patch(path, json=undo)).status_code == 409
+    live = (await client.patch(path, json={})).raise_for_status().json()
+    for field in ("output", "status", "config"):
+        assert live[field] == changed[field]
+
+
+async def test_upload_history_limit_then_delete(graph):
+    client, base, *_ = graph
+    output = _import_output("image", 20)
+    output["versions"] = [_import_output("image", n)["versions"][0] for n in range(1, 21)]
+    node = (await _node(client, base, node_type="image", output=output))["id"]
+    path = base + "/nodes/" + node
+    payload = {"output": _import_output("image", 21), "expected": {"active_version": 20}}
+    updated = (await client.patch(path, json=payload)).raise_for_status().json()["output"]
+    assert [v["version"] for v in updated["versions"]] == list(range(2, 22))
+    assert (await client.patch(path, json=payload)).status_code == 409
+    assert (await client.patch(path, json={"output": {"active_version": 1}})).status_code == 409
+    deletion = _reviewed_selection(node, purpose="delete")
+    fields = deletion["expected"]["nodes"][node]
+    fields["config"] = {"prompt": "", "pin_colors": []}
+    fields["output"].update(url="/21", asset_id="asset-21", active_version=21, versions_count=20)
+    (await client.post(base + "/nodes/batch-delete", json=deletion)).raise_for_status()

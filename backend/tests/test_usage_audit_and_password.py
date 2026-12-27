@@ -1138,6 +1138,7 @@ async def test_audit_scalability_sql_summary_team_space_parity_and_export_header
                 cost_basis="estimated",
                 started_at=datetime(2026, 12, 12, 18, 30, tzinfo=UTC),  # 2026-12-13 02:30 UTC+8!
                 latency_ms=1200,
+                completed_at=datetime(2026, 12, 12, 18, 31, tzinfo=UTC),
             )
             # 3. Cancelled row with deleted canvas snapshot and deleted user snapshot (canvas_id=None, user_id=None)
             deleted_entities_row = UsageAuditLog(
@@ -1172,7 +1173,8 @@ async def test_audit_scalability_sql_summary_team_space_parity_and_export_header
                 provider="volcengine",
                 model_id="seed-audio-1.5",
                 cost_cny=Decimal("0.000000"),
-                cost_basis="zero",
+                cost_basis="unknown",
+                error_code="worker_crash_orphan",
                 started_at=datetime(2026, 12, 12, 10, 0, tzinfo=UTC),  # 2026-12-12 18:00 UTC+8
             )
             db.add_all([personal_with_tid, team_row, deleted_entities_row, failed_row])
@@ -1218,6 +1220,23 @@ async def test_audit_scalability_sql_summary_team_space_parity_and_export_header
             assert kpi["success_rate"] == pytest.approx(0.5, rel=1e-4)
             assert kpi["exact_cost_cny"] == pytest.approx(0.05, rel=1e-4)
             assert kpi["estimated_cost_cny"] == pytest.approx(2.5, rel=1e-4)
+            assert kpi["unknown_cost_calls"] == 1
+            assert kpi["last_settled_at"] == "2026-12-12T18:31:00+00:00"
+            for endpoint in ("logs", "summary", "export"):
+                resp = await client.get(
+                    f"/api/v1/audit/{endpoint}?scope=team&team_id={tid}&cost_basis=unknown", headers=h_own
+                )
+                assert resp.status_code == 200
+                if endpoint == "summary":
+                    assert resp.json()["kpi"]["total_calls"] == 1
+                    assert resp.json()["kpi"]["last_settled_at"] is None
+                elif endpoint == "logs":
+                    assert [row["error_code"] for row in resp.json()["items"]] == ["worker_crash_orphan"]
+                else:
+                    rows = list(csv.reader(io.StringIO(resp.content.decode("utf-8-sig"))))
+                    assert len(rows) == 2 and "worker_crash_orphan" in rows[1]
+            pending = await client.get("/api/v1/audit/summary?scope=personal&cost_basis=pending", headers=h_own)
+            assert pending.json()["kpi"]["total_calls"] == 0
             assert kpi["total_cost_cny"] == pytest.approx(2.55, rel=1e-4)
             assert kpi["avg_latency_ms"] == 800  # avg(1200, 400)
 
@@ -1243,6 +1262,26 @@ async def test_audit_scalability_sql_summary_team_space_parity_and_export_header
             assert r_exp_trunc.headers.get("x-audit-export-truncated") == "true"
             trunc_rows = list(csv.reader(io.StringIO(r_exp_trunc.content.decode("utf-8-sig"))))
             assert len(trunc_rows) == 3  # 1 header + 2 truncated rows
+
+            async with factory() as db:
+                db.add(
+                    UsageAuditLog(
+                        status="running",
+                        user_id=u_owner.id,
+                        category="video",
+                        model_id="pending",
+                        provider="kling",
+                        cost_basis="unknown",
+                    )
+                )
+                await db.commit()
+            pending = await client.get("/api/v1/audit/summary?scope=personal&cost_basis=pending", headers=h_own)
+            assert pending.json()["kpi"]["running_calls"] == 1
+            assert pending.json()["kpi"]["unknown_cost_calls"] == 0
+            pending_team = await client.get(
+                f"/api/v1/audit/summary?scope=team&team_id={tid}&cost_basis=pending", headers=h_own
+            )
+            assert pending_team.json()["kpi"]["total_calls"] == 0
     finally:
         await engine.dispose()
 

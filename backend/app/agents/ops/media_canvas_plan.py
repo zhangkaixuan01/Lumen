@@ -18,13 +18,13 @@ from app.agents.ops.edge_rules import normalize_edge_slot
 from app.agents.ops.media_graph import MediaPlan, clone_spec, has_content
 from app.agents.ops.serializers import (
     VALID_MODALITIES,
-    VERSIONED_MEDIA_OUTPUT_KEYS,
     _check_node_writable,
     _is_asset_authorized,
 )
 from app.agents.ops.source_urls import _infer_direct_url_mime_type, _validate_create_node_direct_url
 from app.agents.ops.timeline_rules import _restore_version_timeline_snapshot
 from app.core.canvas_values import _as_str_list, _safe_float, _safe_int
+from app.core.media_versions import activate_version
 from app.models.asset import Asset
 from app.models.canvas import Canvas
 from app.models.task import TaskItem
@@ -202,6 +202,7 @@ async def plan_node(plan: MediaPlan, idx: int, raw_op: dict[str, Any], op_name: 
                     }
                 else:
                     sv_cfg.pop("timeline_spec", None)
+                sv_cfg = activate_version(sv_out, chosen_sv, 1, sv_cfg)
                 sv_sp = {
                     "id": f"virt_{idx}",
                     "ref": ref,
@@ -243,12 +244,7 @@ async def plan_node(plan: MediaPlan, idx: int, raw_op: dict[str, Any], op_name: 
             if isinstance(chosen_av, dict):
                 upd_av = clone_spec(tsp_v)
                 out_av = upd_av["output"]
-                for k in VERSIONED_MEDIA_OUTPUT_KEYS:
-                    if k in chosen_av:
-                        out_av[k] = chosen_av[k]
-                    else:
-                        out_av.pop(k, None)
-                out_av["active_version"] = ver_num
+                upd_av["config"] = activate_version(out_av, chosen_av, ver_num, upd_av["config"])
                 upd_av["from_stage_b_ref"] = None
                 upd_av["from_stage_b_tl_ref"] = None
                 upd_av["url"] = str(out_av.get("url") or "").strip()

@@ -1,5 +1,6 @@
 import { ApprovalContent, approvalPrompt, spokenScriptTooLong, videoEstimateHint } from './ApprovalContent';
 import { approvalReferences } from './approvalReferences';
+import { useApprovalSelection } from './useApprovalSelection';
 import { memo, type ReactNode, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
@@ -24,6 +25,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import { ApprovalBudget } from './ApprovalBudget';
 import { fetchProviderSettingsApi, mapProviderSettingsToRuntimeStatus } from '@/api/settings';
 import {
   formatCostCny,
@@ -60,7 +62,6 @@ import {
   isVolcengineIcl20Model,
   isVerbatimTtsAudioTarget,
   isSpokenAudioRequest,
-  isSeedanceVideoModel,
   isWan22S2vModel,
   isWan27ImageProModel,
   isWan30VideoModel,
@@ -1930,7 +1931,7 @@ function selectApprovalNodesSignature(state: ReturnType<typeof useCanvasStore.ge
     const d = n.data;
     const mime = d.modality === 'image' ? String(d.output?.mime_type ?? '') : '';
     const url = d.modality === 'image' ? d.output?.url || d.output?.thumbnail_url || '' : '';
-    const duration = d.modality === 'video' ? d.output?.duration ?? '' : '';
+    const duration = d.modality === 'video' || d.modality === 'audio' ? d.output?.duration ?? '' : '';
     sig += `${n.id}|${d.modality}|${d.locked ? 1 : 0}|${d.model ?? ''}|${d.prompt ?? ''}|${mime}|${url}|${duration}|${getApprovalParamsObjId(d.params)};`;
   }
   cachedApprovalNodesMetaVer = state.graphMetaVersion;
@@ -2044,13 +2045,12 @@ function useWaitingApprovalBatchState(options: {
     return runTasks.filter((t) => t.status === 'pending');
   }, [runId, sourceTasks]);
 
-  const [uncheckedIds, setUncheckedIds] = useState<Set<string>>(() => new Set());
+  const { uncheckedIds, setUncheckedIds } = useApprovalSelection(runId, pendingTasks);
   const [taskParamOverrides, setTaskParamOverrides] = useState<
     Record<string, Record<string, unknown>>
   >(() => ({}));
 
   useEffect(() => {
-    setUncheckedIds(new Set());
     setTaskParamOverrides({});
   }, [runId]);
 
@@ -2157,9 +2157,9 @@ function useWaitingApprovalBatchState(options: {
         ? approvalPrompt(taskExtra, mergedParams, nodeInfo?.prompt, modelSpec)
         : String(nodeInfo?.prompt || taskExtra.prompt || taskExtra.instruction || mergedParams.prompt || '').trim();
       const priceVoice = modality === 'audio' && isMiniMaxSpeechModel(modelSpec) && Boolean(effectivePrompt);
-      // Removing the last source edge also changes the rate, even though the
-      // node parameters remain the same and its videoQuote disappears.
-      const priceSeedance = modality === 'video' && nodeInfo && isSeedanceVideoModel(modelSpec);
+      // Removing the final source can change both the duration and the rate.
+      // The original estimate still includes that source, even with no quote left.
+      const priceVideo = modality === 'video' && Boolean(nodeInfo);
       const videoQuote = modality === 'video' && task.targetNodeId
         ? videoQuoteByTargetId.get(task.targetNodeId) : undefined;
       const pricingParams = modality === 'audio' && effectivePrompt
@@ -2176,7 +2176,7 @@ function useWaitingApprovalBatchState(options: {
         (Boolean(nodeInfo?.params) && haveParamsDiverged(mergedParams, task.params));
       const estimatedCny =
         (modality === 'image' || modality === 'video' || modality === 'audio') &&
-        (priceVoice || priceSeedance || videoQuote || modelChanged || paramsChanged || typeof task.estimatedCny !== 'number')
+        (priceVoice || priceVideo || videoQuote || modelChanged || paramsChanged || typeof task.estimatedCny !== 'number')
           ? estimateGenerationCostCny(modality, modelSpec, pricingParams)
           : typeof task.estimatedCny === 'number'
             ? task.estimatedCny
@@ -2241,7 +2241,7 @@ function useWaitingApprovalBatchState(options: {
   const invalidScript = approvedTasks.some((task) => {
     const info = taskPricingById.get(task.id);
     if (info?.modality !== 'audio') return false;
-    return spokenScriptTooLong(info.modelSpec, info.effectivePrompt) ||
+    return spokenScriptTooLong(info.modelSpec, info.effectivePrompt, info.mergedParams) ||
       (info.hasKnownEmptyPrompt && isSpokenAudioRequest(info.modelSpec, info.mergedParams));
   });
   const selectedTotalCny = approvedTasks.reduce(
@@ -2752,6 +2752,7 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
         })}
       </div>
 
+      <ApprovalBudget runId={runId} selected={selectedTotalCny} />
       {isBatchHighCost && (
         <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-amber-500/45 bg-amber-500/12 px-2.5 py-1.5 text-[11.5px] font-medium text-amber-800 dark:text-amber-300">
           <span className="inline-flex min-w-0 items-center gap-1.5">
@@ -3661,6 +3662,7 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
         </div>
       ) : null}
 
+      {pendingTasks.length > 0 && <ApprovalBudget runId={approvalRunId} selected={totalEstCny} />}
       {isFloatingBatchHighCost && (
         <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-amber-500/45 bg-amber-500/12 px-2.5 py-1.5 text-[11.5px] font-medium text-amber-800 dark:text-amber-300">
           <span className="inline-flex min-w-0 items-center gap-1.5">

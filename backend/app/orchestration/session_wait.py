@@ -211,7 +211,7 @@ class SessionWait:
             _set_run_status_clean(run, "running")
             try:
                 pool = await get_arq_pool()
-                await pool.enqueue_job("job_run_reception", run_id, req_uid, "user_steer")
+                await pool.enqueue_job("job_run_reception", run_id, req_uid, "user_steer", expected_epoch=lease_epoch)
             except Exception:
                 pass
 

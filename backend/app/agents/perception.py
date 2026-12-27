@@ -37,6 +37,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.aliases import AliasRegistry
+from app.agents.media_selection import DEFAULT_GENERIC_TITLES as DEFAULT_GENERIC_TITLES
+from app.agents.media_selection import _is_generic_upload_summary
+from app.agents.media_selection import select_referenced_media_nodes as select_referenced_media_nodes
 from app.core.database import release_readonly_tx
 from app.core.pricing import deepseek_image_tokens, deepseek_request_image_dimensions
 from app.models.canvas import Canvas, CanvasNode
@@ -130,24 +133,6 @@ _XHIGH_DETAIL_KEYWORDS: tuple[str, ...] = (
     "frame",
     "grid",
     "zoom",
-)
-
-DEFAULT_GENERIC_TITLES = frozenset(
-    {
-        "图片",
-        "文本",
-        "视频",
-        "音频",
-        "新建图片",
-        "新建文本",
-        "新建视频",
-        "新建音频",
-        "未命名",
-        "image",
-        "text",
-        "video",
-        "audio",
-    }
 )
 
 MAX_IMAGE_INLINE_BYTES = 15 * 1024 * 1024  # 15 MB
@@ -328,13 +313,6 @@ def _detect_mime_type(data: bytes | None, *, hint_mime: str = "", url: str = "")
     if guessed == "image/jpg":
         return "image/jpeg"
     return guessed or "application/octet-stream"
-
-
-def _is_generic_upload_summary(node: CanvasNode) -> bool:
-    summary = (getattr(node, "summary", None) or "").strip()
-    if not summary:
-        return True
-    return summary.startswith(("上传素材", "本地上传", "Uploaded"))
 
 
 async def _is_safe_download_url(url: str) -> bool:
@@ -3828,232 +3806,6 @@ async def build_video_keyframes_sheet(
         v_media.cleanup()
 
 
-_REVIEW_FALLBACK_KEYWORDS: tuple[str, ...] = (
-    "/review",
-    "审阅",
-    "审片",
-    "检查画布",
-    "看看当前画布",
-    "看看画布",
-    "整体检查",
-    "全局检查",
-    "review",
-    "critique",
-    "巡检",
-    "验收画布",
-    "复盘画布",
-)
-_CJK_NUMERALS = frozenset("一二三四五六七八九十百零")
-
-
-def _find_title_mention_spans(
-    prompt_text: str,
-    title: str,
-    *,
-    claimed_mask: list[bool],
-    allow_prose: bool,
-) -> list[tuple[int, int]]:
-    """Find non-overlapping case-insensitive `@Title` / `[Title]` (or prose) spans with right-boundary check."""
-    if not prompt_text or not title:
-        return []
-    low_prompt = prompt_text.lower()
-    low_title = title.lower()
-    hits: list[tuple[int, int]] = []
-    last_ch = low_title[-1]
-    ends_alnum = last_ch.isascii() and (last_ch.isalnum() or last_ch == "_")
-    ends_cjk_num = last_ch in _CJK_NUMERALS
-
-    def _right_boundary_ok(end_pos: int) -> bool:
-        if end_pos >= len(low_prompt):
-            return True
-        nxt = low_prompt[end_pos]
-        if nxt.isascii() and (nxt.isalnum() or nxt == "_"):
-            return False
-        if ends_alnum and nxt in _CJK_NUMERALS:
-            return False
-        if ends_cjk_num and nxt in _CJK_NUMERALS:
-            return False
-        return True
-
-    # 1. Bracketed `[Title]` (exact right bracket boundary)
-    br_pat = f"[{low_title}]"
-    idx = low_prompt.find(br_pat)
-    while idx >= 0:
-        end_i = idx + len(br_pat)
-        if not any(claimed_mask[idx:end_i]):
-            hits.append((idx, end_i))
-        idx = low_prompt.find(br_pat, idx + 1)
-
-    # 2. `@Title` mention with right-boundary check (so `@分镜10` never false-matches `@分镜1`)
-    at_pat = f"@{low_title}"
-    idx = low_prompt.find(at_pat)
-    while idx >= 0:
-        end_i = idx + len(at_pat)
-        if _right_boundary_ok(end_i) and not any(claimed_mask[idx:end_i]):
-            hits.append((idx, end_i))
-        idx = low_prompt.find(at_pat, idx + 1)
-
-    # 3. Prose mention (`len >= 3` and non-generic) with right & left alnum boundary check
-    if allow_prose:
-        idx = low_prompt.find(low_title)
-        while idx >= 0:
-            end_i = idx + len(low_title)
-            left_ok = True
-            if idx > 0 and low_title[0].isascii() and (low_title[0].isalnum() or low_title[0] == "_"):
-                prev = low_prompt[idx - 1]
-                if prev.isascii() and (prev.isalnum() or prev == "_"):
-                    left_ok = False
-            if left_ok and _right_boundary_ok(end_i) and not any(claimed_mask[idx:end_i]):
-                hits.append((idx, end_i))
-            idx = low_prompt.find(low_title, idx + 1)
-
-    return hits
-
-
-def _node_in_viewport(nd: CanvasNode, vp: dict[str, float] | None) -> bool:
-    if not vp:
-        return False
-    vx1 = float(vp.get("x", -1e9))
-    vy1 = float(vp.get("y", -1e9))
-    vx2 = vx1 + float(vp.get("w", 1400))
-    vy2 = vy1 + float(vp.get("h", 900))
-    nx1, ny1 = float(nd.position_x), float(nd.position_y)
-    nx2 = nx1 + float(nd.width or 272)
-    ny2 = ny1 + float(nd.height or 255)
-    return bool(nx2 >= vx1 and nx1 <= vx2 and ny2 >= vy1 and ny1 <= vy2)
-
-
-def _node_sort_ts(nd: CanvasNode) -> float:
-    dt = getattr(nd, "updated_at", None) or getattr(nd, "created_at", None)
-    if isinstance(dt, datetime):
-        if dt.tzinfo is None:
-            return dt.replace(tzinfo=UTC).timestamp()
-        return dt.astimezone(UTC).timestamp()
-    return 0.0
-
-
-def select_referenced_media_nodes(
-    *,
-    all_nodes: list[CanvasNode],
-    selected_node_ids: list[str],
-    prompt_text: str = "",
-    viewport_rect: dict[str, float] | None = None,
-    spatial_annotations: Sequence[dict[str, Any]] | None = None,
-    deps: Any = None,
-) -> list[CanvasNode]:
-    """Identify media nodes referenced via selection, longest-first `@title` mention, `/review` fallback, or upload."""
-    eff_vp = viewport_rect if viewport_rect is not None else getattr(deps, "viewport_rect", None)
-    eff_anns = spatial_annotations if spatial_annotations is not None else getattr(deps, "spatial_annotations", None)
-    alias_reg = getattr(deps, "aliases", None)
-    sel_set = {str(sid).strip() for sid in selected_node_ids if str(sid or "").strip()}
-    for ann in list(eff_anns or []):
-        if not isinstance(ann, dict):
-            continue
-        raw_ann_ids: list[str] = []
-        for k in ("source_node_id", "target_node_id", "node_id"):
-            v = str(ann.get(k) or "").strip()
-            if v:
-                raw_ann_ids.append(v)
-        raw_tids = ann.get("target_node_ids")
-        if isinstance(raw_tids, (list, tuple, set)):
-            for tid in raw_tids:
-                v = str(tid or "").strip()
-                if v:
-                    raw_ann_ids.append(v)
-        for raw_id in raw_ann_ids:
-            resolved_id = (
-                (alias_reg.resolve(raw_id) or raw_id)
-                if (alias_reg is not None and hasattr(alias_reg, "resolve"))
-                else raw_id
-            )
-            sel_set.add(resolved_id)
-
-    # Filter media nodes with `output.url` FIRST and group same-title media nodes together so
-    # text/group/ungenerated nodes never steal `claimed_mask` spans, and match titles case-insensitively!
-    media_with_url = [
-        n for n in all_nodes if n.node_type in ("image", "video", "audio") and bool((n.output or {}).get("url"))
-    ]
-    mentioned_ids: set[str] = set()
-    if prompt_text and media_with_url:
-        low_prompt = prompt_text.lower()
-        claimed_mask = [False] * len(low_prompt)
-        title_groups: dict[str, tuple[str, list[CanvasNode]]] = {}
-        for nd in media_with_url:
-            title = (nd.title or "").strip()
-            if not title:
-                continue
-            t_low = title.lower()
-            if t_low not in title_groups:
-                title_groups[t_low] = (title, [nd])
-            else:
-                title_groups[t_low][1].append(nd)
-        groups_longest_first = sorted(
-            title_groups.values(),
-            key=lambda item: len(item[0]),
-            reverse=True,
-        )
-        for title, grp_nodes in groups_longest_first:
-            allow_prose = len(title) >= 3 and title.lower() not in DEFAULT_GENERIC_TITLES
-            spans = _find_title_mention_spans(
-                low_prompt,
-                title,
-                claimed_mask=claimed_mask,
-                allow_prose=allow_prose,
-            )
-            if spans:
-                for s_i, e_i in spans:
-                    for k in range(s_i, min(e_i, len(claimed_mask))):
-                        claimed_mask[k] = True
-                for grp_nd in grp_nodes:
-                    mentioned_ids.add(grp_nd.id)
-
-    picked: list[CanvasNode] = []
-    seen: set[str] = set()
-    for n in media_with_url:
-        if n.id in sel_set or n.id in mentioned_ids:
-            picked.append(n)
-            seen.add(n.id)
-
-    # `/review` unselected fallback: sample up to 4 latest `done` media nodes (viewport first!)
-    if not picked and prompt_text:
-        low_p = prompt_text.strip().lower()
-        is_review_intent = any(kw in low_p for kw in _REVIEW_FALLBACK_KEYWORDS)
-        if is_review_intent:
-            done_candidates = [
-                (idx, n)
-                for idx, n in enumerate(all_nodes)
-                if n.node_type in ("image", "video", "audio") and n.status == "done" and (n.output or {}).get("url")
-            ]
-            done_candidates.sort(
-                key=lambda pair: (
-                    0 if _node_in_viewport(pair[1], eff_vp) else 1,
-                    -_node_sort_ts(pair[1]),
-                    -pair[0],
-                )
-            )
-            for _, cand_n in done_candidates[:4]:
-                picked.append(cand_n)
-                seen.add(cand_n.id)
-
-    # Only fall back to unreferenced uploaded media when the user did NOT explicitly select canvas nodes
-    # and did NOT write an explicit `@Title` mention targeting some other node
-    has_explicit_at_mention = bool(prompt_text and re.search(r"@[^\s@\[\],，。！？；：]+", prompt_text))
-    if not picked and not sel_set and not has_explicit_at_mention:
-        uploaded_candidates = [
-            n
-            for n in all_nodes
-            if n.node_type in ("image", "video", "audio")
-            and (n.output or {}).get("url")
-            and not (n.output or {}).get("media_caption")
-            and _is_generic_upload_summary(n)
-            and n.id not in seen
-        ]
-        if len(uploaded_candidates) <= 2:
-            picked.extend(uploaded_candidates)
-
-    return picked[:16]
-
-
 def _safe_norm_float(val: Any, default: float = 0.0) -> float:
     try:
         f = float(val if val is not None else default)
@@ -4430,6 +4182,9 @@ async def perceive_media_nodes_for_agent(
             inferred_canvas_authorized = await has_canvas_access(db, inferred_canvas_obj, requester_user_id)
         else:
             inferred_canvas_authorized = inferred_canvas_obj is not None
+
+    if not nodes and requester_user_id and not inferred_canvas_authorized:
+        return PerceptionBundle()
 
     canvas_prefix_auth_cache: dict[str, bool] = {}
     if inferred_canvas_id:

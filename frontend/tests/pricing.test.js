@@ -35,6 +35,10 @@ it('matches the backend quotes for all supported model families and Unicode text
         test({ duration: 6, draft_task_id: false, resolution: '720p' });
         test({ duration_sec: 7.5, audio_duration: 12 });
         test({ duration: 12, audio_drive_duration: 3.25 });
+        test({ audio_drive_duration: 7.1 });
+        test({ duration: 12, audio_drive_duration: 0 });
+        test({ kling_mode: 'std', duration: 20 });
+        test({ kling_mode: 'draft', duration: 20 });
         test({ is_draft: true, draft_task_id: 'prior', resolution: '480p' });
         const caps = m.getVideoModelCapabilities(id);
         for (const resolution of caps.resolutions) {
@@ -151,4 +155,36 @@ it('counts connected video duration once and excludes derived and frame-only edg
     pending: { video_input: true },
   });
   expect(refs.imageInputTargetIds.has('frame')).toBe(true);
+});
+
+it('propagates real and unresolved driving audio lengths into S2V quotes', async () => {
+  const { approvalReferences } = await import('@/components/chat/approvalReferences');
+  const audio = (id, duration) => ({
+    id, type: 'mediaNode', data: { modality: 'audio', output: { duration } },
+  });
+  const refs = approvalReferences(
+    [audio('a', 18000), audio('b', 20), audio('unknown')],
+    [
+      { source: 'a', target: 'result', data: { slot: 'audio_drive' } },
+      { source: 'b', target: 'result', data: { slot: 'audio_drive', relation: 'derived' } },
+      { source: 'b', target: 'result', data: { slot: 'reference' } },
+      { source: 'unknown', target: 'pending', data: { slot: 'audio_drive' } },
+    ],
+  );
+  const quotes = Object.fromEntries(refs.videoQuoteByTargetId);
+  expect(quotes).toEqual({ result: { audio_drive_duration: 18 }, pending: { audio_drive_duration: 0 } });
+  const quote = (inputs) => m.estimateGenerationCostCny('video', 'dashscope:wan2.2-s2v', {
+    resolution: '720p', duration: 12, ...inputs,
+  });
+  expect(quote(quotes.result)).toBe(16.74);
+  expect(quote(quotes.pending)).toBe(4.65);
+});
+
+it('quotes Kling 4.5 using the V2 resolution before any fallback', () => {
+  const quote = (params) => m.estimateGenerationCostCny('video', 'kling:kling-4.5-preview', {
+    duration: 20, ...params,
+  });
+  expect(quote({ kling_mode: 'std' })).toBe(11.4);
+  expect(quote({ kling_mode: 'draft' })).toBe(11.4);
+  expect(quote({ resolution: '480p' })).toBe(2.2);
 });

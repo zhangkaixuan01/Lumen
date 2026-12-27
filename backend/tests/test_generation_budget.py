@@ -1,0 +1,498 @@
+"""New requests reserve under the run lock. Accepted vendor jobs only poll."""
+
+import asyncio
+import os
+from decimal import Decimal
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from arq import Retry
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from app.agents.deps import RunCostTracker
+from app.core.config import get_settings
+from app.core.pricing import estimate_generation_cost_cny
+from app.models import AgentRun, Base, Canvas, CanvasEdge, CanvasNode, TaskItem, UsageAuditLog
+from app.orchestration import agent_runner, approvals
+from app.orchestration import task_executor as worker
+from app.orchestration.video_pricing import load_video_quote_context
+from app.services import usage_audit
+
+WAN = "dashscope:wan3.0-video"
+
+
+class SentToProvider(BaseException):
+    """Stop at the first provider boundary without making any external calls."""
+
+
+@pytest.fixture
+async def sessions(tmp_path, monkeypatch, request):
+    pg = request.node.name == "test_concurrent_price_changes_share_one_budget"
+    if pg:
+        settings = get_settings()
+        assert settings.app_env == "test" and settings.database_url.startswith("postgresql+asyncpg://")
+    engine = create_async_engine(settings.database_url if pg else f"sqlite+aiosqlite:///{tmp_path}/worker.db")
+    if not pg:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(agent_runner, "get_session_factory", lambda: factory)
+    monkeypatch.setattr(usage_audit, "_get_session_factory", lambda: factory)
+    monkeypatch.setattr(agent_runner, "is_run_cancelled", AsyncMock(return_value=False))
+    monkeypatch.setattr(worker, "is_task_cancelled", AsyncMock(return_value=False))
+    monkeypatch.setattr(worker, "_safe_set_task_cancelled", AsyncMock())
+    monkeypatch.setattr(worker, "_safe_publish", AsyncMock())
+    monkeypatch.setattr(worker, "_acquire_concurrency_claim_lock", AsyncMock(return_value=None))
+    monkeypatch.setattr(worker, "_release_concurrency_claim_lock", AsyncMock())
+    monkeypatch.setattr(worker, "_try_wake_run_if_ready", AsyncMock(return_value=False))
+    monkeypatch.setattr(worker, "resolve_user_concurrency_limit", lambda *_: 2)
+    monkeypatch.setattr(worker, "execute_node_directly", AsyncMock(side_effect=SentToProvider))
+    monkeypatch.setattr(approvals, "get_arq_pool", AsyncMock(return_value=AsyncMock()))
+    monkeypatch.setattr(approvals, "_safe_publish", AsyncMock())
+    try:
+        yield factory
+    finally:
+        await engine.dispose()
+
+
+async def seed(sessions, *, amount=30, approval=True, count=1, duration=5, model=WAN):
+    async with sessions() as db:
+        canvas = Canvas(title="price")
+        db.add(canvas)
+        await db.flush()
+        run = AgentRun(
+            canvas_id=canvas.id,
+            goal="render",
+            status="waiting_approval" if approval else "waiting_generation",
+            state={"cost": RunCostTracker(budget_cny=amount).to_dict()},
+        )
+        db.add(run)
+        await db.flush()
+        tasks = []
+        for _ in range(count):
+            params = {"resolution": "720p", "duration": duration}
+            node = CanvasNode(
+                canvas_id=canvas.id,
+                node_type="video",
+                status="needs_review" if approval else "queued",
+                config={"model": model, "params": params, "prompt": "original"},
+            )
+            db.add(node)
+            await db.flush()
+            task = TaskItem(
+                run_id=run.id,
+                canvas_id=canvas.id,
+                target_node_id=node.id,
+                title="video",
+                instruction="original",
+                assigned_agent="video_agent",
+                status="pending" if approval else "ready",
+                result_payload={
+                    "requester_user_id": f"price-{canvas.id}",
+                    "model_spec": model,
+                    "params": params,
+                    "estimated_cny": estimate_generation_cost_cny("video", model, params)[0],
+                    "awaiting_approval": approval,
+                },
+            )
+            db.add(task)
+            tasks.append(task)
+        await db.commit()
+    return run, tasks
+
+
+async def edit(sessions, task, duration, model=WAN):
+    async with sessions() as db:
+        node = await db.get(CanvasNode, task.target_node_id)
+        node.config = {"model": model, "params": {"duration": duration, "resolution": "720p"}, "prompt": "new"}
+        await db.commit()
+
+
+async def execute(task):
+    return await worker.execute_generation_task(task_id=task.id, models=SimpleNamespace(), storage=SimpleNamespace())
+
+
+@pytest.mark.parametrize("legacy_cost", [None, {"budget_cny": None}])
+@pytest.mark.parametrize("duration", [5, 20])
+async def test_legacy_launch_limit_survives_repricing_and_approval(sessions, legacy_cost, duration):
+    run, [task] = await seed(sessions, approval=False, duration=duration)
+    async with sessions() as db:
+        parent = await db.get(AgentRun, run.id)
+        parent.state = {"run_config": {"budget_cny": 1}, "cost": legacy_cost}
+        await db.commit()
+    result = await execute(task)
+    async with sessions() as db:
+        parent = await db.get(AgentRun, run.id)
+        assert parent.state["cost"]["budget_cny"] == 1
+        if duration == 20:
+            assert result["reason"] == "high_cost_approval_required"
+            with pytest.raises(ValueError, match="¥1.00.*启动时的预算"):
+                await approvals.approve_run_pending_generations(db=db, run=parent)
+        else:
+            assert result["status"] == "failed"
+    worker.execute_node_directly.assert_not_awaited()
+
+
+@pytest.mark.parametrize("initial", [5, 20])
+async def test_same_price_authorization_then_upgraded_task_is_parked(sessions, initial):
+    run, [task] = await seed(sessions, duration=initial)
+    async with sessions() as db:
+        assert await approvals.approve_run_pending_generations(db=db, run=run) == [task.id]
+        saved = (await db.get(TaskItem, task.id)).result_payload
+        assert saved["high_cost_approved"] is (initial == 20)
+    await edit(sessions, task, 30)
+    result = await execute(task)
+    assert result["reason"] == "high_cost_approval_required"
+    worker.execute_node_directly.assert_not_awaited()
+    async with sessions() as db:
+        item = await db.get(TaskItem, task.id)
+        assert item.status == "pending" and item.result_payload["estimated_cny"] == 18
+        assert "approved_quote" not in item.result_payload
+        assert (await db.get(CanvasNode, task.target_node_id)).status == "needs_review"
+        assert (await db.get(AgentRun, run.id)).status == "waiting_approval"
+        assert await approvals.approve_run_pending_generations(db=db, run=run) == [task.id]
+    with pytest.raises(SentToProvider):
+        await execute(task)
+    worker.execute_node_directly.assert_awaited_once()
+
+
+async def test_automatic_quote_can_change_during_claim(sessions, monkeypatch):
+    _, [task] = await seed(sessions, approval=False)
+
+    async def change_after_claim(*args):
+        await edit(sessions, task, 30)
+
+    monkeypatch.setattr(worker, "_release_concurrency_claim_lock", change_after_claim)
+    assert (await execute(task))["reason"] == "high_cost_approval_required"
+    worker.execute_node_directly.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("seconds", "amount", "allowed"), [(5, 1, False), (4, 1, False), (10, 1, False), (5, 4, True)])
+async def test_previous_receipt_consumes_budget_even_when_current_price_does_not_change(
+    sessions, seconds, amount, allowed
+):
+    run, [task] = await seed(sessions, amount=amount, approval=False)
+    await edit(sessions, task, seconds)
+    async with sessions() as db:
+        db.add(
+            UsageAuditLog(
+                run_id=run.id,
+                category="agent_chat",
+                provider="deepseek",
+                model_id="deepseek-flash",
+                status="success",
+                cost_basis="exact_usage",
+                cost_cny=Decimal("1"),
+            )
+        )
+        await db.commit()
+    if allowed:
+        with pytest.raises(SentToProvider):
+            await execute(task)
+    else:
+        assert (await execute(task))["status"] == "failed"
+        worker.execute_node_directly.assert_not_awaited()
+    async with sessions() as db:
+        cost = (await db.get(AgentRun, run.id)).state["cost"]
+        assert cost["reserved_cny"] == (3 if allowed else 0)
+        assert cost["spent_cny"] == 1
+
+
+@pytest.mark.parametrize("next_model", ["dashscope:wan3.0-video-prime", "volcengine:doubao-seedance-2-5-flash"])
+async def test_resume_pins_accepted_task_even_over_budget(sessions, next_model):
+    _, [task] = await seed(sessions, approval=False, amount=1)
+    await edit(sessions, task, 30, next_model)
+    async with sessions() as db:
+        item = await db.get(TaskItem, task.id)
+        item.result_payload = {**item.result_payload, "provider_task_id": "original-id"}
+        await db.commit()
+    with pytest.raises(SentToProvider):
+        await execute(task)
+    args = worker.execute_node_directly.await_args.kwargs
+    assert args["model_spec"] == WAN
+    assert args["prompt"] == "original"
+    assert args["params"]["duration"] == 5
+    assert args["resume_provider_task_id"] == "original-id"
+
+
+async def test_driver_length_enters_approval_and_budget(sessions):
+    run, [task] = await seed(sessions, amount=6, model="dashscope:wan2.2-s2v")
+    async with sessions() as db:
+        for duration, relation in [(18000, "reference"), (20, "derived")]:
+            audio = CanvasNode(
+                canvas_id=run.canvas_id, node_type="audio", status="completed", output={"duration": duration}
+            )
+            db.add(audio)
+            await db.flush()
+            db.add(
+                CanvasEdge(
+                    canvas_id=run.canvas_id,
+                    source_node_id=audio.id,
+                    target_node_id=task.target_node_id,
+                    edge_meta={"slot": "audio_drive", "relation": relation},
+                )
+            )
+        await db.commit()
+        context = await load_video_quote_context(db, run.canvas_id, [task.target_node_id])
+        assert context[task.target_node_id] == {"audio_drive_duration": 18}
+        with pytest.raises(ValueError, match="16.74.*重新发起"):
+            await approvals.approve_run_pending_generations(db=db, run=run)
+    worker.execute_node_directly.assert_not_awaited()
+
+
+@pytest.mark.skipif(os.environ.get("LUMEN_TEST_POSTGRES") != "1", reason="requires PostgreSQL row locks")
+async def test_concurrent_price_changes_share_one_budget(sessions, monkeypatch):
+    run, tasks = await seed(sessions, amount=10, approval=False, count=2)
+    for task in tasks:
+        await edit(sessions, task, 10)
+    async with sessions() as db:
+        db.add(
+            UsageAuditLog(
+                run_id=run.id,
+                category="agent_chat",
+                provider="deepseek",
+                model_id="deepseek-flash",
+                status="success",
+                cost_basis="exact_usage",
+                cost_cny=Decimal("0.05"),
+            )
+        )
+        await db.commit()
+    barrier = asyncio.Barrier(2)
+
+    async def after_claim(*args):
+        await asyncio.wait_for(barrier.wait(), 10)
+
+    monkeypatch.setattr(worker, "_release_concurrency_claim_lock", after_claim)
+    results = await asyncio.gather(*(execute(task) for task in tasks), return_exceptions=True)
+    assert sum(isinstance(r, SentToProvider) for r in results) == 1
+    assert sum(isinstance(r, dict) and r.get("status") == "failed" for r in results) == 1
+    worker.execute_node_directly.assert_awaited_once()
+    async with sessions() as db:
+        cost = (await db.get(AgentRun, run.id)).state["cost"]
+        assert cost["reserved_cny"] == 6
+        assert cost["spent_cny"] == 0.05
+        for row in await db.scalars(select(TaskItem).where(TaskItem.run_id == run.id)):
+            row.status = "cancelled"
+        await db.commit()
+
+
+@pytest.mark.parametrize("one_call", [False, True])
+async def test_chat_audit_only_starts_when_budget_permits_a_request(sessions, monkeypatch, tmp_path, one_call):
+    from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart
+    from pydantic_ai.models.function import FunctionModel
+
+    from app.agents import canvas_agent, canvas_ops, memory
+    from app.core.config import Settings
+    from app.models.thread import Message, Thread
+    from app.orchestration import direct_runner
+    from app.providers.registry import get_registry_for_credentials
+    from app.storage.local import LocalStorageProvider
+
+    calls = []
+
+    def fake_model(messages, info):
+        calls.append(messages)
+        if len(calls) == 1:
+            return ModelResponse(parts=[ToolCallPart(tool_name="await_generations", args={}, tool_call_id="wait")])
+        return ModelResponse(parts=[TextPart(content="unused")])
+
+    for key in ("acquire_run_lease", "release_run_lease", "renew_run_lease"):
+        monkeypatch.setattr(agent_runner, key, AsyncMock(return_value=True))
+    monkeypatch.setattr(agent_runner, "get_canvas_presence_entries", AsyncMock(return_value=[]))
+    monkeypatch.setattr(canvas_agent, "get_session_factory", lambda: sessions)
+    for mod in (canvas_agent, canvas_ops, memory, agent_runner, direct_runner):
+        monkeypatch.setattr(mod, "publish_canvas_event", AsyncMock(return_value="1-0"), raising=False)
+        monkeypatch.setattr(mod, "is_node_locked", AsyncMock(return_value=False), raising=False)
+    async with sessions() as db:
+        canvas = Canvas(title="price")
+        db.add(canvas)
+        await db.flush()
+        thread = Thread(canvas_id=canvas.id, role="reception_desk", title="test")
+        db.add(thread)
+        await db.flush()
+        db.add(Message(thread_id=thread.id, sender_role="user", content="回复执行情况"))
+        run = AgentRun(
+            canvas_id=canvas.id,
+            thread_id=thread.id,
+            goal="回复执行情况",
+            status="planning",
+            state={
+                "run_config": {
+                    "budget_cny": 1.43672 if one_call else 1,
+                    "generation_mode": "auto",
+                    "agent_model": "deepseek:deepseek-flash",
+                }
+            },
+        )
+        db.add(run)
+        await db.flush()
+        db.add(
+            UsageAuditLog(
+                run_id=run.id,
+                category="video",
+                provider="volcengine",
+                model_id="doubao-seedance-2-5-flash",
+                status="success",
+                cost_basis="exact_usage",
+                cost_cny=Decimal("1.43671"),
+            )
+        )
+        await db.commit()
+        run_id = run.id
+        await agent_runner.run_canvas_agent_session(
+            db=db,
+            run=run,
+            models=get_registry_for_credentials(deepseek_api_key="test", ark_api_key="test"),
+            storage=LocalStorageProvider(Settings(storage_local_root=str(tmp_path))),
+            allow_sandbox=True,
+            override_model=FunctionModel(fake_model),
+        )
+    assert len(calls) == int(one_call)
+    async with sessions() as db:
+        spent = (await db.get(AgentRun, run_id)).state["cost"]["spent_cny"]
+        chat = (await db.scalars(select(UsageAuditLog).where(UsageAuditLog.category == "agent_chat"))).one_or_none()
+        if one_call:
+            assert chat is not None and chat.cost_cny > 0 and chat.status == "success"
+            assert spent == pytest.approx(1.43671 + float(chat.cost_cny))
+        else:
+            assert chat is None and spent == 1.43671
+
+
+@pytest.mark.parametrize("has_audit", [False, True])
+async def test_legacy_resume_uses_original_audit_or_fails_closed(sessions, has_audit):
+    run, [task] = await seed(sessions, approval=False)
+    await edit(sessions, task, 5, "volcengine:doubao-seedance-2-5-flash")
+    async with sessions() as db:
+        item = await db.get(TaskItem, task.id)
+        item.result_payload = {**item.result_payload, "provider_task_id": "legacy", "model_spec": None}
+        if has_audit:
+            db.add(
+                UsageAuditLog(
+                    category="video",
+                    provider="dashscope",
+                    model_id="wan3.0-video",
+                    task_item_id=task.id,
+                    run_id=run.id,
+                    vendor_task_id="legacy",
+                    status="running",
+                )
+            )
+        await db.commit()
+    if has_audit:
+        with pytest.raises(SentToProvider):
+            await execute(task)
+        args = worker.execute_node_directly.await_args.kwargs
+        assert args["model_spec"] == WAN and args["resume_provider_task_id"] == "legacy"
+    else:
+        assert (await execute(task))["status"] == "failed"
+        worker.execute_node_directly.assert_not_awaited()
+
+
+async def test_upstream_audio_lands_between_approval_and_dispatch(sessions, monkeypatch):
+    run, [task] = await seed(sessions, model="dashscope:wan2.2-s2v", duration=20)
+    async with sessions() as db:
+        audio = CanvasNode(canvas_id=run.canvas_id, node_type="audio", status="queued")
+        db.add(audio)
+        await db.flush()
+        db.add(
+            CanvasEdge(
+                canvas_id=run.canvas_id,
+                source_node_id=audio.id,
+                target_node_id=task.target_node_id,
+                edge_meta={"slot": "audio_drive"},
+            )
+        )
+        await db.commit()
+        await approvals.approve_run_pending_generations(db=db, run=run)
+        assert (await db.get(TaskItem, task.id)).result_payload["estimated_cny"] == 4.65
+
+    async def finish_audio(*args):
+        async with sessions() as other:
+            upstream = await other.get(CanvasNode, audio.id)
+            upstream.status = "completed"
+            upstream.output = {"duration": 18}
+            await other.commit()
+
+    monkeypatch.setattr(worker, "_release_concurrency_claim_lock", finish_audio)
+    assert (await execute(task))["reason"] == "high_cost_approval_required"
+    worker.execute_node_directly.assert_not_awaited()
+    async with sessions() as db:
+        item = await db.get(TaskItem, task.id)
+        assert item.result_payload["estimated_cny"] == 16.74
+        assert "audio_drive_duration" not in item.result_payload["params"]
+
+
+@pytest.mark.parametrize("change", ["added", "replaced", "removed"])
+async def test_video_source_changed_after_reservation_is_repriced_before_vendor(sessions, monkeypatch, change):
+    from app.orchestration import direct_runner, upstream_media
+    from app.providers.registry import get_registry_for_credentials
+
+    run, [task] = await seed(sessions, model="dashscope:wan2.2-s2v", amount=6)
+    async with sessions() as db:
+        audio = CanvasNode(
+            canvas_id=run.canvas_id,
+            node_type="audio",
+            status="completed",
+            output={"url": "https://example.test/audio", "duration": 5},
+        )
+        db.add(audio)
+        await db.flush()
+        edge = CanvasEdge(
+            canvas_id=run.canvas_id,
+            source_node_id=audio.id,
+            target_node_id=task.target_node_id,
+            edge_meta={"slot": "audio_drive"},
+        )
+        if change != "added":
+            db.add(edge)
+        await db.commit()
+        await approvals.approve_run_pending_generations(db=db, run=run)
+
+    async def change_on_acquire(*_):
+        async with sessions() as db:
+            assert (await db.get(AgentRun, run.id)).state["cost"]["reserved_cny"] == 4.65
+            upstream = await db.get(CanvasNode, audio.id)
+            upstream.output = {**upstream.output, "duration": 18000}
+            if change == "added":
+                db.add(edge)
+            elif change == "removed":
+                await db.delete(await db.get(CanvasEdge, edge.id))
+            await db.commit()
+        return "test-lease"
+
+    blocked = AsyncMock(side_effect=SentToProvider)
+    monkeypatch.setattr(direct_runner, "acquire_node_lock", change_on_acquire)
+    monkeypatch.setattr(direct_runner, "release_node_lock", AsyncMock())
+    monkeypatch.setattr(direct_runner, "begin_audit", blocked)
+    monkeypatch.setattr(upstream_media, "_encode_url_for_cloud_provider", blocked)
+    monkeypatch.setattr(worker, "execute_node_directly", direct_runner.execute_node_directly)
+    with pytest.raises(Retry):
+        await worker.execute_generation_task(
+            task_id=task.id, models=get_registry_for_credentials(dashscope_api_key="test"), storage=SimpleNamespace()
+        )
+    blocked.assert_not_awaited()
+    async with sessions() as db:
+        row = await db.get(TaskItem, task.id)
+        assert row.status == "ready" and "重新核价" in row.result_payload["stage"]
+    if change != "removed":
+        assert (await execute(task))["reason"] == "high_cost_approval_required"
+        async with sessions() as db:
+            assert (await db.get(TaskItem, task.id)).result_payload["estimated_cny"] == 16.74
+            assert (await db.get(AgentRun, run.id)).state["cost"]["reserved_cny"] == 0
+        blocked.assert_not_awaited()
+
+
+@pytest.mark.parametrize("preference", [2, 60, None])
+async def test_approval_uses_launch_budget_not_later_user_preferences(sessions, monkeypatch, preference):
+    run, [_] = await seed(sessions)
+    monkeypatch.setattr(approvals, "require_user_credentials_for_generation", lambda *_args, **_kwargs: None)
+    async with sessions() as db:
+        saved = await db.get(AgentRun, run.id)
+        saved.state = {"run_config": {"budget_cny": 1}}
+        await db.commit()
+        user = SimpleNamespace(id="actor", preferences={"agent_budget_cny": preference})
+        with pytest.raises(ValueError, match="¥1.00.*启动时的预算.*重新发起"):
+            await approvals.approve_run_pending_generations(db=db, run=run, current_user=user)

@@ -51,6 +51,7 @@ from app.orchestration.media_processing import (
     _run_pillow_inpaint_composite,
     _synthesize_bbox_mask_bytes_sync,
 )
+from app.orchestration.media_result import decode_generated_data_uri
 from app.orchestration.provider_call import image_call_options
 from app.orchestration.upstream_media import (
     _resolve_ref_tokens_to_provider_urls,
@@ -64,6 +65,7 @@ from app.providers import (
 )
 from app.services.usage_audit import AuditHandle
 from app.storage.auth import is_internal_storage_url
+from app.storage.media import upload_media_bytes
 
 logger = logging.getLogger(__name__)
 
@@ -1077,7 +1079,7 @@ async def _convert_image(
                 ov_node_id = node.id
                 ov_category = f"canvas/{ov_canvas_id}/layers"
 
-                async def _mirror_overflow_layer(ov_idx: int, ov_item: dict[str, Any]) -> dict[str, Any]:
+                async def _mirror_overflow_layer(ov_idx: int, ov_item: dict[str, Any]) -> dict[str, Any] | None:
                     extra_u = str(ov_item.get("url") or "").strip()
                     l_z_index = _safe_layer_z(ov_item.get("z_index"), ov_idx)
                     l_name = str(ov_item.get("name") or "").strip()
@@ -1085,35 +1087,29 @@ async def _convert_image(
                     l_bbox = ov_item.get("bounding_box")
                     l_ocr = ov_item.get("text_recognition")
                     l_size = ov_item.get("size")
-                    persisted_layer_url = extra_u
+                    persisted_layer_url = ""
 
                     if extra_u:
                         async with ov_sem:
                             try:
                                 if extra_u.startswith("data:"):
-                                    header, _, b64_payload = extra_u.partition(",")
-                                    if b64_payload:
-                                        ov_mime = layer_mime
-                                        if ";" in header and header.startswith("data:"):
-                                            parsed_m = header[5:].split(";", 1)[0].strip().lower()
-                                            if parsed_m in ("image/png", "image/jpeg"):
-                                                ov_mime = parsed_m
-                                        ov_ext = ".jpg" if ov_mime == "image/jpeg" else ".png"
-                                        ov_bytes = await _b64decode_async(b64_payload)
-                                        ov_key = storage.build_object_key(
-                                            category=ov_category,
-                                            filename=f"{ov_node_id}_layer_{ov_idx}{ov_ext}",
-                                            content_type=ov_mime,
-                                        )
-                                        ov_stored = await storage.put_bytes(
-                                            ov_bytes,
-                                            object_key=ov_key,
-                                            content_type=ov_mime,
-                                        )
-                                        persisted_layer_url = ov_stored.public_url
-                                elif extra_u.startswith(("http://", "https://")) and not is_internal_storage_url(
-                                    extra_u, storage=storage
-                                ):
+                                    ov_bytes, ov_mime = await decode_generated_data_uri(extra_u, layer_mime, "image")
+                                    ov_ext = ".jpg" if ov_mime == "image/jpeg" else ".png"
+                                    ov_key = storage.build_object_key(
+                                        category=ov_category,
+                                        filename=f"{ov_node_id}_layer_{ov_idx}{ov_ext}",
+                                        content_type=ov_mime,
+                                    )
+                                    ov_stored = await upload_media_bytes(
+                                        storage,
+                                        ov_bytes,
+                                        object_key=ov_key,
+                                        content_type=ov_mime,
+                                    )
+                                    persisted_layer_url = ov_stored.public_url
+                                elif is_internal_storage_url(extra_u, storage=storage):
+                                    persisted_layer_url = extra_u
+                                elif extra_u.startswith(("http://", "https://")):
                                     ov_stored = await storage.mirror_from_url(
                                         extra_u,
                                         category=ov_category,
@@ -1129,6 +1125,9 @@ async def _convert_image(
                                     ov_exc,
                                 )
 
+                    # Keep the valid layers. A failed mirror must not put its source URL back into the manifest.
+                    if not persisted_layer_url:
+                        return None
                     return {
                         "z_index": l_z_index,
                         "url": persisted_layer_url,
@@ -1145,7 +1144,7 @@ async def _convert_image(
                         for ov_idx, ov_item in enumerate(overflow_layers, start=MAX_SPAWNED_LAYER_NODES + 1)
                     )
                 )
-                layers_manifest.extend(overflow_manifest_entries)
+                layers_manifest.extend(entry for entry in overflow_manifest_entries if entry is not None)
 
             if layers_manifest:
                 result_entry["layers_manifest"] = layers_manifest

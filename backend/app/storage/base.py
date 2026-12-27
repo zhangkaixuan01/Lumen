@@ -22,10 +22,12 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urlparse
 
 import httpcore
 import httpx
+
+MAX_VIDEO_BYTES = 500 * 1024 * 1024
 
 _ORIG_HTTPX_ASYNC_CLIENT = httpx.AsyncClient
 _ORIG_HTTPX_CLIENT = httpx.Client
@@ -829,6 +831,25 @@ class StorageProvider(ABC):
         await asyncio.to_thread(dest_path.write_bytes, data)
         return len(data)
 
+    async def copy_object(
+        self, source: str, *, object_key: str, content_type: str, max_bytes: int
+    ) -> StoredObject | None:
+        """Copy to a fresh key. The caller owns cleanup if its transaction fails."""
+        with tempfile.TemporaryDirectory(prefix="lumen-copy-") as tmp:
+            path = Path(tmp) / "media"
+            size = await self.download_to_file(source, path, max_bytes=max_bytes)
+            if size is None:
+                return None
+            if size > max_bytes:
+                raise StorageObjectTooLargeError()
+            if path.stat().st_size != size:
+                raise OSError("Incomplete media download")
+            with path.open("rb") as stream:
+                stored = await self.put_file(stream, object_key=object_key, content_type=content_type, size=size)
+            if stored.size != size:
+                raise OSError("Incomplete media upload")
+            return stored
+
     async def create_presigned_put(
         self,
         *,
@@ -869,60 +890,22 @@ class StorageProvider(ABC):
         max_bytes: int = 150 * 1024 * 1024,
         fallback_content_type: str | None = None,
         local_copy_path: Path | None = None,
+        expected_media_type: str | None = None,
     ) -> StoredObject:
         """Download temporary vendor media (e.g. 24h Ark URL) via SpooledTemporaryFile and persist permanently."""
-        current_url = (source_url or "").strip()
-        is_mocked_http = httpx.AsyncClient is not _ORIG_HTTPX_ASYNC_CLIENT
-        content_type = "application/octet-stream"
-        total = 0
-        spool = tempfile.SpooledTemporaryFile(
-            max_size=_MIRROR_SPOOL_MEMORY_LIMIT,
-            mode="w+b",
-        )
-        try:
-            async with _borrow_mirror_http_client(timeout_seconds) as client:
-                is_mocked_client = is_mocked_http or not isinstance(client, _ORIG_HTTPX_ASYNC_CLIENT)
-                completed = False
-                for _hop in range(5):
-                    if not await is_safe_remote_http_url(current_url, allow_unresolvable_mock=is_mocked_client):
-                        raise ValueError(f"Refusing to mirror media from unsafe URL: {current_url}")
-                    stream_ctx = (
-                        client.stream("GET", current_url, timeout=timeout_seconds)
-                        if isinstance(client, _ORIG_HTTPX_ASYNC_CLIENT)
-                        else client.stream("GET", current_url)
-                    )
-                    async with stream_ctx as resp:
-                        if resp.status_code in (301, 302, 303, 307, 308):
-                            loc = resp.headers.get("location", "").strip()
-                            if not loc or _hop == 4:
-                                raise ValueError("Mirrored media exceeded maximum redirects or missed Location header.")
-                            current_url = urljoin(current_url, loc)
-                            continue
-                        resp.raise_for_status()
-                        raw_ct = (
-                            resp.headers.get("content-type", "application/octet-stream").split(";")[0].strip().lower()
-                        )
-                        if (not raw_ct or raw_ct == "application/octet-stream") and fallback_content_type:
-                            content_type = fallback_content_type.split(";")[0].strip().lower()
-                        else:
-                            content_type = raw_ct or "application/octet-stream"
-                        clen_raw = resp.headers.get("content-length")
-                        if clen_raw and clen_raw.isdigit() and int(clen_raw) > max_bytes:
-                            raise ValueError(f"Mirrored media exceeds {max_bytes // (1024 * 1024)}MB safety limit.")
-                        total = 0
-                        async for chunk in resp.aiter_bytes(chunk_size=65536):
-                            total += len(chunk)
-                            if total > max_bytes:
-                                raise ValueError(f"Mirrored media exceeds {max_bytes // (1024 * 1024)}MB safety limit.")
-                            if total > _MIRROR_SPOOL_MEMORY_LIMIT or getattr(spool, "_rolled", False):
-                                await asyncio.to_thread(spool.write, chunk)
-                            else:
-                                spool.write(chunk)
-                        completed = True
-                        break
-                if not completed:
-                    raise ValueError("Mirrored media failed to resolve after redirects.")
+        from app.storage.mirror import download_source
 
+        spool = tempfile.SpooledTemporaryFile(max_size=_MIRROR_SPOOL_MEMORY_LIMIT, mode="w+b")
+        try:
+            total, content_type = await download_source(
+                self,
+                spool,
+                (source_url or "").strip(),
+                timeout=timeout_seconds,
+                max_bytes=max_bytes,
+                fallback=fallback_content_type,
+                expected=expected_media_type,
+            )
             if local_copy_path is not None:
 
                 def _copy_spool_to_local() -> None:

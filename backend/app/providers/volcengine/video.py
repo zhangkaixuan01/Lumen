@@ -18,6 +18,7 @@ from app.providers._async_utils import (
     _raise_if_cancelled,
     _safe_progress,
     _sleep_with_cancel,
+    before_submission,
 )
 from app.providers.base import (
     MediaGenerationResult,
@@ -501,8 +502,10 @@ class VolcengineVideoProvider(VideoGenProvider):
 
         requested_wire_model_id = _resolve_ark_video_model_id(req.model_id)
         wire_model_id = requested_wire_model_id
-        create_kwargs = self.build_create_kwargs(req)
         clean_resume_id = (resume_task_id or "").strip()
+        create_kwargs = (
+            {"extra_body": {"output_format": req.output_format}} if clean_resume_id else self.build_create_kwargs(req)
+        )
         created_req_id: str | None = None
         fallback_from_model: str | None = None
         if clean_resume_id:
@@ -522,6 +525,7 @@ class VolcengineVideoProvider(VideoGenProvider):
         else:
             await _safe_progress(on_progress, 8, f"正在提交火山方舟 {wire_model_id} 视频异步任务...")
             try:
+                await before_submission(cancel_check)
                 created = await self._get_ark().content_generation.tasks.create(**create_kwargs)
             except Exception as exc:
                 resp_text = str(getattr(getattr(exc, "response", None), "text", "") or "")
@@ -550,6 +554,7 @@ class VolcengineVideoProvider(VideoGenProvider):
                         "当前方舟账号尚未开通 Seedance 2.6，已自动降级至旗舰 Seedance 2.5 提交...",
                     )
                     try:
+                        await before_submission(cancel_check)
                         created = await self._get_ark().content_generation.tasks.create(**fb_kwargs)
                     except Exception as fb_exc:
                         friendly_fb = translate_volcengine_error(fb_exc, model_id=wire_model_id)

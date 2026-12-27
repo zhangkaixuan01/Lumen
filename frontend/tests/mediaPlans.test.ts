@@ -95,6 +95,18 @@ it('does not use a different draft when the active version is outside the trimme
   expect(source.task).toBe('active');
 });
 
+it('never reuses a paid draft from an earlier version after an in-place cut', () => {
+  const original = { version: 1, id: 'old', prompt: '', created_at: '', vendor_task_id: 'paid', is_draft: true };
+  const edit = { version: 2, prompt: '', created_at: '', url: 'cut.mp4' };
+  for (const versions of [[original, edit], [edit], [original]]) {
+    const source = videoDraftSource({
+      active_version: 2, active_version_id: 'old', vendor_task_id: 'paid', is_draft: true, versions,
+    });
+    expect(source.task).toBe('');
+    expect(source.draft).toBe(false);
+  }
+});
+
 it('binds explicit video slots first, then unslotted images in order without duplicating sources', () => {
   const a = { edgeId: 'e1', nodeId: 'a', url: 'image', thumb: '', modality: 'image', title: 'A' };
   const b = { ...a, edgeId: 'e2', nodeId: 'b', url: 'movie', lastFrameUrl: 'end',

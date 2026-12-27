@@ -8,7 +8,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -208,6 +208,39 @@ async def _get_owned_connector(db: AsyncSession, connector_id: str, user_id: str
     if row is None:
         raise HTTPException(status_code=404, detail="未找到该 MCP 连接器")
     return row
+
+
+def _sync_inputs(connector: UserMcpConnector) -> tuple[Any, ...]:
+    """Values used by a probe, independent of display-only changes and session refreshes."""
+    return (
+        connector.endpoint_url,
+        connector.transport,
+        connector.slug,
+        connector.auth_type,
+        connector.auth_header_name,
+        connector.auth_token_encrypted,
+        connector.custom_headers_encrypted,
+        connector.tools_snapshot,
+        connector.enabled_tool_names,
+        connector.permission_mode,
+    )
+
+
+async def _write_probe_result(db: AsyncSession, connector: UserMcpConnector, **changes: Any) -> None:
+    # SQLite has no SELECT FOR UPDATE. Check the version again in the actual write.
+    saved = await db.execute(
+        update(UserMcpConnector)
+        .where(
+            UserMcpConnector.id == connector.id,
+            UserMcpConnector.user_id == connector.user_id,
+            UserMcpConnector.updated_at == connector.updated_at,
+        )
+        .values(**changes)
+        .execution_options(synchronize_session=False)
+    )
+    if not saved.rowcount:
+        raise HTTPException(409, "同步期间连接器配置已变化，请重新发起同步")
+    await db.commit()
 
 
 async def _reload_owned_connector_fresh(db: AsyncSession, connector_id: str, user_id: str) -> UserMcpConnector | None:
@@ -660,6 +693,7 @@ async def sync_mcp_connector_tools(
             detail="该连接器已保存的认证密钥无法解密，请重新填写密钥后再同步",
         )
 
+    probe_inputs = _sync_inputs(connector)
     endpoint_url = connector.endpoint_url
     transport: MCPTransportProbeKind = "sse" if (connector.transport or "").lower() == "sse" else "streamable_http"
     auth_type = connector.auth_type
@@ -688,18 +722,17 @@ async def sync_mcp_connector_tools(
     except MCPSecurityError as exc:
         err_msg = str(exc)
         fresh_err = await _reload_owned_connector_fresh(db, connector_id, current_user.id)
-        if fresh_err is not None and fresh_err.endpoint_url == endpoint_url:
-            fresh_err.last_error = err_msg[:500]
-            await db.commit()
+        if fresh_err is not None and _sync_inputs(fresh_err) == probe_inputs:
+            await _write_probe_result(db, fresh_err, last_error=err_msg[:500])
         raise HTTPException(status_code=400, detail=err_msg) from exc
 
     fresh = await _reload_owned_connector_fresh(db, connector_id, current_user.id)
     if fresh is None:
         raise HTTPException(status_code=404, detail="未找到该 MCP 连接器")
-    if fresh.endpoint_url != endpoint_url:
+    if _sync_inputs(fresh) != probe_inputs:
         raise HTTPException(
             status_code=409,
-            detail="同步期间连接器地址已发生变更，请重新发起同步",
+            detail="同步期间连接器配置已发生变更，请重新发起同步",
         )
 
     latest_snap = [dict(t) for t in list(fresh.tools_snapshot or []) if isinstance(t, dict)]
@@ -722,16 +755,19 @@ async def sync_mcp_connector_tools(
             if t.get("access_kind") == "read" or fresh.permission_mode != "auto":
                 merged_candidates.append(tn)
 
-    fresh.tools_snapshot = synced_tools
-    fresh.transport = probe_res.detected_transport
-    fresh.last_tested_at = datetime.now(UTC)
-    fresh.last_error = None
-    fresh.enabled_tool_names = _compute_effective_enabled_tools(
-        synced_tools,
-        merged_candidates,
-        fresh.permission_mode,
+    await _write_probe_result(
+        db,
+        fresh,
+        tools_snapshot=synced_tools,
+        transport=probe_res.detected_transport,
+        last_tested_at=datetime.now(UTC),
+        last_error=None,
+        enabled_tool_names=_compute_effective_enabled_tools(
+            synced_tools,
+            merged_candidates,
+            fresh.permission_mode,
+        ),
     )
-    await db.commit()
     await db.refresh(fresh)
     return _serialize_connector(fresh)
 

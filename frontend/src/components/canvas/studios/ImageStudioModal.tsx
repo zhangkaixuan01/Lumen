@@ -1,5 +1,6 @@
-import { waitForNodeWrites } from '@/store/canvasMutationQueue';
-import { submitStudioNode, type StudioOperation, markStudioResultDone, useStudioOperation } from './studioActions';
+import { exportGrid, gridExportMessage, type GridExport } from './gridExport';
+import { StudioSourceNotice, useStudioSource } from './studioSource';
+import { connectDerivedProvenanceEdge, submitStudioNode, type StudioOperation, markStudioResultDone, useStudioOperation } from './studioActions';
 import {
   type PointerEvent as ReactPointerEvent,
   useEffect,
@@ -58,6 +59,7 @@ import {
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { usePresence } from '@/hooks/usePresence';
 import { uploadAssetFile } from '@/lib/api';
+import { buildUploadedNodeOutput } from '@/api/library';
 import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
 import { LAYERS } from '@/lib/layers';
 import {
@@ -72,7 +74,7 @@ import {
 import { findNonOverlappingPosition } from '@/lib/viewportGeometry';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import { type ImageStudioTool, useRuntimeStore } from '@/store/useRuntimeStore';
-import type { LumenMediaNode, LumenNode, MediaNodeData, NodeVersionItem } from '@/types/canvas';
+import type { LumenMediaNode, LumenNode, NodeVersionItem } from '@/types/canvas';
 
 const EMPTY_NODES: LumenNode[] = [];
 const MAX_MASK_SIDE = 1280;
@@ -516,7 +518,6 @@ export function ImageStudioModal() {
   const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
   const nodes = useCanvasStore((s) => (nodeId ? s.nodes : EMPTY_NODES));
   const addNode = useCanvasStore((s) => s.addNode);
-  const onConnect = useCanvasStore((s) => s.onConnect);
   const branchDownstreamNode = useCanvasStore((s) => s.branchDownstreamNode);
 
   const node = nodes.find(
@@ -527,6 +528,7 @@ export function ImageStudioModal() {
   const open = Boolean(node && imgUrl);
   const isOpen = open;
   const presence = usePresence(open, 200);
+  const source = useStudioSource(open ? node : undefined);
 
   const lastNodeRef = useRef<LumenMediaNode | null>(null);
   const lastUrlRef = useRef('');
@@ -557,6 +559,7 @@ export function ImageStudioModal() {
 
   // 2. Grid Split state (2x2, 3x3, 4x4)
   const [gridDim, setGridDim] = useState<2 | 3 | 4>(3);
+  const [gridResult, setGridResult] = useState<GridExport | null>(null);
 
   // 3. Relight state
   const [lightPos, setLightPos] = useState({ x: 0.3, y: 0.25 });
@@ -669,6 +672,7 @@ export function ImageStudioModal() {
     setCropPreset('free');
     setCropRect({ x: 0.1, y: 0.1, w: 0.8, h: 0.8 });
     setGridDim(3);
+    setGridResult(null);
     setLightPos({ x: 0.3, y: 0.25 });
     setBrightness(1.08);
     setWarmth(25);
@@ -678,18 +682,18 @@ export function ImageStudioModal() {
     setShowBinaryMaskPreview(false);
     setBrushWarning(null);
     setBrushColor('#ffffff');
-    setEditPrompt('');
+    if (!source.changed) setEditPrompt('');
     setYaw(30);
     setPitch('平视');
     setShotZoom('中景');
     setLockAspect(true);
     setCutoutSubMode('cutout');
-    setLayerPrompt('');
+    if (!source.changed) setLayerPrompt('');
     setLayerMaxImages(15);
     setLayerTextRecognition(false);
     outpaintDragRef.current = null;
     setDraggingOutpaint(false);
-    setOutpaintPrompt('');
+    if (!source.changed) setOutpaintPrompt('');
     setOutpaintPosX(0.5);
     setOutpaintPosY(0.5);
 
@@ -748,7 +752,7 @@ export function ImageStudioModal() {
     if (cvs) {
       cvs.getContext('2d')?.clearRect(0, 0, cvs.width, cvs.height);
     }
-  }, [open, nodeId]);
+  }, [open, nodeId, source.key]);
 
   // Immediately sync dimensions whenever active node version / output dimensions update
   useEffect(() => {
@@ -794,7 +798,7 @@ export function ImageStudioModal() {
     if (cvs) {
       cvs.getContext('2d')?.clearRect(0, 0, cvs.width, cvs.height);
     }
-  }, [activeTool, nodeId]);
+  }, [activeTool, nodeId, source.key]);
 
   useLayoutEffect(() => {
     if (!open || !isBrushTool) return;
@@ -828,7 +832,11 @@ export function ImageStudioModal() {
     file: File,
     titleSuffix: string,
     posOffset = { dx: 320, dy: 0 },
+    onCreated?: () => void,
   ) => {
+    // A temporary lock is a failed cell, not a new session. Do not start
+    // uploading another file while the source is locked.
+    if (!op.writable()) return;
     const uploaded = await uploadAssetFile(file, { ...resolveActiveCanvasUploadSpace(), signal: op.signal });
     if (!op.writable()) return;
     let w =
@@ -849,26 +857,13 @@ export function ImageStudioModal() {
       }
     }
     const inferredRatio = w > 0 && h > 0 ? inferCanonicalImageRatio(w, h) : null;
-    const versionEntry: NodeVersionItem & Record<string, unknown> = {
-      version: 1,
-      prompt: titleSuffix,
-      created_at: new Date().toISOString(),
-      url: uploaded.url,
-      thumbnail_url: uploaded.thumbnail_url,
-      source: 'upload',
-      ...(w > 0 && h > 0 ? { width: w, height: h } : {}),
-      ...(inferredRatio ? { ratio: inferredRatio } : {}),
-    };
-    const outputPatch: NonNullable<MediaNodeData['output']> & Record<string, unknown> = {
-      url: uploaded.url,
-      thumbnail_url: uploaded.thumbnail_url,
-      source: 'upload',
-      is_uploaded: true,
-      ...(w > 0 && h > 0 ? { width: w, height: h } : {}),
-      ...(inferredRatio ? { ratio: inferredRatio } : {}),
-      active_version: 1,
-      versions: [versionEntry],
-    };
+    const outputPatch = buildUploadedNodeOutput(
+      { ...uploaded, width: w, height: h }, { file, prompt: titleSuffix },
+    );
+    if (inferredRatio) {
+      outputPatch.ratio = inferredRatio;
+      outputPatch.versions[0].ratio = inferredRatio;
+    }
     const targetCardW = 256;
     const targetCardH =
       w > 0 && h > 0 ? Math.max(150, Math.min(480, Math.round(targetCardW * (h / w)))) : 256;
@@ -893,11 +888,18 @@ export function ImageStudioModal() {
         output: outputPatch,
       },
     );
-    if (!nid) return;
-    onConnect({ source: activeNode.id, target: nid, sourceHandle: null, targetHandle: null });
-    await waitForNodeWrites([nid]);
+    if (!nid) throw new Error('未能创建图片节点，请核对画布编辑权限');
+    onCreated?.();
+    // A local crop, tile or lighting export is a finished upload. It may have
+    // provenance, but it cannot accept an upstream generation input.
+    await connectDerivedProvenanceEdge(activeNode.id, nid, op.signal);
     if (!op.current()) return;
-    if (!markStudioResultDone(nid)) return;
+    const { nodes, edges } = useCanvasStore.getState();
+    if (!nodes.some(n => n.id === nid)) throw new Error('未能确认新图片节点，请核对画布');
+    markStudioResultDone(nid);
+    if (!edges.some(e => e.source === activeNode.id && e.target === nid && e.data?.relation === 'derived')) {
+      throw new Error('新图片节点已创建，但与原图的连线未确认，请核对画布');
+    }
     return nid;
   };
 
@@ -939,7 +941,7 @@ export function ImageStudioModal() {
   };
 
   const handleConfirmGridSplit = async () => {
-    if (!canEditActiveCanvas) return;
+    if (!canEditActiveCanvas || busy || (gridResult && !gridResult.failed.length)) return;
     const op = beginOperation(activeNode.id);
     setBusy(true);
     try {
@@ -949,15 +951,17 @@ export function ImageStudioModal() {
         gridDim,
         activeNode.data.title,
       );
-      if (!op.writable()) return;
-      for (const sl of slices) {
-        if (!op.writable()) return;
-        await spawnUploadedImageNode(op, sl.file, `#${sl.row * gridDim + sl.col + 1}`, {
+      const result = await exportGrid(gridDim, slices, gridResult, op.current, (sl, number, created) =>
+        spawnUploadedImageNode(op, sl.file, '#' + number, {
           dx: 340 + sl.col * 290,
           dy: (sl.row - Math.floor(gridDim / 2)) * 270,
-        });
+        }, created));
+      if (!result) return;
+      if (result.completed.length !== gridDim * gridDim) {
+        setGridResult(result);
+        setComposerBanner({ kind: 'error', text: gridExportMessage(result, gridDim * gridDim) });
+        return;
       }
-      if (!op.writable()) return;
       openImageStudio(null);
       setComposerBanner({
         kind: 'delivered',
@@ -1710,7 +1714,9 @@ export function ImageStudioModal() {
           : 'pointer-events-none opacity-0'
       }`}
     >
+      {source.pending && <StudioSourceNotice onContinue={source.accept} onClose={() => openImageStudio(null)} />}
       <div
+        inert={source.pending}
         onClick={(e) => e.stopPropagation()}
         className={`flex max-h-[calc(100dvh-32px)] sm:max-h-[calc(100dvh-48px)] w-full max-w-[1080px] flex-col overflow-hidden rounded-[22px] border border-line-strong/80 bg-shell/96 text-fg shadow-lm-lg backdrop-blur-2xl transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
           presence.active ? 'scale-100 opacity-100' : 'scale-[0.98] opacity-0'
@@ -2393,13 +2399,20 @@ export function ImageStudioModal() {
             {activeTool === 'split' && (
               <div className="space-y-4">
                 <div className="text-[14px] font-semibold text-fg">快速切分宫格</div>
+                {gridResult && (
+                  <p role="alert" className="text-[12px] text-warn">{gridExportMessage(gridResult, gridDim * gridDim)}</p>
+                )}
 
                 <div className="grid grid-cols-3 gap-2">
                   {([2, 3, 4] as const).map((d) => (
                     <button
                       key={d}
                       type="button"
-                      onClick={() => setGridDim(d)}
+                      disabled={busy}
+                      onClick={() => {
+                        if (d !== gridDim) setGridResult(null);
+                        setGridDim(d);
+                      }}
                       className={`rounded-[8px] border py-2.5 text-[12px] font-semibold tabular-nums transition-colors cursor-pointer ${
                         gridDim === d
                           ? 'border-accent/45 bg-accent-soft text-accent'
@@ -2841,12 +2854,14 @@ export function ImageStudioModal() {
                 <Button
                   variant="primary"
                   loading={busy}
-                  disabled={!canEditActiveCanvas}
+                  disabled={!canEditActiveCanvas || busy || gridResult?.failed.length === 0}
                   onClick={() => void handleConfirmGridSplit()}
                   icon={<Grid className="h-3.5 w-3.5" />}
                   className="w-full tabular-nums"
                 >
-                  切分为 {gridDim * gridDim} 个图片节点
+                  {gridResult ? gridResult.failed.length
+                    ? `重试 ${gridResult.failed.length} 个失败切片` : '请核对画布上的切片'
+                    : `切分为 ${gridDim * gridDim} 个图片节点`}
                 </Button>
               )}
 

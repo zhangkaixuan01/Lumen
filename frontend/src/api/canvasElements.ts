@@ -1,9 +1,11 @@
 import { stripEdgeMetaForApi } from '@/lib/edgeMetadata';
+import { getSessionGeneration } from '@/store/useNavigationStore';
 import { guardNode, observeNode } from './editBaselines';
 import type {
   ApiEdgeRecord,
   ApiNodeRecord,
   CanvasSummary,
+  DeletionBaseline,
   ExecutionMode,
   NodeModality,
   NodeStatus,
@@ -26,6 +28,15 @@ const authHeaders = (extra?: Record<string, string>) =>
   baseHeaders({ ...extra, 'X-Canvas-Origin': canvasOrigin });
 const deletionIds = new Map<string, string>();
 
+// A reset clears undo and edit baselines. Late replies may neither repopulate
+// them nor authorize the next chunk of the previous user's batch.
+function guardEditSession() {
+  const generation = getSessionGeneration();
+  return () => {
+    if (getSessionGeneration() !== generation) throw new Error('登录状态已变更，请刷新后重试');
+  };
+}
+
 function rememberDelete(canvasId: string, ids: string[], op: string) {
   for (const id of ids) deletionIds.set(`${canvasId}/${id}`, op);
 }
@@ -35,6 +46,7 @@ export function clearDeleteHistory() {
 }
 
 export async function restoreCanvasNodes(canvasId: string, nodeIds: string[]) {
+  const checkSession = guardEditSession();
   const ids = nodeIds.map((id) => deletionIds.get(`${canvasId}/${id}`));
   if (ids.some((id) => !id)) throw new Error('缺少删除记录，正在重新同步');
   const res = await fetch(`${API_BASE}/canvases/${canvasId}/nodes/restore`, {
@@ -42,8 +54,10 @@ export async function restoreCanvasNodes(canvasId: string, nodeIds: string[]) {
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ operation_ids: [...new Set(ids)] }),
   });
+  checkSession();
   if (!res.ok) await throwHttpStatusError(res, '无法恢复节点');
   const result = (await res.json()) as { restored: Record<string, unknown>[]; edge_ids: string[] };
+  checkSession();
   nodeIds.forEach((id, index) => {
     const key = `${canvasId}/${id}`;
     if (deletionIds.get(key) === ids[index]) deletionIds.delete(key);
@@ -76,14 +90,17 @@ export async function createCanvasNodeApi(
     summary?: string;
   },
 ): Promise<ApiNodeRecord> {
+  const checkSession = guardEditSession();
   const res = await fetch(`${API_BASE}/canvases/${canvasId}/nodes`, {
     signal: AbortSignal.timeout?.(30_000),
     method: 'POST',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload),
   });
+  checkSession();
   if (!res.ok) await throwHttpStatusError(res, '创建节点失败');
   const result: ApiNodeRecord = await res.json();
+  checkSession();
   observeNode(canvasId, result);
   return result;
 }
@@ -98,21 +115,24 @@ export async function updateCanvasNodeApi(
     execution_mode?: ExecutionMode;
     position_x?: number;
     position_y?: number;
-    width?: number;
-    height?: number;
+    width?: number | null;
+    height?: number | null;
     config?: Record<string, unknown>;
     output?: Record<string, unknown>;
     summary?: string;
   },
 ): Promise<ApiNodeRecord> {
+  const checkSession = guardEditSession();
   const res = await fetch(`${API_BASE}/canvases/${canvasId}/nodes/${nodeId}`, {
     signal: AbortSignal.timeout?.(30_000),
     method: 'PATCH',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(guardNode(canvasId, nodeId, payload)),
   });
+  checkSession();
   if (!res.ok) await throwHttpStatusError(res, '更新节点失败');
   const result: ApiNodeRecord = await res.json();
+  checkSession();
   observeNode(canvasId, result, payload);
   return result;
 }
@@ -122,12 +142,14 @@ export async function deleteCanvasNodeApi(
   nodeId: string,
   force = false,
 ): Promise<void> {
+  const checkSession = guardEditSession();
   const op = newOperationId();
   const qs = `?force=${force}&operation_id=${op}`;
   const res = await fetch(`${API_BASE}/canvases/${canvasId}/nodes/${nodeId}${qs}`, {
     method: 'DELETE',
     headers: authHeaders(),
   });
+  checkSession();
   if (!res.ok) await throwHttpStatusError(res, '删除节点失败');
   rememberDelete(canvasId, [nodeId], op);
 }
@@ -140,8 +162,8 @@ export interface BatchNodeUpdateItem {
   execution_mode?: ExecutionMode;
   position_x?: number;
   position_y?: number;
-  width?: number;
-  height?: number;
+  width?: number | null;
+  height?: number | null;
   config?: Record<string, unknown>;
   output?: Record<string, unknown>;
   summary?: string;
@@ -159,6 +181,7 @@ export async function batchUpdateCanvasNodesApi(
     return { updated: [] };
   }
   const MAX_BATCH = 500;
+  const checkSession = guardEditSession();
   const allUpdated: ApiNodeRecord[] = [];
   for (let i = 0; i < nodes.length; i += MAX_BATCH) {
     const chunk = nodes.slice(i, i + MAX_BATCH);
@@ -167,8 +190,10 @@ export async function batchUpdateCanvasNodesApi(
       headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ nodes: chunk.map((item) => guardNode(canvasId, item.id, item)) }),
     });
+    checkSession();
     if (!res.ok) await throwHttpStatusError(res, '批量更新节点失败');
     const data = (await res.json()) as BatchNodeUpdateResponse;
+    checkSession();
     if (Array.isArray(data.updated)) {
       const written = new Map(chunk.map((item) => [item.id, item]));
       for (const node of data.updated) observeNode(canvasId, node, written.get(node.id));
@@ -187,12 +212,21 @@ export async function batchDeleteCanvasNodesApi(
   canvasId: string,
   nodeIds: string[],
   force = false,
+  expected?: DeletionBaseline,
 ): Promise<BatchNodeDeleteResponse> {
   const uniqueIds = Array.from(new Set(nodeIds.map((id) => id.trim()).filter(Boolean)));
   if (!canvasId || uniqueIds.length === 0) {
     return { deleted_ids: [], skipped_locked_ids: [] };
   }
-  const MAX_BATCH = 500;
+  // Conditional deletion is one graph operation. Splitting it would invalidate
+  // the edge/group baseline and could commit only a subset before a conflict.
+  const MAX_BATCH = expected ? uniqueIds.length : 500;
+  const checkSession = guardEditSession();
+  const baseline = expected && {
+    ...expected,
+    nodes: Object.fromEntries(Object.entries(expected.nodes).map(([id, fields]) =>
+      [id, guardNode(canvasId, id, { expected: fields }).expected])),
+  };
   const deletedIds: string[] = [];
   const skippedLockedIds: string[] = [];
   for (let i = 0; i < uniqueIds.length; i += MAX_BATCH) {
@@ -203,11 +237,18 @@ export async function batchDeleteCanvasNodesApi(
       {
         method: 'POST',
         headers: authHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ node_ids: chunk, force, operation_id: op }),
+        body: JSON.stringify({ node_ids: chunk, force, operation_id: op, expected: baseline }),
       },
     );
+    checkSession();
     if (!res.ok) await throwHttpStatusError(res, '批量删除节点失败');
     const data = (await res.json()) as BatchNodeDeleteResponse;
+    checkSession();
+    const deleted = expected ? new Set(data.deleted_ids) : undefined;
+    if (deleted && (data.skipped_locked_ids?.length || deleted.size !== chunk.length ||
+        chunk.some(id => !deleted.has(id)))) {
+      throw Object.assign(new Error('部分节点已变化，请同步后重新确认删除'), { status: 409 });
+    }
     if (Array.isArray(data.deleted_ids)) {
       rememberDelete(canvasId, data.deleted_ids, op);
       deletedIds.push(...data.deleted_ids);
@@ -315,6 +356,7 @@ export async function createCanvasEdgeApi(
   },
 ): Promise<ApiEdgeRecord> {
   const { edge_meta: rawMeta, ...restPayload } = payload;
+  const checkSession = guardEditSession();
   const sanitizedMeta = sanitizeEdgeMetaForApi(rawMeta);
   const bodyPayload =
     sanitizedMeta && Object.keys(sanitizedMeta).length > 0
@@ -326,8 +368,11 @@ export async function createCanvasEdgeApi(
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ ...bodyPayload, node_changes: guardConnection(canvasId, payload) }),
   });
+  checkSession();
   if (!res.ok) await throwHttpStatusError(res, '创建连线失败');
-  return res.json();
+  const result: ApiEdgeRecord = await res.json();
+  checkSession();
+  return result;
 }
 
 export async function updateCanvasEdgeApi(
@@ -342,6 +387,7 @@ export async function updateCanvasEdgeApi(
     edge_meta?: Record<string, unknown>;
   },
 ): Promise<ApiEdgeRecord> {
+  const checkSession = guardEditSession();
   const bodyPayload =
     payload.edge_meta !== undefined
       ? { ...payload, edge_meta: sanitizeEdgeMetaForApi(payload.edge_meta) ?? {} }
@@ -351,15 +397,20 @@ export async function updateCanvasEdgeApi(
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ ...bodyPayload, node_changes: guardConnection(canvasId, payload) }),
   });
+  checkSession();
   if (!res.ok) await throwHttpStatusError(res, '更新连线属性失败');
-  return res.json();
+  const result: ApiEdgeRecord = await res.json();
+  checkSession();
+  return result;
 }
 
 export async function deleteCanvasEdgeApi(canvasId: string, edgeId: string): Promise<void> {
+  const checkSession = guardEditSession();
   const res = await fetch(`${API_BASE}/canvases/${canvasId}/edges/${edgeId}`, {
     method: 'DELETE',
     headers: authHeaders(),
   });
+  checkSession();
   if (!res.ok) await throwHttpStatusError(res, '断开连线失败');
 }
 

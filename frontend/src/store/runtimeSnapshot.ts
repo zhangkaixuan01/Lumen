@@ -1,3 +1,4 @@
+import { pruneApprovalSelections } from './runtimeApprovalActions';
 import { liveProgress, taskStart } from '@/lib/taskProgress';
 import {
   registerKnownStyleMeta,
@@ -67,6 +68,7 @@ export function createRuntimeSnapshot(context: RuntimeActionContext): Actions {
       const preserveTransientUi = Boolean(opts?.preserveTransientUi);
       if (!preserveTransientUi) {
         clearTerminatedRunIds();
+        runtimeBag.editRevision = snapshot.edit_revision ?? 0;
         runtimeBag.pendingLaunchCancellations.clear();
         clearCollabExpiryTimer();
         clearAllFlashTimers();
@@ -891,6 +893,7 @@ export function createRuntimeSnapshot(context: RuntimeActionContext): Actions {
           messagesOldestIdByThread,
           ...(!preserveTransientUi ? { loadingOlderMessagesByThread: {} } : {}),
           taskBoard,
+          approvalSelections: preserveTransientUi ? pruneApprovalSelections(prevState.approvalSelections, taskBoard) : {},
           awaitingApprovalNodeIds,
           nodeRuntime,
           activeRunId: effectiveRunId,
@@ -914,7 +917,7 @@ export function createRuntimeSnapshot(context: RuntimeActionContext): Actions {
           ...(!preserveTransientUi
             ? {
                 confirmingRequestIds: {},
-                lastSubmittedPrompt: null,
+                submittedPrompts: [],
                 pendingByokAction: null,
                 spacePanning: false,
                 canvasInteractiveLocked: false,

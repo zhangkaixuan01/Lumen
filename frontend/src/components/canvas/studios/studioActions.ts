@@ -1,3 +1,4 @@
+import { studioSourceKey } from './studioSource';
 import { createCanvasEdgeApi } from '@/api/canvasElements';
 import { waitForNodeWrites } from '@/store/canvasMutationQueue';
 import { useLayoutEffect, useRef } from 'react';
@@ -11,12 +12,16 @@ type Panel = 'imageStudioNodeId' | 'videoStudioNodeId' | 'audioStudioNodeId' | '
 // A close followed by reopening the very same node is a new editing session.
 export function useStudioOperation(panel: Panel) {
   const active = useRef<AbortController | null>(null);
+  const sourceChanged = useRef<() => boolean>(() => false);
   useLayoutEffect(() => {
     const unsubscribe = useRuntimeStore.subscribe((next, previous) => {
       if (next[panel] !== previous[panel]) active.current?.abort();
     });
     const unsubscribeCanvas = useCanvasStore.subscribe((next, previous) => {
-      if (next.activeCanvasId !== previous.activeCanvasId) active.current?.abort();
+      if (next.activeCanvasId !== previous.activeCanvasId ||
+          (next.nodes !== previous.nodes && active.current && !active.current.signal.aborted && sourceChanged.current())) {
+        active.current?.abort();
+      }
     });
     return () => {
       active.current?.abort();
@@ -30,16 +35,13 @@ export function useStudioOperation(panel: Panel) {
     const { signal } = active.current;
     const target = captureMediaTarget(nodeId);
     const ownsPanel = () => !signal.aborted && useRuntimeStore.getState()[panel] === nodeId;
-    const source = target.current()?.data.output;
-    const current = () => {
-      if (!ownsPanel()) return false;
+    const source = studioSourceKey(target.current()?.data.output);
+    const matchesSource = () => {
       const node = target.current();
-      const output = node?.data.output;
-      // Frame extraction may add a thumbnail without changing the source.
-      return Boolean(node) && output?.url === source?.url &&
-        output?.active_version_id === source?.active_version_id &&
-        output?.active_version === source?.active_version;
+      return Boolean(node) && studioSourceKey(node?.data.output) === source;
     };
+    sourceChanged.current = () => !matchesSource();
+    const current = () => ownsPanel() && matchesSource();
     return {
       signal,
       ownsPanel,
@@ -83,7 +85,7 @@ export function markStudioResultDone(id: string) {
   return true;
 }
 
-export function connectDerivedProvenanceEdge(sourceNodeId: string, targetNodeId: string) {
+export function connectDerivedProvenanceEdge(sourceNodeId: string, targetNodeId: string, signal?: AbortSignal) {
   const { activeCanvasId, canEditActiveCanvas } = useCanvasStore.getState();
   if (!canEditActiveCanvas || !sourceNodeId || !targetNodeId || sourceNodeId === targetNodeId) {
     return;
@@ -150,5 +152,5 @@ export function connectDerivedProvenanceEdge(sourceNodeId: string, targetNodeId:
       { canvasId: originCanvasId },
     );
   }
-  return waitForNodeWrites([targetNodeId]);
+  return waitForNodeWrites([targetNodeId], undefined, undefined, signal);
 }

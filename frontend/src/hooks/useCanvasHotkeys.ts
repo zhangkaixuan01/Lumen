@@ -1,5 +1,7 @@
+import { afterFrameCascade, cascadeFrameChanges, deletionBaseline, deletionQueueIds } from '@/store/canvasDeletion';
+import { placeEmptyNode } from '@/lib/viewportGeometry';
 import { stripEdgeMetaForApi } from '@/lib/edgeMetadata';
-import { prepareHistoryStep, changedConfig, groupFrameEdits, versionBaseline } from '@/store/canvasHistory';
+import { prepareHistoryStep, confirmVersionSelection, changedConfig, groupFrameEdits, historyOutputBaseline, isJsonValueEqual } from '@/store/canvasHistory';
 import { restoreCanvasNodes } from '@/api/canvasElements';
 import { useEffect } from 'react';
 import { buildUploadedNodeOutput } from '@/api/library';
@@ -8,7 +10,6 @@ import {
   batchUpdateCanvasNodesApi,
   createCanvasEdgeApi,
   deleteCanvasEdgeApi,
-  deleteCanvasNodeApi,
   updateCanvasEdgeApi,
   updateCanvasNodeApi,
   uploadAssetFile,
@@ -126,8 +127,11 @@ function isEditableElement(target: EventTarget | null): boolean {
   return false;
 }
 
-export function useCanvasHotkeys(opts: { getViewportCenter: () => { x: number; y: number } }) {
-  const { getViewportCenter } = opts;
+export function useCanvasHotkeys(opts: {
+  getViewportCenter: () => { x: number; y: number };
+  onFocusNode?: (id: string) => void;
+}) {
+  const { getViewportCenter, onFocusNode } = opts;
 
   useEffect(() => {
     const handleCaptureKeyDown = (e: KeyboardEvent) => {
@@ -265,6 +269,11 @@ export function useCanvasHotkeys(opts: { getViewportCenter: () => { x: number; y
         }
         const createdNodesSnapshot = afterState.nodes.filter((n) => !prevNodes.has(n.id));
 
+        const removal = removedNodeIds.length ? deletionBaseline(beforeCanvas, removedNodeIds, 'history') : null;
+        const cascades = cascadeFrameChanges(
+          beforeCanvas, afterState, createdNodesSnapshot.map(n => n.id), removedNodeIds,
+        );
+        const switchedOutputs = new Map<string, NonNullable<MediaNodeData['output']>>();
         const modifiedNodePatches: {
           id: string;
           payload: Parameters<typeof updateCanvasNodeApi>[2];
@@ -310,6 +319,16 @@ export function useCanvasHotkeys(opts: { getViewportCenter: () => { x: number; y
             const titleChanged = prev.title !== next.title;
             const modeChanged = prev.executionMode !== next.executionMode;
             const delta = changedConfig(prev.configJson, next.configJson);
+            const cascade = cascades.get(n.id);
+            if (cascade && 'params' in delta.config) {
+              const expected = afterFrameCascade(prev.data.params, next.data.params, cascade);
+              if (isJsonValueEqual(expected, next.data.params ?? {})) {
+                delete delta.config.params;
+                delete delta.expected.params;
+              } else {
+                delta.expected.params = expected;
+              }
+            }
             const cfgChanged = Object.keys(delta.config).length > 0;
             const outputChanged = prev.outputJson !== next.outputJson;
             if (
@@ -326,7 +345,9 @@ export function useCanvasHotkeys(opts: { getViewportCenter: () => { x: number; y
               const switching =
                 selected != null &&
                 selected !== priorData.output?.active_version &&
-                priorData.output?.versions?.some((v) => v.version === selected);
+                (priorData.output?.versions?.some((v) => v.version === selected) ||
+                  (priorData.output?.versions_trimmed && selected <= (priorData.output.versions_max_version ?? 0)));
+              if (switching && outputChanged && d.output) switchedOutputs.set(n.id, d.output);
               const hasOutput = Boolean(
                 d.output && (d.output.url || d.output.thumbnail_url || d.output.text),
               );
@@ -334,8 +355,8 @@ export function useCanvasHotkeys(opts: { getViewportCenter: () => { x: number; y
                 id: n.id,
                 payload: {
                   ...(posChanged ? { position_x: next.x, position_y: next.y } : {}),
-                  ...(sizeChanged && typeof next.w === 'number' && typeof next.h === 'number'
-                    ? { width: next.w, height: next.h }
+                  ...(sizeChanged
+                    ? { width: next.w ?? null, height: next.h ?? null }
                     : {}),
                   ...(titleChanged ? { title: next.title } : {}),
                   ...(modeChanged ? { execution_mode: next.executionMode } : {}),
@@ -343,7 +364,7 @@ export function useCanvasHotkeys(opts: { getViewportCenter: () => { x: number; y
                   expected: {
                     ...(titleChanged ? { title: prev.title } : {}),
                     ...(modeChanged ? { execution_mode: prev.executionMode } : {}),
-                    ...(outputChanged ? versionBaseline(priorData) : {}),
+                    ...(outputChanged ? historyOutputBaseline(priorData, d) : {}),
                     ...(cfgChanged ? { config: delta.expected } : {}),
                   },
                   ...(outputChanged
@@ -434,7 +455,7 @@ export function useCanvasHotkeys(opts: { getViewportCenter: () => { x: number; y
         }
 
         const affectedNodeIds: string[] = [
-          ...removedNodeIds,
+          ...(removal ? deletionQueueIds(removal) : []),
           ...createdNodesSnapshot.map((n) => n.id),
           ...modifiedNodePatches.map((m) => m.id),
         ];
@@ -489,18 +510,8 @@ export function useCanvasHotkeys(opts: { getViewportCenter: () => { x: number; y
                 continue;
               if (!(await runSyncStep(() => deleteCanvasEdgeApi(cid, oldEdge.id)))) return;
             }
-            // 2. Delete removed nodes (`force=true`), using batch endpoint when multiple nodes are removed
-            if (removedNodeIds.length === 1) {
-              if (!(await runSyncStep(() => deleteCanvasNodeApi(cid, removedNodeIds[0], true)))) {
-                return;
-              }
-            } else if (removedNodeIds.length > 1) {
-              if (
-                !(await runSyncStep(() => batchDeleteCanvasNodesApi(cid, removedNodeIds, true)))
-              ) {
-                return;
-              }
-            }
+            if (removal && !(await runSyncStep(() =>
+              batchDeleteCanvasNodesApi(cid, removedNodeIds, false, removal)))) return;
             // Restore the server snapshot, including hidden versions and incident edges, in one transaction.
             const restoredEdges = new Set<string>();
             if (createdNodesSnapshot.length) {
@@ -517,26 +528,23 @@ export function useCanvasHotkeys(opts: { getViewportCenter: () => { x: number; y
             const edits = groupFrameEdits(
               changedEdges.filter(item => !restoredEdges.has(item.id)), modifiedNodePatches,
             );
-            // 4. Persist all modified persisted fields using batch endpoint when multiple nodes changed
-            if (edits.nodes.length === 1) {
-              const modItem = edits.nodes[0];
-              if (
-                !(await runSyncStep(() => updateCanvasNodeApi(cid, modItem.id, modItem.payload)))
-              ) {
-                return;
+            // Record the server projection for the opposite history step. A
+            // switch retains later uploads even when the optimistic snapshot
+            // predates them, so a refresh may legitimately show more versions.
+            if (edits.nodes.length && !(await runSyncStep(async () => {
+              const [one] = edits.nodes;
+              const updated = edits.nodes.length === 1
+                ? [await updateCanvasNodeApi(cid, one.id, one.payload)]
+                : (await batchUpdateCanvasNodesApi(
+                    cid, edits.nodes.map((m) => ({ id: m.id, ...m.payload })),
+                  )).updated;
+              for (const item of updated) {
+                const optimistic = switchedOutputs.get(item.id);
+                if (!optimistic || !item.output || item.output.active_version !== optimistic.active_version) continue;
+                const timeline = item.config?.timeline_spec as Record<string, unknown> | undefined;
+                confirmVersionSelection(optimistic, item.output, Number(timeline?.revision ?? 0));
               }
-            } else if (edits.nodes.length > 1) {
-              if (
-                !(await runSyncStep(() =>
-                  batchUpdateCanvasNodesApi(
-                    cid,
-                    edits.nodes.map((m) => ({ id: m.id, ...m.payload })),
-                  ),
-                ))
-              ) {
-                return;
-              }
-            }
+            }))) return;
             // 5. Create / update restored or modified edges
             for (const item of edits.edges) {
               if (!item.prevEd) {
@@ -580,8 +588,12 @@ export function useCanvasHotkeys(opts: { getViewportCenter: () => { x: number; y
               }
             }
           },
-          { canvasId: cid },
-        ).then(() => {
+          { canvasId: cid, rethrow: true },
+        ).catch((error: unknown) => {
+          // The mutation this step depends on failed before its receipt arrived.
+          hadSyncError = true;
+          if (error instanceof Error) firstErrorMsg = error.message;
+        }).then(() => {
           if (!isActiveCanvas()) return !hadSyncError;
           const live = useCanvasStore.getState();
           if (restored.length && !hadSyncError) {
@@ -642,15 +654,6 @@ export function useCanvasHotkeys(opts: { getViewportCenter: () => { x: number; y
         if (!canvas.canEditActiveCanvas) return;
         e.preventDefault();
         runTemporalHistoryStep('redo');
-        return;
-      }
-
-      // Copy selected canvas nodes (preserve native copy when user highlights text; let 'copy' event tag clipboard synchronously)
-      if (mod && e.key.toLowerCase() === 'c') {
-        const selText = window.getSelection()?.toString() ?? '';
-        if (!selText) {
-          canvas.copySelectedNodes({ clearOsClipboard: false });
-        }
         return;
       }
 
@@ -733,6 +736,16 @@ export function useCanvasHotkeys(opts: { getViewportCenter: () => { x: number; y
         return;
       }
 
+      const letter = e.key.toLowerCase();
+      if (letter === 't' || letter === 'i' || letter === 'v') {
+        e.preventDefault();
+        if (!e.repeat) {
+          const modality = letter === 't' ? 'text' : letter === 'i' ? 'image' : 'video';
+          const id = canvas.addNode(modality, placeEmptyNode(getViewportCenter(), canvas.nodes, modality));
+          if (id) onFocusNode?.(id);
+        }
+        return;
+      }
       switch (e.key) {
         case '/':
           e.preventDefault();
@@ -757,21 +770,6 @@ export function useCanvasHotkeys(opts: { getViewportCenter: () => { x: number; y
           e.preventDefault();
           runtime.triggerAddMenu();
           break;
-        case 't':
-        case 'T':
-          e.preventDefault();
-          canvas.addNode('text', getViewportCenter());
-          break;
-        case 'i':
-        case 'I':
-          e.preventDefault();
-          canvas.addNode('image', getViewportCenter());
-          break;
-        case 'v':
-        case 'V':
-          e.preventDefault();
-          canvas.addNode('video', getViewportCenter());
-          break;
         case 'u':
         case 'U':
           e.preventDefault();
@@ -779,6 +777,7 @@ export function useCanvasHotkeys(opts: { getViewportCenter: () => { x: number; y
           break;
         case 'Delete':
         case 'Backspace': {
+          if (runtime.canvasInteractiveLocked) return;
           const allNodes = canvas.nodes;
           const selNodes = allNodes.filter((n) => n.selected && !n.hidden);
           const selEdgeIds = canvas.edges.filter((ed) => ed.selected).map((ed) => ed.id);
@@ -812,9 +811,12 @@ export function useCanvasHotkeys(opts: { getViewportCenter: () => { x: number; y
                   }
                 }
               }
-              if (!hasPartialGroup) {
-                idsToDelete = Array.from(new Set([...selNodes.map((n) => n.id), ...wholeGroupIds]));
+              if (hasPartialGroup) {
+                // Marquee selection also marks every incident edge, even for a partial group.
+                runtime.showToast('请选中完整分组，或先将节点移出分组', 'warning');
+                return;
               }
+              idsToDelete = Array.from(new Set([...selNodes.map((n) => n.id), ...wholeGroupIds]));
             }
             if (idsToDelete.length > 0 || selEdgeIds.length > 0) {
               canvas.removeNodesAndEdges(idsToDelete, selEdgeIds);
@@ -847,10 +849,8 @@ export function useCanvasHotkeys(opts: { getViewportCenter: () => { x: number; y
       const selText = window.getSelection()?.toString() ?? '';
       if (selText) return;
       const canvas = useCanvasStore.getState();
-      const hasSelectedMedia = canvas.nodes.some(
-        (n) => Boolean(n.selected) && n.type === 'mediaNode' && !n.hidden,
-      );
-      if (!hasSelectedMedia) return;
+      // Both keyboard and native menu copies dispatch this event. Snapshot only once.
+      if (e.defaultPrevented || !canvas.copySelectedNodes({ clearOsClipboard: false })) return;
       if (e.clipboardData) {
         e.clipboardData.setData('text/plain', '');
         e.clipboardData.setData('application/x-lumen-nodes', '1');
@@ -894,7 +894,7 @@ export function useCanvasHotkeys(opts: { getViewportCenter: () => { x: number; y
             continue;
           }
           try {
-            const uploaded = await uploadAssetFile(file, uploadSpace);
+            const uploaded = await uploadAssetFile(file, { ...uploadSpace, nodeModality: check.modality });
             const latestCanvas = useCanvasStore.getState();
             if (
               originGen !== getCanvasSessionGeneration() ||
@@ -988,5 +988,5 @@ export function useCanvasHotkeys(opts: { getViewportCenter: () => { x: number; y
         useRuntimeStore.getState().setSpacePanning(false);
       }
     };
-  }, [getViewportCenter]);
+  }, [getViewportCenter, onFocusNode]);
 }

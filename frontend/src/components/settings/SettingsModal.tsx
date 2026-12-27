@@ -1,3 +1,4 @@
+import { ConfirmDialogModal } from '@/components/common/ConfirmDialogModal';
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AlertCircle, Check, Loader2, X } from 'lucide-react';
@@ -62,6 +63,7 @@ export function SettingsModal() {
   const [connectorBusy, setConnectorBusy] = useState(false);
   const [saved, setSaved] = useState(false);
   const [saveError, setSaveError] = useState('');
+  const [discardOpen, setDiscardOpen] = useState(false);
   const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
   const savedTimerRef = useRef<number | null>(null);
 
@@ -135,11 +137,12 @@ export function SettingsModal() {
 
   const handleClose = useCallback(() => {
     if (saving || connectorBusy) return;
-    closeModal();
+    if (dirtyRef.current) setDiscardOpen(true);
+    else closeModal();
   }, [closeModal, saving, connectorBusy]);
 
   useEscapeLayer(
-    open && !logoutConfirmOpen,
+    open && !logoutConfirmOpen && !discardOpen,
     () => {
       handleClose();
       return true;
@@ -177,6 +180,7 @@ export function SettingsModal() {
       window.clearTimeout(savedTimerRef.current);
       savedTimerRef.current = null;
     }
+    setDiscardOpen(false);
     setSaved(false);
     setSaveError('');
   }, [section, open]);
@@ -336,7 +340,7 @@ export function SettingsModal() {
                     <AlertCircle className="h-3.5 w-3.5 shrink-0" />
                     <span className="truncate">{saveError}</span>
                   </span>
-                ) : saved ? (
+                ) : saved && !sectionDirty ? (
                   <span className="inline-flex items-center gap-1.5 text-[12px] text-ok">
                     <Check className="h-3.5 w-3.5 shrink-0" />
                     <span>已保存</span>
@@ -344,7 +348,7 @@ export function SettingsModal() {
                 ) : sectionDirty ? (
                   <span className="inline-flex items-center gap-2 text-[12px] text-fg-muted">
                     <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />
-                    <span>有未保存的修改</span>
+                    <span>有未保存的修改，切换分区时自动保存</span>
                   </span>
                 ) : null}
               </div>
@@ -359,7 +363,7 @@ export function SettingsModal() {
                   disabled={!saveFn || saving || !sectionDirty}
                   onClick={() => void handleSave()}
                 >
-                  {saved ? '已保存' : '保存'}
+                  {saved && !sectionDirty ? '已保存' : '保存'}
                 </Button>
               </div>
             </footer>
@@ -367,6 +371,18 @@ export function SettingsModal() {
         </div>
       </div>
 
+      <ConfirmDialogModal
+        open={discardOpen}
+        title="放弃未保存的修改？"
+        description="关闭设置会放弃当前分区中未保存的修改。"
+        confirmLabel="放弃修改"
+        cancelLabel="继续编辑"
+        onCancel={() => setDiscardOpen(false)}
+        onConfirm={() => {
+          setDiscardOpen(false);
+          closeModal();
+        }}
+      />
       <LogoutConfirmModal
         open={logoutConfirmOpen}
         onCancel={() => setLogoutConfirmOpen(false)}

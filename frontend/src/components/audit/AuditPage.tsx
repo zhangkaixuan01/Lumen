@@ -642,6 +642,8 @@ export function AuditPage() {
   const [categoryFilter, setCategoryFilter] = useState('');
   const [modelFilter, setModelFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
+  const [costFilter, setCostFilter] = useState('');
+  const detailFiltersRef = useRef<HTMLDivElement>(null);
   const [keySourceFilter, setKeySourceFilter] = useState('');
   const [folderFilter, setFolderFilter] = useState('');
   const [canvasFilter, setCanvasFilter] = useState('');
@@ -809,6 +811,7 @@ export function AuditPage() {
       ...(categoryFilter ? { category: categoryFilter } : {}),
       ...(modelFilter ? { model_id: modelFilter } : {}),
       ...(statusFilter ? { status: statusFilter } : {}),
+      ...(costFilter ? { cost_basis: costFilter } : {}),
       ...(keySourceFilter ? { key_source: keySourceFilter } : {}),
       ...(folderFilter ? { folder_id: folderFilter } : {}),
       ...(canvasFilter ? { canvas_id: canvasFilter } : {}),
@@ -827,6 +830,7 @@ export function AuditPage() {
     modelFilter,
     statusFilter,
     keySourceFilter,
+    costFilter,
     folderFilter,
     canvasFilter,
     targetUserFilter,
@@ -961,6 +965,12 @@ export function AuditPage() {
     setPage(1);
   }, []);
 
+  const handleCostFilterChange = useCallback((next: string, jump = false) => {
+    setCostFilter(next);
+    setPage(1);
+    if (jump) detailFiltersRef.current?.scrollIntoView?.({ block: 'start' });
+  }, []);
+
   const handleStatusFilterChange = useCallback((next: string) => {
     setStatusFilter(next);
     setPage(1);
@@ -993,6 +1003,7 @@ export function AuditPage() {
     setCategoryFilter('');
     setModelFilter('');
     setStatusFilter('');
+    setCostFilter('');
     setKeySourceFilter('');
     setFolderFilter('');
     setCanvasFilter('');
@@ -1008,6 +1019,7 @@ export function AuditPage() {
       modelFilter ||
       statusFilter ||
       keySourceFilter ||
+      costFilter ||
       folderFilter ||
       canvasFilter ||
       (scope !== 'personal' && targetUserFilter) ||
@@ -1361,6 +1373,24 @@ export function AuditPage() {
                         <span>·</span>
                         <span>自备 Key {formatCostCny(kpi?.byok_cost_cny)}</span>
                       </div>
+                      <div className="mt-1 flex flex-wrap gap-x-2 text-[11px] text-fg-muted tabular-nums">
+                        {[
+                          ['estimated', `含估算 ${formatCostCny(kpi?.estimated_cost_cny)}`],
+                          ['pending', `待结算 ${formatInt(kpi?.running_calls)}`],
+                          ['unknown', `费用未知 ${formatInt(kpi?.unknown_cost_calls)}`],
+                        ].map(([basis, label]) => (
+                          <button
+                            type="button"
+                            key={basis}
+                            aria-pressed={costFilter === basis}
+                            onClick={() => handleCostFilterChange(costFilter === basis ? '' : basis, true)}
+                            className="cursor-pointer hover:underline aria-pressed:text-accent"
+                          >
+                            {label}
+                          </button>
+                        ))}
+                        {kpi?.last_settled_at && <span>最近结算 {formatAuditTimeFull(kpi.last_settled_at)}</span>}
+                      </div>
                     </>
                   )}
                 </div>
@@ -1572,7 +1602,7 @@ export function AuditPage() {
               {/* 4. Multi-Filter Bar + Paginated Invocation Table */}
               <section className="overflow-hidden rounded-[16px] border border-line bg-panel shadow-lm-sm">
                 {/* Multi-Filter Bar */}
-                <div className="flex flex-wrap items-center gap-2 border-b border-line p-3.5">
+                <div ref={detailFiltersRef} className="flex flex-wrap items-center gap-2 border-b border-line p-3.5">
                   {/* Search Box */}
                   <div className="relative flex min-w-[220px] flex-1 items-center sm:max-w-[300px]">
                     <Search className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-fg-faint" />
@@ -1642,6 +1672,20 @@ export function AuditPage() {
                         {opt.label}
                       </option>
                     ))}
+                  </select>
+
+                  <select
+                    aria-label="按计费依据筛选"
+                    value={costFilter}
+                    onChange={(e) => handleCostFilterChange(e.target.value)}
+                    className={SELECT_CLS}
+                  >
+                    <option value="">全部计费依据</option>
+                    <option value="exact_usage">真实用量</option>
+                    <option value="estimated">参数估算</option>
+                    <option value="pending">待结算</option>
+                    <option value="unknown">费用未知</option>
+                    <option value="zero">未计费</option>
                   </select>
 
                   {/* Key Source Select */}
@@ -1832,7 +1876,7 @@ export function AuditPage() {
                         items.map((row) => {
                           const catMeta = getCategoryMeta(row.category);
                           const statusMeta = getStatusMeta(row.status);
-                          const basisMeta = getCostBasisMeta(row.cost_basis);
+                          const basisMeta = getCostBasisMeta(row.cost_basis, row.status, row.error_code);
                           const usagePills = buildUsageSummaryPills(row);
                           const vendorId = row.vendor_task_id || row.vendor_request_id || '';
                           const actorLabel = getLogActorName(row);
@@ -2014,9 +2058,11 @@ export function AuditPage() {
                           <td className="py-3 pr-4 pl-3 text-right whitespace-nowrap">
                             <div className="inline-flex items-center justify-end gap-1.5 tabular-nums">
                               <span className="font-mono text-[12px] font-semibold text-fg">
-                                {formatCostCny(row.cost_cny)}
+                                {row.cost_cny === 0 && (row.cost_basis === 'unknown' || row.status === 'running')
+                                  ? '—'
+                                  : formatCostCny(row.cost_cny)}
                               </span>
-                              {row.cost_basis !== 'zero' && (
+                              {(row.cost_basis !== 'zero' || row.status === 'running') && (
                                 <span
                                   title={basisMeta.full}
                                   className={`inline-flex h-4 min-w-[16px] items-center justify-center rounded-[4px] border px-1 text-[9.5px] leading-none font-medium ${

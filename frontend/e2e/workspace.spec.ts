@@ -355,11 +355,11 @@ async function openUploadedImage(page: Page, request: APIRequestContext) {
   });
   expect((await saved).ok()).toBeTruthy();
   await card.click();
-  return nodes;
+  return { nodes, headers, nodeId };
 }
 
 test('closing the image studio during a crop upload cancels the old result', async ({ page, request }) => {
-  const nodes = await openUploadedImage(page, request);
+  const { nodes } = await openUploadedImage(page, request);
   const crop = page.getByRole('button', { name: '裁剪', exact: true });
   const apply = page.getByRole('button', { name: /应用裁剪/ });
   await crop.click();
@@ -392,7 +392,37 @@ test('closing the image studio during a crop upload cancels the old result', asy
   await expect(apply).not.toBeVisible();
   await expect(page.locator('.react-flow__node')).toHaveCount(2);
   expect(posts).toHaveLength(1);
+  // Cropping an uploaded file should persist a provenance edge, not a generation input.
+  await page.reload();
+  await expect(page.locator('.react-flow__node')).toHaveCount(2);
+  await expect(page.locator('.react-flow__edge')).toHaveCount(1);
 });
+
+for (const mode of ['grid', 'lighting'] as const) {
+  test(`image studio ${mode} export persists one provenance edge per new image`, async ({ page, request }) => {
+    const { nodes, headers, nodeId } = await openUploadedImage(page, request);
+    const count = mode === 'grid' ? 4 : 1;
+    await page.getByRole('button', { name: '宫格切分', exact: true }).click();
+    if (mode === 'grid') {
+      await page.getByRole('button', { name: /2×2/ }).click();
+      await page.getByRole('button', { name: '切分为 4 个图片节点' }).click();
+    } else {
+      await page.getByRole('tab', { name: '打光', exact: true }).click();
+      await page.getByRole('button', { name: '直接导出为新节点' }).click();
+    }
+    await expect(page.getByRole('button', { name: '关闭图像工坊' })).not.toBeVisible();
+    const response = await request.get(nodes.slice(0, -'/nodes'.length), { headers });
+    expect(response.ok()).toBeTruthy();
+    const detail = await response.json();
+    expect(detail.nodes).toHaveLength(1 + count);
+    expect(detail.edges).toHaveLength(count);
+    const targets = detail.edges.map((edge: { target_node_id: string }) => edge.target_node_id);
+    expect(new Set(targets)).toEqual(new Set(detail.nodes.map((n: { id: string }) => n.id).filter((id: string) => id !== nodeId)));
+    for (const edge of detail.edges) {
+      expect(edge).toMatchObject({ source_node_id: nodeId, edge_meta: { relation: 'derived' } });
+    }
+  });
+}
 
 test('image studio never submits generation after a rejected node save', async ({ page, request }) => {
   const submitted: string[] = [];
@@ -402,7 +432,7 @@ test('image studio never submits generation after a rejected node save', async (
     submitted.push(route.request().url());
     return route.fulfill({ status: 500, json: { detail: 'unexpected generation' } });
   });
-  const nodes = await openUploadedImage(page, request);
+  const { nodes } = await openUploadedImage(page, request);
   let rejected = false;
   await page.route('**' + nodes + '/*', async (route) => {
     const req = route.request();

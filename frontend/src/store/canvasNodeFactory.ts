@@ -13,6 +13,26 @@ import {
   remapTimelineSpecNodeIds,
 } from './canvasMapping';
 
+export function hasUnloadedVersions(output: MediaNodeData['output']) {
+  return Boolean(output?.versions_trimmed || (output?.versions_count ?? 0) > (output?.versions?.length ?? 0));
+}
+
+// A clipboard snapshot belongs to the source node. The new node has no
+// server-side history beyond those entries, even on a different canvas.
+export function copiedNodeOutput(output: MediaNodeData['output']) {
+  if (!output || !hasUnloadedVersions(output)) return output;
+  const versions = output.versions ?? [];
+  return {
+    ...output,
+    versions_trimmed: false,
+    versions_count: versions.length,
+    versions_max_version: versions.reduce(
+      (max, version) => Math.max(max, version.version ?? 0),
+      output.active_version ?? 0,
+    ),
+  };
+}
+
 export function isUploadPatch(patch?: Partial<MediaNodeData>): boolean {
   return Boolean(
     patch?.params?.is_uploaded || patch?.params?.source === 'upload' ||

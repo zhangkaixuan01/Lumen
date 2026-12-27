@@ -1,3 +1,4 @@
+import { mediaExtension } from '@/lib/mediaFileRules';
 import { useGenerationNow } from '@/hooks/useGenerationNow';
 import { elapsedSeconds } from '@/lib/taskProgress';
 import { capturedFrameLabels, formatMediaDuration } from '@/lib/mediaLabels';
@@ -154,8 +155,8 @@ import {
 } from './videoNodeRules';
 import { HoverPreviewVideo } from './HoverPreviewVideo';
 import { VideoModelIcon, KeyframeSlotPill } from './KeyframeSlotPill';
-import { uploadTimedMedia } from './shared/uploadTimedMedia';
-import { activeVideoVersion, isEligibleMediaDrag } from '@/lib/mediaNodeRules';
+import { uploadNodeMedia } from './shared/uploadNodeMedia';
+import { activeMediaVersion, isEligibleMediaDrag, isUploadedMedia, videoDraftSource } from '@/lib/mediaNodeRules';
 import { captureMediaTarget } from './shared/mediaTarget';
 import { useMediaNodeActions } from './shared/useMediaNodeActions';
 import { MediaComposerToolbar } from './shared/MediaComposerToolbar';
@@ -194,17 +195,8 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     typeof rawOutputMeta?.versions_count === 'number' ? rawOutputMeta.versions_count : undefined;
   const versionsTrimmed = Boolean(rawOutputMeta?.versions_trimmed);
   const activeVersion = data.output?.active_version ?? versions.length;
-  const activeVerItem = activeVideoVersion(data.output);
-  const isUploadedVideo =
-    hasVideo &&
-    (Boolean(data.params?.is_uploaded) ||
-      data.params?.source === 'upload' ||
-      rawOutputMeta?.source === 'upload' ||
-      Boolean(rawOutputMeta?.is_uploaded) ||
-      Boolean(
-        activeVerItem?.prompt &&
-          /^(本地上传|拖入上传|粘贴上传|上传素材):/.test(activeVerItem.prompt),
-      ));
+  const activeVerItem = activeMediaVersion(data.output);
+  const isUploadedVideo = hasVideo && isUploadedMedia(data);
   const rawTimelineSpec = useMemo<Record<string, unknown> | null>(() => {
     if (data.timelineSpec && typeof data.timelineSpec === 'object') return data.timelineSpec;
     const pSpec = data.params?.timeline_spec;
@@ -929,11 +921,10 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         : videoMode === 'extend'
           ? '视频延长'
           : '多参考';
-  const activeIsDraft = Boolean(activeVerItem?.is_draft ?? data.output?.is_draft);
-  const activeVendorTaskId = String(
-    activeVerItem?.vendor_task_id ?? data.output?.vendor_task_id ?? '',
-  ).trim();
-  const activeOutputModel = activeVerItem?.model_id ?? data.output?.model_id ?? selectedModel;
+  const draftSource = videoDraftSource(data.output);
+  const activeIsDraft = draftSource.draft;
+  const activeVendorTaskId = draftSource.task;
+  const activeOutputModel = draftSource.model ?? selectedModel;
   const activeDraftCreatedMs = activeVerItem?.created_at
     ? Date.parse(activeVerItem.created_at)
     : Number.NaN;
@@ -1307,7 +1298,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         isSingleSelected ? folderCharacterCards : storeSnap.folderCharacterCards,
         isSingleSelected ? canvasCharacterCards : storeSnap.canvasCharacterCards,
       );
-      const effPrompt = localPrompt.trim() || (data.prompt ?? '').trim();
+      const effPrompt = localPrompt.trim();
       if (
         hasMatchedCharacterCardImage({
           prompt: effPrompt,
@@ -1452,7 +1443,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       setComposerBanner({ kind: 'error', text: check.error || '请上传常见视频格式 (MP4/MOV/WEBM)' });
       return;
     }
-    await uploadTimedMedia(id, data, file);
+    await uploadNodeMedia(id, data, file);
   };
 
   const handleDropFileOnNode = async (e: DragEvent<HTMLDivElement>) => {
@@ -1476,12 +1467,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     setCtxMenuPos(null);
     const targetUrl = videoUrl || previewSrc;
     if (!targetUrl) return;
-    const mime = (data.output?.mime_type || '').toLowerCase();
-    const ext = mime.includes('webm')
-      ? 'webm'
-      : mime.includes('quicktime') || /\.mov(\?|$)/i.test(targetUrl)
-        ? 'mov'
-        : 'mp4';
+    const ext = mediaExtension('video', targetUrl, data.output?.mime_type);
     const baseName = `${data.title || 'video'}_v${activeVersion || 1}`.replace(
       /[\\/:*?"<>|]+/g,
       '_',
@@ -1585,7 +1571,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     }
     stopDictation({ discardPending: true });
     const targetLabel = targetRes === '4k' ? '4K' : '1080p';
-    const trimmedPrompt = localPrompt.trim() || (data.prompt ?? '').trim();
+    const trimmedPrompt = localPrompt.trim();
     const promptToRun = trimmedPrompt || data.title || 'Video';
     const attempt = prepareDraftUpscale(id, data, selectedModel, targetRes);
     if (!attempt) return;
@@ -1640,7 +1626,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       return;
     }
     stopDictation({ discardPending: true });
-    const prompt = localPrompt.trim() || data.prompt || data.title;
+    const prompt = localPrompt.trim() || data.title;
     const newId = branchDownstreamNode(id, 'video');
     if (!newId) return;
     const effFirst =
@@ -1686,7 +1672,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     const requiresPrompt = modelCaps.requiresPrompt !== false && !isAudioLipSyncMode;
     const promptToRun = isAudioLipSyncMode
       ? ''
-      : localPrompt.trim() || (data.prompt ?? '').trim();
+      : localPrompt.trim();
     if (requiresPrompt && !promptToRun) return;
 
     const curStatus = useRuntimeStore.getState().providerStatus;
@@ -1744,7 +1730,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
   const handlePolishPrompt = async () => {
     if (isAudioLipSyncMode || modelCaps.requiresPrompt === false) return;
-    const raw = localPrompt.trim() || (data.prompt ?? '').trim();
+    const raw = localPrompt.trim();
     if (!raw || isBusy || polishing || !canMutateNode) return;
     const curStatus = useRuntimeStore.getState().providerStatus;
     if (curStatus.loaded && !isNodeModelProviderConfigured('video', selectedModel, curStatus)) {
@@ -2093,7 +2079,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     );
   }
 
-  const plannedVideoPromptText = (localPrompt || data.prompt || '').trim();
+  const plannedVideoPromptText = localPrompt.trim();
   const rawVideoDataRec = data as unknown as Record<string, unknown>;
   const rawVideoCfgRec =
     rawVideoDataRec.config && typeof rawVideoDataRec.config === 'object'
@@ -3001,7 +2987,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                         }}
                         onKeyDown={(e) => {
                           if (handleMentionKeyDown(e)) return;
-                          if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                          if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                             e.preventDefault();
                             void handleRunGenerate();
                           }
@@ -3391,7 +3377,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                       dictating={dictating}
                       onToggleDictation={toggleDictation}
                       isBusy={isBusy}
-                      hasPrompt={Boolean(localPrompt.trim() || (data.prompt ?? '').trim())}
+                      hasPrompt={modelCaps.requiresPrompt === false || Boolean(localPrompt.trim())}
                       sendDisabled={
                         isMiniMaxHailuo23FastModel(selectedModel) && liveVideoRefs.images === 0
                       }

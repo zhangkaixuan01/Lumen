@@ -38,10 +38,12 @@ from urllib.parse import quote, urljoin, urlparse
 import httpx
 import websockets
 
+from app.core.audio_limits import DASHSCOPE_TTS
 from app.core.config import Settings
 from app.providers._async_utils import (
     _close_client_safely,
     _current_loop_id,
+    before_submission,
     retire_replaced_client,
 )
 from app.providers._async_utils import (
@@ -740,7 +742,7 @@ class DashScopeAudioProvider(AudioProvider):
         clean_voice = (voice_id or "").strip()
         if not clean_voice:
             raise ValueError("Qwen3-TTS-VC 合成需要提供已注册的复刻音色 ID")
-        capped_text = clean_text[:5000]
+        DASHSCOPE_TTS.check(clean_text)
 
         api_key, base_url = self._resolve_credentials()
         eff_model = normalize_dashscope_audio_model_id(model_id)
@@ -886,9 +888,10 @@ class DashScopeAudioProvider(AudioProvider):
                     await on_progress(50, f"百炼 {eff_model} 正在流式合成复刻人声...")
 
                 # 3. Stream text in 500-char chunks, commit, and finish session
+                await before_submission()
                 chunk_size = 500
-                for idx in range(0, len(capped_text), chunk_size):
-                    piece = capped_text[idx : idx + chunk_size]
+                for idx in range(0, len(clean_text), chunk_size):
+                    piece = clean_text[idx : idx + chunk_size]
                     await ws.send(
                         json.dumps(
                             {
@@ -899,6 +902,9 @@ class DashScopeAudioProvider(AudioProvider):
                             ensure_ascii=False,
                         )
                     )
+                # Commit mode starts synthesis only after the buffered text
+                # has been submitted. Appends can suspend on network writes.
+                await before_submission()
                 await ws.send(
                     json.dumps(
                         {"event_id": uuid.uuid4().hex, "type": "input_text_buffer.commit"},
@@ -1014,7 +1020,7 @@ class DashScopeAudioProvider(AudioProvider):
         if _safe_positive_usage_chars(usage_obj) <= 0:
             usage_obj = {
                 **usage_obj,
-                "characters": _estimate_dashscope_tts_characters(capped_text),
+                "characters": _estimate_dashscope_tts_characters(clean_text),
             }
 
         if on_progress:
@@ -1198,7 +1204,7 @@ class DashScopeAudioProvider(AudioProvider):
         clean_voice = (voice_id or "").strip()
         if not clean_voice:
             raise ValueError("CosyVoice v3 合成需要提供已注册的复刻音色 ID")
-        capped_text = clean_text[:5000]
+        DASHSCOPE_TTS.check(clean_text)
 
         api_key, base_url = self._resolve_credentials()
         eff_model = normalize_dashscope_audio_model_id(model_id)
@@ -1253,6 +1259,7 @@ class DashScopeAudioProvider(AudioProvider):
                 close_timeout=5,
                 max_size=16 * 1024 * 1024,
             ) as ws:
+                await before_submission()
                 await ws.send(json.dumps(run_task_msg, ensure_ascii=False))
 
                 # Wait for task-started with overall deadline & malformed JSON protection
@@ -1301,8 +1308,8 @@ class DashScopeAudioProvider(AudioProvider):
 
                     # Send text in safe chunks via continue-task
                     chunk_size = 1500
-                    for idx in range(0, len(capped_text), chunk_size):
-                        piece = capped_text[idx : idx + chunk_size]
+                    for idx in range(0, len(clean_text), chunk_size):
+                        piece = clean_text[idx : idx + chunk_size]
                         await ws.send(
                             json.dumps(
                                 {
@@ -1388,7 +1395,7 @@ class DashScopeAudioProvider(AudioProvider):
         if _safe_positive_usage_chars(usage_obj) <= 0:
             usage_obj = {
                 **usage_obj,
-                "characters": _estimate_dashscope_tts_characters(capped_text),
+                "characters": _estimate_dashscope_tts_characters(clean_text),
             }
 
         if on_progress:
@@ -1440,13 +1447,19 @@ class DashScopeAudioProvider(AudioProvider):
                 body: Any = resp.json()
             except ValueError:
                 body = resp.text
-            if resp.status_code == 404:
+            # A missing gateway route or model says nothing about the enrolled voice.
+            if resp.status_code == 204:
+                return True
+            data = body if isinstance(body, dict) else {}
+            error = data["error"] if isinstance(data.get("error"), dict) else data
+            code = str(error.get("code") or "").lower()
+            message = str(error.get("message") or "").lower()
+            if resp.status_code in {200, 400, 404} and (
+                re.search(r"voice(?:_?id)?[._-]?(?:not[._-]?found|not[._-]?exist)$", code)
+                or re.search(r"\bvoice(?:[ _-]?id)?\s+(?:is |does )?not (?:found|exist)\b", message)
+            ):
                 return False
-            if resp.status_code >= 400 or (isinstance(body, dict) and body.get("code")):
-                code_str = str(body.get("code") or "").lower() if isinstance(body, dict) else ""
-                msg_str = str(body.get("message") or "").lower() if isinstance(body, dict) else ""
-                if "notfound" in code_str or "not found" in msg_str or "not exist" in msg_str:
-                    return False
+            if not 200 <= resp.status_code < 300 or not data or code or data.get("error"):
                 raise translate_dashscope_audio_error(
                     resp.status_code, body, model_id=target_model or QWEN_TTS_VC_MODEL_ID
                 )

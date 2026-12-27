@@ -21,6 +21,7 @@ from app.core.database import get_db
 from app.core.redis import get_arq_pool, get_redis
 from app.core.security import require_admin
 from app.evals.audit_converter import preview_eval_case_from_audit
+from app.evals.case_snapshot import comparison_cases, freeze_cases, frozen_cases, review_matches_run
 from app.evals.dataset_loader import (
     EvalCaseYamlModel,
     export_cases_to_yaml,
@@ -1530,6 +1531,7 @@ async def create_eval_run(
         baseline_run_id=clean_baseline_id,
         suites_json=clean_suites,
         case_keys_json=clean_keys or [c.case_key for c in cases],
+        case_snapshot_json=freeze_cases(cases),
         candidate_model_spec=cand_spec,
         judge_model_spec=judge_spec,
         enable_judge=bool(body.enable_judge),
@@ -1581,6 +1583,7 @@ async def create_eval_run(
 async def compare_runs(
     candidate_run_id: str = Query(...),
     baseline_run_id: str | None = Query(None),
+    admin: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     cand_run = await db.get(EvalRun, candidate_run_id)
@@ -1622,10 +1625,7 @@ async def compare_runs(
 
     # Gather metadata & human reviews for all involved case_keys
     all_keys = sorted({str(t.case_key_snapshot) for t in (*cand_trials, *base_trials) if t.case_key_snapshot})
-    cases_map: dict[str, EvalCase] = {}
-    if all_keys:
-        case_rows = list((await db.scalars(select(EvalCase).where(EvalCase.case_key.in_(all_keys)))).all())
-        cases_map = {c.case_key: c for c in case_rows}
+    cases_map = await comparison_cases(db, all_keys, base_run, cand_run)
 
     reviews_by_key: dict[str, EvalHumanReview] = {}
     if all_keys:
@@ -1634,28 +1634,14 @@ async def compare_runs(
             .where(
                 EvalHumanReview.case_key.in_(all_keys),
                 EvalHumanReview.candidate_run_id == cand_run.id,
+                EvalHumanReview.baseline_run_id == clean_base_id,
+                EvalHumanReview.reviewer_user_id == admin.id,
             )
             .order_by(EvalHumanReview.updated_at.desc(), EvalHumanReview.created_at.desc())
         )
-        if clean_base_id:
-            rev_stmt = rev_stmt.where(
-                or_(
-                    EvalHumanReview.baseline_run_id == clean_base_id,
-                    EvalHumanReview.baseline_run_id.is_(None),
-                )
-            )
-        else:
-            rev_stmt = rev_stmt.where(EvalHumanReview.baseline_run_id.is_(None))
-        rev_rows = list((await db.scalars(rev_stmt)).all())
-        for rev in rev_rows:
-            if rev.case_key not in reviews_by_key:
-                reviews_by_key[rev.case_key] = rev
-            elif (
-                clean_base_id
-                and rev.baseline_run_id == clean_base_id
-                and reviews_by_key[rev.case_key].baseline_run_id != clean_base_id
-            ):
-                reviews_by_key[rev.case_key] = rev
+        # A standalone verdict or another reviewer's note is not this pair's verdict.
+        for rev in await db.scalars(rev_stmt):
+            reviews_by_key.setdefault(rev.case_key, rev)
 
     tags_map = await _load_version_tags_map(
         db, [cand_run.spec_version_id, base_run.spec_version_id if base_run else None]
@@ -2055,7 +2041,12 @@ async def list_case_trials_for_run(
             )
         ).all()
     )
-    case_row = await db.scalar(select(EvalCase).where(EvalCase.case_key == case_key).limit(1))
+    frozen = await frozen_cases(db, run)
+    case_row = (
+        frozen.get(case_key)
+        if frozen is not None
+        else await db.scalar(select(EvalCase).where(EvalCase.case_key == case_key).limit(1))
+    )
     serialized_case = _serialize_eval_case(case_row) if case_row is not None else None
 
     return {
@@ -2083,17 +2074,22 @@ async def upsert_human_review(
             detail="case_key 不能为空",
         )
 
-    if clean_base is not None and await db.get(EvalRun, clean_base) is None:
+    baseline = await db.get(EvalRun, clean_base) if clean_base else None
+    candidate = await db.get(EvalRun, clean_cand) if clean_cand else None
+    if clean_base is not None and baseline is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"基线 EvalRun ({clean_base}) 不存在",
         )
-    if clean_cand is not None and await db.get(EvalRun, clean_cand) is None:
+    if clean_cand is not None and candidate is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"候选 EvalRun ({clean_cand}) 不存在",
         )
 
+    for run, trial_id in ((baseline, body.left_trial_id), (candidate, body.right_trial_id)):
+        if not await review_matches_run(db, run, clean_key, (trial_id or "").strip() or None):
+            raise HTTPException(422, "人工复核的用例或试验与所选批次不一致，请重新加载")
     stmt = select(EvalHumanReview).where(
         EvalHumanReview.case_key == clean_key,
         EvalHumanReview.reviewer_user_id == admin.id,

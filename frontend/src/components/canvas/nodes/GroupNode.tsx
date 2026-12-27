@@ -99,27 +99,10 @@ function groupMembers(groupId: string): LumenMediaNode[] {
   const grp = allNodes.find((n) => n.id === groupId);
   if (!grp || grp.type !== 'groupNode') return [];
 
-  let inside: LumenMediaNode[];
-  if (grp.data.memberNodeIds && grp.data.memberNodeIds.length > 0) {
-    const memberSet = new Set(grp.data.memberNodeIds);
-    inside = allNodes.filter(
-      (n): n is LumenMediaNode => n.type === 'mediaNode' && !n.hidden && memberSet.has(n.id),
-    );
-  } else {
-    const w = Number(grp.style?.width ?? 560);
-    const h = Number(grp.style?.height ?? 340);
-    inside = allNodes.filter(
-      (n): n is LumenMediaNode =>
-        n.type === 'mediaNode' &&
-        !n.hidden &&
-        n.position.x >= grp.position.x - 20 &&
-        n.position.x <= grp.position.x + w &&
-        n.position.y >= grp.position.y - 20 &&
-        n.position.y <= grp.position.y + h,
-    );
-  }
-
-  return inside;
+  const memberSet = new Set(grp.data.memberNodeIds ?? []);
+  return allNodes.filter(
+    (n): n is LumenMediaNode => n.type === 'mediaNode' && !n.hidden && memberSet.has(n.id),
+  );
 }
 
 function collectGroupMediaNodes(groupId: string): LumenMediaNode[] {
@@ -299,7 +282,7 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
   const [tplName, setTplName] = useState('');
   const [tplDesc, setTplDesc] = useState('');
   const [savingTpl, setSavingTpl] = useState(false);
-  const [confirmDeleteGroupOpen, setConfirmDeleteGroupOpen] = useState(false);
+  const [deleteMembers, setDeleteMembers] = useState<string[] | null>(null);
 
   const groupBoxRef = useRef<HTMLDivElement | null>(null);
   const toolbarRef = useRef<HTMLDivElement | null>(null);
@@ -718,12 +701,12 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
 
   const handleDeleteGroupAndNodes = () => {
     setActivePopover(null);
-    const memberCount = (data.memberNodeIds ?? []).length;
-    if (memberCount > 0) {
-      setConfirmDeleteGroupOpen(true);
-    } else {
-      deleteGroupWithMembers(id);
-    }
+    const canvas = useCanvasStore.getState();
+    const group = canvas.nodes.find(n => n.id === id);
+    if (canvas.activeCanvasId !== activeCanvasId || group?.type !== 'groupNode') return;
+    const members = group.data.memberNodeIds ?? [];
+    if (members.length) setDeleteMembers([...members]);
+    else deleteGroupWithMembers(id);
   };
 
   const tooltipCls = (hoverSelector: string) =>
@@ -1099,12 +1082,21 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
         </div>
       </div>
       <ConfirmDialogModal
-        open={confirmDeleteGroupOpen}
+        open={deleteMembers !== null}
         title="删除分组及组内节点"
-        description={`确定要删除分组「${titleVal || '新建组'}」及其包含的 ${(data.memberNodeIds ?? []).length} 个节点吗？（若仅需拆开分组并保留节点，请点击「解组」）`}
-        onCancel={() => setConfirmDeleteGroupOpen(false)}
+        description={`确定要删除分组「${titleVal || '新建组'}」及其包含的 ${deleteMembers?.length ?? 0} 个节点吗？（若仅需拆开分组并保留节点，请点击「解组」）`}
+        onCancel={() => setDeleteMembers(null)}
         onConfirm={() => {
-          setConfirmDeleteGroupOpen(false);
+          setDeleteMembers(null);
+          const canvas = useCanvasStore.getState();
+          const group = canvas.nodes.find(n => n.id === id);
+          const current = group?.type === 'groupNode' ? group.data.memberNodeIds : undefined;
+          if (!deleteMembers || canvas.activeCanvasId !== activeCanvasId ||
+              !current || current.length !== deleteMembers.length ||
+              current.some((mid, i) => mid !== deleteMembers[i])) {
+            useRuntimeStore.getState().showToast('分组成员已变化，请重新确认', 'warning');
+            return;
+          }
           deleteGroupWithMembers(id);
         }}
       />

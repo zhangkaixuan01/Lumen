@@ -92,6 +92,7 @@ export function TeamMembersModal({
     | { kind: 'reset_code' }
     | null
   >(null);
+  const copySeq = useRef(0);
   const copyTimerRef = useRef<number | null>(null);
   const memberReqSeqRef = useRef(0);
 
@@ -118,12 +119,14 @@ export function TeamMembersModal({
   }, [resolvedTeam?.id, resolvedTeam?.invite_code]);
 
   useEffect(() => {
+    setCopiedCode(false);
     return () => {
+      copySeq.current++;
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
       }
     };
-  }, []);
+  }, [inviteCode, open, resolvedTeam?.id]);
 
   const refreshMembers = useCallback(async () => {
     const teamId = resolvedTeam?.id;
@@ -217,7 +220,18 @@ export function TeamMembersModal({
 
   const handleCopyInviteCode = async () => {
     if (!inviteCode) return;
-    await navigator.clipboard?.writeText(inviteCode).catch(() => {});
+    const seq = ++copySeq.current;
+    setCopiedCode(false);
+    setFeedback(null);
+    try {
+      await navigator.clipboard.writeText(inviteCode);
+    } catch {
+      if (seq === copySeq.current) {
+        setFeedback({ kind: 'error', text: '复制失败，请选中邀请码并手动复制。' });
+      }
+      return;
+    }
+    if (seq !== copySeq.current) return;
     setCopiedCode(true);
     if (copyTimerRef.current !== null) {
       window.clearTimeout(copyTimerRef.current);
@@ -554,8 +568,8 @@ export function TeamMembersModal({
           pendingConfirm?.kind === 'reset_code'
             ? `确定要重置团队「${resolvedTeam?.name ?? ''}」的邀请码吗？重置后旧邀请码将立即失效，已加入的成员不受影响。`
             : pendingConfirm?.kind === 'leave_team'
-              ? `确定要退出团队「${resolvedTeam?.name ?? ''}」吗？退出后你将无法继续访问该团队空间内的项目与画布。`
-              : `确定要将「${pendingConfirm?.member.nickname || pendingConfirm?.member.username || ''}」移出团队「${resolvedTeam?.name ?? ''}」吗？移出后对方将无法访问该团队空间。`
+              ? `确定要退出团队「${resolvedTeam?.name ?? ''}」吗？退出后你将无法继续访问该团队空间内的项目与画布。你在团队中的项目、画布、风格卡、工作流模板和资产将移交团队创建者，个人空间内容不受影响。`
+              : `确定要将「${pendingConfirm?.member.nickname || pendingConfirm?.member.username || ''}」移出团队「${resolvedTeam?.name ?? ''}」吗？移出后对方将无法访问该团队空间。对方在团队中的项目、画布、风格卡、工作流模板和资产将移交团队创建者，个人空间内容不受影响。`
         }
         confirmLabel={
           pendingConfirm?.kind === 'reset_code'

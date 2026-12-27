@@ -1,3 +1,4 @@
+import { permissionResultToast } from '@/lib/permissionResultToast';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -28,7 +29,6 @@ interface NotificationBellPopoverProps {
 
 let activePollerSubscribers = 0;
 let pollerIntervalId: number | null = null;
-let syncedUserId: string | null = null;
 
 function handleVisibilityOrFocus() {
   if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
@@ -39,13 +39,8 @@ function handleVisibilityOrFocus() {
   void useNotificationStore.getState().refreshUnreadCount();
 }
 
-function attachBackgroundSync(userId: string): () => void {
+function attachBackgroundSync(): () => void {
   activePollerSubscribers += 1;
-  if (syncedUserId !== userId) {
-    syncedUserId = userId;
-    void useNotificationStore.getState().refreshNotifications();
-  }
-
   if (activePollerSubscribers === 1 && typeof window !== 'undefined') {
     pollerIntervalId = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
@@ -61,9 +56,6 @@ function attachBackgroundSync(userId: string): () => void {
 
   return () => {
     activePollerSubscribers = Math.max(0, activePollerSubscribers - 1);
-    if (!useAuthStore.getState().token) {
-      syncedUserId = null;
-    }
     if (activePollerSubscribers === 0 && typeof window !== 'undefined') {
       if (pollerIntervalId !== null) {
         window.clearInterval(pollerIntervalId);
@@ -99,6 +91,11 @@ export function NotificationBellPopover({
   const isAuthenticated = Boolean(token && user?.id);
 
   const items = useNotificationStore((s) => s.items);
+  const nextCursor = useNotificationStore((s) => s.nextCursor);
+  const unreadOnly = useNotificationStore((s) => s.unreadOnly);
+  const setUnreadOnly = useNotificationStore((s) => s.setUnreadOnly);
+  const listError = useNotificationStore((s) => s.listError);
+  const loadMore = useNotificationStore((s) => s.loadMore);
   const unreadCount = useNotificationStore((s) => s.unreadCount);
   const loading = useNotificationStore((s) => s.loading);
   const resolvingIds = useNotificationStore((s) => s.resolvingIds);
@@ -140,10 +137,9 @@ export function NotificationBellPopover({
 
   useEffect(() => {
     if (!isAuthenticated || !user?.id) {
-      syncedUserId = null;
       return;
     }
-    return attachBackgroundSync(user.id);
+    return attachBackgroundSync();
   }, [isAuthenticated, user?.id]);
 
   const updatePopoverPosition = useCallback(() => {
@@ -266,14 +262,14 @@ export function NotificationBellPopover({
     if (!reqId) return;
     setLocalError(null);
     try {
-      await resolveRequestInline(item.id, reqId, action, grantScope);
-      const toastMsg =
-        action === 'reject'
-          ? '已拒绝该编辑权限申请'
-          : grantScope === 'folder'
-            ? '已授权对方编辑整个项目下所有画布'
-            : '已授权对方编辑该内容';
-      useRuntimeStore.getState().showToast(toastMsg, 'success');
+      const result = await resolveRequestInline(
+        item.id, reqId, action, grantScope,
+        grantScope === 'folder' && item.payload?.resource_type === 'canvas'
+          ? String(item.payload?.folder_id || '') : undefined,
+      );
+      if (!result) return;
+      const toast = permissionResultToast(result, action, grantScope);
+      useRuntimeStore.getState().showToast(toast.message, toast.tone);
     } catch (err) {
       const msg = err instanceof Error ? err.message : '处理权限申请失败';
       setLocalError(msg);
@@ -319,6 +315,14 @@ export function NotificationBellPopover({
             <div className="flex items-center justify-between border-b border-line px-5 py-3">
               <div className="flex items-center gap-2">
                 <span className="text-[14px] font-semibold text-fg">通知</span>
+                <Button
+                  size="sm"
+                  variant={unreadOnly ? 'secondary' : 'ghost'}
+                  aria-pressed={unreadOnly}
+                  onClick={() => void setUnreadOnly(!unreadOnly)}
+                >
+                  仅未读
+                </Button>
                 {unreadCount > 0 && <Badge tone="accent">{unreadCount} 未读</Badge>}
               </div>
 
@@ -350,7 +354,7 @@ export function NotificationBellPopover({
               ) : items.length === 0 ? (
                 <EmptyState
                   icon={<Bell className="h-4 w-4" />}
-                  title="暂无通知"
+                  title={listError ? "通知加载失败" : unreadOnly ? "暂无未读通知" : "暂无通知"}
                   description="团队邀请、权限申请与审批结果会实时推送到这里"
                 />
               ) : (
@@ -365,7 +369,7 @@ export function NotificationBellPopover({
                     Boolean(resolvingIds[item.id]) || Boolean(reqId && resolvingIds[reqId]);
                   const noteText = String(p.message ?? item.body ?? '').trim();
                   const hasFolderUpgrade =
-                    p.resource_type === 'canvas' && Boolean(p.folder_id);
+                    p.resource_type === 'canvas' && Boolean(p.folder_id) && p.can_grant_folder === true;
                   const folderName = String(p.folder_name || '所属项目');
                   const actorName = resolveActorName(item);
 
@@ -416,8 +420,15 @@ export function NotificationBellPopover({
                               </div>
                             )}
 
-                            {isPendingRequest ? (
+                            {isPendingRequest && p.can_resolve === false ? (
+                              <p className="mt-2 text-[12px] text-fg-muted">画布或管理权限已变更，无法继续审批。</p>
+                            ) : isPendingRequest ? (
                               <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                                {p.folder_changed === true && (
+                                  <p className="w-full text-[12px] text-fg-muted">
+                                    画布所属项目已变化，请从画布协作者面板确认新项目。
+                                  </p>
+                                )}
                                 <Button
                                   variant="primary"
                                   size="sm"
@@ -470,7 +481,7 @@ export function NotificationBellPopover({
                                     <XCircle className="h-3 w-3" />
                                     <span>已拒绝</span>
                                   </Badge>
-                                ) : p.grant_scope === 'folder' ? (
+                                ) : (p.resolved_scope ?? p.grant_scope) === 'folder' ? (
                                   <Badge tone="ok">
                                     <CheckCircle2 className="h-3 w-3" />
                                     <span>已授权整项目</span>
@@ -546,6 +557,18 @@ export function NotificationBellPopover({
                     </button>
                   );
                 })
+              )}
+              {(nextCursor || listError) && (
+                <div className="flex justify-center py-2">
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    loading={loading}
+                    onClick={() => void (listError === 'refresh' ? refreshNotifications() : loadMore())}
+                  >
+                    {listError ? '加载失败，点击重试' : '加载更多通知'}
+                  </Button>
+                </div>
               )}
             </div>
           </div>,

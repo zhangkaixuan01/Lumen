@@ -118,6 +118,8 @@ from app.orchestration.upstream_media import _SlottedUpstreamContext
 from app.orchestration.upstream_media import collect_upstream_context as collect_upstream_context
 from app.orchestration.upstream_media import fetch_upstream_nodes as fetch_upstream_nodes
 from app.orchestration.video_plan import resolve_video_plan
+from app.orchestration.video_poll import poll_inputs
+from app.orchestration.video_pricing import VideoQuoteChangedError
 from app.orchestration.voice_backfill import (
     VoiceCardSnapshot,
 )
@@ -134,6 +136,7 @@ from app.services.usage_audit import (
     current_audit_context_var,
 )
 from app.storage import StorageProvider
+from app.storage.generation import GenerationUploads, current_uploads
 
 logger = logging.getLogger(__name__)
 
@@ -149,6 +152,7 @@ async def _call_persist_media_result(
     owner_user_id: str | None = None,
     prompt: str = "",
     media_type_override: str | None = None,
+    sandbox_video_preview: bool = False,
     max_mirror_bytes: int | None = None,
     pending_assets: list[Asset] | None = None,
     local_copy_path: Path | None = None,
@@ -159,6 +163,8 @@ async def _call_persist_media_result(
     extra_kw: dict[str, Any] = {}
     if media_type_override is not None and (has_var_kw or "media_type_override" in sig_params):
         extra_kw["media_type_override"] = media_type_override
+    if sandbox_video_preview and (has_var_kw or "sandbox_video_preview" in sig_params):
+        extra_kw["sandbox_video_preview"] = True
     if max_mirror_bytes is not None and (has_var_kw or "max_mirror_bytes" in sig_params):
         extra_kw["max_mirror_bytes"] = max_mirror_bytes
     if pending_assets is not None and (has_var_kw or "pending_assets" in sig_params):
@@ -578,6 +584,7 @@ async def execute_node_directly(
     cancel_check: Callable[[], Awaitable[bool]] | None = None,
     on_provider_task_created: Callable[[str], Awaitable[None]] | None = None,
     resume_provider_task_id: str | None = None,
+    poll_snapshot: dict[str, Any] | None = None,
     generation_attempt: GenerationAttempt | None = None,
     on_progress: ProgressCallback | None = None,
     client_ip: str | None = None,
@@ -585,6 +592,9 @@ async def execute_node_directly(
     """Run generation for a single node, preserve version history, mirror media to StorageProvider, and emit SSE."""
     if resume_provider_task_id and node.node_type != "video":
         raise ValueError("原视频任务的节点类型发生变化，无法安全续查")
+
+    if poll_snapshot is not None:
+        model_spec, prompt, params = poll_inputs(poll_snapshot, resume_provider_task_id or "", prompt)
 
     options = split_inputs(node.node_type, params, ephemeral_inpaint)
     params = options.persisted_params
@@ -692,7 +702,7 @@ async def execute_node_directly(
                 landing = await _check_agent_task(check_db, task_id=task_id, node_id=node_id, run_id=run_id)
             if landing and not allow_graceful_resume:
                 raise ExecutionCancelledError("任务在发起模型请求前已停止")
-        if direct_job_id and prepared:
+        if direct_job_id and (prepared or resume_provider_task_id):
             # A fresh session also discards any cached permission decision.
             async with AsyncSession(bind=db.bind) as check_db:
                 await direct_jobs.check_inputs(check_db, direct_job_id, node_id, expected_config=prepared)
@@ -755,6 +765,8 @@ async def execute_node_directly(
                 return True
         return False
 
+    uploads = GenerationUploads(storage, _is_execution_cancelled)
+    upload_scope = None
     dispatch = Dispatch(
         attempt=generation_attempt or GenerationAttempt(),
         guard=_abort_if_stopped_before_vendor_call,
@@ -836,7 +848,7 @@ async def execute_node_directly(
         await release_readonly_tx(db)
         slotted_ctx = (
             _SlottedUpstreamContext()
-            if draft_task_id_param
+            if draft_task_id_param or poll_snapshot is not None
             else await _collect_slotted_upstream_context(
                 db,
                 canvas_id,
@@ -858,6 +870,7 @@ async def execute_node_directly(
                 raise_on_image_too_large=(not use_sandbox and is_ark_audio_15),
                 inline_budget=inline_budget,
                 skip_av_encoding=model.skip_av_encoding,
+                expected_video_quote=dispatch.attempt.video_quote,
             )
         )
 
@@ -882,18 +895,22 @@ async def execute_node_directly(
             draft_task_id=draft_task_id_param,
         )
 
-        cards = await _collect_cards(
-            db,
-            node,
-            storage,
-            owner_user_id=owner_user_id,
-            options=options,
-            prompt=prompt,
-            all_cards=all_cards,
-            slotted_ctx=slotted_ctx,
-            inline_budget=inline_budget,
-            is_volc_seedance_video=is_volc_seedance_video,
-            decompose=image_settings.decompose,
+        cards = (
+            CardReferences(all_cards=[], matched=[], images=[], standard=[], seedance=[], aliases={}, ark_only=[])
+            if poll_snapshot is not None
+            else await _collect_cards(
+                db,
+                node,
+                storage,
+                owner_user_id=owner_user_id,
+                options=options,
+                prompt=prompt,
+                all_cards=all_cards,
+                slotted_ctx=slotted_ctx,
+                inline_budget=inline_budget,
+                is_volc_seedance_video=is_volc_seedance_video,
+                decompose=image_settings.decompose,
+            )
         )
         visual = VisualContext(cards, production_bible, context.capped, inject_upstream_text)
         next_ver = next_version(node.version, prev_output)
@@ -919,11 +936,13 @@ async def execute_node_directly(
         new_cfg = dict(node.config or {})
         new_cfg.pop("last_skip_reason", None)
         for key, value in (("prompt", prompt), ("params", params), ("model", model_spec)):
-            if key == "model" and not value:
+            if resume_provider_task_id or (key == "model" and not value):
                 continue
             if new_cfg.get(key) == initial_config.get(key):
                 new_cfg[key] = value
-        if direct_job_id:
+        if direct_job_id and resume_provider_task_id:
+            await direct_jobs.check_inputs(db, direct_job_id, node_id)
+        elif direct_job_id:
             prepared = await direct_jobs.prepare(db, direct_job_id, node_id, new_cfg)
         if task_id:
             await _check_agent_task(db, task_id=task_id, node_id=node_id, run_id=run_id)
@@ -979,6 +998,7 @@ async def execute_node_directly(
             prev_output=prev_output,
             next_version=next_ver,
         )
+        upload_scope = current_uploads.set(uploads)
         io = GenerationIO(db, node, models, storage, _call_persist_media_result)
         # Every live modality opens dispatch.audit before dispatch.submit.
         # The sandbox has no paid calls, vendor callbacks or billing audit.
@@ -1029,6 +1049,7 @@ async def execute_node_directly(
                 video_plan=video_plan,
                 draft_task_id_param=draft_task_id_param,
                 resume_provider_task_id=resume_provider_task_id,
+                poll_snapshot=poll_snapshot,
                 on_provider_task_created=on_provider_task_created,
             )
         elif node.node_type == "audio":
@@ -1111,8 +1132,10 @@ async def execute_node_directly(
         if lease.lost.is_set():
             raise NodeLockLostError(f"Node {node_id} lock expired while staging the result.")
         pending_sync = reserve_sync(db, canvas_id)
+        uploads.committing = True
         try:
             await db.commit()
+            uploads.committed = True
         except StaleDataError as stale_exc:
             await db.rollback()
             if run_id or task_id:
@@ -1143,7 +1166,7 @@ async def execute_node_directly(
             await _set_cover(db, canvas_id, node_id, staged.cover_url)
         return staged.for_caller(include_edges=bool(task_id))
 
-    except (NodeLockBusyError, NodeLockLostError):
+    except (NodeLockBusyError, NodeLockLostError, VideoQuoteChangedError):
         with contextlib.suppress(Exception):
             await db.rollback()
         raise
@@ -1161,4 +1184,9 @@ async def execute_node_directly(
         unwinding_exc = sys.exc_info()[0] is not None
         with contextlib.suppress(Exception):
             audit_stack.close()
-        await lease.close(unwinding_exc=unwinding_exc)
+        if upload_scope is not None:
+            current_uploads.reset(upload_scope)
+        try:
+            await uploads.cleanup(db, node_id)
+        finally:
+            await lease.close(unwinding_exc=unwinding_exc)
