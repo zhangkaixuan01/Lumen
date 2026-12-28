@@ -1,3 +1,6 @@
+import { useCopy } from '@/lib/localeText';
+import { labelFor } from '@/lib/auditLabels';
+import { aggregateChargeText, chargeText } from './auditFormat';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
@@ -84,31 +87,31 @@ type RankingTab = 'model' | 'canvas' | 'user';
 const PAGE_SIZE = 20;
 
 const TIME_PRESET_OPTIONS: readonly SegmentedOption<TimePreset>[] = [
-  { value: 'today', label: '今日' },
-  { value: '7d', label: '近 7 天' },
-  { value: '30d', label: '近 30 天' },
-  { value: 'all', label: '全部' },
-  { value: 'custom', label: '自定义' },
+  { value: 'today', get label() { return labelFor("今日"); } },
+  { value: '7d', get label() { return labelFor("近 7 天"); } },
+  { value: '30d', get label() { return labelFor("近 30 天"); } },
+  { value: 'all', get label() { return labelFor("全部"); } },
+  { value: 'custom', get label() { return labelFor("自定义"); } },
 ];
 
 const CATEGORY_FILTER_OPTIONS = [
-  { value: 'agent_chat', label: 'Agent 对话' },
-  { value: 'text_gen', label: '文本生成' },
-  { value: 'vlm', label: '视觉理解' },
-  { value: 'polish', label: '提示词润色' },
-  { value: 'image', label: '生图' },
-  { value: 'video', label: '生视频' },
-  { value: 'audio', label: '音频生成' },
-  { value: 'asr', label: '语音识别' },
-  { value: 'web_search', label: '联网搜索' },
-  { value: 'mcp_tool', label: '外部连接器' },
+  { value: 'agent_chat', get label() { return labelFor("Agent 对话"); } },
+  { value: 'text_gen', get label() { return labelFor("文本生成"); } },
+  { value: 'vlm', get label() { return labelFor("视觉理解"); } },
+  { value: 'polish', get label() { return labelFor("提示词润色"); } },
+  { value: 'image', get label() { return labelFor("生图"); } },
+  { value: 'video', get label() { return labelFor("生视频"); } },
+  { value: 'audio', get label() { return labelFor("音频生成"); } },
+  { value: 'asr', get label() { return labelFor("语音识别"); } },
+  { value: 'web_search', get label() { return labelFor("联网搜索"); } },
+  { value: 'mcp_tool', get label() { return labelFor("外部连接器"); } },
 ];
 
 const STATUS_FILTER_OPTIONS = [
-  { value: 'success', label: '成功' },
-  { value: 'failed', label: '失败' },
-  { value: 'running', label: '进行中' },
-  { value: 'cancelled', label: '已取消' },
+  { value: 'success', get label() { return labelFor("成功"); } },
+  { value: 'failed', get label() { return labelFor("失败"); } },
+  { value: 'running', get label() { return labelFor("进行中"); } },
+  { value: 'cancelled', get label() { return labelFor("已取消"); } },
 ];
 
 const SELECT_CLS =
@@ -228,15 +231,15 @@ function DailyTrendPanel({
   return (
     <section className="flex flex-col rounded-[16px] border border-line bg-panel p-4 shadow-lm-sm sm:p-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 className="text-[14px] font-semibold text-fg">每日消耗与调用趋势</h2>
+        <h2 className="text-[14px] font-semibold text-fg">{labelFor("每日消耗与调用趋势")}</h2>
 
         <SegmentedControl<TrendMetric>
           size="sm"
           value={metric}
           onChange={onMetricChange}
           options={[
-            { value: 'cost', label: '费用 ¥' },
-            { value: 'calls', label: '次数' },
+            { value: 'cost', label: labelFor("费用 ¥") },
+            { value: 'calls', label: labelFor("次数") },
           ]}
         />
       </div>
@@ -267,12 +270,12 @@ function DailyTrendPanel({
         ) : error && points.length === 0 ? (
           <div className="flex h-[188px] flex-col items-center justify-center rounded-[12px] border border-danger/30 bg-danger/5 px-4 text-center text-[12px] text-danger">
             <AlertCircle className="mb-1.5 h-5 w-5 opacity-80" />
-            <span>趋势统计加载失败</span>
+            <span>{labelFor("趋势统计加载失败")}</span>
           </div>
         ) : points.length === 0 ? (
           <div className="flex h-[188px] flex-col items-center justify-center rounded-[12px] border border-dashed border-line bg-control/30 text-[12px] text-fg-faint">
             <BarChart3 className="mb-1.5 h-5 w-5 opacity-55" />
-            <span>当前时间范围内暂无调用记录</span>
+            <span>{labelFor("当前时间范围内暂无调用记录")}</span>
           </div>
         ) : (
           <div
@@ -294,13 +297,13 @@ function DailyTrendPanel({
                 <div className="flex items-center justify-between gap-2 border-b border-line pb-1.5">
                   <span className="font-mono font-semibold text-fg">{hoveredPoint.date}</span>
                   <span className="font-mono text-fg-muted tabular-nums">
-                    {formatInt(hoveredPoint.total_calls)} 次
+                    {formatInt(hoveredPoint.total_calls)} {labelFor("次")}
                   </span>
                 </div>
                 <div className="mt-1.5 flex items-center justify-between text-[12px]">
-                  <span className="text-fg-faint">当日费用</span>
+                  <span className="text-fg-faint">{labelFor("当日费用")}</span>
                   <span className="font-mono font-semibold text-fg tabular-nums">
-                    {formatCostCny(hoveredPoint.total_cost_cny)}
+                    {aggregateChargeText(hoveredPoint.total_cost_cny, !!hoveredPoint.unsettled_calls)}
                   </span>
                 </div>
                 {hoveredPoint.by_category && (
@@ -318,7 +321,7 @@ function DailyTrendPanel({
                             {b.label}
                           </span>
                           <span className="font-mono text-fg tabular-nums">
-                            {metric === 'cost' ? formatCostCny(val) : `${formatInt(val)} 次`}
+                            {metric === 'cost' ? formatCostCny(val) : `${formatInt(val)} ${labelFor("次")}`}
                           </span>
                         </div>
                       );
@@ -470,16 +473,16 @@ function TopRankingsPanel({
     }
   }, [showUserTab, tab]);
 
-  const tabOptions = useMemo<SegmentedOption<RankingTab>[]>(() => {
+  const tabOptions = (() => {
     const opts: SegmentedOption<RankingTab>[] = [
-      { value: 'model', label: '按模型' },
-      { value: 'canvas', label: '按画布' },
+      { value: 'model', label: labelFor("按模型") },
+      { value: 'canvas', label: labelFor("按画布") },
     ];
     if (showUserTab) {
-      opts.push({ value: 'user', label: '按用户' });
+      opts.push({ value: 'user', label: labelFor("按用户") });
     }
     return opts;
-  }, [showUserTab]);
+  })();
 
   const items: AuditRankingItem[] = useMemo(() => {
     const raw =
@@ -498,7 +501,7 @@ function TopRankingsPanel({
   return (
     <section className="flex flex-col rounded-[16px] border border-line bg-panel p-4 shadow-lm-sm sm:p-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 className="text-[14px] font-semibold text-fg">消耗排行 Top 5</h2>
+        <h2 className="text-[14px] font-semibold text-fg">{labelFor("消耗排行 Top 5")}</h2>
 
         <SegmentedControl<RankingTab>
           size="sm"
@@ -521,12 +524,12 @@ function TopRankingsPanel({
         ) : error && items.length === 0 ? (
           <div className="flex h-[204px] flex-col items-center justify-center rounded-[12px] border border-danger/30 bg-danger/5 px-4 text-center text-[12px] text-danger">
             <AlertCircle className="mb-1.5 h-5 w-5 opacity-80" />
-            <span>排行数据加载失败</span>
+            <span>{labelFor("排行数据加载失败")}</span>
           </div>
         ) : items.length === 0 ? (
           <div className="flex h-[204px] flex-col items-center justify-center rounded-[12px] border border-dashed border-line bg-control/30 text-[12px] text-fg-faint">
             <Sparkles className="mb-1.5 h-5 w-5 opacity-55" />
-            <span>暂无排行数据</span>
+            <span>{labelFor("暂无排行数据")}</span>
           </div>
         ) : (
           <div className="space-y-2.5">
@@ -583,9 +586,9 @@ function TopRankingsPanel({
 
                     <div className="flex shrink-0 items-baseline gap-2 tabular-nums">
                       <span className="font-mono text-[12px] font-semibold text-fg">
-                        {formatCostCny(cost)}
+                        {aggregateChargeText(cost, !!item.unsettled_calls)}
                       </span>
-                      <span className="text-[11px] text-fg-faint">{formatInt(calls)} 次</span>
+                      <span className="text-[11px] text-fg-faint">{formatInt(calls)} {labelFor("次")}</span>
                     </div>
                   </div>
 
@@ -617,6 +620,7 @@ function TopRankingsPanel({
    Main Audit & Usage Center Page (#/audit)
    ========================================================================== */
 export function AuditPage() {
+  const copy = useCopy();
   const user = useAuthStore((s) => s.user);
   const enterWorkspace = useNavigationStore((s) => s.enterWorkspace);
   const openCanvasInWorkspace = useNavigationStore((s) => s.openCanvasInWorkspace);
@@ -646,6 +650,7 @@ export function AuditPage() {
   const detailFiltersRef = useRef<HTMLDivElement>(null);
   const [keySourceFilter, setKeySourceFilter] = useState('');
   const [folderFilter, setFolderFilter] = useState('');
+  const [runFilter, setRunFilter] = useState('');
   const [canvasFilter, setCanvasFilter] = useState('');
   const [targetUserFilter, setTargetUserFilter] = useState('');
   const [clientIpInput, setClientIpInput] = useState('');
@@ -779,12 +784,12 @@ export function AuditPage() {
             if (fallback.owned_teams.length > 0) {
               setFiltersData({ ...fallback, folders: [], canvases: [], users: [] });
               setSelectedTeamId(fallback.owned_teams[0].id);
-              showToast('原团队已不可访问，已切换至其他可用团队', 'warning');
+              showToast(labelFor("原团队已不可访问，已切换至其他可用团队"), 'warning');
             } else {
               setFiltersData(fallback);
               setSelectedTeamId('');
               setScope('personal');
-              showToast('当前团队已无访问权限，已返回个人审计视图', 'warning');
+              showToast(labelFor("当前团队已无访问权限，已返回个人审计视图"), 'warning');
             }
           } catch {
             if (controller.signal.aborted || seq !== filterReqSeqRef.current) return;
@@ -814,6 +819,7 @@ export function AuditPage() {
       ...(costFilter ? { cost_basis: costFilter } : {}),
       ...(keySourceFilter ? { key_source: keySourceFilter } : {}),
       ...(folderFilter ? { folder_id: folderFilter } : {}),
+      ...(runFilter ? { run_id: runFilter } : {}),
       ...(canvasFilter ? { canvas_id: canvasFilter } : {}),
       ...(scope !== 'personal' && targetUserFilter ? { target_user_id: targetUserFilter } : {}),
       ...(scope === 'global' && debouncedClientIp ? { client_ip: debouncedClientIp } : {}),
@@ -832,6 +838,7 @@ export function AuditPage() {
     keySourceFilter,
     costFilter,
     folderFilter,
+    runFilter,
     canvasFilter,
     targetUserFilter,
     debouncedClientIp,
@@ -849,6 +856,7 @@ export function AuditPage() {
     }
     const seq = ++summaryReqSeqRef.current;
     const controller = new AbortController();
+    setSummaryData(null);
     setSummaryLoading(true);
     setSummaryError('');
 
@@ -859,7 +867,7 @@ export function AuditPage() {
       })
       .catch((err) => {
         if (controller.signal.aborted || seq !== summaryReqSeqRef.current) return;
-        setSummaryError(err instanceof Error ? err.message : '加载用量统计概览失败');
+        setSummaryError(err instanceof Error ? err.message : labelFor("加载用量统计概览失败"));
       })
       .finally(() => {
         if (!controller.signal.aborted && seq === summaryReqSeqRef.current) {
@@ -883,6 +891,7 @@ export function AuditPage() {
     }
     const seq = ++logsReqSeqRef.current;
     const controller = new AbortController();
+    setLogsData(null);
     setLogsLoading(true);
     setLogsError('');
 
@@ -901,7 +910,7 @@ export function AuditPage() {
       })
       .catch((err) => {
         if (controller.signal.aborted || seq !== logsReqSeqRef.current) return;
-        setLogsError(err instanceof Error ? err.message : '加载调用明细列表失败');
+        setLogsError(err instanceof Error ? err.message : labelFor("加载调用明细列表失败"));
       })
       .finally(() => {
         if (!controller.signal.aborted && seq === logsReqSeqRef.current) {
@@ -997,7 +1006,10 @@ export function AuditPage() {
     setPage(1);
   }, []);
 
+  useEffect(() => { setRunFilter(''); }, [scope, selectedTeamId]);
+
   const handleResetFilters = useCallback(() => {
+    setRunFilter('');
     setSearchInput('');
     setDebouncedQuery('');
     setCategoryFilter('');
@@ -1014,6 +1026,7 @@ export function AuditPage() {
   }, []);
 
   const hasActiveFilters = Boolean(
+    runFilter ||
     searchInput.trim() ||
       categoryFilter ||
       modelFilter ||
@@ -1029,7 +1042,7 @@ export function AuditPage() {
   const handleExportCsv = async () => {
     if (exporting) return;
     if (isCustomRangeInvalid) {
-      showToast('开始日期不能晚于结束日期，请先调整时间范围', 'warning');
+      showToast(labelFor("开始日期不能晚于结束日期，请先调整时间范围"), 'warning');
       return;
     }
     setExporting(true);
@@ -1037,14 +1050,16 @@ export function AuditPage() {
       const { filename, truncated } = await exportAuditCsvApi(activeQueryParams);
       if (truncated) {
         showToast(
-          `已导出 ${filename}（结果超过 10,000 条上限，仅包含最新 10,000 条，建议缩小时间范围分批导出）`,
+          `${labelFor("已导出")} ${filename} · ${copy('仅含最新 10,000 条，请缩小时间范围分批导出',
+            '僅含最新 10,000 筆，請縮小時間範圍分批匯出',
+            'Only the latest 10,000 entries were included. Export shorter date ranges.')}`,
           'warning',
         );
       } else {
-        showToast(`已导出 ${filename}`, 'success');
+        showToast(`${labelFor("已导出")} ${filename}`, 'success');
       }
     } catch (err) {
-      showToast(err instanceof Error ? err.message : '导出 CSV 失败', 'warning');
+      showToast(err instanceof Error ? err.message : labelFor("导出 CSV 失败"), 'warning');
     } finally {
       setExporting(false);
     }
@@ -1053,9 +1068,9 @@ export function AuditPage() {
   const handleCopyVendorId = async (vendorId: string) => {
     try {
       await navigator.clipboard.writeText(vendorId);
-      showToast('已复制第三方单号', 'success');
+      showToast(labelFor("已复制第三方单号"), 'success');
     } catch {
-      showToast('复制失败，请手动复制', 'warning');
+      showToast(labelFor("复制失败，请手动复制"), 'warning');
     }
   };
 
@@ -1064,7 +1079,7 @@ export function AuditPage() {
       try {
         await openCanvasInWorkspace(canvasId, { redirectOnDenied: false });
       } catch (err) {
-        showToast(err instanceof Error ? err.message : '无法打开该画布', 'warning');
+        showToast(err instanceof Error ? err.message : labelFor("无法打开该画布"), 'warning');
       }
     },
     [openCanvasInWorkspace, showToast],
@@ -1072,21 +1087,21 @@ export function AuditPage() {
 
   const scopeOptions = useMemo<SegmentedOption<AuditScope>[]>(() => {
     const opts: SegmentedOption<AuditScope>[] = [
-      { value: 'personal', label: '个人', icon: <User className="h-3.5 w-3.5" /> },
+      { value: 'personal', label: labelFor("个人"), icon: <User className="h-3.5 w-3.5" /> },
     ];
     if (ownedTeams.length > 0) {
       opts.push({
         value: 'team',
-        label: '团队',
+        label: labelFor("团队"),
         icon: <Users className="h-3.5 w-3.5" />,
-        title: '仅统计归属该团队空间的画布调用',
+        title: labelFor("仅统计归属该团队空间的画布调用"),
       });
     }
     if (isAdmin) {
-      opts.push({ value: 'global', label: '全站', icon: <Globe className="h-3.5 w-3.5" /> });
+      opts.push({ value: 'global', label: labelFor("全站"), icon: <Globe className="h-3.5 w-3.5" /> });
     }
     return opts;
-  }, [ownedTeams.length, isAdmin]);
+  }, [ownedTeams.length, isAdmin, copy]);
 
   const modelOptions = useMemo(() => {
     const seen = new Set<string>();
@@ -1113,7 +1128,7 @@ export function AuditPage() {
       }
     }
     return Array.from(base.entries()).map(([value, label]) => ({ value, label }));
-  }, [filtersData?.categories]);
+  }, [filtersData?.categories, copy]);
 
   const folderOptions = filtersData?.folders ?? [];
   const canvasOptions = useMemo(() => {
@@ -1135,6 +1150,7 @@ export function AuditPage() {
 
   const items: AuditLogItem[] = logsData?.items ?? [];
   const totalItems = logsData?.total ?? 0;
+  const hasUnsettled = !!(kpi?.running_calls || kpi?.unknown_cost_calls);
   const totalPages = Math.max(1, Math.ceil(totalItems / PAGE_SIZE));
   const showUserColumn = scope === 'team' || scope === 'global';
   const showClientIpColumn = scope === 'global';
@@ -1146,6 +1162,10 @@ export function AuditPage() {
       <TopNavBar activeTab="audit" />
 
       <main className="relative min-h-0 flex-1 overflow-y-auto bg-canvas">
+        {runFilter && <div className="mx-auto flex max-w-screen-xl items-center gap-3 px-5 pt-4 text-xs text-fg-muted">
+          <span className="truncate">{labelFor("同一次创作 ·")} {runFilter} {labelFor("· 当前时间范围")}</span>
+          <button className="shrink-0 text-accent" onClick={() => { setRunFilter(''); setPage(1); }}>{labelFor("退出本次创作")}</button>
+        </div>}
         {/* Whisper-soft top prismatic wash */}
         <div
           aria-hidden="true"
@@ -1167,7 +1187,7 @@ export function AuditPage() {
                 onClick={() => enterWorkspace()}
                 className="text-fg-muted hover:text-fg"
               >
-                返回工作空间
+                {labelFor("返回工作空间")}
               </Button>
 
               <div className="flex items-center gap-2.5">
@@ -1175,7 +1195,7 @@ export function AuditPage() {
                   <BarChart3 className="h-4 w-4" />
                 </span>
                 <h1 className="text-[18px] leading-tight font-semibold tracking-[-0.015em] text-fg">
-                  用量与审计
+                  {labelFor("用量与审计")}
                 </h1>
               </div>
 
@@ -1189,8 +1209,8 @@ export function AuditPage() {
 
               {scope === 'team' && ownedTeams.length > 1 && (
                 <select
-                  aria-label="选择团队"
-                  title="仅统计归属该团队空间的画布调用"
+                  aria-label={labelFor("选择团队")}
+                  title={labelFor("仅统计归属该团队空间的画布调用")}
                   value={selectedTeamId}
                   onChange={(e) => handleTeamChange(e.target.value)}
                   className={SELECT_CLS}
@@ -1204,7 +1224,7 @@ export function AuditPage() {
               )}
 
               {scope === 'team' && ownedTeams.length === 1 && (
-                <span title="仅统计归属该团队空间的画布调用" className="inline-flex">
+                <span title={labelFor("仅统计归属该团队空间的画布调用")} className="inline-flex">
                   <Badge tone="accent" className="h-7 px-2.5 text-[12px]">
                     {ownedTeams[0].name}
                   </Badge>
@@ -1229,7 +1249,7 @@ export function AuditPage() {
                   <Calendar className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
                   <input
                     type="date"
-                    aria-label="开始日期"
+                    aria-label={labelFor("开始日期")}
                     value={customStart}
                     max={customEnd || undefined}
                     onChange={(e) => {
@@ -1241,7 +1261,7 @@ export function AuditPage() {
                   <span className="text-fg-faint">~</span>
                   <input
                     type="date"
-                    aria-label="结束日期"
+                    aria-label={labelFor("结束日期")}
                     value={customEnd}
                     min={customStart || undefined}
                     onChange={(e) => {
@@ -1260,7 +1280,7 @@ export function AuditPage() {
                 icon={<RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />}
                 onClick={() => setRefreshTick((n) => n + 1)}
               >
-                刷新
+                {labelFor("刷新")}
               </Button>
 
               <Button
@@ -1271,7 +1291,7 @@ export function AuditPage() {
                 icon={<Download className="h-3.5 w-3.5" />}
                 onClick={() => void handleExportCsv()}
               >
-                导出 CSV
+                {labelFor("导出 CSV")}
               </Button>
             </div>
           </div>
@@ -1284,7 +1304,7 @@ export function AuditPage() {
             >
               <div className="flex min-w-0 items-center gap-2">
                 <AlertCircle className="h-4 w-4 shrink-0" />
-                <span>开始日期 ({customStart}) 不能晚于结束日期 ({customEnd})，请调整时间范围</span>
+                <span>{labelFor("开始日期 (")}{customStart}{labelFor(") 不能晚于结束日期 (")}{customEnd}{labelFor(")，请调整时间范围")}</span>
               </div>
               <Button
                 variant="secondary"
@@ -1296,7 +1316,7 @@ export function AuditPage() {
                   setPage(1);
                 }}
               >
-                互换起止日期
+                {labelFor("互换起止日期")}
               </Button>
             </div>
           )}
@@ -1317,7 +1337,7 @@ export function AuditPage() {
                 icon={<RefreshCw className="h-3.5 w-3.5" />}
                 onClick={() => setRefreshTick((n) => n + 1)}
               >
-                重试
+                {labelFor("重试")}
               </Button>
             </div>
           )}
@@ -1330,7 +1350,7 @@ export function AuditPage() {
               <span className="inline-flex h-10 w-10 items-center justify-center rounded-[12px] border border-danger/30 bg-danger/10 text-danger">
                 <AlertCircle className="h-5 w-5" />
               </span>
-              <h2 className="mt-3.5 text-[15px] font-semibold text-fg">加载用量与审计数据失败</h2>
+              <h2 className="mt-3.5 text-[15px] font-semibold text-fg">{labelFor("加载用量与审计数据失败")}</h2>
               <p className="mt-1.5 max-w-md text-[12.5px] leading-relaxed text-fg-muted">
                 {loadError}
               </p>
@@ -1341,7 +1361,7 @@ export function AuditPage() {
                 onClick={() => setRefreshTick((n) => n + 1)}
                 className="mt-5"
               >
-                重新加载
+                {labelFor("重新加载")}
               </Button>
             </section>
           ) : (
@@ -1351,7 +1371,7 @@ export function AuditPage() {
                 {/* Card 1: Total Cost */}
                 <div className="rounded-[16px] border border-line bg-panel p-4 shadow-lm-sm transition-colors hover:border-line-strong/80">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-[12px] font-medium text-fg-muted">累计花费</span>
+                    <span className="text-[12px] font-medium text-fg-muted">{labelFor("累计花费")}</span>
                     <span className="inline-flex h-7 w-7 items-center justify-center rounded-[8px] bg-control text-fg-muted">
                       <Coins className="h-3.5 w-3.5" />
                     </span>
@@ -1362,22 +1382,22 @@ export function AuditPage() {
                       <Skeleton className="h-3.5 w-44" />
                     </div>
                   ) : !kpi && summaryError ? (
-                    <div className="mt-3 text-[12px] text-danger">统计加载失败</div>
+                    <div className="mt-3 text-[12px] text-danger">{labelFor("统计加载失败")}</div>
                   ) : (
                     <>
                       <div className="mt-2 font-mono text-[24px] leading-tight font-semibold tracking-[-0.02em] text-fg tabular-nums">
-                        {formatCostCny(kpi?.total_cost_cny)}
+                        {aggregateChargeText(kpi?.total_cost_cny, hasUnsettled)}
                       </div>
                       <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px] text-fg-faint tabular-nums">
-                        <span>平台 {formatCostCny(kpi?.platform_cost_cny)}</span>
+                        <span>{labelFor("平台")} {aggregateChargeText(kpi?.platform_cost_cny, Boolean(kpi?.platform_unsettled ?? hasUnsettled))}</span>
                         <span>·</span>
-                        <span>自备 Key {formatCostCny(kpi?.byok_cost_cny)}</span>
+                        <span>{labelFor("自备 Key")} {aggregateChargeText(kpi?.byok_cost_cny, Boolean(kpi?.byok_unsettled ?? hasUnsettled))}</span>
                       </div>
                       <div className="mt-1 flex flex-wrap gap-x-2 text-[11px] text-fg-muted tabular-nums">
                         {[
-                          ['estimated', `含估算 ${formatCostCny(kpi?.estimated_cost_cny)}`],
-                          ['pending', `待结算 ${formatInt(kpi?.running_calls)}`],
-                          ['unknown', `费用未知 ${formatInt(kpi?.unknown_cost_calls)}`],
+                          ['estimated', `${copy("含估算","含估算","Estimated")} ${formatCostCny(kpi?.estimated_cost_cny)}`],
+                          ['pending', `${labelFor("待结算")} ${formatInt(kpi?.running_calls)}`],
+                          ['unknown', `${labelFor("费用未知")} ${formatInt(kpi?.unknown_cost_calls)}`],
                         ].map(([basis, label]) => (
                           <button
                             type="button"
@@ -1389,7 +1409,7 @@ export function AuditPage() {
                             {label}
                           </button>
                         ))}
-                        {kpi?.last_settled_at && <span>最近结算 {formatAuditTimeFull(kpi.last_settled_at)}</span>}
+                        {kpi?.last_settled_at && <span>{labelFor("最近结算")} {formatAuditTimeFull(kpi.last_settled_at)}</span>}
                       </div>
                     </>
                   )}
@@ -1398,7 +1418,7 @@ export function AuditPage() {
                 {/* Card 2: Total Calls & Success Rate */}
                 <div className="rounded-[16px] border border-line bg-panel p-4 shadow-lm-sm transition-colors hover:border-line-strong/80">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-[12px] font-medium text-fg-muted">调用次数 &amp; 成功率</span>
+                    <span className="text-[12px] font-medium text-fg-muted">{labelFor("调用次数 & 成功率")}</span>
                     <span className="inline-flex h-7 w-7 items-center justify-center rounded-[8px] bg-control text-fg-muted">
                       <Activity className="h-3.5 w-3.5" />
                     </span>
@@ -1409,14 +1429,14 @@ export function AuditPage() {
                       <Skeleton className="h-3.5 w-40" />
                     </div>
                   ) : !kpi && summaryError ? (
-                    <div className="mt-3 text-[12px] text-danger">统计加载失败</div>
+                    <div className="mt-3 text-[12px] text-danger">{labelFor("统计加载失败")}</div>
                   ) : (
                     <>
                       <div className="mt-2 flex items-baseline gap-1.5 tabular-nums">
                         <span className="font-mono text-[24px] leading-tight font-semibold tracking-[-0.02em] text-fg">
                           {formatInt(kpi?.total_calls)}
                         </span>
-                        <span className="text-[12px] text-fg-faint">次</span>
+                        <span className="text-[12px] text-fg-faint">{labelFor("次")}</span>
                       </div>
                       <div className="mt-2 flex flex-wrap items-center gap-2 text-[11.5px] tabular-nums">
                         <span
@@ -1430,15 +1450,18 @@ export function AuditPage() {
                                   : 'font-medium text-danger'
                           }
                         >
-                          {outcomeCalls === 0 ? '成功率 —' : `成功率 ${successRatePct.toFixed(1)}%`}
+                          {outcomeCalls === 0 ? labelFor("成功率 —") : `${copy("成功率","成功率","Success rate")} ${successRatePct.toFixed(1)}%`}
+                        </span>
+                        <span className="text-[11px] text-fg-muted">
+                          {kpi?.success_calls ?? 0} / {outcomeCalls} {labelFor("· 仅计成功与失败，排除取消")} {kpi?.cancelled_calls ?? 0}{copy("、进行中","、進行中"," and running")} {kpi?.running_calls ?? 0}
                         </span>
                         {(kpi?.failed_calls ?? 0) > 0 && (
                           <button
                             type="button"
                             title={
                               statusFilter === 'failed'
-                                ? '点击取消仅看失败筛选'
-                                : '点击仅筛选失败调用'
+                                ? labelFor("点击取消仅看失败筛选")
+                                : labelFor("点击仅筛选失败调用")
                             }
                             onClick={() =>
                               handleStatusFilterChange(statusFilter === 'failed' ? '' : 'failed')
@@ -1449,7 +1472,7 @@ export function AuditPage() {
                                 : 'border-danger/30 bg-danger/12 text-danger hover:bg-danger/20'
                             }`}
                           >
-                            <span>失败 {formatInt(kpi?.failed_calls)}</span>
+                            <span>{labelFor("失败")} {formatInt(kpi?.failed_calls)}</span>
                           </button>
                         )}
                         {(kpi?.cancelled_calls ?? 0) > 0 && (
@@ -1457,8 +1480,8 @@ export function AuditPage() {
                             type="button"
                             title={
                               statusFilter === 'cancelled'
-                                ? '点击取消仅看已取消筛选'
-                                : '点击仅筛选已取消调用'
+                                ? labelFor("点击取消仅看已取消筛选")
+                                : labelFor("点击仅筛选已取消调用")
                             }
                             onClick={() =>
                               handleStatusFilterChange(
@@ -1471,11 +1494,11 @@ export function AuditPage() {
                                 : 'border-line bg-control text-fg-muted hover:border-line-strong hover:text-fg'
                             }`}
                           >
-                            <span>已取消 {formatInt(kpi?.cancelled_calls)}</span>
+                            <span>{labelFor("已取消")} {formatInt(kpi?.cancelled_calls)}</span>
                           </button>
                         )}
                         {(kpi?.running_calls ?? 0) > 0 && (
-                          <Badge tone="info">进行中 {formatInt(kpi?.running_calls)}</Badge>
+                          <Badge tone="info">{labelFor("进行中")} {formatInt(kpi?.running_calls)}</Badge>
                         )}
                       </div>
                     </>
@@ -1485,7 +1508,7 @@ export function AuditPage() {
                 {/* Card 3: LLM Token Usage */}
                 <div className="rounded-[16px] border border-line bg-panel p-4 shadow-lm-sm transition-colors hover:border-line-strong/80">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-[12px] font-medium text-fg-muted">LLM Token 用量</span>
+                    <span className="text-[12px] font-medium text-fg-muted">{labelFor("LLM Token 用量")}</span>
                     <span className="inline-flex h-7 w-7 items-center justify-center rounded-[8px] bg-control text-fg-muted">
                       <Cpu className="h-3.5 w-3.5" />
                     </span>
@@ -1496,21 +1519,21 @@ export function AuditPage() {
                       <Skeleton className="h-3.5 w-44" />
                     </div>
                   ) : !kpi && summaryError ? (
-                    <div className="mt-3 text-[12px] text-danger">统计加载失败</div>
+                    <div className="mt-3 text-[12px] text-danger">{labelFor("统计加载失败")}</div>
                   ) : (
                     <>
                       <div
-                        title={`输入 ${formatInt(kpi?.total_input_tokens)} · 缓存命中 ${formatInt(kpi?.total_cache_read_tokens)} · 输出 ${formatInt(kpi?.total_output_tokens)}`}
+                        title={`${labelFor("输入")} ${formatInt(kpi?.total_input_tokens)} · ${labelFor("缓存命中")} ${formatInt(kpi?.total_cache_read_tokens)} · ${labelFor("输出")} ${formatInt(kpi?.total_output_tokens)}`}
                         className="mt-2 font-mono text-[24px] leading-tight font-semibold tracking-[-0.02em] text-fg tabular-nums"
                       >
                         {formatCompactNumber(totalLlmTokens)}
                       </div>
                       <div className="mt-2 flex flex-wrap items-center gap-2 text-[11.5px] tabular-nums">
                         <Badge tone={cacheHitRatePct >= 40 ? 'ok' : 'accent'}>
-                          缓存命中率 {cacheHitRatePct.toFixed(1)}%
+                          {labelFor("缓存命中率")} {cacheHitRatePct.toFixed(1)}%
                         </Badge>
                         <span className="text-fg-faint">
-                          均耗时{' '}
+                          {labelFor("均耗时")}{' '}
                           {kpi?.avg_latency_ms && kpi.avg_latency_ms > 0
                             ? formatLatency(kpi.avg_latency_ms)
                             : '—'}
@@ -1523,7 +1546,7 @@ export function AuditPage() {
                 {/* Card 4: Multimodal Output */}
                 <div className="rounded-[16px] border border-line bg-panel p-4 shadow-lm-sm transition-colors hover:border-line-strong/80">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-[12px] font-medium text-fg-muted">多模态产出</span>
+                    <span className="text-[12px] font-medium text-fg-muted">{labelFor("多模态产出")}</span>
                     <span className="inline-flex h-7 w-7 items-center justify-center rounded-[8px] bg-control text-fg-muted">
                       <Film className="h-3.5 w-3.5" />
                     </span>
@@ -1534,20 +1557,20 @@ export function AuditPage() {
                       <Skeleton className="h-3.5 w-36" />
                     </div>
                   ) : !kpi && summaryError ? (
-                    <div className="mt-3 text-[12px] text-danger">统计加载失败</div>
+                    <div className="mt-3 text-[12px] text-danger">{labelFor("统计加载失败")}</div>
                   ) : (
                     <>
                       <div className="mt-2.5 flex flex-wrap items-baseline gap-x-2.5 gap-y-1 text-[13.5px] font-semibold text-fg tabular-nums">
                         <span>
-                          图 <span className="font-mono text-[17px]">{formatInt(kpi?.image_count)}</span>{' '}
-                          <span className="text-[12px] font-normal text-fg-muted">张</span>
+                          {labelFor("图")} <span className="font-mono text-[17px]">{formatInt(kpi?.image_count)}</span>{' '}
+                          <span className="text-[12px] font-normal text-fg-muted">{labelFor("张")}</span>
                         </span>
                         <span className="text-line-strong">·</span>
                         <span>
-                          视频{' '}
+                          {labelFor("视频")}{' '}
                           <span className="font-mono text-[17px]">{formatInt(kpi?.video_count)}</span>{' '}
                           <span className="text-[12px] font-normal text-fg-muted">
-                            条
+                            {labelFor("条")}
                             {(kpi?.video_duration_sec ?? 0) > 0
                               ? ` (${formatDurationSec(kpi?.video_duration_sec)})`
                               : ''}
@@ -1555,16 +1578,16 @@ export function AuditPage() {
                         </span>
                         <span className="text-line-strong">·</span>
                         <span>
-                          音频{' '}
+                          {labelFor("音频")}{' '}
                           <span className="font-mono text-[17px]">{formatInt(kpi?.audio_count)}</span>{' '}
-                          <span className="text-[12px] font-normal text-fg-muted">条</span>
+                          <span className="text-[12px] font-normal text-fg-muted">{labelFor("条")}</span>
                         </span>
                       </div>
                       <div className="mt-2 min-h-[17px] text-[11.5px] text-fg-faint tabular-nums">
                         {(kpi?.total_billing_tokens ?? 0) > 0
-                          ? `媒体计费 Token ${formatCompactNumber(kpi?.total_billing_tokens)}`
+                          ? `${labelFor("媒体计费 Token")} ${formatCompactNumber(kpi?.total_billing_tokens)}`
                           : (kpi?.audio_duration_sec ?? 0) > 0
-                            ? `音频累计时长 ${formatDurationSec(kpi?.audio_duration_sec)}`
+                            ? `${labelFor("音频累计时长")} ${formatDurationSec(kpi?.audio_duration_sec)}`
                             : '\u00A0'}
                       </div>
                     </>
@@ -1610,13 +1633,13 @@ export function AuditPage() {
                       type="text"
                       value={searchInput}
                       onChange={(e) => setSearchInput(e.target.value)}
-                      placeholder="搜索提示词 / 画布 / 第三方 TaskID·RequestID..."
+                      placeholder={copy('搜索提示词 / 画布 / 第三方 TaskID·RequestID...', '搜尋提示詞、畫布或供應商編號','Search prompts, canvases or provider IDs')}
                       className="pr-7 pl-8.5 text-[12px]"
                     />
                     {searchInput && (
                       <button
                         type="button"
-                        aria-label="清空搜索"
+                        aria-label={labelFor("清空搜索")}
                         onClick={() => {
                           setSearchInput('');
                           setDebouncedQuery('');
@@ -1631,12 +1654,12 @@ export function AuditPage() {
 
                   {/* Category Select */}
                   <select
-                    aria-label="按类型筛选"
+                    aria-label={labelFor("按类型筛选")}
                     value={categoryFilter}
                     onChange={(e) => handleCategoryFilterChange(e.target.value)}
                     className={SELECT_CLS}
                   >
-                    <option value="">全部类型</option>
+                    <option value="">{labelFor("全部类型")}</option>
                     {categoryOptions.map((opt) => (
                       <option key={opt.value} value={opt.value}>
                         {opt.label}
@@ -1646,12 +1669,12 @@ export function AuditPage() {
 
                   {/* Model Select */}
                   <select
-                    aria-label="按模型筛选"
+                    aria-label={labelFor("按模型筛选")}
                     value={modelFilter}
                     onChange={(e) => handleModelFilterChange(e.target.value)}
                     className={`${SELECT_CLS} max-w-[180px]`}
                   >
-                    <option value="">全部模型</option>
+                    <option value="">{labelFor("全部模型")}</option>
                     {modelOptions.map((opt) => (
                       <option key={opt.value} value={opt.value}>
                         {opt.label}
@@ -1661,12 +1684,12 @@ export function AuditPage() {
 
                   {/* Status Select */}
                   <select
-                    aria-label="按状态筛选"
+                    aria-label={labelFor("按状态筛选")}
                     value={statusFilter}
                     onChange={(e) => handleStatusFilterChange(e.target.value)}
                     className={SELECT_CLS}
                   >
-                    <option value="">全部状态</option>
+                    <option value="">{labelFor("全部状态")}</option>
                     {STATUS_FILTER_OPTIONS.map((opt) => (
                       <option key={opt.value} value={opt.value}>
                         {opt.label}
@@ -1675,40 +1698,40 @@ export function AuditPage() {
                   </select>
 
                   <select
-                    aria-label="按计费依据筛选"
+                    aria-label={labelFor("按计费依据筛选")}
                     value={costFilter}
                     onChange={(e) => handleCostFilterChange(e.target.value)}
                     className={SELECT_CLS}
                   >
-                    <option value="">全部计费依据</option>
-                    <option value="exact_usage">真实用量</option>
-                    <option value="estimated">参数估算</option>
-                    <option value="pending">待结算</option>
-                    <option value="unknown">费用未知</option>
-                    <option value="zero">未计费</option>
+                    <option value="">{labelFor("全部计费依据")}</option>
+                    <option value="exact_usage">{labelFor("真实用量")}</option>
+                    <option value="estimated">{labelFor("参数估算")}</option>
+                    <option value="pending">{labelFor("待结算")}</option>
+                    <option value="unknown">{labelFor("费用未知")}</option>
+                    <option value="zero">{labelFor("未计费")}</option>
                   </select>
 
                   {/* Key Source Select */}
                   <select
-                    aria-label="按密钥来源筛选"
+                    aria-label={labelFor("按密钥来源筛选")}
                     value={keySourceFilter}
                     onChange={(e) => handleKeySourceFilterChange(e.target.value)}
                     className={SELECT_CLS}
                   >
-                    <option value="">全部 Key</option>
-                    <option value="platform">平台 Key</option>
-                    <option value="byok">自备 Key</option>
+                    <option value="">{labelFor("全部 Key")}</option>
+                    <option value="platform">{labelFor("平台 Key")}</option>
+                    <option value="byok">{labelFor("自备 Key")}</option>
                   </select>
 
                   {/* Folder Select (if available) */}
                   {folderOptions.length > 0 && (
                     <select
-                      aria-label="按项目筛选"
+                      aria-label={labelFor("按项目筛选")}
                       value={folderFilter}
                       onChange={(e) => handleFolderFilterChange(e.target.value)}
                       className={`${SELECT_CLS} max-w-[156px]`}
                     >
-                      <option value="">全部项目</option>
+                      <option value="">{labelFor("全部项目")}</option>
                       {folderOptions.map((fld) => (
                         <option key={fld.id} value={fld.id}>
                           {fld.name}
@@ -1720,12 +1743,12 @@ export function AuditPage() {
                   {/* Canvas Select */}
                   {canvasOptions.length > 0 && (
                     <select
-                      aria-label="按画布筛选"
+                      aria-label={labelFor("按画布筛选")}
                       value={canvasFilter}
                       onChange={(e) => handleCanvasFilterChange(e.target.value)}
                       className={`${SELECT_CLS} max-w-[176px]`}
                     >
-                      <option value="">全部画布</option>
+                      <option value="">{labelFor("全部画布")}</option>
                       {canvasOptions.map((cvs) => (
                         <option key={cvs.id} value={cvs.id}>
                           {cvs.folder_name
@@ -1739,12 +1762,12 @@ export function AuditPage() {
                   {/* User Select (team / global scope) */}
                   {showUserColumn && userOptions.length > 0 && (
                     <select
-                      aria-label="按用户筛选"
+                      aria-label={labelFor("按用户筛选")}
                       value={targetUserFilter}
                       onChange={(e) => handleUserFilterChange(e.target.value)}
                       className={`${SELECT_CLS} max-w-[150px]`}
                     >
-                      <option value="">全部成员</option>
+                      <option value="">{labelFor("全部成员")}</option>
                       {userOptions.map((u) => (
                         <option key={u.id} value={u.id}>
                           {u.nickname || u.username || u.label || u.id}
@@ -1760,13 +1783,13 @@ export function AuditPage() {
                         type="text"
                         value={clientIpInput}
                         onChange={(e) => setClientIpInput(e.target.value)}
-                        placeholder="客户端 IP"
+                        placeholder={labelFor("客户端 IP")}
                         className="pr-6 font-mono text-[11.5px]"
                       />
                       {clientIpInput && (
                         <button
                           type="button"
-                          aria-label="清空 IP"
+                          aria-label={labelFor("清空 IP")}
                           onClick={() => {
                             setClientIpInput('');
                             setDebouncedClientIp('');
@@ -1788,7 +1811,7 @@ export function AuditPage() {
                       icon={<FilterX className="h-3.5 w-3.5" />}
                       onClick={handleResetFilters}
                     >
-                      重置筛选
+                      {labelFor("重置筛选")}
                     </Button>
                   )}
                 </div>
@@ -1798,18 +1821,18 @@ export function AuditPage() {
                   <table className="w-full min-w-[980px] border-collapse text-left">
                     <thead>
                       <tr className="border-b border-line bg-control/45 text-[11px] font-medium text-fg-faint">
-                        <th className="py-2.5 pr-3 pl-4 whitespace-nowrap">时间</th>
-                        {showUserColumn && <th className="px-3 py-2.5 whitespace-nowrap">用户</th>}
+                        <th className="py-2.5 pr-3 pl-4 whitespace-nowrap">{labelFor("时间")}</th>
+                        {showUserColumn && <th className="px-3 py-2.5 whitespace-nowrap">{labelFor("用户")}</th>}
                         {showClientIpColumn && (
-                          <th className="px-3 py-2.5 whitespace-nowrap">客户端 IP</th>
+                          <th className="px-3 py-2.5 whitespace-nowrap">{labelFor("客户端 IP")}</th>
                         )}
-                        <th className="px-3 py-2.5 whitespace-nowrap">类型 &amp; 模型</th>
-                        <th className="px-3 py-2.5 whitespace-nowrap">项目 / 画布</th>
-                        <th className="px-3 py-2.5 whitespace-nowrap">输入摘要</th>
-                        <th className="px-3 py-2.5 whitespace-nowrap">核心参数 / 用量</th>
-                        <th className="px-3 py-2.5 whitespace-nowrap">第三方 ID</th>
-                        <th className="px-3 py-2.5 whitespace-nowrap">耗时 &amp; 状态</th>
-                        <th className="py-2.5 pr-4 pl-3 text-right whitespace-nowrap">花费</th>
+                        <th className="px-3 py-2.5 whitespace-nowrap">{labelFor("类型 & 模型")}</th>
+                        <th className="px-3 py-2.5 whitespace-nowrap">{labelFor("项目 / 画布")}</th>
+                        <th className="px-3 py-2.5 whitespace-nowrap">{labelFor("输入摘要")}</th>
+                        <th className="px-3 py-2.5 whitespace-nowrap">{labelFor("核心参数 / 用量")}</th>
+                        <th className="px-3 py-2.5 whitespace-nowrap">{labelFor("第三方 ID")}</th>
+                        <th className="px-3 py-2.5 whitespace-nowrap">{labelFor("耗时 & 状态")}</th>
+                        <th className="py-2.5 pr-4 pl-3 text-right whitespace-nowrap">{labelFor("花费")}</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-line/80 text-[12px]">
@@ -1829,7 +1852,7 @@ export function AuditPage() {
                                 <AlertCircle className="h-4 w-4" />
                               </span>
                               <div className="mt-3 text-[13.5px] font-semibold text-fg">
-                                加载调用明细列表失败
+                                {labelFor("加载调用明细列表失败")}
                               </div>
                               <p className="mt-1 text-[12px] text-fg-muted">{logsError}</p>
                               <Button
@@ -1839,7 +1862,7 @@ export function AuditPage() {
                                 onClick={() => setRefreshTick((n) => n + 1)}
                                 className="mt-4"
                               >
-                                重试
+                                {labelFor("重试")}
                               </Button>
                             </div>
                           </td>
@@ -1849,13 +1872,13 @@ export function AuditPage() {
                           <td colSpan={tableColCount}>
                             <EmptyState
                               icon={<BarChart3 className="h-4 w-4" />}
-                              title={hasActiveFilters ? '没有匹配的调用记录' : '暂无模型调用审计记录'}
+                              title={hasActiveFilters ? labelFor("没有匹配的调用记录") : labelFor("暂无模型调用审计记录")}
                               description={
                                 hasActiveFilters
-                                  ? '尝试放宽时间范围或清除部分筛选条件'
+                                  ? labelFor("尝试放宽时间范围或清除部分筛选条件")
                                   : scope === 'team'
-                                    ? '仅统计归属该团队空间的画布调用（个人空间记录不计入）；请在「工作空间 → 团队空间」内的画布发起调用后查看'
-                                    : '开始在画布中对话或生成图文音视频后，所有调用与费用明细将自动归档在此'
+                                    ? labelFor("仅统计归属该团队空间的画布调用（个人空间记录不计入）；请在「工作空间 → 团队空间」内的画布发起调用后查看")
+                                    : labelFor("开始在画布中对话或生成图文音视频后，所有调用与费用明细将自动归档在此")
                               }
                               action={
                                 hasActiveFilters ? (
@@ -1865,7 +1888,7 @@ export function AuditPage() {
                                     icon={<FilterX className="h-3.5 w-3.5" />}
                                     onClick={handleResetFilters}
                                   >
-                                    重置筛选
+                                    {labelFor("重置筛选")}
                                   </Button>
                                 ) : undefined
                               }
@@ -1968,7 +1991,7 @@ export function AuditPage() {
                               {row.canvas_id ? (
                                 <button
                                   type="button"
-                                  title={`打开画布：${canvasTitle || row.canvas_id}`}
+                                  title={`${labelFor("打开画布")} · ${canvasTitle || row.canvas_id}`}
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     if (row.canvas_id) void handleOpenCanvas(row.canvas_id);
@@ -1976,7 +1999,7 @@ export function AuditPage() {
                                   className="inline-flex max-w-full items-center gap-0.5 text-left text-[12px] font-medium text-fg transition-colors hover:text-accent hover:underline cursor-pointer"
                                 >
                                   <span className="truncate">
-                                    {canvasTitle || '未命名画布'}
+                                    {canvasTitle || labelFor("未命名画布")}
                                   </span>
                                   <ArrowUpRight className="h-3 w-3 shrink-0 opacity-55" />
                                 </button>
@@ -2028,8 +2051,8 @@ export function AuditPage() {
                                 </span>
                                 <button
                                   type="button"
-                                  title="复制第三方 ID"
-                                  aria-label="复制第三方 ID"
+                                  title={labelFor("复制第三方 ID")}
+                                  aria-label={labelFor("复制第三方 ID")}
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     void handleCopyVendorId(vendorId);
@@ -2058,9 +2081,7 @@ export function AuditPage() {
                           <td className="py-3 pr-4 pl-3 text-right whitespace-nowrap">
                             <div className="inline-flex items-center justify-end gap-1.5 tabular-nums">
                               <span className="font-mono text-[12px] font-semibold text-fg">
-                                {row.cost_cny === 0 && (row.cost_basis === 'unknown' || row.status === 'running')
-                                  ? '—'
-                                  : formatCostCny(row.cost_cny)}
+                                {chargeText(row.cost_cny, row.status, row.cost_basis)}
                               </span>
                               {(row.cost_basis !== 'zero' || row.status === 'running') && (
                                 <span
@@ -2078,10 +2099,10 @@ export function AuditPage() {
                               )}
                               {row.key_source === 'byok' && (
                                 <span
-                                  title="使用用户自备 API Key"
+                                  title={labelFor("使用用户自备 API Key")}
                                   className="inline-flex h-4 items-center rounded-[4px] border border-accent/30 bg-accent-soft px-1 font-mono text-[9.5px] leading-none font-medium text-accent"
                                 >
-                                  BYOK
+                                  {labelFor("自备密钥")}
                                 </span>
                               )}
                             </div>
@@ -2097,8 +2118,9 @@ export function AuditPage() {
               {/* Pagination Footer */}
               <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line bg-control/25 px-4 py-3 text-[12px] text-fg-muted">
                 <div className="tabular-nums">
-                  共 <strong className="font-semibold text-fg">{formatInt(totalItems)}</strong> 条 ·
-                  第 <strong className="font-semibold text-fg">{page}</strong> / {totalPages} 页
+                  {labelFor("共")} <strong className="font-semibold text-fg">{formatInt(totalItems)}</strong>
+                  {copy(' 条 · 第 ', ' 條 · 第 ', ' · Page ')}<strong className="font-semibold text-fg">{page}</strong> / {totalPages}
+                  {copy(' 页',' 頁','')}
                 </div>
 
                 <div className="flex items-center gap-1.5">
@@ -2109,7 +2131,7 @@ export function AuditPage() {
                     icon={<ChevronLeft className="h-3.5 w-3.5" />}
                     onClick={() => setPage((p) => Math.max(1, p - 1))}
                   >
-                    上一页
+                    {labelFor("上一页")}
                   </Button>
                   <Button
                     variant="secondary"
@@ -2117,7 +2139,7 @@ export function AuditPage() {
                     disabled={page >= totalPages || logsLoading}
                     onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
                   >
-                    <span>下一页</span>
+                    <span>{labelFor("下一页")}</span>
                     <ChevronRight className="h-3.5 w-3.5" />
                   </Button>
                 </div>
@@ -2134,6 +2156,11 @@ export function AuditPage() {
         scope={scope}
         teamId={scope === 'team' ? selectedTeamId : null}
         onClose={() => setSelectedAuditId(null)}
+        onInspectRun={runId => {
+          handleResetFilters();
+          setRunFilter(runId);
+          setSelectedAuditId(null);
+        }}
         onSelectAuditId={(nextId) => setSelectedAuditId(nextId)}
         onOpenCanvas={handleOpenCanvas}
       />

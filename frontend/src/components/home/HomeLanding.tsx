@@ -1,3 +1,6 @@
+import { agentSetupHint } from '@/lib/agentSetup';
+import { useCopy } from '@/lib/localeText';
+import { Image as ImageIcon } from 'lucide-react';
 import {
   type FormEvent,
   lazy,
@@ -54,7 +57,6 @@ import { HomeAuroraCanvas } from '@/components/home/HomeAuroraCanvas';
 import { Button, Skeleton } from '@/components/ui';
 import {
   isAgentProviderConfigured,
-  isVolcengineAgentModel,
 } from '@/config/agentPreferences';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { fetchCanvases, updateUserPreferencesApi } from '@/lib/api';
@@ -394,7 +396,14 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
     !isComposing &&
     attachedFiles.length === 0 &&
     selectedStyleRefs.length === 0;
-  const rotatingPrompts = t.home.rotatingPrompts;
+  const copy = useCopy();
+  const [moreScenes, setMoreScenes] = useState(false);
+  const starters = useMemo(() => [
+    { id: 'image', label: copy('图像','圖像','Image'), prompt: copy('画一座雨夜的车站，给我两版配色，保留原图。','畫一座雨夜的車站，給我兩版配色，保留原圖。','Draw a station on a rainy night in two color palettes. Keep the original.') },
+    { id: 'audio', label: copy('音频','音訊','Audio'), prompt: copy('为雨夜的车站做一段环境声，保留雨声和远处列车的声音。','為雨夜的車站做一段環境聲，保留雨聲和遠處列車的聲音。','Create a station soundscape with rain and a distant train.') },
+    { id: 'video', label: copy('视频','影片','Video'), prompt: copy('做一个雨夜车站的短镜头，镜头缓慢推向亮着灯的窗户。','做一個雨夜車站的短鏡頭，鏡頭緩慢推向亮著燈的窗戶。','Create a short night shot at a rainy station, moving slowly toward a lit window.') },
+  ], [copy]);
+  const rotatingPrompts = useMemo(() => starters.map(s => s.prompt), [starters]);
 
   useEffect(() => {
     if (!showTypewriter || rotatingPrompts.length === 0) return;
@@ -708,7 +717,7 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
 
   const executeHomeSubmitRef = useRef<(bypassByok?: boolean) => Promise<void>>(async () => {});
 
-  const executeHomeSubmit = async (bypassByok = false) => {
+  const executeHomeSubmit = async (bypassByok = false, importOnly = false) => {
     if (submitting) return;
     if (missing.length) {
       useRuntimeStore.getState().showToast('请重新添加缺失的附件，或选择移除引用后继续', 'warning');
@@ -732,7 +741,8 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
               : `基于参考素材「${fallbackAttachmentName}」进行创作`;
         setPendingIntent({
           type: 'submit_prompt',
-          prompt: trimmed || fallbackPrompt,
+          prompt: importOnly ? trimmed : trimmed || fallbackPrompt,
+          importOnly,
           attachedName: attachedFiles[0]?.name ?? null,
           uploadedFiles: attachedFiles.length > 0 ? [...attachedFiles] : undefined,
           modelId: agentModel,
@@ -752,24 +762,10 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
 
     if (hasPayload) {
       const curProvider = useRuntimeStore.getState().providerStatus;
-      if (
-        !bypassByok &&
-        curProvider.loaded &&
-        !isAgentProviderConfigured(agentModel, curProvider)
-      ) {
+      const setupHint = agentSetupHint(agentModel, curProvider);
+      if (!importOnly && !bypassByok && setupHint) {
         setPendingByokAction(() => executeHomeSubmitRef.current(true));
-        const missingMsg = isVolcengineAgentModel(agentModel)
-          ? locale === 'en'
-            ? 'Please configure your Volcengine Ark API Key in Settings first'
-            : locale === 'zh-TW'
-              ? '請先在設定中配置火山方舟 API Key'
-              : '请先在设置中配置火山方舟 API Key'
-          : locale === 'en'
-            ? 'Please configure your DeepSeek API Key in Settings first'
-            : locale === 'zh-TW'
-              ? '請先在設定中配置 DeepSeek API Key'
-              : '请先在设置中配置 DeepSeek API Key';
-        useRuntimeStore.getState().showToast(missingMsg, 'info');
+        useRuntimeStore.getState().showToast(setupHint, 'info');
         openSettingsModal(true, 'providers');
         return;
       }
@@ -779,6 +775,7 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
         const { continuePromptIntoCanvas } = await import('@/lib/continueToCanvas');
         await continuePromptIntoCanvas({
           prompt: trimmed,
+          importOnly,
           uploadedFiles: attachedFiles,
           attachedName: attachedFiles[0]?.name ?? null,
           modelId: agentModel,
@@ -827,6 +824,12 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
 
   const handleNewProjectCard = async () => {
     if (submitting) return;
+    if (!isAuthenticated) {
+      setPendingIntent({ type: 'enter_canvas' });
+      setAuthMode('login');
+      enterAuth('login');
+      return;
+    }
     setSubmitting(true);
     try {
       await createAndOpenCanvas({
@@ -855,12 +858,14 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
       });
       return;
     }
-    setPrompt(presetPrompt);
+    const isExample = [...starters, ...t.home.presets].some(p => p.prompt === prompt.trim());
+    const next = prompt.trim() && !isExample ? prompt.trimEnd() + '\n' + presetPrompt : presetPrompt;
+    setPrompt(next);
     requestAnimationFrame(() => {
       const el = promptInputRef.current;
       if (el) {
         el.focus();
-        const len = presetPrompt.length;
+        const len = next.length;
         el.setSelectionRange(len, len);
       }
     });
@@ -869,6 +874,9 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
   const renderPresetIcon = (presetId: string, active: boolean) => {
     const toneCls = active ? 'text-accent' : 'text-fg-muted group-hover/preset:text-fg';
     switch (presetId) {
+      case 'image': return <ImageIcon className={`h-3.5 w-3.5 ${toneCls}`} />;
+      case 'audio': return <Music className={`h-3.5 w-3.5 ${toneCls}`} />;
+      case 'video':
       case 'storyboard':
         return <Clapperboard className={`h-3.5 w-3.5 shrink-0 ${toneCls}`} strokeWidth={1.75} />;
       case 'anime_comic':
@@ -886,15 +894,15 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
 
   const focusedPlaceholder = isAuthenticated
     ? locale === 'en'
-      ? 'Describe your short film, anime, ad poster, or remake — type # to attach a style (Tab for example)…'
+      ? 'Describe what you want to create — type # to attach a style (Tab for example)…'
       : locale === 'zh-TW'
-        ? '描述你想創作的短片、漫劇、廣告海報或二創想法，輸入 # 可掛載風格（按 Tab 填入靈感範例）…'
-        : '描述你想创作的短片、漫剧、广告海报或二创想法，输入 # 可挂载风格（按 Tab 填入灵感示例）…'
+        ? '描述你想創作的圖像、音訊、影片或文字，輸入 # 可掛載風格（按 Tab 填入靈感範例）…'
+        : '描述你想创作的图像、音频、视频或文字，输入 # 可挂载风格（按 Tab 填入灵感示例）…'
     : locale === 'en'
-      ? 'Describe your short film, anime, ad poster, or remake (Tab to fill example)…'
+      ? 'Describe what you want to create (Tab to fill example)…'
       : locale === 'zh-TW'
-        ? '描述你想創作的短片、漫劇、廣告海報或二創想法（按 Tab 填入靈感範例）…'
-        : '描述你想创作的短片、漫剧、广告海报或二创想法（按 Tab 填入灵感示例）…';
+        ? '描述你想創作的圖像、音訊、影片或文字（按 Tab 填入靈感範例）…'
+        : '描述你想创作的图像、音频、视频或文字（按 Tab 填入灵感示例）…';
 
   const attachedPlaceholder =
     locale === 'en'
@@ -942,6 +950,9 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
             <h1 className="text-[clamp(32px,3.8vw,46px)] leading-[1.14] font-semibold tracking-[-0.03em] text-fg">
               {t.home.headline}
             </h1>
+            <p className="mt-3 max-w-lg text-sm leading-relaxed text-fg-muted">
+              {copy('和原生 AI Agent 一起创作图像、音频和视频。在 AI 原生画布上选中作品，告诉它下一步怎么改。','和原生 AI Agent 一起創作圖像、音訊和影片。在 AI 原生畫布上選取作品，告訴它下一步怎麼改。','Create images, audio and video with a native AI agent. Select a result on the AI-native canvas and describe your next edit.')}
+            </p>
           </div>
 
           {/* Two-Tier Solid-Panel Composer */}
@@ -1683,8 +1694,8 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
                         locale === 'en'
                           ? `${activeMediaTierOption.labelEn}: ${activeMediaTierOption.descEn}`
                           : locale === 'zh-TW'
-                            ? `出片檔位：${activeMediaTierOption.labelTw}（${activeMediaTierOption.descTw}）`
-                            : `出片档位：${activeMediaTierOption.label}（${activeMediaTierOption.desc}）`
+                            ? `選模策略：${activeMediaTierOption.labelTw}（${activeMediaTierOption.descTw}）`
+                            : `选模策略：${activeMediaTierOption.label}（${activeMediaTierOption.desc}）`
                       }
                       className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-3 text-[12px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
                         activeMediaTierOption.id === 'economy'
@@ -1711,8 +1722,8 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
                         {locale === 'en'
                           ? `Media · ${activeMediaTierOption.shortLabelEn}`
                           : locale === 'zh-TW'
-                            ? `出片 · ${activeMediaTierOption.shortLabelTw}`
-                            : `出片 · ${activeMediaTierOption.shortLabel}`}
+                            ? `選模 · ${activeMediaTierOption.shortLabelTw}`
+                            : `选模 · ${activeMediaTierOption.shortLabel}`}
                       </span>
                     </button>
 
@@ -1723,8 +1734,8 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
                           locale === 'en'
                             ? 'Media quality tier'
                             : locale === 'zh-TW'
-                              ? '出片檔位'
-                              : '出片档位'
+                              ? '選模策略'
+                              : '选模策略'
                         }
                         style={{ zIndex: LAYERS.INLINE_POPOVER }}
                         className="lumen-anim-popover absolute top-[calc(100%+8px)] right-0 flex max-w-[calc(100vw-32px)] min-w-[192px] flex-col gap-0.5 rounded-[16px] border border-line-strong/85 bg-elevated p-1.5 shadow-lm-lg sm:right-auto sm:left-0"
@@ -1810,10 +1821,10 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
                       }}
                       title={
                         locale === 'en'
-                          ? `Execution confirmation: ${activeGenModeOption.labelEn} (${activeGenModeOption.descEn})`
+                          ? `New canvas generation · ${activeGenModeOption.labelEn} (${activeGenModeOption.descEn})`
                           : locale === 'zh-TW'
-                            ? `執行確認模式：${activeGenModeOption.labelTw}（${activeGenModeOption.descTw}）`
-                            : `执行确认模式：${activeGenModeOption.label}（${activeGenModeOption.desc}）`
+                            ? `新畫布生成方式：${activeGenModeOption.labelTw}（${activeGenModeOption.descTw}）`
+                            : `新画布生成方式：${activeGenModeOption.label}（${activeGenModeOption.desc}）`
                       }
                       className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-[12px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
                         activeGenModeOption.id === 'auto'
@@ -1832,8 +1843,8 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
                           locale === 'en'
                             ? 'Media generation confirmation mode'
                             : locale === 'zh-TW'
-                              ? '媒體生成確認模式'
-                              : '媒体生成确认模式'
+                              ? '新畫布生成方式'
+                              : '新画布生成方式'
                         }
                         style={{ zIndex: LAYERS.INLINE_POPOVER }}
                         className="lumen-anim-popover absolute top-[calc(100%+8px)] right-0 flex max-w-[calc(100vw-32px)] min-w-[192px] flex-col gap-0.5 rounded-[16px] border border-line-strong/85 bg-elevated p-1.5 shadow-lm-lg"
@@ -1917,7 +1928,7 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
 
             {/* Floating Capsule Scene Preset Chips */}
             <div className="relative z-10 mt-4 flex flex-wrap items-center justify-center gap-2">
-              {t.home.presets.map((preset) => {
+              {(moreScenes ? [...starters, ...t.home.presets] : starters).map((preset) => {
                 const isActivePreset = prompt.trim() === preset.prompt.trim();
                 return (
                   <button
@@ -1936,6 +1947,19 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
                   </button>
                 );
               })}
+              <button type="button" className="inline-flex h-7.5 items-center gap-1 rounded-full border border-line bg-panel/75 px-3 text-xs"
+                onClick={() => homeUploadInputRef.current?.click()}><Paperclip className="h-3.5 w-3.5" />{copy('已有素材','已有素材','Use my files')}</button>
+              <button type="button" aria-expanded={moreScenes} className="text-xs text-fg-muted" onClick={() => setMoreScenes(v => !v)}>
+                {moreScenes ? copy('收起','收合','Less') : copy('更多场景','更多情境','More ideas')}
+              </button>
+            </div>
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-3 text-xs text-fg-muted">
+              <button type="button" disabled={submitting} className="font-medium text-accent" onClick={() => void handleNewProjectCard()}>
+                {copy('打开空白画布','開啟空白畫布','Open blank canvas')}
+              </button>
+              {attachedFiles.length > 0 && <button type="button" disabled={submitting} className="font-medium text-accent"
+                onClick={() => void executeHomeSubmit(false, true)}>{copy('仅导入画布','僅匯入畫布','Import only')}</button>}
+              <span>{copy('导入、整理与修剪无需模型密钥','匯入、整理與修剪無需模型金鑰','Import, organize and trim without model keys')}</span>
             </div>
           </div>
 

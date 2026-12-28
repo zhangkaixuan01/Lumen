@@ -1,4 +1,9 @@
-import { resolveRunFocus } from '@/api/agentRuns';
+import { reviewContext, waitForReviewWrites } from '@/lib/reviewPlan';
+import { agentSetupHint } from '@/lib/agentSetup';
+import { ConfirmDialogModal } from '@/components/common/ConfirmDialogModal';
+import { GENERATION_MODE_OPTIONS } from '@/config/agentPreferences';
+import { useCopy } from '@/lib/localeText';
+import { explicitRunScope } from '@/api/agentRuns';
 import { getSessionGeneration } from '@/store/useNavigationStore';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useReactFlow, useStore } from '@xyflow/react';
@@ -16,10 +21,6 @@ import {
 import { useVoiceAsr } from '@/components/chat/useVoiceAsr';
 import { buildMentionRightGuard } from '@/components/common/AtMentionMenu';
 import { Badge, Button, IconButton, Kbd, SegmentedControl, Tooltip } from '@/components/ui';
-import {
-  isAgentProviderConfigured,
-  isVolcengineAgentModel,
-} from '@/config/agentPreferences';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import {
   stopReceptionRunApi,
@@ -28,14 +29,11 @@ import {
 } from '@/lib/api';
 import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
 import { annotationNoteBox } from '@/lib/dockPlacement';
-import { resolveEffectiveGenerationMode } from '@/lib/generationModeSync';
 import { LAYERS } from '@/lib/layers';
 import { exportRegionBinaryMaskFile } from '@/lib/mediaTools';
 import { resolveViewportFlowRect } from '@/lib/viewportGeometry';
 import { draftKey, dropDraft, readDraft, saveDraft } from '@/store/tabDrafts';
-import { useAuthStore } from '@/store/useAuthStore';
 import {
-  flushPendingNodeMutations,
   mergeActiveCharacterCards,
   useCanvasStore,
 } from '@/store/useCanvasStore';
@@ -766,6 +764,20 @@ function MarkVersionComparison({ mark }: { mark: AnnotationMark }) {
   })}</>;
 }
 
+function annotationPlan(marks: AnnotationMark[], summary: string) {
+  const canvas = useCanvasStore.getState();
+  const runtime = useRuntimeStore.getState();
+  const excluded = new Set(runtime.excludedSelectedIds);
+  const selected = canvas.nodes.filter(n => n.selected && !n.hidden && !excluded.has(n.id));
+  const ids = Array.from(new Set([
+    ...marks.flatMap(m => [...(m.sourceNodeId ? [m.sourceNodeId] : []), ...m.targetNodes.map(n => n.id)]),
+    ...runtime.composerRefNodeIds, ...selected.map(n => n.id),
+  ]));
+  const { names, mode, identity, available } = reviewContext(ids);
+  const signature = JSON.stringify([...identity, marks.map(m => [m.id, m.binding, m.note]), summary]);
+  return { ids, names, signature, mode, available };
+}
+
 export function CircleToAgentOverlay(_props: { getViewportCenter?: () => { x: number; y: number } }) {
   const active = useRuntimeStore((s) => s.canvasToolMode === 'annotate');
   const canvasId = useCanvasStore((s) => s.activeCanvasId);
@@ -846,7 +858,7 @@ function MarkupSession({ storageKey }: { storageKey: string }) {
   strokeWidthRef.current = strokeWidth;
 
   const handleUpdateMarkNote = useCallback((markId: string, note: string) => {
-    setMarks((prev) => prev.map((m) => (m.id === markId ? { ...m, note } : m)));
+    setMarks((prev) => prev.map((m) => (m.id === markId ? { ...m, note: note.slice(0, 500) } : m)));
   }, []);
 
   const {
@@ -949,12 +961,17 @@ function MarkupSession({ storageKey }: { storageKey: string }) {
     setSummaryHoverOpen(false);
   }, [stopVoiceDictation]);
 
-  const handleSendAllRef = useRef<(opts?: { bypassByok?: boolean }) => Promise<void>>(
+  const copy = useCopy();
+  const [review, setReview] = useState<ReturnType<typeof annotationPlan> | null>(null);
+  const reviewMode = GENERATION_MODE_OPTIONS.find(m => m.id === review?.mode);
+  useEffect(() => { if (!isActive) setReview(null); }, [isActive]);
+
+  const handleSendAllRef = useRef<(opts?: { bypassByok?: boolean; approved?: string }) => Promise<void>>(
     async () => {},
   );
 
   const handleSendAll = useCallback(
-    async (opts?: { bypassByok?: boolean }) => {
+    async (opts?: { bypassByok?: boolean; approved?: string }) => {
       if (!useCanvasStore.getState().canEditActiveCanvas) {
         useRuntimeStore.getState().showToast('当前画布为只读浏览模式', 'warning');
         setCanvasToolMode('select');
@@ -965,24 +982,25 @@ function MarkupSession({ storageKey }: { storageKey: string }) {
         useRuntimeStore.getState().showToast('标注的对象、位置或版本已变化，请核对后重新绑定或移除标注', 'warning');
         return;
       }
+      const plan = annotationPlan(marks, summaryText);
+      if (!plan.available) {
+        useRuntimeStore.getState().showToast('引用的节点已变化，请移除失效引用后重新确认', 'warning');
+        return;
+      }
+      if (plan.signature !== opts?.approved) {
+        setReview(plan);
+        return;
+      }
       const submissionSession = getSessionGeneration();
       const originCanvasId = activeCanvasId;
 
       const { providerStatus, openSettingsModal, setPendingByokAction, showToast } =
         useRuntimeStore.getState();
       const curAgentModel = usePreferencesStore.getState().agentModel;
-      if (
-        !opts?.bypassByok &&
-        providerStatus.loaded &&
-        !isAgentProviderConfigured(curAgentModel, providerStatus)
-      ) {
-        setPendingByokAction(() => handleSendAllRef.current({ bypassByok: true }));
-        showToast(
-          isVolcengineAgentModel(curAgentModel)
-            ? '请先在设置中配置火山方舟 API Key，保存后将自动发送画布批注'
-            : '请先在设置中配置 DeepSeek API Key，保存后将自动发送画布批注',
-          'info',
-        );
+      const setupHint = agentSetupHint(curAgentModel, providerStatus);
+      if (!opts?.bypassByok && setupHint) {
+        setPendingByokAction(() => handleSendAllRef.current({ bypassByok: true, approved: plan.signature }));
+        showToast(setupHint, 'info');
         openSettingsModal(true, 'providers');
         return;
       }
@@ -997,34 +1015,12 @@ function MarkupSession({ storageKey }: { storageKey: string }) {
       return isActiveRef.current && submitTokenRef.current === submitToken &&
         useRuntimeStore.getState().canvasToolMode === 'annotate' && canvas.canEditActiveCanvas &&
         canvas.activeThreadId === originThreadId && canvas.activeCanvasId === originCanvasId &&
-        marksRef.current === marks && summaryTextRef.current === summaryText;
+        marksRef.current === marks && summaryTextRef.current === summaryText &&
+        annotationPlan(marks, summaryText).signature === plan.signature;
     };
     setSubmitting(true);
 
-    const rtPre = useRuntimeStore.getState();
-    const excludedSet = new Set(rtPre.excludedSelectedIds);
-    const extraSelectedIds = useCanvasStore
-      .getState()
-      .nodes.filter(
-        (n) =>
-          n.selected &&
-          !n.hidden &&
-          !excludedSet.has(n.id) &&
-          (n.type === 'mediaNode' || n.type === 'groupNode'),
-      )
-      .map((n) => n.id);
-    const inheritedComposerRefIds = rtPre.composerRefNodeIds;
-
-    const markRefIds: string[] = [];
-    for (const m of marks) {
-      if (m.sourceNodeId) markRefIds.push(m.sourceNodeId);
-      for (const tn of m.targetNodes) {
-        markRefIds.push(tn.id);
-      }
-    }
-    const mergedNodeIds = Array.from(
-      new Set([...markRefIds, ...inheritedComposerRefIds, ...extraSelectedIds]),
-    );
+    const mergedNodeIds = plan.ids;
 
     // Upload binary inpaint masks in parallel for freehand/region sub-selections on image nodes;
     // visual sub-region crops are synthesized in memory on the backend from `region_norm` / `point_norm`
@@ -1210,46 +1206,35 @@ function MarkupSession({ storageKey }: { storageKey: string }) {
       nodeIds: mergedNodeIds,
     });
 
-    const focusedNodeIds = resolveRunFocus(mergedNodeIds);
+    const scope = explicitRunScope(mergedNodeIds);
+    let requested = false;
     try {
-      await flushPendingNodeMutations();
+      await waitForReviewWrites();
       const canvasAfterFlush = useCanvasStore.getState();
       const rtAfterFlush = useRuntimeStore.getState();
       if (submissionSession !== getSessionGeneration() || canvasAfterFlush.activeCanvasId !== originCanvasId) {
         return;
       }
-      const bindingChanged = changedBindings(marks);
-      if (!canSubmit() || bindingChanged || rtAfterFlush.isPendingLaunchCancelled(launchKey, launchId)) {
-        if (bindingChanged) rtAfterFlush.showToast('标注对象已变化，草稿已保留，请重新核对。', 'warning');
-        if (targetThread?.id) {
-          rtAfterFlush.removeThreadMessage(targetThread.id, tempMsgId);
-          if (!hasLiveRunOnThread) {
-            clearThreadStreaming(targetThread.id, 'pending');
-          }
-        }
-        rtAfterFlush.clearActiveRunAnnotations('pending', targetThread?.id ?? undefined);
-        return;
-      }
-      rememberPrompt({
-        canvasId: originCanvasId, threadId: targetThread?.id || '', launchId,
-        text: composedPrompt,
-        focusedNodeIds,
-        selectedNodeIds: mergedNodeIds,
-        pointAnchor: primaryAnchor ? { x: primaryAnchor.x, y: primaryAnchor.y } : undefined,
-        ...(resolvedCharacterIds.length > 0 ? { characterIds: resolvedCharacterIds } : {}),
-        rawAnnotations: annotationsPayload,
-      });
-      dismissFloatingAgentCard();
-      const generationMode = resolveEffectiveGenerationMode(
-        canvasAfterFlush.canvasSettings.generation_mode,
-        useAuthStore.getState().user?.preferences?.generation_mode,
-        usePreferencesStore.getState().generationMode,
-      );
       const res = await triggerReceptionRun(originCanvasId, composedPrompt, {
+        beforeSend: () => {
+          if (rtAfterFlush.isPendingLaunchCancelled(launchKey, launchId)) throw new Error('已取消发送');
+          if (!canSubmit() || changedBindings(marks)) {
+            throw new Error('标注、目标或执行方式已变化，草稿已保留，请重新核对。');
+          }
+          rememberPrompt({
+            canvasId: originCanvasId, threadId: targetThread?.id || '', launchId,
+            text: composedPrompt,
+            ...scope,
+            pointAnchor: primaryAnchor ? { x: primaryAnchor.x, y: primaryAnchor.y } : undefined,
+            ...(resolvedCharacterIds.length > 0 ? { characterIds: resolvedCharacterIds } : {}),
+            rawAnnotations: annotationsPayload,
+          });
+          dismissFloatingAgentCard();
+          requested = true;
+        },
         threadId: targetThread?.id,
-        focusedNodeIds,
-        selectedNodeIds: mergedNodeIds,
-        generationMode,
+        ...scope,
+        generationMode: plan.mode,
         pointAnchor: primaryAnchor ? { x: primaryAnchor.x, y: primaryAnchor.y } : null,
         viewportRect: resolveViewportFlowRect(),
         annotations: annotationsPayload,
@@ -1328,6 +1313,12 @@ function MarkupSession({ storageKey }: { storageKey: string }) {
         .clearActiveRunAnnotations('pending', targetThread?.id ?? undefined);
       if (targetThread && !hasLiveRunOnThread) {
         clearThreadStreaming(targetThread.id, 'pending');
+      }
+      if (!requested) {
+        if (targetThread) useRuntimeStore.getState().removeThreadMessage(targetThread.id, tempMsgId);
+        if (useRuntimeStore.getState().isPendingLaunchCancelled(launchKey, launchId)) return;
+        useRuntimeStore.getState().showToast(errMsg, 'warning');
+        return;
       }
       setComposerBanner({
         kind: 'error', retry: { launchId },
@@ -1699,6 +1690,20 @@ function MarkupSession({ storageKey }: { storageKey: string }) {
         spacePanning ? '' : 'cursor-crosshair'
       }`}
     >
+      {review && reviewMode && <ConfirmDialogModal
+        open danger={false} title={copy('确认交给 Agent 改图','確認交給 Agent 改圖','Review edits for Agent')}
+        description={[
+          review.names.join(' · ') || copy('画布','畫布','Canvas'),
+          ...marks.map((m, index) => `${index + 1}. ${m.note || copy('圈选位置','圈選位置','Marked area')}`),
+          summaryText,
+          copy(reviewMode.label, reviewMode.labelTw, reviewMode.labelEn),
+          copy(reviewMode.desc, reviewMode.descTw, reviewMode.descEn),
+          copy('将发送给 Agent，可能产生费用。取消会保留标注。','將傳給 Agent，可能產生費用。取消會保留標註。','Agent calls may incur costs. Cancelling keeps these marks.'),
+        ].filter(Boolean).join('\n\n')}
+        confirmLabel={copy('确认发送','確認傳送','Send')} cancelLabel={copy('取消','取消','Cancel')}
+        onCancel={() => setReview(null)}
+        onConfirm={() => { setReview(null); void handleSendAll({ approved: review.signature }); }}
+      />}
       {/* Top Guide Bar with High-Contrast Instructions */}
       <div
         data-annotate-ui="true"
@@ -1708,10 +1713,10 @@ function MarkupSession({ storageKey }: { storageKey: string }) {
           style={{ backgroundColor: brushColor }}
           className="h-2.5 w-2.5 shrink-0 rounded-full ring-2 ring-accent/35"
         />
-        <span className="shrink-0 font-semibold text-fg">圈选批注</span>
+        <span className="shrink-0 font-semibold text-fg">给 Agent 改图</span>
         <span className="shrink-0 text-fg-faint">·</span>
         <span className="truncate text-fg/90">
-          圈选画面局部 · 绘制指向箭头 · 点击节点添加说明（按 Enter 发送）
+          圈选画面局部 · 每处最多 500 字 · 按 Enter 核对后发送
         </span>
         <button
           type="button"
@@ -1821,6 +1826,7 @@ function MarkupSession({ storageKey }: { storageKey: string }) {
                     <input
                       type="text"
                       data-mark-note-input="true"
+                      maxLength={500}
                       value={mark.note}
                       onFocus={() => setNoteFocused(true)}
                       onChange={(e) => handleUpdateMarkNote(mark.id, e.target.value)}
@@ -1858,6 +1864,7 @@ function MarkupSession({ storageKey }: { storageKey: string }) {
                       autoFocus
                       rows={2}
                       data-mark-note-input="true"
+                      maxLength={500}
                       value={mark.note}
                       onChange={(e) => handleUpdateMarkNote(mark.id, e.target.value)}
                       onKeyDown={(e) => {
@@ -1873,6 +1880,7 @@ function MarkupSession({ storageKey }: { storageKey: string }) {
                       className="w-full resize-none rounded-[8px] border border-line bg-control px-2.5 py-1.5 text-[13px] leading-relaxed text-fg placeholder:text-fg-faint outline-none focus:border-accent focus:bg-panel"
                     />
                     <div className="flex items-center justify-between">
+                      <span className="text-xs text-fg-muted">{mark.note.length}/500</span>
                       <IconButton
                         size="sm"
                         tone="danger"
@@ -2165,7 +2173,7 @@ function MarkupSession({ storageKey }: { storageKey: string }) {
               placeholder={
                 marks.length === 0
                   ? '框选画面局部、绘制指向箭头，或点击节点添加修改说明'
-                  : '补充整体修改说明（可选，按 Enter 直接发送）…'
+                  : '补充整体修改说明（可选，按 Enter 核对后发送）…'
               }
               className="h-8 min-w-0 flex-1 rounded-[8px] border border-line bg-control px-2.5 text-[13px] text-fg placeholder:text-fg-muted outline-none focus:border-accent focus:bg-panel"
             />

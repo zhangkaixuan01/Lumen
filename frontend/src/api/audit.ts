@@ -18,6 +18,7 @@ export interface AuditQueryParams {
   key_source?: string;
   folder_id?: string;
   canvas_id?: string;
+  run_id?: string;
   target_user_id?: string;
   client_ip?: string;
   q?: string;
@@ -29,6 +30,8 @@ export interface AuditKpi {
   total_cost_cny: number;
   platform_cost_cny: number;
   byok_cost_cny: number;
+  byok_unsettled?: number;
+  platform_unsettled?: number;
   exact_cost_cny?: number;
   estimated_cost_cny?: number;
   total_calls: number;
@@ -71,6 +74,7 @@ export interface AuditDailyTrendCategoryMap {
 }
 
 export interface AuditDailyTrendPoint {
+  unsettled_calls?: number;
   date: string;
   total_cost_cny: number;
   total_calls: number;
@@ -78,6 +82,7 @@ export interface AuditDailyTrendPoint {
 }
 
 export interface AuditRankingItem {
+  unsettled_calls?: number;
   key?: string | null;
   id?: string | null;
   label?: string | null;

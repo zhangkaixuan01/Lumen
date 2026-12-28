@@ -1,3 +1,4 @@
+import { generationChoices } from '@/config/agentPreferences';
 import { memo, useEffect, useRef, useState } from 'react';
 import { useReactFlow, useStore, useStoreApi } from '@xyflow/react';
 import {
@@ -53,7 +54,7 @@ export const CanvasBottomRightControls = memo(function CanvasBottomRightControls
   const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
   const user = useAuthStore((s) => s.user);
   const prefGenMode = usePreferencesStore((s) => s.generationMode);
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const settingsRef = useRef<HTMLDivElement | null>(null);
@@ -262,17 +263,13 @@ export const CanvasBottomRightControls = memo(function CanvasBottomRightControls
                   <div className="text-[11px] font-medium text-fg-faint">Agent 协同策略</div>
 
                   <div className="space-y-1">
-                    <div className="text-[12px] text-fg-muted">执行确认模式</div>
+                    <div className="text-[12px] text-fg-muted">{locale === 'en' ? 'Canvas generation' : locale === 'zh-TW' ? '此畫布 · 生成方式' : '本画布 · 生成方式'}</div>
                     <SegmentedControl<GenerationAutonomy>
                       size="sm"
                       fullWidth
                       value={currentGenMode}
                       onChange={(mode) => void handleSetGenMode(mode)}
-                      options={[
-                        { value: 'smart', label: '确认' },
-                        { value: 'manual', label: '手动' },
-                        { value: 'auto', label: '自动' },
-                      ]}
+                      options={generationChoices(locale)}
                     />
                   </div>
 

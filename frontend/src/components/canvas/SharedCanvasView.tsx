@@ -1,3 +1,4 @@
+import { labelFor } from '@/lib/collaborationLabels';
 import { flowNodes, VIRTUALIZE_ABOVE } from '@/lib/flowGeometry';
 import {
   type CSSProperties,
@@ -114,10 +115,10 @@ const SharedZoomBar = memo(function SharedZoomBar() {
       style={{ zIndex: LAYERS.CANVAS_CHROME }}
       className="pointer-events-auto absolute right-4 bottom-4 flex h-9 items-center gap-0.5 rounded-[10px] border border-line bg-elevated/92 p-1 text-fg shadow-lm-md backdrop-blur-md select-none"
     >
-      <Tooltip label="缩小视口" side="top">
+      <Tooltip label={labelFor("缩小视口")} side="top">
         <IconButton
           size="sm"
-          aria-label="缩小视口"
+          aria-label={labelFor("缩小视口")}
           disabled={pct <= 16}
           onClick={() => void zoomOut({ duration: 160 })}
         >
@@ -125,7 +126,7 @@ const SharedZoomBar = memo(function SharedZoomBar() {
         </IconButton>
       </Tooltip>
 
-      <Tooltip label="重置为 100%" side="top">
+      <Tooltip label={labelFor("重置为 100%")} side="top">
         <button
           type="button"
           onClick={() => void zoomTo(1, { duration: 160 })}
@@ -135,10 +136,10 @@ const SharedZoomBar = memo(function SharedZoomBar() {
         </button>
       </Tooltip>
 
-      <Tooltip label="放大视口" side="top">
+      <Tooltip label={labelFor("放大视口")} side="top">
         <IconButton
           size="sm"
-          aria-label="放大视口"
+          aria-label={labelFor("放大视口")}
           disabled={pct >= 219}
           onClick={() => void zoomIn({ duration: 160 })}
         >
@@ -148,14 +149,14 @@ const SharedZoomBar = memo(function SharedZoomBar() {
 
       <div className="mx-0.5 h-4 w-px bg-line" />
 
-      <Tooltip label="适应全部节点" side="top">
+      <Tooltip label={labelFor("适应全部节点")} side="top">
         <button
           type="button"
           onClick={() => void fitView({ ...SHARED_FIT_VIEW_OPTIONS, duration: 220 })}
           className="inline-flex h-7 items-center gap-1.5 rounded-[6px] px-2 text-[12px] font-medium text-fg-muted transition-colors hover:bg-hover hover:text-fg cursor-pointer"
         >
           <Maximize2 className="h-3.5 w-3.5" />
-          <span>适应画布</span>
+          <span>{labelFor("适应画布")}</span>
         </button>
       </Tooltip>
     </div>
@@ -232,7 +233,7 @@ function SharedCanvasPage({ sharedCanvasId }: { sharedCanvasId: string | null })
       })
       .catch((err) => {
         if (!cancelled) {
-          setError(err instanceof Error ? err.message : '无法加载分享画布');
+          setError(err instanceof Error ? err.message : labelFor("无法加载分享画布"));
         }
       });
     return () => {
@@ -368,10 +369,10 @@ function SharedCanvasPage({ sharedCanvasId }: { sharedCanvasId: string | null })
           }
         }
         const prefAgentModel = usePreferencesStore.getState().agentModel;
-        if (pStatus.loaded && !pStatus.deepseekEnabled && !pStatus.arkEnabled) {
+        if (!pStatus.loaded || (!pStatus.deepseekEnabled && !pStatus.arkEnabled)) {
           setComposerBanner({
             kind: 'delivered',
-            agentText: '已成功克隆画布到你的个人空间，可以自由编辑和继续生成',
+            agentText: labelFor("已成功克隆画布到你的个人空间，可以自由编辑和继续生成"),
           });
         } else {
           let resolvedBrain: string = prefAgentModel;
@@ -400,19 +401,19 @@ function SharedCanvasPage({ sharedCanvasId }: { sharedCanvasId: string | null })
           } else {
             setComposerBanner({
               kind: 'delivered',
-              agentText: '已成功克隆画布到你的个人空间，可以自由编辑和继续生成',
+              agentText: labelFor("已成功克隆画布到你的个人空间，可以自由编辑和继续生成"),
             });
           }
         }
       } else {
         setComposerBanner({
           kind: 'delivered',
-          agentText: '已成功克隆画布到你的个人空间，可以自由编辑和继续生成',
+          agentText: labelFor("已成功克隆画布到你的个人空间，可以自由编辑和继续生成"),
         });
       }
     } catch (err) {
       if (!atSource()) return;
-      useRuntimeStore.getState().showToast(err instanceof Error ? err.message : '克隆画布失败', 'warning');
+      useRuntimeStore.getState().showToast(err instanceof Error ? err.message : labelFor("克隆画布失败"), 'warning');
     } finally {
       setCloning(false);
     }
@@ -429,9 +430,9 @@ function SharedCanvasPage({ sharedCanvasId }: { sharedCanvasId: string | null })
         <div className="rounded-[12px] border border-danger/30 bg-danger/10 px-4 py-2.5 text-[13px] text-danger">
           {error}
         </div>
-        <Button onClick={() => setAttempt((n) => n + 1)}>重新加载</Button>
+        <Button onClick={() => setAttempt((n) => n + 1)}>{labelFor("重新加载")}</Button>
         <Button variant="secondary" onClick={goHome}>
-          返回首页
+          {labelFor("返回首页")}
         </Button>
       </div>
     );
@@ -441,7 +442,7 @@ function SharedCanvasPage({ sharedCanvasId }: { sharedCanvasId: string | null })
     return (
       <div className="flex h-screen w-screen items-center justify-center gap-2 bg-canvas text-[13px] text-fg-muted">
         <Loader2 className="h-4 w-4 animate-spin text-accent" />
-        <span>正在加载只读分享画布...</span>
+        <span>{labelFor("正在加载只读分享画布...")}</span>
       </div>
     );
   }
@@ -457,7 +458,7 @@ function SharedCanvasPage({ sharedCanvasId }: { sharedCanvasId: string | null })
           <button
             type="button"
             onClick={goHome}
-            title="返回首页"
+            title={labelFor("返回首页")}
             className="inline-flex shrink-0 items-center rounded-[8px] px-1.5 py-1 transition-colors hover:bg-hover cursor-pointer"
           >
             <LumenLogo size={19} tone={isDark ? 'light' : 'dark'} showWordmark animateOnBoot />
@@ -471,7 +472,7 @@ function SharedCanvasPage({ sharedCanvasId }: { sharedCanvasId: string | null })
 
           <Badge tone="neutral">
             <Eye className="h-3 w-3" />
-            <span>只读浏览</span>
+            <span>{labelFor("只读浏览")}</span>
           </Badge>
         </div>
 
@@ -483,7 +484,7 @@ function SharedCanvasPage({ sharedCanvasId }: { sharedCanvasId: string | null })
               icon={<Clapperboard className="h-3.5 w-3.5" />}
               onClick={() => openStoryboardPlayer()}
             >
-              分镜连播预览 ({playableVideoCount} 镜)
+              {labelFor("分镜连播预览 (")}{playableVideoCount} {labelFor("镜)")}
             </Button>
           )}
 
@@ -494,7 +495,7 @@ function SharedCanvasPage({ sharedCanvasId }: { sharedCanvasId: string | null })
             icon={<Sparkles className="h-3.5 w-3.5 text-accent" />}
             onClick={() => void handleClone(true)}
           >
-            解读创作思路
+            {labelFor("解读创作思路")}
           </Button>
 
           <Button
@@ -505,7 +506,7 @@ function SharedCanvasPage({ sharedCanvasId }: { sharedCanvasId: string | null })
             icon={<Copy className="h-3.5 w-3.5" />}
             onClick={() => void handleClone(false)}
           >
-            {isAuthenticated ? '克隆到我的空间' : '登录并克隆到我的空间'}
+            {isAuthenticated ? labelFor("克隆到我的空间") : labelFor("登录并克隆到我的空间")}
           </Button>
         </div>
       </header>

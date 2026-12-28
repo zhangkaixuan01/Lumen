@@ -1,3 +1,4 @@
+import { useCopy } from '@/lib/localeText';
 import {
   memo,
   useCallback,
@@ -1117,6 +1118,7 @@ export const CanvasMemoryPopover = memo(function CanvasMemoryPopover({
     () => userMemories.filter((m) => m.enabled !== false).length,
     [userMemories],
   );
+  const copy = useCopy();
   const totalActiveCount =
     canvasActiveCount + projectActiveCount + userActiveCount + (bibleActive ? 1 : 0);
 
@@ -1228,6 +1230,7 @@ export const CanvasMemoryPopover = memo(function CanvasMemoryPopover({
         type="button"
         aria-haspopup="dialog"
         aria-expanded={open}
+        aria-label={copy('画布基调与记忆','畫布基調與記憶','Canvas direction and memory') + (totalActiveCount ? ' · ' + totalActiveCount : '')}
         title={
           totalActiveCount > 0
             ? `画布基调与记忆（已启用 ${totalActiveCount} 项${bibleActive ? ' · 含画布基调' : ''}）`

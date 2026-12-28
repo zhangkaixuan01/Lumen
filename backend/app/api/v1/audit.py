@@ -292,6 +292,7 @@ def _build_filter_conditions(
     key_source: str | None = None,
     folder_id: str | None = None,
     canvas_id: str | None = None,
+    run_id: str | None = None,
     target_user_id: str | None = None,
     client_ip: str | None = None,
     q: str | None = None,
@@ -350,6 +351,9 @@ def _build_filter_conditions(
     clean_canvas = (canvas_id or "").strip()
     if clean_canvas:
         conditions.append(UsageAuditLog.canvas_id == clean_canvas)
+
+    if run_id and run_id.strip():
+        conditions.append(UsageAuditLog.run_id == run_id.strip())
 
     # Personal scope ignores `target_user_id`
     clean_target_uid = (target_user_id or "").strip()
@@ -443,6 +447,7 @@ async def get_audit_summary(
     key_source: str | None = Query(None),
     folder_id: str | None = Query(None),
     canvas_id: str | None = Query(None),
+    run_id: str | None = Query(None, max_length=128),
     target_user_id: str | None = Query(None),
     client_ip: str | None = Query(None),
     q: str | None = Query(None),
@@ -464,6 +469,7 @@ async def get_audit_summary(
         key_source=key_source,
         folder_id=folder_id,
         canvas_id=canvas_id,
+        run_id=run_id,
         target_user_id=target_user_id,
         client_ip=client_ip,
         q=q,
@@ -475,9 +481,16 @@ async def get_audit_summary(
     basis_low = func.lower(func.coalesce(UsageAuditLog.cost_basis, "zero"))
     cat_low = func.lower(func.coalesce(UsageAuditLog.category, ""))
 
+    # An unknown charge belongs to its actual group. Keep a known zero in
+    # another group distinguishable without further round trips.
+    unsettled = (status_low == "running") | basis_low.in_(("pending", "unknown"))
+    unsettled_count = func.count(case((unsettled, 1))).label("unsettled_calls")
+
     # Query 1: KPI aggregate (pure SQL — zero full-table Python hydration)
     kpi_stmt = select(
         func.count(UsageAuditLog.id).label("total_calls"),
+        func.count(case((unsettled & (key_src_low == "byok"), 1))).label("byok_unsettled"),
+        func.count(case((unsettled & (key_src_low != "byok"), 1))).label("platform_unsettled"),
         func.coalesce(func.sum(UsageAuditLog.cost_cny), zero_dec).label("total_cost_cny"),
         func.coalesce(
             func.sum(case((key_src_low == "byok", UsageAuditLog.cost_cny), else_=zero_dec)),
@@ -589,6 +602,7 @@ async def get_audit_summary(
             bucket_expr.label("bucket"),
             func.count(UsageAuditLog.id).label("calls"),
             func.coalesce(func.sum(UsageAuditLog.cost_cny), zero_dec).label("cost_cny"),
+            unsettled_count,
         )
         .where(*conditions, UsageAuditLog.started_at.is_not(None))
         .group_by(day_expr, bucket_expr)
@@ -596,7 +610,7 @@ async def get_audit_summary(
     )
     trend_rows = (await db.execute(trend_stmt)).all()
     daily_map: dict[str, dict[str, Any]] = {}
-    for day_key_raw, bucket_raw, b_calls, b_cost in trend_rows:
+    for day_key_raw, bucket_raw, b_calls, b_cost, unsettled_calls in trend_rows:
         if not day_key_raw:
             continue
         day_key = str(day_key_raw)
@@ -606,6 +620,7 @@ async def get_audit_summary(
                 "date": day_key,
                 "total_cost": Decimal("0"),
                 "total_calls": 0,
+                "unsettled_calls": 0,
                 "buckets": {b: {"cost": Decimal("0"), "calls": 0} for b in _TREND_BUCKETS},
             }
             daily_map[day_key] = day_entry
@@ -614,6 +629,7 @@ async def get_audit_summary(
         bkt = str(bucket_raw) if str(bucket_raw) in _TREND_BUCKETS else "other"
         day_entry["total_cost"] += b_dec
         day_entry["total_calls"] += b_cnt
+        day_entry["unsettled_calls"] += unsettled_calls
         day_entry["buckets"][bkt]["cost"] += b_dec
         day_entry["buckets"][bkt]["calls"] += b_cnt
 
@@ -622,6 +638,7 @@ async def get_audit_summary(
             "date": day_key,
             "total_cost_cny": round(float(entry["total_cost"]), 6),
             "total_calls": entry["total_calls"],
+            "unsettled_calls": entry["unsettled_calls"],
             "by_category": {
                 b: {
                     "cost_cny": round(float(entry["buckets"][b]["cost"]), 6),
@@ -641,6 +658,7 @@ async def get_audit_summary(
             cat_low.label("category"),
             cat_calls_cnt.label("calls"),
             cat_cost_sum.label("cost_cny"),
+            unsettled_count,
         )
         .where(*conditions)
         .group_by(cat_low)
@@ -652,9 +670,10 @@ async def get_audit_summary(
             "key": str(c_name or "other"),
             "label": str(c_name or "other"),
             "calls": int(c_calls or 0),
+            "unsettled_calls": unsettled_calls,
             "cost_cny": round(float(_to_decimal(c_cost)), 6),
         }
-        for c_name, c_calls, c_cost in cat_rows
+        for c_name, c_calls, c_cost, unsettled_calls in cat_rows
     ]
 
     # Query 4: Top models by cost desc
@@ -668,6 +687,7 @@ async def get_audit_summary(
             mid_expr.label("model_id"),
             model_calls_cnt.label("calls"),
             model_cost_sum.label("cost_cny"),
+            unsettled_count,
         )
         .where(*conditions)
         .group_by(prov_expr, mid_expr)
@@ -681,9 +701,10 @@ async def get_audit_summary(
             "label": str(mid_s),
             "provider": str(prov_s),
             "calls": int(m_calls or 0),
+            "unsettled_calls": unsettled_calls,
             "cost_cny": round(float(_to_decimal(m_cost)), 6),
         }
-        for prov_s, mid_s, m_calls, m_cost in model_rows
+        for prov_s, mid_s, m_calls, m_cost, unsettled_calls in model_rows
     ]
 
     # Query 5: Top canvases by cost desc — include deleted canvases grouped by snapshot label & folder
@@ -711,6 +732,7 @@ async def get_audit_summary(
             func.max(UsageAuditLog.folder_name_snapshot).label("folder_snap"),
             canvas_calls_cnt.label("calls"),
             canvas_cost_sum.label("cost_cny"),
+            unsettled_count,
         )
         .where(
             *conditions,
@@ -733,7 +755,7 @@ async def get_audit_summary(
     )
     canvas_rows = (await db.execute(canvas_stmt)).all()
     by_canvas: list[dict[str, Any]] = []
-    for c_id, del_lbl, title_snap, folder_snap, c_calls, c_cost in canvas_rows:
+    for c_id, del_lbl, title_snap, folder_snap, c_calls, c_cost, unsettled_calls in canvas_rows:
         if c_id:
             by_canvas.append(
                 {
@@ -743,6 +765,7 @@ async def get_audit_summary(
                     "folder_name": folder_snap,
                     "is_deleted": False,
                     "calls": int(c_calls or 0),
+                    "unsettled_calls": unsettled_calls,
                     "cost_cny": round(float(_to_decimal(c_cost)), 6),
                 }
             )
@@ -756,6 +779,7 @@ async def get_audit_summary(
                     "folder_name": folder_snap,
                     "is_deleted": True,
                     "calls": int(c_calls or 0),
+                    "unsettled_calls": unsettled_calls,
                     "cost_cny": round(float(_to_decimal(c_cost)), 6),
                 }
             )
@@ -777,6 +801,7 @@ async def get_audit_summary(
                 func.max(UsageAuditLog.username_snapshot).label("uname_snap"),
                 user_calls_cnt.label("calls"),
                 user_cost_sum.label("cost_cny"),
+                unsettled_count,
             )
             .where(
                 *conditions,
@@ -791,7 +816,7 @@ async def get_audit_summary(
             .limit(_RANKING_LIMIT)
         )
         user_rows = (await db.execute(user_stmt)).all()
-        for u_id, del_ulbl, uname_snap, u_calls, u_cost in user_rows:
+        for u_id, del_ulbl, uname_snap, u_calls, u_cost, unsettled_calls in user_rows:
             if u_id:
                 by_user.append(
                     {
@@ -800,6 +825,7 @@ async def get_audit_summary(
                         "label": uname_snap or u_id,
                         "is_deleted": False,
                         "calls": int(u_calls or 0),
+                        "unsettled_calls": unsettled_calls,
                         "cost_cny": round(float(_to_decimal(u_cost)), 6),
                     }
                 )
@@ -812,6 +838,7 @@ async def get_audit_summary(
                         "label": f"{snap_uname} (已删除)",
                         "is_deleted": True,
                         "calls": int(u_calls or 0),
+                        "unsettled_calls": unsettled_calls,
                         "cost_cny": round(float(_to_decimal(u_cost)), 6),
                     }
                 )
@@ -824,6 +851,8 @@ async def get_audit_summary(
             "total_cost_cny": round(float(total_cost), 6),
             "platform_cost_cny": round(float(platform_cost), 6),
             "byok_cost_cny": round(float(byok_cost), 6),
+            "byok_unsettled": kpi_row.byok_unsettled,
+            "platform_unsettled": kpi_row.platform_unsettled,
             "exact_cost_cny": round(float(exact_cost), 6),
             "estimated_cost_cny": round(float(estimated_cost), 6),
             "total_calls": total_calls,
@@ -870,6 +899,7 @@ async def list_audit_logs(
     key_source: str | None = Query(None),
     folder_id: str | None = Query(None),
     canvas_id: str | None = Query(None),
+    run_id: str | None = Query(None, max_length=128),
     target_user_id: str | None = Query(None),
     client_ip: str | None = Query(None),
     q: str | None = Query(None),
@@ -895,6 +925,7 @@ async def list_audit_logs(
         key_source=key_source,
         folder_id=folder_id,
         canvas_id=canvas_id,
+        run_id=run_id,
         target_user_id=target_user_id,
         client_ip=client_ip,
         q=q,
@@ -1284,6 +1315,7 @@ async def export_audit_logs_csv(
     key_source: str | None = Query(None),
     folder_id: str | None = Query(None),
     canvas_id: str | None = Query(None),
+    run_id: str | None = Query(None, max_length=128),
     target_user_id: str | None = Query(None),
     client_ip: str | None = Query(None),
     q: str | None = Query(None),
@@ -1336,6 +1368,7 @@ async def export_audit_logs_csv(
             key_source=key_source,
             folder_id=folder_id,
             canvas_id=canvas_id,
+            run_id=run_id,
             target_user_id=target_user_id,
             client_ip=client_ip,
             q=q,
@@ -1512,7 +1545,11 @@ async def export_audit_logs_csv(
                     int(r_bill_tok or 0),
                     int(r_media_cnt or 0),
                     "" if r_dur is None else round(float(r_dur), 3),
-                    f"{_to_decimal(r_cost):.6f}",
+                    # A paid poll can reopen with a previously metered charge.
+                    ""
+                    if (r_basis or "").lower() in ("pending", "unknown")
+                    or ((r_status or "").lower() == "running" and not _to_decimal(r_cost))
+                    else f"{_to_decimal(r_cost):.6f}",
                     r_basis,
                     "" if r_lat is None else int(r_lat),
                     "" if r_ft_ms is None else int(r_ft_ms),

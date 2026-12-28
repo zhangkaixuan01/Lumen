@@ -1,3 +1,4 @@
+import { creationKeys } from '@/lib/canvasShortcuts';
 import { type ChangeEvent, memo, useEffect, useRef, useState } from 'react';
 import {
   Hand,
@@ -38,23 +39,24 @@ const CREATE_ITEMS: readonly {
   {
     modality: 'text',
     labelKey: 'nodeText',
-    shortcut: 'T',
+    shortcut: creationKeys.text,
     Icon: Type,
   },
   {
     modality: 'image',
     labelKey: 'nodeImage',
-    shortcut: 'I',
+    shortcut: creationKeys.image,
     Icon: ImageIcon,
   },
   {
     modality: 'video',
     labelKey: 'nodeVideo',
-    shortcut: 'V',
+    shortcut: creationKeys.video,
     Icon: Video,
   },
   {
     modality: 'audio',
+    shortcut: creationKeys.audio,
     labelKey: 'nodeAudio',
     Icon: Music,
   },
@@ -225,7 +227,7 @@ export const CanvasCreationRail = memo(function CanvasCreationRail({
         className="hidden"
       />
 
-      <div className="flex flex-col items-center gap-1 rounded-full border border-line-strong/70 bg-elevated/88 p-1.5 shadow-lm-md backdrop-blur-xl">
+      <div className="lumen-creation-tools flex flex-col items-center gap-1 rounded-full border border-line-strong/70 bg-elevated/88 p-1.5 shadow-lm-md backdrop-blur-xl">
         {/* Mode Controls */}
         <Tooltip label={locale === 'en' ? 'Select' : '选择工具'} shortcut="Esc" side="right">
           <IconButton
@@ -287,7 +289,7 @@ export const CanvasCreationRail = memo(function CanvasCreationRail({
         <div className="my-1 h-px w-5 bg-line" />
 
         {/* Annotation, Pin Comment & Asset Library */}
-        <Tooltip label={locale === 'en' ? 'Mark for Agent' : '框选批注'} shortcut="A" side="right">
+        <Tooltip label={locale === 'en' ? 'Mark for Agent' : '圈画给 Agent 改图'} shortcut="A" side="right">
           <IconButton
             size="md"
             active={canvasToolMode === 'annotate'}
@@ -301,7 +303,7 @@ export const CanvasCreationRail = memo(function CanvasCreationRail({
           </IconButton>
         </Tooltip>
 
-        <Tooltip label={locale === 'en' ? 'Pin Comment' : '添加评论'} shortcut="C" side="right">
+        <Tooltip label={locale === 'en' ? 'Team comment' : '给团队评论'} shortcut="C" side="right">
           <IconButton
             size="md"
             active={canvasToolMode === 'comment'}
@@ -339,7 +341,7 @@ export const CanvasCreationRail = memo(function CanvasCreationRail({
       {quickAddOpen && (
         <div
           style={{ zIndex: LAYERS.INLINE_POPOVER }}
-          className="lumen-anim-popover-side absolute top-1/2 left-[calc(100%+8px)] w-[196px] -translate-y-1/2 rounded-[10px] border border-line-strong bg-elevated p-1.5 shadow-lm-lg"
+          className="lumen-anim-popover-side absolute top-1/2 left-[calc(100%+8px)] max-h-[calc(var(--lumen-stage-h,100vh)-72px)] overflow-y-auto w-[196px] -translate-y-1/2 rounded-[10px] border border-line-strong bg-elevated p-1.5 shadow-lm-lg"
         >
           <div className="px-2 py-1 text-[11px] font-medium text-fg-faint">
             {locale === 'en' ? 'Create Node' : '新建节点'}

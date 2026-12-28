@@ -1,3 +1,4 @@
+import { creationModality } from '@/lib/canvasShortcuts';
 import { afterFrameCascade, cascadeFrameChanges, deletionBaseline, deletionQueueIds } from '@/store/canvasDeletion';
 import { placeEmptyNode } from '@/lib/viewportGeometry';
 import { stripEdgeMetaForApi } from '@/lib/edgeMetadata';
@@ -736,11 +737,10 @@ export function useCanvasHotkeys(opts: {
         return;
       }
 
-      const letter = e.key.toLowerCase();
-      if (letter === 't' || letter === 'i' || letter === 'v') {
+      const modality = creationModality(e.key);
+      if (modality) {
         e.preventDefault();
         if (!e.repeat) {
-          const modality = letter === 't' ? 'text' : letter === 'i' ? 'image' : 'video';
           const id = canvas.addNode(modality, placeEmptyNode(getViewportCenter(), canvas.nodes, modality));
           if (id) onFocusNode?.(id);
         }

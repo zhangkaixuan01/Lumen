@@ -1,3 +1,4 @@
+import { shortcut } from '@/lib/canvasShortcuts';
 /**
  * Media-bin item → timeline edit (shared by click-to-add at playhead and drag & drop onto tracks).
  */
@@ -121,7 +122,7 @@ export function buildDropAction(
           },
           confirmation,
           select: { kind: 'cue', id: cues[0].id },
-          message: `已导入 ${cues.length} 条字幕（可 Ctrl+Z 撤销）`,
+          message: `已导入 ${cues.length} 条字幕${shortcut('（可 Ctrl+Z 撤销）')}`,
         };
       }
       default:

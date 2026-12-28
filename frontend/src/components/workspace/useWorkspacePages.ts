@@ -36,8 +36,10 @@ export function useWorkspacePages(query: Query) {
   const cursor = useRef<CanvasCursor | undefined>(undefined);
   const scope = JSON.stringify([userId, spaceType, teamId, folderId, term, sort, enabled]);
   const active = useRef('');
+  const visibleCount = useRef(0);
+  visibleCount.current = canvases.length;
   const fetchPages = useCallback(
-    async (mode: 'first' | 'next' | 'all', owned?: (c: CanvasSummary) => boolean) => {
+    async (mode: 'first' | 'next' | 'all' | 'refresh', owned?: (c: CanvasSummary) => boolean) => {
       if (active.current !== scope) return;
       if (mode === 'first') {
         request.current?.abort();
@@ -50,16 +52,19 @@ export function useWorkspacePages(query: Query) {
           setBusy(null);
           return;
         }
+      } else if (mode === 'refresh') {
+        if (!enabled || request.current) return;
       } else if (request.current || !cursor.current) return;
       const controller = new AbortController();
       request.current = controller;
       const { signal } = controller;
-      setBusy(mode);
+      if (mode !== 'refresh') setBusy(mode);
       setFailed(false);
       // Publish only complete pages. A failed "select all" never partially selects a batch.
       const added = new Map<string, CanvasSummary>();
+      let firstTotal: number | undefined;
       let ownedCount = 0;
-      let next = cursor.current;
+      let next = mode === 'refresh' ? undefined : cursor.current;
       try {
         do {
           const page = await fetchWorkspacePage(
@@ -80,12 +85,14 @@ export function useWorkspacePages(query: Query) {
             added.set(row.id, row);
           }
           next = page.next;
-          if (mode === 'first') setTotal(page.total);
+          firstTotal ??= page.total;
           if (ownedCount > BATCH_LIMIT) break;
-        } while (mode === 'all' && next);
+        } while (next && (mode === 'all' || (mode === 'refresh' && added.size < visibleCount.current)));
+        if (mode === 'first' || mode === 'refresh') setTotal(firstTotal);
         cursor.current = next;
         setMore(!!next);
         setCanvases((prev) => {
+          if (mode === 'refresh') return [...added.values()];
           const byId = new Map(prev.map((c) => [c.id, c]));
           for (const [id, row] of added) byId.set(id, row);
           return [...byId.values()];
@@ -103,6 +110,7 @@ export function useWorkspacePages(query: Query) {
     [scope, spaceType, teamId, folderId, term, sort, enabled],
   );
 
+  const refresh = useCallback(() => fetchPages('refresh'), [fetchPages]);
   const reload = useCallback(() => fetchPages('first'), [fetchPages]);
   useEffect(() => {
     active.current = scope;
@@ -129,6 +137,7 @@ export function useWorkspacePages(query: Query) {
     loading,
     failed,
     reload,
+    refresh,
     fetchPages,
     cancelBatch,
   };

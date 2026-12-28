@@ -1,3 +1,5 @@
+import { shortcut } from '@/lib/canvasShortcuts';
+import { useCopy } from '@/lib/localeText';
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import '@/styles/canvas-flow.css';
 import {
@@ -200,7 +202,7 @@ export function DraftCleanupToolbarButton() {
     setSelection([]);
     void deletion.then((deleted) => {
       if (deleted && useCanvasStore.getState().activeCanvasId === activeCanvasId) {
-        showToast(`已清理 ${current.length} 个${showingWorks ? '未引用作品' : '草稿'}（可按 Ctrl+Z 撤销）`, 'success');
+        showToast(`已清理 ${current.length} 个${showingWorks ? '未引用作品' : '草稿'}（可按 ${shortcut('Ctrl+Z')} 撤销）`, 'success');
       }
     });
   };
@@ -381,7 +383,7 @@ export function DraftCleanupToolbarButton() {
               </div>
 
               <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-line pt-2">
-                <span className="text-[11px] text-fg-faint">支持 Ctrl+Z 撤销</span>
+                <span className="text-[11px] text-fg-faint">{shortcut('支持 Ctrl+Z 撤销')}</span>
                 <Button
                   variant="danger"
                   size="sm"
@@ -401,7 +403,7 @@ export function DraftCleanupToolbarButton() {
         <Dialog
           open
           title={`确认删除 ${review.items.length} 个节点？`}
-          subtitle="节点内容与历史版本会一起移除，可按 Ctrl+Z 撤销。"
+          subtitle={shortcut('节点内容与历史版本会一起移除，可按 Ctrl+Z 撤销。')}
           onClose={() => setReview(null)}
           dataConfirmDialog
           zIndex={LAYERS.CONFIRM_DIALOG}
@@ -568,7 +570,7 @@ function CollapsedTopNavBar() {
     <div
       ref={barRef}
       style={{ zIndex: projMenuOpen ? LAYERS.INLINE_POPOVER : LAYERS.DOCK_DRAWER }}
-      className="absolute top-2.5 left-3 flex h-8.5 w-[204px] @max-[520px]/stage:w-[min(180px,calc(var(--lumen-stage-w,100vw)-116px))] @max-[300px]/stage:w-[92px] @max-[300px]/stage:px-1 @max-[300px]/stage:gap-0.5 items-center gap-1 rounded-full border border-line-strong/70 bg-elevated/88 px-2.5 text-[13px] text-fg shadow-lm-md backdrop-blur-xl select-none"
+      className="absolute top-2.5 left-3 flex h-8.5 w-[204px] @max-[520px]/stage:w-[136px] @max-[340px]/stage:w-[92px] @max-[340px]/stage:px-1 @max-[340px]/stage:gap-0.5 items-center gap-1 rounded-full border border-line-strong/70 bg-elevated/88 px-2.5 text-[13px] text-fg shadow-lm-md backdrop-blur-xl select-none"
     >
       <button
         type="button"
@@ -586,7 +588,7 @@ function CollapsedTopNavBar() {
         <LumenLogo size={16} tone={isDark ? 'light' : 'dark'} animateOnBoot />
       </button>
 
-      <span className="text-[12px] text-fg-faint @max-[300px]/stage:hidden">/</span>
+      <span className="text-[12px] text-fg-faint @max-[340px]/stage:hidden">/</span>
 
       {renaming ? (
         <input
@@ -647,10 +649,12 @@ function CollapsedTopNavBar() {
                 ? '单击切换或新建项目 · 双击重命名画布'
                 : '单击切换或新建项目（当前画布只读）'
           }
-          className="inline-flex h-6 min-w-0 flex-1 items-center gap-1 rounded-full px-2 @max-[300px]/stage:justify-center @max-[300px]/stage:px-0 text-left text-[12px] font-semibold text-fg transition-colors hover:bg-hover cursor-pointer"
+          className="inline-flex h-6 min-w-0 flex-1 items-center gap-1 rounded-full px-2 @max-[520px]/stage:px-0.5 @max-[340px]/stage:justify-center @max-[340px]/stage:px-0 text-left text-[12px] font-semibold text-fg transition-colors hover:bg-hover cursor-pointer"
         >
-          <span className="truncate @max-[300px]/stage:hidden">
-            {isProjectMode ? headerEntityTitle : '切换项目'}
+          <span className="truncate @max-[340px]/stage:hidden">
+            {isProjectMode ? headerEntityTitle : <>
+              <span className="hidden @[520px]/stage:inline">切换</span>项目
+            </>}
           </span>
           <ChevronDown className="h-3 w-3 shrink-0 text-fg-faint" />
         </button>
@@ -661,7 +665,7 @@ function CollapsedTopNavBar() {
       <IconButton
         size="xs"
         onClick={() => setSidebarCollapsed(false)}
-        title="展开侧边栏 (Ctrl+\)"
+        title={shortcut('展开侧边栏 (Ctrl+\\)')}
         aria-label="展开侧边栏"
       >
         <PanelLeftOpen className="h-3.5 w-3.5" />
@@ -739,6 +743,18 @@ function CollapsedTopNavBar() {
 }
 
 export function CanvasWorkspaceShell() {
+  const copy = useCopy();
+  const [visibleHeight, setVisibleHeight] = useState(() => window.visualViewport?.height ?? window.innerHeight);
+  useEffect(() => {
+    const viewport = window.visualViewport;
+    const resize = () => setVisibleHeight(viewport?.height ?? window.innerHeight);
+    viewport?.addEventListener('resize', resize);
+    window.addEventListener('resize', resize);
+    return () => {
+      viewport?.removeEventListener('resize', resize);
+      window.removeEventListener('resize', resize);
+    };
+  }, []);
   const activeCanvasId = useCanvasStore((s) => s.activeCanvasId);
   const receptionOpen = useCanvasStore((s) => s.receptionOpen);
   const setReceptionOpen = useCanvasStore((s) => s.setReceptionOpen);
@@ -793,6 +809,8 @@ export function CanvasWorkspaceShell() {
       const rh = `${Math.round(h)}px`;
       el.style.setProperty('--lumen-stage-w', rw);
       el.style.setProperty('--lumen-stage-h', rh);
+      el.toggleAttribute('data-short-stage', h < 458);
+      el.toggleAttribute('data-keyboard-stage', h < 180);
     };
     const rect = el.getBoundingClientRect();
     applySize(rect.width, rect.height);
@@ -817,10 +835,10 @@ export function CanvasWorkspaceShell() {
       if (clamped.sidebarWidth !== rt.sidebarWidth) {
         rt.setSidebarWidth(clamped.sidebarWidth);
       }
-      if (clamped.receptionWidth !== rt.receptionWidth) {
+      if (vw >= 720 && clamped.receptionWidth !== rt.receptionWidth) {
         rt.setReceptionWidth(clamped.receptionWidth);
       }
-      if (vw < 1180 && !rt.sidebarCollapsed && cvs.receptionOpen) {
+      if (!rt.sidebarCollapsed && (vw < 720 || (vw < 1180 && cvs.receptionOpen))) {
         rt.setSidebarCollapsed(true);
       }
     };
@@ -940,16 +958,22 @@ export function CanvasWorkspaceShell() {
     };
   }, [dragging, setReceptionOpen, setSidebarCollapsed]);
 
-  const targetOpenReceptionWidth =
-    viewportWidth < 690
-      ? Math.min(receptionWidth, Math.min(viewportWidth, Math.max(240, viewportWidth - 200)))
-      : receptionWidth;
+  const stacked = viewportWidth < 720;
+  // Preserve the visible tools at typical phone heights and prioritize the
+  // composer while the software keyboard consumes most of the viewport.
+  const stageHeight = Math.round(visibleHeight < 540
+    ? visibleHeight * 0.28
+    : Math.min(visibleHeight * 0.54, Math.max(380, visibleHeight * 0.46)));
+  const targetOpenReceptionWidth = stacked ? viewportWidth : receptionWidth;
   const renderedReceptionWidth = receptionOpen ? targetOpenReceptionWidth : 0;
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-shell text-fg">
+    <div className="relative flex h-dvh w-screen overflow-hidden bg-shell text-fg"
+      style={stacked ? { height: visibleHeight } : undefined}>
       {/* 2. LeftSidebar (crisp 1px right border, width 0 when collapsed) */}
+      {/* Fit the initial graph using the full stage before the sidebar effect runs. */}
       <LeftSidebar
+        forceCollapsed={stacked && receptionOpen}
         willCollapse={willCollapse === 'sidebar'}
         isResizing={dragging === 'sidebar'}
       />
@@ -987,8 +1011,10 @@ export function CanvasWorkspaceShell() {
 
       {/* 4. Central Infinite Canvas Stage */}
       <div
+        data-composer-panel
         ref={stageMainRef}
         className="@container/stage relative flex min-w-0 flex-1 overflow-hidden bg-canvas"
+        style={stacked && receptionOpen ? { height: stageHeight } : undefined}
       >
         <ErrorBoundary variant="panel" resetKeys={[activeCanvasId]}>
           <InfiniteCanvas />
@@ -998,7 +1024,7 @@ export function CanvasWorkspaceShell() {
       </div>
 
       {/* 5. Right 1px/4px resize splitter (shown when receptionOpen) */}
-      {receptionOpen && (
+      {receptionOpen && !stacked && (
         <div
           role="separator"
           aria-orientation="vertical"
@@ -1035,6 +1061,11 @@ export function CanvasWorkspaceShell() {
         aria-hidden={!receptionOpen}
         style={{
           width: renderedReceptionWidth,
+          ...(stacked ? {
+            position: 'absolute', bottom: 0, left: 0,
+            height: receptionOpen ? visibleHeight - stageHeight : 0,
+            flexDirection: 'column', transition: 'none',
+          } as const : {}),
           zIndex: LAYERS.DOCK_DRAWER,
           contain: receptionOpen ? undefined : 'layout paint',
         }}
@@ -1046,9 +1077,19 @@ export function CanvasWorkspaceShell() {
             : 'transition-[width] duration-[180ms] ease-[var(--ease-out-smooth)]'
         }`}
       >
+        {stacked && receptionOpen && (
+          <button type="button" className="shrink-0 border-y border-line bg-panel py-1.5 text-xs text-fg-muted"
+            onClick={() => {
+              setReceptionOpen(false);
+              requestAnimationFrame(() => document.querySelector<HTMLElement>('[data-agent-panel-toggle]')?.focus());
+            }}>
+            {copy('收起 Agent · 返回画布', '收起 Agent · 返回畫布', 'Collapse Agent · Back to canvas')}
+          </button>
+        )}
         <div
+          data-composer-panel
           style={{ width: targetOpenReceptionWidth, minWidth: targetOpenReceptionWidth }}
-          className="flex h-full shrink-0"
+          className="flex min-h-0 flex-1"
         >
           <ErrorBoundary variant="panel" resetKeys={[activeCanvasId]}>
             <Suspense fallback={<div aria-busy="true" className="h-full w-full bg-shell" />}>

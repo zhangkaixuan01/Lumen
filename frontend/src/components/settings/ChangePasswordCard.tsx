@@ -1,3 +1,4 @@
+import { labelFor } from '@/lib/profileLabels';
 import { type FormEvent, useId, useState } from 'react';
 import { AlertCircle, Check, Eye, EyeOff, ShieldCheck } from 'lucide-react';
 import { Button, Input } from '@/components/ui';
@@ -45,19 +46,19 @@ export function ChangePasswordCard() {
     setSuccessMsg('');
 
     if (!currentPassword) {
-      setErrorMsg('请输入当前密码');
+      setErrorMsg(labelFor("请输入当前密码"));
       return;
     }
     if (newPassword.length < 6 || !newPassword.trim()) {
-      setErrorMsg('新密码长度至少 6 位且不能全为空格');
+      setErrorMsg(labelFor("新密码长度至少 6 位且不能全为空格"));
       return;
     }
     if (newPassword === currentPassword) {
-      setErrorMsg('新密码不能与当前密码相同');
+      setErrorMsg(labelFor("新密码不能与当前密码相同"));
       return;
     }
     if (confirmPassword !== newPassword) {
-      setErrorMsg('两次输入的新密码不一致');
+      setErrorMsg(labelFor("两次输入的新密码不一致"));
       return;
     }
 
@@ -78,10 +79,10 @@ export function ChangePasswordCard() {
       setShowCurrent(false);
       setShowNew(false);
       setShowConfirm(false);
-      setSuccessMsg('密码已更新，当前登录会话已自动刷新');
-      showToast('密码已更新', 'success');
+      setSuccessMsg(labelFor("密码已更新，当前登录会话已自动刷新"));
+      showToast(labelFor("密码已更新"), 'success');
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '修改密码失败，请检查当前密码');
+      setErrorMsg(err instanceof Error ? err.message : labelFor("修改密码失败，请检查当前密码"));
     } finally {
       setSubmitting(false);
     }
@@ -93,12 +94,12 @@ export function ChangePasswordCard() {
         <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[9px] border border-line bg-control text-fg-muted">
           <ShieldCheck className="h-3.5 w-3.5" />
         </span>
-        <h3 className="text-[14px] font-semibold text-fg">账号安全 · 修改密码</h3>
+        <h3 className="text-[14px] font-semibold text-fg">{labelFor("账号安全 · 修改密码")}</h3>
       </div>
 
       <form onSubmit={(e) => void handleSubmit(e)} className="mt-4 space-y-4">
         <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-          <FieldBlock label="当前密码" htmlFor={currentPwId} required>
+          <FieldBlock label={labelFor("当前密码")} htmlFor={currentPwId} required>
             <div className="relative">
               <Input
                 id={currentPwId}
@@ -111,13 +112,13 @@ export function ChangePasswordCard() {
                   if (errorMsg) setErrorMsg('');
                   if (successMsg) setSuccessMsg('');
                 }}
-                placeholder="输入当前密码"
+                placeholder={labelFor("输入当前密码")}
                 className="pr-8"
               />
               <button
                 type="button"
-                aria-label={showCurrent ? '隐藏当前密码' : '显示当前密码'}
-                title={showCurrent ? '隐藏密码' : '显示密码'}
+                aria-label={showCurrent ? labelFor("隐藏当前密码") : labelFor("显示当前密码")}
+                title={showCurrent ? labelFor("隐藏密码") : labelFor("显示密码")}
                 onClick={() => setShowCurrent((v) => !v)}
                 className="absolute top-1/2 right-1.5 inline-flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-[6px] text-fg-faint hover:bg-hover hover:text-fg cursor-pointer"
               >
@@ -127,16 +128,16 @@ export function ChangePasswordCard() {
           </FieldBlock>
 
           <FieldBlock
-            label="新密码"
+            label={labelFor("新密码")}
             htmlFor={newPwId}
             required
             hint={
               newTooShort ? (
-                <span className="text-danger">至少需要 6 位字符</span>
+                <span className="text-danger">{labelFor("至少需要 6 位字符")}</span>
               ) : newBlankOnly ? (
-                <span className="text-danger">新密码不能全为空格</span>
+                <span className="text-danger">{labelFor("新密码不能全为空格")}</span>
               ) : newSameAsCurrent ? (
-                <span className="text-danger">新密码不能与当前密码相同</span>
+                <span className="text-danger">{labelFor("新密码不能与当前密码相同")}</span>
               ) : undefined
             }
           >
@@ -154,13 +155,13 @@ export function ChangePasswordCard() {
                   if (errorMsg) setErrorMsg('');
                   if (successMsg) setSuccessMsg('');
                 }}
-                placeholder="至少 6 位新密码"
+                placeholder={labelFor("至少 6 位新密码")}
                 className="pr-8"
               />
               <button
                 type="button"
-                aria-label={showNew ? '隐藏新密码' : '显示新密码'}
-                title={showNew ? '隐藏密码' : '显示密码'}
+                aria-label={showNew ? labelFor("隐藏新密码") : labelFor("显示新密码")}
+                title={showNew ? labelFor("隐藏密码") : labelFor("显示密码")}
                 onClick={() => setShowNew((v) => !v)}
                 className="absolute top-1/2 right-1.5 inline-flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-[6px] text-fg-faint hover:bg-hover hover:text-fg cursor-pointer"
               >
@@ -170,10 +171,10 @@ export function ChangePasswordCard() {
           </FieldBlock>
 
           <FieldBlock
-            label="确认新密码"
+            label={labelFor("确认新密码")}
             htmlFor={confirmPwId}
             required
-            hint={confirmMismatch ? <span className="text-danger">两次输入不一致</span> : undefined}
+            hint={confirmMismatch ? <span className="text-danger">{labelFor("两次输入不一致")}</span> : undefined}
           >
             <div className="relative">
               <Input
@@ -189,13 +190,13 @@ export function ChangePasswordCard() {
                   if (errorMsg) setErrorMsg('');
                   if (successMsg) setSuccessMsg('');
                 }}
-                placeholder="再次输入新密码"
+                placeholder={labelFor("再次输入新密码")}
                 className="pr-8"
               />
               <button
                 type="button"
-                aria-label={showConfirm ? '隐藏确认密码' : '显示确认密码'}
-                title={showConfirm ? '隐藏密码' : '显示密码'}
+                aria-label={showConfirm ? labelFor("隐藏确认密码") : labelFor("显示确认密码")}
+                title={showConfirm ? labelFor("隐藏密码") : labelFor("显示密码")}
                 onClick={() => setShowConfirm((v) => !v)}
                 className="absolute top-1/2 right-1.5 inline-flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-[6px] text-fg-faint hover:bg-hover hover:text-fg cursor-pointer"
               >
@@ -230,7 +231,7 @@ export function ChangePasswordCard() {
             disabled={!canSubmit}
             className="ml-auto"
           >
-            更新密码
+            {labelFor("更新密码")}
           </Button>
         </div>
       </form>

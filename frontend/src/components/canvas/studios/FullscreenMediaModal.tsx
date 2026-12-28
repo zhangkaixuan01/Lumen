@@ -890,7 +890,7 @@ export function FullscreenMediaModal() {
     const rt = useRuntimeStore.getState();
     const curAgentModel = usePreferencesStore.getState().agentModel;
     if (
-      rt.providerStatus.loaded &&
+      !rt.providerStatus.loaded ||
       !isAgentProviderConfigured(curAgentModel, rt.providerStatus)
     ) {
       rt.showToast(

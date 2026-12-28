@@ -1,18 +1,17 @@
+import { waitForNodeWrites } from '@/store/canvasMutationQueue';
+import { localeText } from '@/lib/localeText';
 import { clearHomeDraft, draftKey } from '@/store/tabDrafts';
-import { resolveRunFocus } from '@/api/agentRuns';
-import { getSessionGeneration } from '@/store/useNavigationStore';
+import { explicitRunScope } from '@/api/agentRuns';
+import { getNavigationSeq, getSessionGeneration, useNavigationStore } from '@/store/useNavigationStore';
 import { buildUploadedNodeOutput } from '@/api/library';
-import {
-  AGENT_MODEL_OPTIONS,
-  isAgentProviderConfigured,
-} from '@/config/agentPreferences';
+import { agentSetupHint } from '@/lib/agentSetup';
 import { triggerReceptionRun, uploadAssetApi } from '@/lib/api';
 import {
   resolveEffectiveGenerationMode,
   syncUserGenerationModePreference,
 } from '@/lib/generationModeSync';
 import { useAuthStore } from '@/store/useAuthStore';
-import { flushPendingNodeMutations, useCanvasStore } from '@/store/useCanvasStore';
+import { useCanvasStore } from '@/store/useCanvasStore';
 import {
   type AgentModelSpec,
   type DeepSeekThinkingEffort,
@@ -32,6 +31,7 @@ import type {
 
 interface PromptContinuationPayload {
   prompt: string;
+  importOnly?: boolean;
   attachedName?: string | null;
   uploadedFiles?: File[];
   modelId?: string;
@@ -108,6 +108,13 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
         ? `按「${submittedStyleTitles.join(' + ')}」风格策划并展开画布创作`
         : '');
 
+  const effectiveModelId = payload.modelId || usePreferencesStore.getState().agentModel;
+  const effectiveModelLabel = payload.modelLabel;
+  const checkProvider = () => {
+    const hint = agentSetupHint(effectiveModelId, useRuntimeStore.getState().providerStatus);
+    if (hint) throw new Error(hint);
+  };
+  if (!payload.importOnly) checkProvider();
   const submissionSession = getSessionGeneration();
   const created = await createAndOpenCanvas({
     title: '未命名画布',
@@ -116,7 +123,10 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
     seedStarterNode: false,
   });
 
+  const navigation = getNavigationSeq();
   const outsideSession = () =>
+    navigation !== getNavigationSeq() ||
+    useNavigationStore.getState().currentView !== 'canvas' ||
     submissionSession !== getSessionGeneration() ||
     useCanvasStore.getState().activeCanvasId !== created.id ||
     !useAuthStore.getState().token;
@@ -129,7 +139,7 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
   const uploadedNodeIds: string[] = [];
   const wireAttachments: MessageAttachmentItem[] = [];
   const failedFileNames: string[] = [];
-  let lastUploadError = '';
+  const nodeSaves: Promise<void>[] = [];
   if (payload.uploadedFiles && payload.uploadedFiles.length > 0) {
     for (let i = 0; i < payload.uploadedFiles.length; i += 1) {
       const file = payload.uploadedFiles[i];
@@ -149,62 +159,61 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
             prompt: cleanTitle,
           }),
         });
-        if (newId) {
-          setNodeRuntime(newId, { status: 'done', progress: 100 });
-          uploadedNodeIds.push(newId);
-          wireAttachments.push({
-            id: asset.id,
-            name: file.name,
-            url: asset.url,
-            thumbnail_url: asset.thumbnail_url || asset.url,
-            mime_type: resolvedMime,
-            media_type: modality,
-            node_id: newId,
-          });
-        }
-      } catch (err) {
+        if (!newId) throw new Error('无法将素材加入画布');
+        // Subscribe immediately. The first node can fail before the next upload finishes.
+        nodeSaves.push(waitForNodeWrites([newId]).catch(() => { failedFileNames.push(file.name); }));
+        setNodeRuntime(newId, { status: 'done', progress: 100 });
+        uploadedNodeIds.push(newId);
+        wireAttachments.push({
+          id: asset.id,
+          name: file.name,
+          url: asset.url,
+          thumbnail_url: asset.thumbnail_url || asset.url,
+          mime_type: resolvedMime,
+          media_type: modality,
+          node_id: newId,
+        });
+      } catch {
         if (outsideSession()) return;
         failedFileNames.push(file.name);
-        lastUploadError = err instanceof Error ? err.message : '参考素材上传失败，请重新上传后再试';
       }
     }
+  }
+
+  if (nodeSaves.length) await Promise.all(nodeSaves);
+  if (outsideSession()) return;
+  const live = useCanvasStore.getState();
+  if (failedFileNames.length || !live.canEditActiveCanvas ||
+      uploadedNodeIds.some(id => !live.nodes.some(n => n.id === id && !n.hidden))) {
+    const warning = localeText(usePreferencesStore.getState().locale,
+      '素材未全部保存到画布，已保留首页草稿，未发送给 Agent',
+      '素材未全部儲存到畫布，已保留首頁草稿，未傳給 Agent',
+      'Some files could not be saved. Your home draft is preserved. Nothing was sent to the Agent.');
+    useRuntimeStore.getState().showToast([warning, ...failedFileNames.slice(0, 2)].join(' · '), 'warning');
+    return;
   }
 
   if (
     payload.attachedName &&
     !(payload.uploadedFiles && payload.uploadedFiles.length > 0) &&
-    failedFileNames.length === 0 &&
     !wireAttachments.some((att) => att.name === payload.attachedName) &&
     uploadedNodeIds.length === 0
   ) {
     wireAttachments.push({ name: payload.attachedName });
   }
 
+  if (payload.importOnly) {
+    if (uploadedNodeIds.length) {
+      useRuntimeStore.getState().requestViewportFocus({ nodeIds: uploadedNodeIds, ts: Date.now() });
+      useCanvasStore.getState().setReceptionOpen(false, { persist: false });
+      if (!trimmed && !submittedStyleRefs.length) clearHomeDraft(draftKey('home'));
+    }
+    return;
+  }
+
   // Preserve the user's explicit Home composer choice for this newly started conversation
   const prefs = usePreferencesStore.getState();
-  const pStatus = useRuntimeStore.getState().providerStatus;
-  const isAllowedPayloadModel =
-    payload.modelId === 'deepseek:deepseek-flash' ||
-    payload.modelId === 'deepseek:deepseek-v4-pro' ||
-    payload.modelId === 'volcengine:doubao-seed-evolving';
-  let effectiveModelId: string | undefined = payload.modelId;
-  let effectiveModelLabel: string | undefined = payload.modelLabel;
-  if (
-    isAllowedPayloadModel &&
-    (!pStatus.loaded || isAgentProviderConfigured(payload.modelId, pStatus))
-  ) {
-    effectiveModelId = payload.modelId;
-  } else if (
-    pStatus.loaded &&
-    payload.modelId &&
-    !isAgentProviderConfigured(payload.modelId, pStatus)
-  ) {
-    effectiveModelId = prefs.agentModel;
-    effectiveModelLabel =
-      AGENT_MODEL_OPTIONS.find((m) => m.id === effectiveModelId)?.displayLabel ??
-      AGENT_MODEL_OPTIONS.find((m) => m.id === effectiveModelId)?.label ??
-      payload.modelLabel;
-  }
+  checkProvider();
   if (
     effectiveModelId === 'deepseek:deepseek-flash' ||
     effectiveModelId === 'deepseek:deepseek-v4-pro' ||
@@ -238,24 +247,6 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
     if (useAuthStore.getState().user?.preferences?.generation_mode !== effectiveGenerationMode) {
       void syncUserGenerationModePreference(effectiveGenerationMode);
     }
-  }
-
-  if (payload.uploadedFiles?.length && uploadedNodeIds.length === 0 && !trimmed) {
-    const warnMsg = lastUploadError || '参考素材上传失败，请重新上传后再试';
-    useRuntimeStore.getState().showToast(warnMsg, 'warning');
-    setComposerBanner({
-      kind: 'error',
-      text: warnMsg,
-    });
-    return;
-  }
-
-  if (failedFileNames.length > 0) {
-    const partialWarn =
-      failedFileNames.length === 1
-        ? `「${failedFileNames[0]}」上传失败${lastUploadError ? `：${lastUploadError}` : ''}，已跳过该文件`
-        : `${failedFileNames.length} 个参考素材上传失败（${failedFileNames.slice(0, 2).join('、')}${failedFileNames.length > 2 ? ' 等' : ''}），已跳过失败文件`;
-    useRuntimeStore.getState().showToast(partialWarn, 'warning');
   }
 
   if (finalPrompt) {
@@ -296,12 +287,11 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
       updatedAt: Date.now(),
     });
 
-    const focusedNodeIds = resolveRunFocus(uploadedNodeIds);
+    const scope = explicitRunScope(uploadedNodeIds);
     rememberPrompt({
       canvasId: created.id, threadId: receptionThreadId, launchId: tempMsgId,
       text: finalPrompt,
-      focusedNodeIds,
-      selectedNodeIds: uploadedNodeIds.length > 0 ? uploadedNodeIds : undefined,
+      ...scope,
       attachments: wireAttachments.length > 0 ? wireAttachments : undefined,
       ...(submittedStyleRefs.length > 0
         ? {
@@ -320,10 +310,6 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
     });
 
     try {
-      if (uploadedNodeIds.length > 0) {
-        await flushPendingNodeMutations(uploadedNodeIds);
-        if (outsideSession()) return;
-      }
       if (!getLatestStreamId()) {
         setLatestStreamId('0-0');
       }
@@ -335,12 +321,15 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
           usePreferencesStore.getState().generationMode,
         );
       const res = await triggerReceptionRun(created.id, finalPrompt, {
+        beforeSend: () => {
+          if (outsideSession()) throw new Error('已离开画布');
+          checkProvider();
+        },
         model: effectiveModelId,
         thinkingEffort: payload.thinkingEffort,
         webSearch: payload.webSearch,
         generationMode: resolvedGenMode,
-        focusedNodeIds,
-        selectedNodeIds: uploadedNodeIds,
+        ...scope,
         attachments: wireAttachments as unknown as Record<string, unknown>[],
         ...(submittedStyleCardIds.length > 0 ? { styleCardIds: submittedStyleCardIds } : {}),
       });

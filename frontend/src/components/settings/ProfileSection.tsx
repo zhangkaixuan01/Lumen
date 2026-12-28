@@ -1,3 +1,4 @@
+import { labelFor } from '@/lib/profileLabels';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Camera, Loader2, LogOut, Upload } from 'lucide-react';
 import { Avatar, Button, Input, Textarea } from '@/components/ui';
@@ -80,11 +81,11 @@ export function ProfileSection({
       const allowedTypes = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
       const extOk = /\.(jpe?g|png|webp|gif)$/i.test(file.name || '');
       if (!allowedTypes.includes(file.type.toLowerCase()) && !extOk) {
-        showToast('仅支持 JPG、PNG、WEBP 或 GIF 格式的图片', 'warning');
+        showToast(labelFor("仅支持 JPG、PNG、WEBP 或 GIF 格式的图片"), 'warning');
         return;
       }
       if (file.size > MAX_AVATAR_FILE_BYTES) {
-        showToast('头像图片大小不能超过 10MB', 'warning');
+        showToast(labelFor("头像图片大小不能超过 10MB"), 'warning');
         return;
       }
       if (pendingProbeRef.current) {
@@ -117,7 +118,7 @@ export function ProfileSection({
         }
         URL.revokeObjectURL(objectUrl);
         if (!mountedRef.current) return;
-        showToast('无法读取该图片文件，请更换其他图片', 'warning');
+        showToast(labelFor("无法读取该图片文件，请更换其他图片"), 'warning');
       };
       probe.src = objectUrl;
     },
@@ -135,9 +136,9 @@ export function ProfileSection({
           setSession(curToken, updated);
         }
         closeCropModal();
-        showToast('头像已更新', 'success');
+        showToast(labelFor("头像已更新"), 'success');
       } catch (err) {
-        showToast(err instanceof Error ? err.message : '上传头像失败', 'warning');
+        showToast(err instanceof Error ? err.message : labelFor("上传头像失败"), 'warning');
       } finally {
         setAvatarBusy(false);
       }
@@ -154,9 +155,9 @@ export function ProfileSection({
       if (useAuthStore.getState().token === curToken) {
         setSession(curToken, updated);
       }
-      showToast('已恢复默认头像', 'success');
+      showToast(labelFor("已恢复默认头像"), 'success');
     } catch (err) {
-      showToast(err instanceof Error ? err.message : '恢复默认头像失败', 'warning');
+      showToast(err instanceof Error ? err.message : labelFor("恢复默认头像失败"), 'warning');
     } finally {
       setAvatarBusy(false);
     }
@@ -183,7 +184,7 @@ export function ProfileSection({
   const save = useCallback(async () => {
     const curToken = token;
     if (!curToken) return;
-    if (!nickname.trim()) throw new Error('昵称不能为空');
+    if (!nickname.trim()) throw new Error(labelFor("昵称不能为空"));
     const updated = await updateUserProfileApi({
       nickname: nickname.trim(),
       bio: bio.trim(),
@@ -227,8 +228,8 @@ export function ProfileSection({
           <button
             type="button"
             disabled={avatarBusy}
-            title="点击或拖入图片更换头像"
-            aria-label="更换头像"
+            title={labelFor("点击或拖入图片更换头像")}
+            aria-label={labelFor("更换头像")}
             onClick={() => avatarInputRef.current?.click()}
             onDragOver={(e) => {
               e.preventDefault();
@@ -271,11 +272,11 @@ export function ProfileSection({
                 variant="secondary"
                 size="sm"
                 disabled={avatarBusy}
-                title="支持 JPG / PNG / WEBP / GIF（最大 10MB）"
+                title={labelFor("支持 JPG / PNG / WEBP / GIF（最大 10MB）")}
                 icon={<Upload className="h-3.5 w-3.5" />}
                 onClick={() => avatarInputRef.current?.click()}
               >
-                更换头像
+                {labelFor("更换头像")}
               </Button>
               {hasCustomAvatar && (
                 <Button
@@ -284,7 +285,7 @@ export function ProfileSection({
                   disabled={avatarBusy}
                   onClick={() => void handleResetDefaultAvatar()}
                 >
-                  恢复默认
+                  {labelFor("恢复默认")}
                 </Button>
               )}
             </div>
@@ -297,7 +298,7 @@ export function ProfileSection({
           icon={<LogOut className="h-3.5 w-3.5" />}
           onClick={onRequestLogout}
         >
-          退出登录
+          {labelFor("退出登录")}
         </Button>
       </div>
 
@@ -314,7 +315,7 @@ export function ProfileSection({
 
       {/* 2-Column Stacked Field Grid */}
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-        <FieldBlock label="昵称" required>
+        <FieldBlock label={labelFor("昵称")} required>
           <Input
             value={nickname}
             maxLength={100}
@@ -326,11 +327,11 @@ export function ProfileSection({
                 onSubmitEnter();
               }
             }}
-            placeholder="你的显示昵称"
+            placeholder={labelFor("你的显示昵称")}
           />
         </FieldBlock>
 
-        <FieldBlock label="用户名" meta="创建后不可修改">
+        <FieldBlock label={labelFor("用户名")} meta={labelFor("创建后不可修改")}>
           <Input
             value={user?.username ?? ''}
             disabled
@@ -338,7 +339,7 @@ export function ProfileSection({
           />
         </FieldBlock>
 
-        <FieldBlock label="邮箱">
+        <FieldBlock label={labelFor("邮箱")}>
           <Input
             type="email"
             value={email}
@@ -353,7 +354,7 @@ export function ProfileSection({
           />
         </FieldBlock>
 
-        <FieldBlock label="手机号">
+        <FieldBlock label={labelFor("手机号")}>
           <Input
             type="tel"
             value={phone}
@@ -364,12 +365,12 @@ export function ProfileSection({
                 onSubmitEnter();
               }
             }}
-            placeholder="选填"
+            placeholder={labelFor("选填")}
           />
         </FieldBlock>
 
         <FieldBlock
-          label="个人简介"
+          label={labelFor("个人简介")}
           meta={`${bio.length} / 200`}
           className="md:col-span-2"
         >
@@ -378,7 +379,7 @@ export function ProfileSection({
             maxLength={200}
             rows={3}
             onChange={(e) => setBio(e.target.value)}
-            placeholder="一句话介绍你的创作方向或协作角色"
+            placeholder={labelFor("一句话介绍你的创作方向或协作角色")}
             className="resize-none"
           />
         </FieldBlock>

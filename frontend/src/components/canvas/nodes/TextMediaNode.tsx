@@ -681,7 +681,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
     }
     const { agentModel } = usePreferencesStore.getState();
     if (
-      runtime.providerStatus.loaded &&
+      !runtime.providerStatus.loaded ||
       !isAgentProviderConfigured(agentModel, runtime.providerStatus)
     ) {
       showToast(

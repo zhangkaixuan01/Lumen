@@ -1,3 +1,4 @@
+import { useCopy } from '@/lib/localeText';
 import { LumenLogo } from '@/components/common/LumenLogo';
 import { NotificationBellPopover } from '@/components/common/NotificationBellPopover';
 import { UserAccountPopover } from '@/components/common/UserAccountPopover';
@@ -25,6 +26,7 @@ export function TopNavBar({ activeTab }: TopNavBarProps) {
   const setPendingIntent = useAuthStore((s) => s.setPendingIntent);
 
   const resolvedTheme = usePreferencesStore((s) => s.resolvedTheme);
+  const copy = useCopy();
   const { t } = useI18n();
 
   const isAuthenticated = Boolean(token && user);
@@ -103,7 +105,7 @@ export function TopNavBar({ activeTab }: TopNavBarProps) {
               onClick={enterAudit}
               className="inline-flex h-7 items-center rounded-full bg-panel px-3.5 text-[13px] font-medium whitespace-nowrap text-fg shadow-lm-sm transition-all duration-150 cursor-pointer"
             >
-              用量与审计
+              {copy("用量与审计","用量與稽核","Usage and audit")}
             </button>
           )}
 
@@ -114,7 +116,7 @@ export function TopNavBar({ activeTab }: TopNavBarProps) {
               onClick={() => enterAdminEvals()}
               className="inline-flex h-7 items-center rounded-full bg-panel px-3.5 text-[13px] font-medium whitespace-nowrap text-fg shadow-lm-sm transition-all duration-150 cursor-pointer"
             >
-              Agent 评测
+              {copy("Agent 评测","Agent 評測","Agent evaluations")}
             </button>
           )}
         </nav>

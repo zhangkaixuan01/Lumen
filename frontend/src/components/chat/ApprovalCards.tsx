@@ -1,3 +1,5 @@
+import { useCopy } from '@/lib/localeText';
+import { labelFor } from '@/lib/collaborationLabels';
 import type { ApproveRunBatchOptions } from '@/api/agentRuns';
 import { ApprovalContent, approvalPrompt, spokenScriptTooLong, videoEstimateHint } from './ApprovalContent';
 import { approvalReferences } from './approvalReferences';
@@ -316,7 +318,7 @@ function resolveCompatibleAudioModels(
       configured = isNodeModelProviderConfigured('audio', m.id, providerStatus);
       if (!configured) {
         unconfiguredReason =
-          getMissingProviderHintForNodeModel('audio', m.id) || '未配置对应厂商 API Key';
+          getMissingProviderHintForNodeModel('audio', m.id) || labelFor("未配置对应厂商 API Key");
       }
     }
 
@@ -517,7 +519,7 @@ function resolveNextCompatibleImageModel(
       !isNodeModelProviderConfigured('image', candidate.id, providerStatus)
     ) {
       const hint =
-        getMissingProviderHintForNodeModel('image', candidate.id) || '未配置对应厂商 API Key';
+        getMissingProviderHintForNodeModel('image', candidate.id) || labelFor("未配置对应厂商 API Key");
       if (!skippedReasons.includes(hint)) skippedReasons.push(hint);
       continue;
     }
@@ -553,7 +555,7 @@ function resolveNextCompatibleVideoModel(
       !isNodeModelProviderConfigured('video', candidate.id, providerStatus)
     ) {
       const hint =
-        getMissingProviderHintForNodeModel('video', candidate.id) || '未配置对应厂商 API Key';
+        getMissingProviderHintForNodeModel('video', candidate.id) || labelFor("未配置对应厂商 API Key");
       if (!skippedReasons.includes(hint)) skippedReasons.push(hint);
       continue;
     }
@@ -592,7 +594,7 @@ function resolveNextCompatibleTextModel(
       !isNodeModelProviderConfigured('text', candidate.id, providerStatus)
     ) {
       const hint =
-        getMissingProviderHintForNodeModel('text', candidate.id) || '未配置对应厂商 API Key';
+        getMissingProviderHintForNodeModel('text', candidate.id) || labelFor("未配置对应厂商 API Key");
       if (!skippedReasons.includes(hint)) skippedReasons.push(hint);
       continue;
     }
@@ -1050,6 +1052,7 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
   onRecordParamOverride,
   onPatchTaskParams,
 }: ApprovalTaskItemCardProps) {
+  const copy = useCopy();
   const handleOpenMissingProviderSettings = (hint?: string | null) => {
     onToggleSettings(task.id);
     const rt = useRuntimeStore.getState();
@@ -1376,12 +1379,12 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
           {isLocked && (
             <span className="inline-flex items-center gap-0.5 rounded-[5px] border border-line bg-control px-1.5 py-0.5 text-[10px] font-medium text-fg-faint">
               <Lock className="h-2.5 w-2.5" strokeWidth={1.75} />
-              <span>已锁定</span>
+              <span>{labelFor("已锁定")}</span>
             </span>
           )}
           {!isLocked && isCascaded && (
             <span className="rounded-[5px] border border-warn/30 bg-warn/12 px-1.5 py-0.5 text-[10px] font-medium text-warn">
-              随上游一并跳过
+              {labelFor("随上游一并跳过")}
             </span>
           )}
           {shortModelLabel &&
@@ -1392,7 +1395,7 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
                   resolvedModality === 'audio'
                     ? '点击选择兼容音频模型（按当前用途、上游参考及已配置服务筛选）'
                     : resolvedModality === 'text'
-                      ? '点击切换文本推理模型'
+                      ? labelFor("点击切换文本推理模型")
                       : resolvedModality === 'image' &&
                           imageCycleCheck &&
                           imageCycleCheck.skippedReasons.length > 0
@@ -1401,7 +1404,7 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
                             videoCycleCheck &&
                             videoCycleCheck.skippedReasons.length > 0
                           ? `点击切换兼容模型（已自动跳过：${videoCycleCheck.skippedReasons.join('；')}）`
-                          : '点击循环切换该节点生成模型'
+                          : labelFor("点击循环切换该节点生成模型")
                 }
                 onClick={handleCycleModel}
                 className={`inline-flex items-center gap-1 rounded-[5px] border px-1.5 py-0.5 text-[10.5px] font-medium transition-colors cursor-pointer ${
@@ -1424,7 +1427,7 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
                         .filter((o) => !o.compatible && o.incompatReason)
                         .map((o) => `${o.shortLabel}: ${o.incompatReason}`)
                         .slice(0, 2)
-                        .join('；') || '当前任务无其他兼容模型'
+                        .join('；') || labelFor("当前任务无其他兼容模型")
                     : imageSwitchBlocked && imageCycleCheck
                       ? `暂无其他可用模型：${imageCycleCheck.skippedReasons.join('；')}`
                       : videoSwitchBlocked && videoCycleCheck
@@ -1442,7 +1445,7 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
           {supportsImage4kToggle && (
             <div
               role="group"
-              aria-label="图片分辨率切换"
+              aria-label={labelFor("图片分辨率切换")}
               onClick={(e) => e.stopPropagation()}
               className="inline-flex items-center rounded-[5px] border border-line bg-control p-0.5 font-mono text-[10px] tabular-nums"
             >
@@ -1454,7 +1457,7 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
                     key={resOpt}
                     type="button"
                     disabled={toggleDisabled}
-                    title={resOpt === '4K' ? '切换为 4K 超清生成' : '切换为 2K 标准高清生成'}
+                    title={resOpt === '4K' ? labelFor("切换为 4K 超清生成") : labelFor("切换为 2K 标准高清生成")}
                     onClick={(e) => {
                       e.stopPropagation();
                       if (toggleDisabled || (resOpt === '4K') === isImage4kActive) return;
@@ -1493,7 +1496,7 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
               className="inline-flex items-center gap-1 rounded-[5px] border border-line bg-control/80 px-1.5 py-0.5 text-[10px] text-fg-faint"
             >
               <Clock className="h-2.5 w-2.5 shrink-0" strokeWidth={1.75} />
-              <span>预计 3~5 分钟</span>
+              <span>{labelFor("预计 3~5 分钟")}</span>
             </span>
           )}
 
@@ -1503,7 +1506,7 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
               className="inline-flex items-center gap-1 rounded-[5px] border border-warn/45 bg-warn/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-warn"
             >
               <AlertTriangle className="h-2.5 w-2.5 shrink-0" strokeWidth={2} />
-              <span>缺少首帧图片（需补图或切换标准版）</span>
+              <span>{labelFor("缺少首帧图片（需补图或切换标准版）")}</span>
             </span>
           )}
 
@@ -1523,11 +1526,13 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
         <div className="ml-auto flex shrink-0 items-center gap-1.5">
           {isHighCostItem && isChecked ? (
             <span
-              title={`单次生成预计超过 ¥${HIGH_COST_APPROVAL_THRESHOLD_CNY}，确认前请核对时长与分辨率`}
+              title={copy(`单次生成预计超过 ¥${HIGH_COST_APPROVAL_THRESHOLD_CNY}，确认前请核对时长与分辨率`,
+                `單次生成預估超過 ¥${HIGH_COST_APPROVAL_THRESHOLD_CNY}，請核對時長與解析度`,
+                `Estimate exceeds ¥${HIGH_COST_APPROVAL_THRESHOLD_CNY}. Check duration and resolution.`)}
               className="inline-flex items-center gap-1 rounded-[5px] border border-amber-500/45 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-amber-800 dark:text-amber-300 tabular-nums"
             >
               <AlertTriangle className="h-2.5 w-2.5 shrink-0" strokeWidth={2} />
-              <span>高消耗任务 · 预计 ¥{formatCostCny(effectiveEstCny)}</span>
+              <span>{labelFor("高消耗任务 · 预计 ¥")}{formatCostCny(effectiveEstCny)}</span>
             </span>
           ) : (
             effectiveEstCny > 0 && (
@@ -1538,15 +1543,15 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
                     : 'border-line/60 bg-control/50 text-fg-faint line-through'
                 }`}
               >
-                约 ¥{formatCostCny(effectiveEstCny)}
+                {labelFor("约 ¥")}{formatCostCny(effectiveEstCny)}
               </span>
             )
           )}
           {canOpenSettings && (
             <button
               type="button"
-              title="模型与参数设置"
-              aria-label="模型与参数设置"
+              title={labelFor("模型与参数设置")}
+              aria-label={labelFor("模型与参数设置")}
               aria-expanded={settingsOpen}
               onClick={(e) => {
                 e.stopPropagation();
@@ -1564,8 +1569,8 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
           {task.targetNodeId && onFocusNode && (
             <button
               type="button"
-              title="定位到该画布节点"
-              aria-label="定位到该画布节点"
+              title={labelFor("定位到该画布节点")}
+              aria-label={labelFor("定位到该画布节点")}
               onClick={(e) => {
                 e.stopPropagation();
                 onFocusNode(task.targetNodeId!);
@@ -1591,7 +1596,7 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
         >
           <div className="flex items-center justify-between gap-2">
             <span className="font-semibold text-fg">
-              {resolvedModality === 'audio' ? '选择兼容音频模型' : '切换生成模型'}
+              {resolvedModality === 'audio' ? labelFor("选择兼容音频模型") : labelFor("切换生成模型")}
             </span>
             {metaHints.length > 0 && (
               <span className="truncate font-mono text-[10px] text-fg-faint">
@@ -1625,7 +1630,7 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
                         handleOpenMissingProviderSettings(
                           opt.unconfiguredReason ||
                             getMissingProviderHintForNodeModel('audio', opt.id) ||
-                            '未配置对应厂商 API Key',
+                            labelFor("未配置对应厂商 API Key"),
                         );
                         return;
                       }
@@ -1654,7 +1659,7 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
                     <span className="flex shrink-0 items-center gap-1">
                       {!opt.configured && (
                         <span className="rounded-[4px] border border-line bg-control px-1 py-0.2 text-[9.5px] font-medium text-fg-faint">
-                          未配置
+                          {labelFor("未配置")}
                         </span>
                       )}
                       {isSelected && <Check className="h-3 w-3 text-accent" strokeWidth={2.25} />}
@@ -1671,7 +1676,7 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
                   !providerStatus.loaded ||
                   isNodeModelProviderConfigured('image', m.id, providerStatus);
                 const missingHint = !configured
-                  ? getMissingProviderHintForNodeModel('image', m.id) || '未配置对应厂商 API Key'
+                  ? getMissingProviderHintForNodeModel('image', m.id) || labelFor("未配置对应厂商 API Key")
                   : null;
                 const compatReason = isSelected
                   ? null
@@ -1723,7 +1728,7 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
                     <span className="flex shrink-0 items-center gap-1">
                       {!configured && (
                         <span className="rounded-[4px] border border-line bg-control px-1 py-0.2 text-[9.5px] font-medium text-fg-faint">
-                          未配置
+                          {labelFor("未配置")}
                         </span>
                       )}
                       {isSelected && (
@@ -1742,7 +1747,7 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
                   !providerStatus.loaded ||
                   isNodeModelProviderConfigured('video', m.id, providerStatus);
                 const missingHint = !configured
-                  ? getMissingProviderHintForNodeModel('video', m.id) || '未配置对应厂商 API Key'
+                  ? getMissingProviderHintForNodeModel('video', m.id) || labelFor("未配置对应厂商 API Key")
                   : null;
                 const compatReason = isSelected
                   ? null
@@ -1793,7 +1798,7 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
                     <span className="flex shrink-0 items-center gap-1">
                       {!configured && (
                         <span className="rounded-[4px] border border-line bg-control px-1 py-0.2 text-[9.5px] font-medium text-fg-faint">
-                          未配置
+                          {labelFor("未配置")}
                         </span>
                       )}
                       {isSelected && (
@@ -1812,7 +1817,7 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
                   !providerStatus.loaded ||
                   isNodeModelProviderConfigured('text', m.id, providerStatus);
                 const missingHint = !configured
-                  ? getMissingProviderHintForNodeModel('text', m.id) || '未配置对应厂商 API Key'
+                  ? getMissingProviderHintForNodeModel('text', m.id) || labelFor("未配置对应厂商 API Key")
                   : null;
                 const compatReason = isSelected
                   ? null
@@ -1856,7 +1861,7 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
                     <span className="flex shrink-0 items-center gap-1">
                       {!configured && (
                         <span className="rounded-[4px] border border-line bg-control px-1 py-0.2 text-[9.5px] font-medium text-fg-faint">
-                          未配置
+                          {labelFor("未配置")}
                         </span>
                       )}
                       {isSelected && (
@@ -1872,9 +1877,9 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
           {isSeed15WithVideoRef && (
             <label className="flex items-center justify-between gap-2 rounded-[6px] border border-line bg-panel px-2 py-1.5 cursor-pointer">
               <span className="min-w-0">
-                <span className="block font-medium text-fg">同时输出配音视频</span>
+                <span className="block font-medium text-fg">{labelFor("同时输出配音视频")}</span>
                 <span className="block text-[10px] text-fg-faint">
-                  关闭则仅生成纯音频节点，不派生配音视频
+                  {labelFor("关闭则仅生成纯音频节点，不派生配音视频")}
                 </span>
               </span>
               <input
@@ -2286,7 +2291,7 @@ function useWaitingApprovalBatchState(options: {
       !isNodeModelProviderConfigured(info.modality, targetModel, providerStatus)
     ) {
       return (
-        getMissingProviderHintForNodeModel(info.modality, targetModel) || '未配置目标厂商 API Key'
+        getMissingProviderHintForNodeModel(info.modality, targetModel) || labelFor("未配置目标厂商 API Key")
       );
     }
     if (info.modality === 'image') {
@@ -2386,14 +2391,14 @@ function useWaitingApprovalBatchState(options: {
   const gate = (
     <>
       {needsReview.size > 0 && <div role="status" className="my-2 max-h-32 overflow-y-auto break-words text-xs text-warn">
-        以下项目未选中，请核对后勾选
+        {labelFor("以下项目未选中，请核对后勾选")}
         {pendingTasks.filter((task) => needsReview.has(task.id)).map((task) => (
           <p key={task.id}>{task.title} · {needsReview.get(task.id)}</p>
         ))}
       </div>}
       {showPreview && !readOnly && <div className="my-2 rounded-lg border border-line bg-panel p-2 text-xs">
-        <b>仅调整所选中的 {switches.length} 项 · 模型能力可能不同</b>
-        <p>本批预估 ¥{formatCostCny(selectedTotalCny)} → ¥{formatCostCny(selectedTotalCny + batchTierDeltaCny)}。
+        <b>{labelFor("仅调整所选中的")} {switches.length} {labelFor("项 · 模型能力可能不同")}</b>
+        <p>{labelFor("本批预估 ¥")}{formatCostCny(selectedTotalCny)} → ¥{formatCostCny(selectedTotalCny + batchTierDeltaCny)}。
           应用后请重新勾选变更项，未批准前不会开始生成。</p>
         <div className="max-h-40 overflow-y-auto break-words">{switches.map(({ task, info, after }) =>
           <p key={task.id} className="my-1">
@@ -2410,8 +2415,8 @@ function useWaitingApprovalBatchState(options: {
                 { imageRefCount, onRecordParamOverride: recordTaskParamOverride });
             }
           }
-        }}>应用调整</button>
-        <button type="button" onClick={() => setPreview('')}>取消</button>
+        }}>{labelFor("应用调整")}</button>
+        <button type="button" onClick={() => setPreview('')}>{labelFor("取消")}</button>
       </div>}
       {!showPreview && canUndo && !readOnly && <button type="button" className="my-1 text-xs text-accent"
         disabled={isBusy} onClick={() => {
@@ -2426,7 +2431,7 @@ function useWaitingApprovalBatchState(options: {
             patchApprovalTaskParams(task, info.modality, info.modelSpec, now.mergedParams, restore);
           }
           setUndoTier([]);
-        }}>撤销本次批量调整</button>}
+        }}>{labelFor("撤销本次批量调整")}</button>}
     </>
   );
   const reviewedTasks = Object.fromEntries(approvedTasks.map((task) => {
@@ -2557,6 +2562,7 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
   readOnly?: boolean;
   className?: string;
 }) {
+  const copy = useCopy();
   const isBusy = approvingRunId === runId || rejectingRunId === runId;
   const [openSettingsTaskId, setOpenSettingsTaskId] = useState<string | null>(null);
 
@@ -2616,10 +2622,10 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
         data-approval-banner="true"
         className={`flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-warn/30 bg-warn/10 px-3 py-2 text-[12px] ${className}`}
       >
-        <span className="font-medium text-fg">等待同步任务清单与报价，请稍后核对。</span>
+        <span className="font-medium text-fg">{labelFor("等待同步任务清单与报价，请稍后核对。")}</span>
         {readOnly ? (
           <span className="shrink-0 text-[12px] font-medium text-warn">
-            等待编辑者确认…
+            {labelFor("等待编辑者确认…")}
           </span>
         ) : (
           <div className="flex items-center gap-1.5">
@@ -2629,7 +2635,7 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
               className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full border border-line-strong/80 bg-panel px-3 text-[12px] font-medium text-fg shadow-lm-sm transition hover:bg-control/75 disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
             >
               {rejectingRunId === runId && <Loader2 className="h-3 w-3 animate-spin" />}
-              <span>等待同步清单</span>
+              <span>{labelFor("等待同步清单")}</span>
             </button>
 
           </div>
@@ -2647,7 +2653,7 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
         <div className="flex min-w-0 items-center gap-1.5">
           <Clock className="h-3.5 w-3.5 shrink-0 text-warn" strokeWidth={1.75} />
           <span className="leading-snug font-semibold text-fg">
-            智能模式待确认（共 {pendingTasks.length} 项生成）
+            {labelFor("确认后生成（共")} {pendingTasks.length} {labelFor("项生成）")}
           </span>
         </div>
         {!readOnly && (
@@ -2667,10 +2673,10 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
                       : anyApprovedNotFlash
                         ? economyBlockedReasons.length > 0
                           ? `将兼容任务切换为 Flash 低成本模型（部分任务将保留当前模型：${economyBlockedReasons.join('；')}）`
-                          : '将所选兼容图片/视频切换为 Flash 低成本模型'
+                          : labelFor("将所选兼容图片/视频切换为 Flash 低成本模型")
                         : qualityBlockedReasons.length > 0
                           ? `将兼容任务切换为旗舰最高画质模型（部分任务将保留当前模型：${qualityBlockedReasons.join('；')}）`
-                          : '将所选兼容图片/视频切换为旗舰最高画质模型'
+                          : labelFor("将所选兼容图片/视频切换为旗舰最高画质模型")
                 }
                 className={`inline-flex items-center gap-1 rounded-[6px] border px-2 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50 ${
                   allBatchTierSwitchesBlocked ? 'cursor-not-allowed' : 'cursor-pointer'
@@ -2687,12 +2693,12 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
                 )}
                 <span>
                   {allEconomyDowngradesBlocked
-                    ? '调整所选为 Flash'
+                    ? labelFor("调整所选为 Flash")
                     : allQualityUpgradesBlocked
-                      ? '调整所选为旗舰'
+                      ? labelFor("调整所选为旗舰")
                       : anyApprovedNotFlash
-                        ? `调整所选 ${tierCount} 项为 Flash${batchTierDeltaCny < -0.005 ? ` (省 ¥${formatCostCny(Math.abs(batchTierDeltaCny))})` : ''}`
-                        : `调整所选 ${tierCount} 项为旗舰${batchTierDeltaCny > 0.005 ? ` (+¥${formatCostCny(batchTierDeltaCny)})` : ''}`}
+                        ? `${copy(`调整所选 ${tierCount} 项为 Flash`, `將 ${tierCount} 項改為 Flash`, `Use Flash for ${tierCount}`)}${batchTierDeltaCny < -0.005 ? ` (${copy('省','省','save')} ¥${formatCostCny(Math.abs(batchTierDeltaCny))})` : ''}`
+                        : `${copy(`调整所选 ${tierCount} 项为旗舰`, `將 ${tierCount} 項改為旗艦`, `Use flagship for ${tierCount}`)}${batchTierDeltaCny > 0.005 ? ` (+¥${formatCostCny(batchTierDeltaCny)})` : ''}`}
                 </span>
               </button>
             )}
@@ -2709,7 +2715,7 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
                 }}
                 className="shrink-0 text-[11px] font-medium text-fg-muted hover:text-fg disabled:opacity-50 cursor-pointer"
               >
-                {allSelectableChecked ? '全不选' : '全选'}
+                {allSelectableChecked ? labelFor("全不选") : labelFor("全选")}
               </button>
             )}
           </div>
@@ -2784,26 +2790,30 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
             <AlertTriangle className="h-3.5 w-3.5 shrink-0" strokeWidth={2} />
             <span className="truncate tabular-nums">
               {highCostApprovedCount > 0
-                ? `高消耗任务提醒（含 ${highCostApprovedCount} 项单次超 ¥${HIGH_COST_APPROVAL_THRESHOLD_CNY}）· 预计 ¥${formatCostCny(selectedTotalCny)}`
-                : `高消耗任务 · 本批预计 ¥${formatCostCny(selectedTotalCny)}`}
+                ? `${copy(`高消耗任务提醒（含 ${highCostApprovedCount} 项单次超 ¥${HIGH_COST_APPROVAL_THRESHOLD_CNY}）`,
+                    `高額任務（${highCostApprovedCount} 項超過 ¥${HIGH_COST_APPROVAL_THRESHOLD_CNY}）`,
+                    `High cost (${highCostApprovedCount} over ¥${HIGH_COST_APPROVAL_THRESHOLD_CNY})`)} · ${labelFor('约 ¥')}${formatCostCny(selectedTotalCny)}`
+                : `${labelFor('高消耗任务 · 预计 ¥')}${formatCostCny(selectedTotalCny)}`}
             </span>
           </span>
-          <span className="shrink-0 text-[10.5px] opacity-85">请核对时长与分辨率后确认</span>
+          <span className="shrink-0 text-[10.5px] opacity-85">{labelFor("请核对时长与分辨率后确认")}</span>
         </div>
       )}
 
       <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 pt-0.5">
         <span className="text-[11px] text-fg-muted tabular-nums">
           {selectedCount === 0
-            ? '当前未勾选任何节点'
+            ? labelFor("当前未勾选任何节点")
             : skippedTasks.length > 0
-              ? `已选 ${selectedCount} 项 · 跳过 ${skippedTasks.length} 项`
+              ? copy(`已选 ${selectedCount} 项 · 跳过 ${skippedTasks.length} 项`,
+                `已選 ${selectedCount} 項 · 略過 ${skippedTasks.length} 項`,
+                `${selectedCount} selected · ${skippedTasks.length} skipped`)
               : `已全选 ${selectedCount} 项`}
         </span>
 
         {readOnly ? (
           <span className="shrink-0 text-[12px] font-medium text-warn">
-            等待编辑者确认…
+            {labelFor("等待编辑者确认…")}
           </span>
         ) : (
           <div className="flex items-center gap-1.5">
@@ -2814,12 +2824,12 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
                 className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[8px] border border-line bg-control px-2.5 text-[12px] font-medium text-fg transition hover:border-line-strong hover:bg-hover disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
               >
                 {rejectingRunId === runId && <Loader2 className="h-3 w-3 animate-spin" />}
-                <span>全部跳过</span>
+                <span>{labelFor("全部跳过")}</span>
               </button>
             <button
               type="button"
               disabled={isBusy || invalidScript || showPreview || !selectedCount}
-              title={invalidScript ? '请修改朗读内容或取消勾选该任务' : undefined}
+              title={invalidScript ? labelFor("请修改朗读内容或取消勾选该任务") : undefined}
               onClick={() => {
                 if (!selectedCount) return;
                 const taskModelsPayload = collectApprovedTaskModels();
@@ -2845,12 +2855,12 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
               {isBusy && <Loader2 className="h-3 w-3 animate-spin" />}
               <span>
                 {selectedCount === 0
-                  ? '请选择任务'
+                  ? labelFor("请选择任务")
                   : approvingRunId === runId
-                    ? '确认中...'
+                    ? labelFor("确认中...")
                     : hasAnyPrice
-                      ? `批准所选 (${selectedCount} · 约 ¥${formatCostCny(selectedTotalCny)})`
-                      : `批准所选 (${selectedCount})`}
+                      ? `${copy('批准所选','核准所選','Approve selected')} (${selectedCount} · ${labelFor('约 ¥')}${formatCostCny(selectedTotalCny)})`
+                      : `${copy('批准所选','核准所選','Approve selected')} (${selectedCount})`}
               </span>
             </button>
           </div>
@@ -2883,7 +2893,7 @@ function getReadOnlyConfirmHint(kind: AgentConfirmKind): string {
   ) {
     return '当前画布为只读模式';
   }
-  return '等待编辑者确认…';
+  return labelFor("等待编辑者确认…");
 }
 
 function renderResultPreviewWithLinks(text: string): ReactNode {
@@ -3017,7 +3027,7 @@ function getConfirmCardMeta(conf: AgentConfirmItem) {
         Icon: Trash2,
         drawerTitle: title,
         floatingTitle: title,
-        confirmLabel: '确认删除',
+        confirmLabel: labelFor("确认删除"),
         isDanger: true,
       };
     }
@@ -3039,7 +3049,7 @@ function McpArgumentsPreviewBlock({ conf }: { conf: AgentConfirmItem }) {
             className="inline-flex items-center gap-1 text-[11px] font-medium text-fg-muted hover:text-fg cursor-pointer"
           >
             {open ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
-            <span>{open ? '收起调用参数' : '查看调用参数 JSON'}</span>
+            <span>{open ? labelFor("收起调用参数") : labelFor("查看调用参数 JSON")}</span>
           </button>
           {open && (
             <pre className="mt-1 max-h-36 overflow-auto rounded-[8px] border border-line bg-control/60 p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all text-fg-muted">
@@ -3127,12 +3137,12 @@ function ConfirmTargetChips({
         <span
           className={`inline-flex items-center rounded-[5px] border border-accent/25 bg-accent/10 px-1.5 py-0.5 ${badgeSizeCls} font-medium text-accent`}
         >
-          个人连接器
+          {labelFor("个人连接器")}
         </span>
         <span
           className={`inline-flex items-center rounded-[5px] border border-warn/30 bg-warn/10 px-1.5 py-0.5 ${badgeSizeCls} font-medium text-warn`}
         >
-          外部写入
+          {labelFor("外部写入")}
         </span>
         {conf.connectorSlug && (
           <span
@@ -3254,11 +3264,11 @@ export const DrawerDeleteConfirmationCards = memo(function DrawerDeleteConfirmat
                 >
                   {conf.status === 'approved'
                     ? conf.kind === 'mcp_tool_call'
-                      ? '已确认执行'
-                      : '已确认删除'
+                      ? labelFor("已确认执行")
+                      : labelFor("已确认删除")
                     : conf.status === 'cancelled'
-                      ? '已自动取消'
-                      : '已取消'}
+                      ? labelFor("已自动取消")
+                      : labelFor("已取消")}
                 </span>
               </div>
               {showResultPreview && conf.resultPreview && (
@@ -3332,7 +3342,7 @@ export const DrawerDeleteConfirmationCards = memo(function DrawerDeleteConfirmat
                           onClick={() => onConfirmRequest(conf.runId, conf.requestId, false)}
                           className="h-7 rounded-[8px] border border-line bg-control px-3 text-[12px] font-medium text-fg transition hover:border-line-strong hover:bg-hover disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
                         >
-                          取消
+                          {labelFor("取消")}
                         </button>
                         <button
                           type="button"
@@ -3460,7 +3470,7 @@ export const FloatingDeleteConfirmationCards = memo(function FloatingDeleteConfi
                       onClick={() => onConfirmDelete(conf.runId, conf.requestId, false)}
                       className="h-8 rounded-[8px] border border-line bg-control px-2.5 text-[12px] font-medium text-fg transition hover:border-line-strong hover:bg-hover disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
                     >
-                      取消
+                      {labelFor("取消")}
                     </button>
                     <button
                       type="button"
@@ -3510,6 +3520,7 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
   onReject: (runId: string, taskIds: string[]) => void;
   readOnly?: boolean;
 }) {
+  const copy = useCopy();
   const floatingIsBusy = approvingRunId === approvalRunId || rejectingRunId === approvalRunId;
   const [openSettingsTaskId, setOpenSettingsTaskId] = useState<string | null>(null);
 
@@ -3572,8 +3583,8 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
         <Clock className="h-3.5 w-3.5 animate-pulse text-warn" strokeWidth={1.75} />
         <span>
           {readOnly
-            ? `待编辑者确认生成（${itemCount} 项）`
-            : `待确认生成（${itemCount} 项${hasPrice ? ` · 约 ¥${formatCostCny(totalEstCny)}` : ''}）`}
+            ? `${labelFor('等待编辑者确认…')} (${itemCount})`
+            : `${copy('待确认生成','待確認生成','Awaiting approval')} (${itemCount}${hasPrice ? ` · ${labelFor('约 ¥')}${formatCostCny(totalEstCny)}` : ''})`}
         </span>
       </button>
     );
@@ -3588,14 +3599,14 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
         <div className="flex min-w-0 flex-1 items-start gap-2">
           <HelpCircle className="mt-0.5 h-4 w-4 shrink-0 text-warn" strokeWidth={1.75} />
           <span className="leading-snug text-[13px] font-semibold text-fg tabular-nums">
-            智能模式待确认（{itemCount} 项生成节点已就绪
-            {skippedTasks.length > 0 ? ` · ${skippedTasks.length} 项跳过` : ''}
-            {hasPrice ? ` · 约 ¥${formatCostCny(totalEstCny)}` : ''}）
+            {labelFor("确认后生成（")}{itemCount} {labelFor("项生成节点已就绪")}
+            {skippedTasks.length > 0 ? ` · ${skippedTasks.length} ${copy('项跳过','項略過','skipped')}` : ''}
+            {hasPrice ? ` · ${labelFor('约 ¥')}${formatCostCny(totalEstCny)}` : ''}{copy('）','）',')')}
           </span>
         </div>
         <button
           type="button"
-          title="收起为提示条"
+          title={labelFor("收起为提示条")}
           onClick={() => setMinimized(true)}
           className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-fg-muted hover:bg-control hover:text-fg cursor-pointer"
         >
@@ -3689,11 +3700,13 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
             <AlertTriangle className="h-3.5 w-3.5 shrink-0" strokeWidth={2} />
             <span className="truncate tabular-nums">
               {floatingHighCostCount > 0
-                ? `高消耗任务提醒（含 ${floatingHighCostCount} 项单次超 ¥${HIGH_COST_APPROVAL_THRESHOLD_CNY}）· 预计 ¥${formatCostCny(totalEstCny)}`
-                : `高消耗任务 · 本批预计 ¥${formatCostCny(totalEstCny)}`}
+                ? `${copy(`高消耗任务提醒（含 ${floatingHighCostCount} 项单次超 ¥${HIGH_COST_APPROVAL_THRESHOLD_CNY}）`,
+                    `高額任務（${floatingHighCostCount} 項超過 ¥${HIGH_COST_APPROVAL_THRESHOLD_CNY}）`,
+                    `High cost (${floatingHighCostCount} over ¥${HIGH_COST_APPROVAL_THRESHOLD_CNY})`)} · ${labelFor('约 ¥')}${formatCostCny(totalEstCny)}`
+                : `${labelFor('高消耗任务 · 预计 ¥')}${formatCostCny(totalEstCny)}`}
             </span>
           </span>
-          <span className="shrink-0 text-[10.5px] opacity-85">请核对时长与分辨率后确认</span>
+          <span className="shrink-0 text-[10.5px] opacity-85">{labelFor("请核对时长与分辨率后确认")}</span>
         </div>
       )}
 
@@ -3704,7 +3717,7 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
             onClick={onOpenDrawer}
             className="inline-flex items-center gap-1 rounded-[6px] px-2 py-1 text-[12px] font-medium text-fg-muted hover:bg-control hover:text-fg cursor-pointer"
           >
-            <span>{readOnly ? '查看详情' : '分节点勾选/改模'}</span>
+            <span>{readOnly ? labelFor("查看详情") : labelFor("分节点勾选/改模")}</span>
             <ArrowUpRight className="h-3.5 w-3.5" strokeWidth={1.75} />
           </button>
           {!readOnly && switchableFloating.length > 0 && (
@@ -3722,10 +3735,10 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
                     : floatingAnyNotFlash
                       ? floatingEconomyBlockedReasons.length > 0
                         ? `将兼容任务切换为 Flash 低成本模型（部分任务将保留当前模型：${floatingEconomyBlockedReasons.join('；')}）`
-                        : '将所选兼容图片/视频切换为 Flash 低成本模型'
+                        : labelFor("将所选兼容图片/视频切换为 Flash 低成本模型")
                       : floatingQualityBlockedReasons.length > 0
                         ? `将兼容任务切换为旗舰最高画质模型（部分任务将保留当前模型：${floatingQualityBlockedReasons.join('；')}）`
-                        : '将所选兼容图片/视频切换为旗舰最高画质模型'
+                        : labelFor("将所选兼容图片/视频切换为旗舰最高画质模型")
               }
               className={`inline-flex items-center gap-1 rounded-[6px] border px-2 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50 tabular-nums ${
                 floatingAllBatchBlocked ? 'cursor-not-allowed' : 'cursor-pointer'
@@ -3742,12 +3755,12 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
               )}
               <span>
                 {floatingAllEconomyBlocked
-                  ? '调整所选为 Flash'
+                  ? labelFor("调整所选为 Flash")
                   : floatingAllQualityBlocked
-                    ? '调整所选为旗舰'
+                    ? labelFor("调整所选为旗舰")
                     : floatingAnyNotFlash
-                      ? `调整所选 ${tierCount} 项为 Flash${floatingDeltaCny < -0.005 ? ` (省 ¥${formatCostCny(Math.abs(floatingDeltaCny))})` : ''}`
-                      : `调整所选 ${tierCount} 项为旗舰${floatingDeltaCny > 0.005 ? ` (+¥${formatCostCny(floatingDeltaCny)})` : ''}`}
+                      ? `${copy(`调整所选 ${tierCount} 项为 Flash`, `將 ${tierCount} 項改為 Flash`, `Use Flash for ${tierCount}`)}${floatingDeltaCny < -0.005 ? ` (${copy('省','省','save')} ¥${formatCostCny(Math.abs(floatingDeltaCny))})` : ''}`
+                      : `${copy(`调整所选 ${tierCount} 项为旗舰`, `將 ${tierCount} 項改為旗艦`, `Use flagship for ${tierCount}`)}${floatingDeltaCny > 0.005 ? ` (+¥${formatCostCny(floatingDeltaCny)})` : ''}`}
               </span>
             </button>
           )}
@@ -3755,7 +3768,7 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
 
         {readOnly ? (
           <span className="rounded-[8px] bg-warn/12 px-3 py-1.5 text-[12px] font-medium text-warn">
-            等待编辑者确认…
+            {labelFor("等待编辑者确认…")}
           </span>
         ) : (
           <div className="flex items-center gap-2">
@@ -3766,12 +3779,12 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
               className="inline-flex h-8 items-center gap-1 rounded-[8px] border border-line bg-control px-3 text-[12px] font-medium text-fg transition hover:border-line-strong hover:bg-hover disabled:opacity-50 cursor-pointer"
             >
               {rejectingRunId === approvalRunId && <Loader2 className="h-3 w-3 animate-spin" />}
-              <span>{approvedTasks.length ? '跳过生成' : '全部跳过'}</span>
+              <span>{approvedTasks.length ? labelFor("跳过生成") : labelFor("全部跳过")}</span>
             </button>
             <button
               type="button"
               disabled={floatingIsBusy || invalidScript || showPreview || !approvedTasks.length}
-              title={invalidScript ? '请修改朗读内容或取消勾选该任务' : undefined}
+              title={invalidScript ? labelFor("请修改朗读内容或取消勾选该任务") : undefined}
               onClick={() => {
                 const taskModelsPayload = collectApprovedTaskModels();
                 const taskParamsPayload = collectApprovedTaskParams();
@@ -3793,17 +3806,17 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
                 <Loader2 className="h-3 w-3 animate-spin" />
               )}
               <span>
-                {!pendingTasks.length ? "等待同步清单" : noSelection
-                  ? '请选择任务'
+                {!pendingTasks.length ? labelFor("等待同步清单") : noSelection
+                  ? labelFor("请选择任务")
                   : approvingRunId === approvalRunId
-                    ? '启动中...'
+                    ? labelFor("启动中...")
                     : hasPrice
                       ? skippedTasks.length > 0
-                        ? `批准可用 (${itemCount} · 约 ¥${formatCostCny(totalEstCny)})`
-                        : `全部生成 (约 ¥${formatCostCny(totalEstCny)})`
+                        ? `${copy('批准可用','核准可用','Approve available')} (${itemCount} · ${labelFor('约 ¥')}${formatCostCny(totalEstCny)})`
+                        : `${labelFor('全部生成')} (${labelFor('约 ¥')}${formatCostCny(totalEstCny)})`
                       : skippedTasks.length > 0
-                        ? `批准可用 (${itemCount})`
-                        : '全部生成'}
+                        ? `${copy('批准可用','核准可用','Approve available')} (${itemCount})`
+                        : labelFor("全部生成")}
               </span>
             </button>
           </div>

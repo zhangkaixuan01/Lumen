@@ -1,3 +1,5 @@
+import { labelFor } from '@/lib/profileLabels';
+import { useCopy } from '@/lib/localeText';
 import { useProviderCheck } from './useProviderCheck';
 import { type CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -25,8 +27,6 @@ import {
 } from '@/api/settings';
 import { deleteVoiceCloneApi, listVoiceClonesApi, type VoiceCloneRecord } from '@/api/voiceClones';
 import {
-  type AgentModelSpec,
-  DEFAULT_AGENT_MODEL,
   isAgentProviderConfigured,
   isVolcengineAgentModel,
 } from '@/config/agentPreferences';
@@ -73,38 +73,38 @@ const PROVIDER_FIELDS: readonly ProviderFieldMeta[] = [
   {
     key: 'deepseek_api_key',
     title: 'DeepSeek',
-    subtitle: 'Agent 推理与规划主脑（Flash / V4 Pro）',
-    placeholder: '粘贴 DeepSeek API Key (sk-...)',
+    get subtitle() { return labelFor("Agent 推理与规划主脑（Flash / V4 Pro）"); },
+    get placeholder() { return labelFor("粘贴 DeepSeek API Key (sk-...)"); },
     apiKeyUrl: 'https://platform.deepseek.com/api_keys',
-    apiKeyLinkLabel: '获取 Key',
+    get apiKeyLinkLabel() { return labelFor("获取 Key"); },
   },
   {
     key: 'volcengine_ark_api_key',
-    title: '火山方舟',
-    subtitle: 'Volcengine Ark · Seed Evolving 主脑 / 图像 / 视频 2.6 / 音频 1.5',
-    tip: '首次使用需在「开通管理」启用对应模型',
-    placeholder: '粘贴火山方舟 API Key',
+    get title() { return labelFor("火山方舟"); },
+    get subtitle() { return labelFor("Volcengine Ark · Seed Evolving 主脑 / 图像 / 视频 2.6 / 音频 1.5"); },
+    get tip() { return labelFor("首次使用需在「开通管理」启用对应模型"); },
+    get placeholder() { return labelFor("粘贴火山方舟 API Key"); },
     apiKeyUrl: 'https://console.volcengine.com/ark/region:ark+cn-beijing/apiKey',
-    apiKeyLinkLabel: '获取 Key',
+    get apiKeyLinkLabel() { return labelFor("获取 Key"); },
     secondaryUrl: 'https://console.volcengine.com/ark/region:ark+cn-beijing/openManagement',
-    secondaryLinkLabel: '开通管理',
+    get secondaryLinkLabel() { return labelFor("开通管理"); },
   },
   {
     key: 'volcengine_speech_api_key',
-    title: '火山语音',
-    subtitle: 'Volcengine Speech · 音频 1.0、语音识别与 ICL 2.0 声音复刻',
-    tip: '未配置时自动启用多模态语音识别兜底；支持展开配置 ICL 2.0 复刻槽位',
-    placeholder: '粘贴火山语音 API Key',
+    get title() { return labelFor("火山语音"); },
+    get subtitle() { return labelFor("Volcengine Speech · 音频 1.0、语音识别与 ICL 2.0 声音复刻"); },
+    get tip() { return labelFor("未配置时自动启用多模态语音识别兜底；支持展开配置 ICL 2.0 复刻槽位"); },
+    get placeholder() { return labelFor("粘贴火山语音 API Key"); },
     apiKeyUrl: 'https://console.volcengine.com/speech/new/setting/apikeys',
-    apiKeyLinkLabel: '获取 Key',
+    get apiKeyLinkLabel() { return labelFor("获取 Key"); },
   },
 ];
 
 type KlingAuthMode = 'api_key' | 'ak_sk';
 
 const KLING_AUTH_MODE_OPTIONS: readonly SegmentedOption<KlingAuthMode>[] = [
-  { value: 'api_key', label: '单一 API Key' },
-  { value: 'ak_sk', label: 'AK + SK 双密钥 JWT' },
+  { value: 'api_key', get label() { return labelFor("单一 API Key"); } },
+  { value: 'ak_sk', get label() { return labelFor("AK + SK 双密钥 JWT"); } },
 ];
 
 const ALL_PROVIDER_SETTING_KEYS: readonly ProviderSettingKey[] = [
@@ -144,13 +144,13 @@ export function ProvidersSection({
   const {
     result: balance, loading: balanceLoading, error: balanceError,
     setError: setBalanceError, run: loadBalance, invalidate: resetBalance,
-  } = useProviderCheck(fetchDeepSeekBalanceApi, '查询余额失败', [
+  } = useProviderCheck(fetchDeepSeekBalanceApi, labelFor("查询余额失败"), [
     data, drafts.deepseek_api_key, cleared.has('deepseek_api_key'),
   ]);
   const {
     result: modelCheck, loading: checkLoading, error: checkError,
     setError: setCheckError, run: runVolcengineModelCheck, invalidate: resetArk,
-  } = useProviderCheck(checkVolcengineModelsApi, '检测模型开通状态失败', [
+  } = useProviderCheck(checkVolcengineModelsApi, labelFor("检测模型开通状态失败"), [
     data?.ark_enabled, drafts.volcengine_ark_api_key, cleared.has('volcengine_ark_api_key'),
   ]);
   const {
@@ -158,7 +158,7 @@ export function ProvidersSection({
     setError: setDashCheckError, run: runDashScopeCheck, invalidate: resetDash,
   } = useProviderCheck(
     (apiKey?: string, endpoint?: string) => checkDashScopeConnectionApi({ apiKey, endpoint }),
-    '检测阿里云百炼连通状态失败',
+    labelFor("检测阿里云百炼连通状态失败"),
     [data?.dashscope_enabled, data?.dashscope_audio_enabled, drafts.dashscope_api_key,
       drafts.dashscope_endpoint, cleared.has('dashscope_api_key'), cleared.has('dashscope_endpoint')],
   );
@@ -167,13 +167,13 @@ export function ProvidersSection({
     setError: setMinimaxCheckError, run: runMinimaxCheck, invalidate: resetMinimax,
   } = useProviderCheck(
     (apiKey?: string) => checkMinimaxConnectionApi(apiKey ? { apiKey } : {}),
-    '检测 MiniMax 连通状态失败',
+    labelFor("检测 MiniMax 连通状态失败"),
     [data?.fields?.minimax_api_key?.configured, drafts.minimax_api_key, cleared.has('minimax_api_key')],
   );
   const {
     result: klingCheck, loading: klingCheckLoading, error: klingCheckError,
     setError: setKlingCheckError, run: runKlingCheck, invalidate: resetKling,
-  } = useProviderCheck(checkKlingConnectionApi, '检测快手可灵连通状态失败', [
+  } = useProviderCheck(checkKlingConnectionApi, labelFor("检测快手可灵连通状态失败"), [
     klingAuthMode, drafts.kling_api_key, drafts.kling_access_key, drafts.kling_secret_key,
     cleared.has('kling_api_key'), cleared.has('kling_access_key'), cleared.has('kling_secret_key'),
   ]);
@@ -195,6 +195,8 @@ export function ProvidersSection({
   const [playingCloneId, setPlayingCloneId] = useState<string | null>(null);
   const cloneAudioRef = useRef<HTMLAudioElement | null>(null);
 
+  const copy = useCopy();
+  const [showAllProviders, setShowAllProviders] = useState(false);
   const pendingByokAction = useRuntimeStore((s) => s.pendingByokAction);
   const currentAgentModel = usePreferencesStore((s) => s.agentModel);
 
@@ -262,7 +264,7 @@ export function ProvidersSection({
       setVoiceClones(list.filter((r) => r.status !== 'deleted'));
     } catch (err) {
       if (seq !== voiceClonesReqSeqRef.current) return;
-      setVoiceClonesError(err instanceof Error ? err.message : '加载复刻音色列表失败');
+      setVoiceClonesError(err instanceof Error ? err.message : labelFor("加载复刻音色列表失败"));
     } finally {
       if (seq === voiceClonesReqSeqRef.current) {
         setVoiceClonesLoading(false);
@@ -331,7 +333,6 @@ export function ProvidersSection({
   const applyLoaded = useCallback(
     (
       next: ProviderSettingsData,
-      opts?: { fromSave?: boolean; savedKeys?: ReadonlySet<ProviderSettingKey> },
     ) => {
       setData(next);
       setDrafts({});
@@ -350,35 +351,8 @@ export function ProvidersSection({
         usePreferencesStore.getState().syncAgentModelForProviderStatus(nextStatus);
       }
 
-      if (hasPendingByok) {
-        const activeBrain = usePreferencesStore.getState().agentModel;
-        const selectedBrainReady = isAgentProviderConfigured(activeBrain, nextStatus);
-        let effectiveBrain: AgentModelSpec | null = null;
-        if (selectedBrainReady) {
-          effectiveBrain = activeBrain;
-        } else if (opts?.fromSave) {
-          if (opts.savedKeys?.has('volcengine_ark_api_key') && nextStatus.arkEnabled) {
-            effectiveBrain = 'volcengine:doubao-seed-evolving';
-            usePreferencesStore.getState().setAgentModel(effectiveBrain);
-          } else if (opts.savedKeys?.has('deepseek_api_key') && nextStatus.deepseekEnabled) {
-            effectiveBrain = DEFAULT_AGENT_MODEL;
-            usePreferencesStore.getState().setAgentModel(effectiveBrain);
-          }
-        }
-        if (effectiveBrain) {
-          const pending = useRuntimeStore.getState().consumePendingByokAction();
-          if (pending) {
-            closeModal({ keepPendingByok: true });
-            const readyLabel = isVolcengineAgentModel(effectiveBrain) ? '火山方舟' : 'DeepSeek';
-            useRuntimeStore
-              .getState()
-              .showToast(`${readyLabel} 服务已就绪，正在继续执行创作指令…`, 'success');
-            void pending();
-          }
-        }
-      }
     },
-    [closeModal],
+    [],
   );
 
   useEffect(() => {
@@ -389,7 +363,7 @@ export function ProvidersSection({
         if (!cancelled) applyLoaded(res);
       })
       .catch((err) => {
-        if (!cancelled) setLoadError(err instanceof Error ? err.message : '加载模型服务配置失败');
+        if (!cancelled) setLoadError(err instanceof Error ? err.message : labelFor("加载模型服务配置失败"));
       });
     void loadVoiceClones();
     return () => {
@@ -468,9 +442,8 @@ export function ProvidersSection({
     if ('kling_api_key' in patch || 'kling_access_key' in patch || 'kling_secret_key' in patch) {
       resetKling();
     }
-    const savedKeys = new Set(Object.keys(patch) as ProviderSettingKey[]);
     const next = await updateProviderSettingsApi(patch);
-    applyLoaded(next, { fromSave: true, savedKeys });
+    applyLoaded(next);
   }, [drafts, cleared, applyLoaded, data, klingAuthMode, resetBalance, resetArk, resetDash, resetKling, resetMinimax]);
 
   const canSave = Boolean(data) && !loadError;
@@ -503,7 +476,7 @@ export function ProvidersSection({
             setReloadTick((n) => n + 1);
           }}
         >
-          重试
+          {labelFor("重试")}
         </Button>
       </div>
     );
@@ -564,7 +537,7 @@ export function ProvidersSection({
                 <span className="text-[14px] font-semibold text-fg">{f.title}</span>
                 {f.tip && <HelpTip label={f.tip} />}
                 <Badge tone={draftVal.trim() ? 'warn' : configured ? 'ok' : isCleared ? 'danger' : 'neutral'}>
-                  {draftVal.trim() ? '待保存' : configured ? '已配置' : isCleared ? '待清除' : '未配置'}
+                  {draftVal.trim() ? labelFor("待保存") : configured ? labelFor("已配置") : isCleared ? labelFor("待清除") : labelFor("未配置")}
                 </Badge>
               </div>
               <div className="mt-0.5 text-[11px] text-fg-faint">{f.subtitle}</div>
@@ -605,7 +578,7 @@ export function ProvidersSection({
                   onClick={() => toggleSet(setCleared, f.key, false)}
                   className="text-accent hover:underline cursor-pointer"
                 >
-                  撤销清除
+                  {labelFor("撤销清除")}
                 </button>
               ) : undefined
             }
@@ -665,7 +638,7 @@ export function ProvidersSection({
                   }}
                   placeholder={
                     isCleared
-                      ? '点击右下角保存后将删除你的 Key'
+                      ? labelFor("点击右下角保存后将删除你的 Key")
                       : st?.configured
                         ? `已配置 ${st.value}（留空保持不变）`
                         : f.placeholder
@@ -674,7 +647,7 @@ export function ProvidersSection({
                 />
                 <button
                   type="button"
-                  title={isRevealed ? '隐藏密钥' : '显示密钥'}
+                  title={isRevealed ? labelFor("隐藏密钥") : labelFor("显示密钥")}
                   onClick={() => toggleSet(setRevealed, f.key, !isRevealed)}
                   className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded-[6px] p-1 text-fg-faint hover:bg-hover hover:text-fg cursor-pointer"
                 >
@@ -705,7 +678,7 @@ export function ProvidersSection({
                     void loadBalance(draftKey || undefined);
                   }}
                 >
-                  {balanceLoading ? '查询中' : balance ? '刷新余额' : '查询余额'}
+                  {balanceLoading ? labelFor("查询中") : balance ? labelFor("刷新余额") : labelFor("查询余额")}
                 </Button>
               )}
 
@@ -728,7 +701,7 @@ export function ProvidersSection({
                     void runVolcengineModelCheck(draftKey || undefined);
                   }}
                 >
-                  {checkLoading ? '检测中' : modelCheck ? '重新检测' : '检测模型开通'}
+                  {checkLoading ? labelFor("检测中") : modelCheck ? labelFor("重新检测") : labelFor("检测模型开通")}
                 </Button>
               )}
 
@@ -736,7 +709,7 @@ export function ProvidersSection({
                 <IconButton
                   tone="danger"
                   size="md"
-                  title={st?.configured && !isCleared ? '清除已保存的 Key' : '清空输入'}
+                  title={st?.configured && !isCleared ? labelFor("清除已保存的 Key") : labelFor("清空输入")}
                   onClick={() => {
                     if (st?.configured && !isCleared) {
                       toggleSet(setCleared, f.key, true);
@@ -786,7 +759,7 @@ export function ProvidersSection({
                       <span className="truncate">ICL 2.0 声音复刻槽位与训练凭据（可选）</span>
                       {hasAnyIclConfigured && (
                         <Badge tone="ok" className="shrink-0">
-                          已配置
+                          {labelFor("已配置")}
                         </Badge>
                       )}
                     </span>
@@ -816,7 +789,7 @@ export function ProvidersSection({
                             onClick={() => toggleSet(setCleared, 'volcengine_icl_speaker_id', false)}
                             className="text-accent hover:underline cursor-pointer"
                           >
-                            撤销清除
+                            {labelFor("撤销清除")}
                           </button>
                         ) : undefined
                       }
@@ -843,7 +816,7 @@ export function ProvidersSection({
                           }}
                           placeholder={
                             spkCleared
-                              ? '点击保存后将清除'
+                              ? labelFor("点击保存后将清除")
                               : spkSt?.configured
                                 ? `已配置 ${spkSt.value}（留空保持不变）`
                                 : 'S_xxxxxxxx'
@@ -854,7 +827,7 @@ export function ProvidersSection({
                           <IconButton
                             tone="danger"
                             size="sm"
-                            title={spkSt?.configured && !spkCleared ? '清除已保存槽位' : '清空输入'}
+                            title={spkSt?.configured && !spkCleared ? '清除已保存槽位' : labelFor("清空输入")}
                             onClick={() => {
                               if (spkSt?.configured && !spkCleared) {
                                 toggleSet(setCleared, 'volcengine_icl_speaker_id', true);
@@ -877,7 +850,7 @@ export function ProvidersSection({
                             onClick={() => toggleSet(setCleared, 'volcengine_speech_app_id', false)}
                             className="text-accent hover:underline cursor-pointer"
                           >
-                            撤销清除
+                            {labelFor("撤销清除")}
                           </button>
                         ) : undefined
                       }
@@ -904,7 +877,7 @@ export function ProvidersSection({
                           }}
                           placeholder={
                             appIdCleared
-                              ? '点击保存后将清除'
+                              ? labelFor("点击保存后将清除")
                               : appIdSt?.configured
                                 ? `已配置 ${appIdSt.value}（留空保持不变）`
                                 : '粘贴火山语音控制台 App ID'
@@ -915,7 +888,7 @@ export function ProvidersSection({
                           <IconButton
                             tone="danger"
                             size="sm"
-                            title={appIdSt?.configured && !appIdCleared ? '清除已保存 App ID' : '清空输入'}
+                            title={appIdSt?.configured && !appIdCleared ? '清除已保存 App ID' : labelFor("清空输入")}
                             onClick={() => {
                               if (appIdSt?.configured && !appIdCleared) {
                                 toggleSet(setCleared, 'volcengine_speech_app_id', true);
@@ -940,7 +913,7 @@ export function ProvidersSection({
                             }
                             className="text-accent hover:underline cursor-pointer"
                           >
-                            撤销清除
+                            {labelFor("撤销清除")}
                           </button>
                         ) : undefined
                       }
@@ -989,7 +962,7 @@ export function ProvidersSection({
                             }}
                             placeholder={
                               tokenCleared
-                                ? '点击保存后将清除'
+                                ? labelFor("点击保存后将清除")
                                 : tokenSt?.configured
                                   ? `已配置 ${tokenSt.value}（留空保持不变）`
                                   : '粘贴火山语音 Access Token'
@@ -1019,7 +992,7 @@ export function ProvidersSection({
                             title={
                               tokenSt?.configured && !tokenCleared
                                 ? '清除已保存 Access Token'
-                                : '清空输入'
+                                : labelFor("清空输入")
                             }
                             onClick={() => {
                               if (tokenSt?.configured && !tokenCleared) {
@@ -1237,24 +1210,38 @@ export function ProvidersSection({
   const statusColor = (edited: boolean, configured: boolean) =>
     edited ? 'var(--lm-warn)' : configured ? 'var(--lm-ok)' : 'var(--lm-fg-faint)';
   const draftLabel = (result: unknown, loading: boolean, error: string, removing: boolean) =>
-    removing ? '待保存 · 清除配置' : loading ? '未保存 · 检测中' : result || error ? '未保存 · 请查看检测结果' : '配置已修改 · 请重新检测';
+    removing ? labelFor("待保存 · 清除配置") : loading ? labelFor("未保存 · 检测中") : result || error ? labelFor("未保存 · 请查看检测结果") : labelFor("配置已修改 · 请重新检测");
 
   return (
     <div className="space-y-4">
-      {/* Pending Cold-Start BYOK Relay Banner */}
-      {Boolean(pendingByokAction) && !selectedBrainReady && (
-        <div className="flex items-center gap-2.5 rounded-[12px] border border-accent/35 bg-accent-soft px-4 py-2.5 text-[13px] font-medium text-fg">
-          <KeyRound className="h-4 w-4 shrink-0 text-accent" />
-          <span>
-            {isVolcengineAgentModel(currentAgentModel)
-              ? '已暂存你刚才提交的创作指令，填写并保存火山方舟 API Key 后将自动继续执行。'
-              : !mappedStatus.deepseekEnabled && !mappedStatus.arkEnabled
-                ? '已暂存你刚才提交的创作指令，填写并保存 DeepSeek 或火山方舟 API Key 后将自动继续执行。'
-                : '已暂存你刚才提交的创作指令，填写并保存 DeepSeek API Key 后将自动继续执行。'}
-          </span>
+      {pendingByokAction && <>
+        <div className="space-y-2 rounded-[12px] border border-accent/35 bg-accent-soft p-4 text-[13px] text-fg">
+          <p className="font-semibold">
+            {copy('本次 Agent 只需','本次 Agent 只需','This Agent needs only')} {isVolcengineAgentModel(currentAgentModel) ? 'Volcengine Ark' : 'DeepSeek'}
+          </p>
+          <p>{copy('保存后由你确认是否继续。媒体生成按实际任务另行配置。上传、整理、裁剪和修剪无需模型密钥。',
+            '儲存後由你確認是否繼續。媒體生成依任務另行設定。上傳、整理、裁剪和修剪無需模型金鑰。',
+            'You decide when to continue after saving. Media generation may need other services. Import, organize, crop and trim without model keys.')}</p>
+          <div className="flex flex-wrap gap-3">
+            {selectedBrainReady && <button type="button" className="font-semibold text-accent disabled:opacity-50" disabled={isDirty}
+              onClick={() => {
+                const rt = useRuntimeStore.getState();
+                if (rt.pendingByokAction !== pendingByokAction || isDirty ||
+                    !rt.providerStatus.loaded || !isAgentProviderConfigured(currentAgentModel, rt.providerStatus)) return;
+                const pending = rt.consumePendingByokAction();
+                if (pending) { closeModal({ keepPendingByok: true }); void pending(); }
+              }}>{copy('继续本次创作','繼續本次創作','Continue creation')}</button>}
+            <button type="button" className="underline disabled:opacity-50" disabled={isDirty}
+              onClick={() => closeModal()}>{copy('稍后配置，返回创作','稍後設定，返回創作','Back to editing')}</button>
+          </div>
         </div>
-      )}
-
+        {!showAllProviders && renderProviderCard(isVolcengineAgentModel(currentAgentModel) ? arkMeta : deepseekMeta)}
+        <button type="button" className="text-sm text-accent" aria-expanded={showAllProviders}
+          onClick={() => setShowAllProviders(v => !v)}>
+          {showAllProviders ? copy('只看本次所需','只看本次所需','Show required service') : copy('查看其他可选服务','查看其他可選服務','Show optional services')}
+        </button>
+      </>}
+      {(!pendingByokAction || showAllProviders) && <>
       {/* Crisp Connection Status Header Strip (6 Providers) */}
       <div className="grid grid-cols-1 gap-3 rounded-[12px] border border-line bg-panel px-4 py-3 sm:grid-cols-2 lg:grid-cols-3">
         <div className="flex items-center gap-2.5">
@@ -1274,8 +1261,8 @@ export function ProvidersSection({
                   ? `已连接 · 余额 ${primarySym}${primaryBalance.total_balance}`
                   : '已连接 · 主脑就绪'
                 : data.ark_enabled
-                  ? '未配置 · 可用火山主脑'
-                  : '未配置'}
+                  ? labelFor("未配置 · 可用火山主脑")
+                  : labelFor("未配置")}
             </div>
           </div>
         </div>
@@ -1288,7 +1275,7 @@ export function ProvidersSection({
             }}
           />
           <div className="min-w-0">
-            <div className="text-[12px] font-semibold text-fg">火山方舟</div>
+            <div className="text-[12px] font-semibold text-fg">{labelFor("火山方舟")}</div>
             <div className="truncate text-[11px] text-fg-faint tabular-nums">
               {arkEdited
                 ? draftLabel(modelCheck, checkLoading, checkError, cleared.has('volcengine_ark_api_key'))
@@ -1296,7 +1283,7 @@ export function ProvidersSection({
                 ? modelCheck
                   ? `${arkAvailableCount} / ${modelCheck.models.length} 个模型已开通`
                   : '已连接 · 全模态与主脑就绪'
-                : '未配置'}
+                : labelFor("未配置")}
             </div>
           </div>
         </div>
@@ -1319,8 +1306,8 @@ export function ProvidersSection({
                 : dashKeyReady
                   ? '基础能力就绪 · 补专属域名可解锁 HappyWan'
                   : data.fields.dashscope_endpoint?.configured
-                    ? '配置未完整 · 请补齐 API Key'
-                    : '未配置 · 可选'}
+                    ? labelFor("配置未完整 · 请补齐 API Key")
+                    : labelFor("未配置 · 可选")}
             </div>
           </div>
         </div>
@@ -1337,7 +1324,7 @@ export function ProvidersSection({
             <div className="truncate text-[11px] text-fg-faint">
               {minimaxEdited
                 ? draftLabel(minimaxCheck, minimaxCheckLoading, minimaxCheckError, cleared.has('minimax_api_key'))
-                : minimaxReady ? '已连接 · 语音/配乐/海螺视频就绪' : '未配置 · 可选'}
+                : minimaxReady ? '已连接 · 语音/配乐/海螺视频就绪' : labelFor("未配置 · 可选")}
             </div>
           </div>
         </div>
@@ -1354,7 +1341,7 @@ export function ProvidersSection({
             <div className="truncate text-[11px] text-fg-faint">
               {klingEdited
                 ? draftLabel(klingCheck, klingCheckLoading, klingCheckError, cleared.has('kling_api_key') || cleared.has('kling_access_key'))
-                : klingReady ? '已连接 · Kling 3.0 / 4.5 就绪' : '未配置 · 可选'}
+                : klingReady ? '已连接 · Kling 3.0 / 4.5 就绪' : labelFor("未配置 · 可选")}
             </div>
           </div>
         </div>
@@ -1367,13 +1354,13 @@ export function ProvidersSection({
             }}
           />
           <div className="min-w-0">
-            <div className="text-[12px] font-semibold text-fg">火山语音</div>
+            <div className="text-[12px] font-semibold text-fg">{labelFor("火山语音")}</div>
             <div className="truncate text-[11px] text-fg-faint">
               {data.speech_enabled
                 ? '已连接'
                 : data.deepseek_enabled || data.ark_enabled || dashKeyReady
                   ? '未配置 · 已启用语音兜底'
-                  : '未配置 · 可选'}
+                  : labelFor("未配置 · 可选")}
             </div>
           </div>
         </div>
@@ -1383,7 +1370,7 @@ export function ProvidersSection({
       <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-[12px] border border-line bg-panel/85 px-4 py-2.5">
         <div className="flex min-w-0 items-center gap-2 text-[12px] font-medium text-fg">
           <BarChart3 className="h-3.5 w-3.5 shrink-0 text-accent" />
-          <span className="truncate">用量与费用审计</span>
+          <span className="truncate">{labelFor("用量与费用审计")}</span>
         </div>
         <button
           type="button"
@@ -1525,7 +1512,7 @@ export function ProvidersSection({
                       onClick={() => toggleSet(setCleared, 'dashscope_api_key', false)}
                       className="text-accent hover:underline cursor-pointer"
                     >
-                      撤销清除
+                      {labelFor("撤销清除")}
                     </button>
                   ) : undefined
                 }
@@ -1570,7 +1557,7 @@ export function ProvidersSection({
                       }}
                       placeholder={
                         keyCleared
-                          ? '点击右下角保存后将删除你的 Key'
+                          ? labelFor("点击右下角保存后将删除你的 Key")
                           : keySt?.configured
                             ? `已配置 ${keySt.value}（留空保持不变）`
                             : '粘贴阿里云百炼 API Key (sk-...)'
@@ -1579,7 +1566,7 @@ export function ProvidersSection({
                     />
                     <button
                       type="button"
-                      title={keyRevealed ? '隐藏密钥' : '显示密钥'}
+                      title={keyRevealed ? labelFor("隐藏密钥") : labelFor("显示密钥")}
                       onClick={() => toggleSet(setRevealed, 'dashscope_api_key', !keyRevealed)}
                       className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded-[6px] p-1 text-fg-faint hover:bg-hover hover:text-fg cursor-pointer"
                     >
@@ -1595,7 +1582,7 @@ export function ProvidersSection({
                     <IconButton
                       tone="danger"
                       size="md"
-                      title={keySt?.configured && !keyCleared ? '清除已保存的 Key' : '清空输入'}
+                      title={keySt?.configured && !keyCleared ? labelFor("清除已保存的 Key") : labelFor("清空输入")}
                       onClick={() => {
                         if (keySt?.configured && !keyCleared) {
                           toggleSet(setCleared, 'dashscope_api_key', true);
@@ -1619,7 +1606,7 @@ export function ProvidersSection({
                       onClick={() => toggleSet(setCleared, 'dashscope_endpoint', false)}
                       className="text-accent hover:underline cursor-pointer"
                     >
-                      撤销清除
+                      {labelFor("撤销清除")}
                     </button>
                   ) : undefined
                 }
@@ -1674,14 +1661,14 @@ export function ProvidersSection({
                       );
                     }}
                   >
-                    {dashCheckLoading ? '检测中' : '测试连通'}
+                    {dashCheckLoading ? labelFor("检测中") : '测试连通'}
                   </Button>
 
                   {((epSt?.configured && !epCleared) || Boolean(epDraft)) && (
                     <IconButton
                       tone="danger"
                       size="md"
-                      title={epSt?.configured && !epCleared ? '清除已保存的业务空间' : '清空输入'}
+                      title={epSt?.configured && !epCleared ? '清除已保存的业务空间' : labelFor("清空输入")}
                       onClick={() => {
                         if (epSt?.configured && !epCleared) {
                           toggleSet(setCleared, 'dashscope_endpoint', true);
@@ -1759,7 +1746,7 @@ export function ProvidersSection({
                       <Badge
                         tone={mmDraft.trim() ? 'warn' : mmConfigured ? 'ok' : mmCleared ? 'danger' : 'neutral'}
                       >
-                        {mmDraft.trim() ? '待保存' : mmConfigured ? '已配置' : mmCleared ? '待清除' : '未配置'}
+                        {mmDraft.trim() ? labelFor("待保存") : mmConfigured ? labelFor("已配置") : mmCleared ? labelFor("待清除") : labelFor("未配置")}
                       </Badge>
                     </div>
                     <div className="mt-1 flex flex-wrap gap-1 text-[10.5px] text-fg-muted">
@@ -1802,7 +1789,7 @@ export function ProvidersSection({
                         onClick={() => toggleSet(setCleared, 'minimax_api_key', false)}
                         className="text-accent hover:underline cursor-pointer"
                       >
-                        撤销清除
+                        {labelFor("撤销清除")}
                       </button>
                     ) : undefined
                   }
@@ -1847,7 +1834,7 @@ export function ProvidersSection({
                         }}
                         placeholder={
                           mmCleared
-                            ? '点击右下角保存后将删除你的 Key'
+                            ? labelFor("点击右下角保存后将删除你的 Key")
                             : mmSt?.configured
                               ? `已配置 ${mmSt.value}（留空保持不变）`
                               : '粘贴 MiniMax API Key'
@@ -1856,7 +1843,7 @@ export function ProvidersSection({
                       />
                       <button
                         type="button"
-                        title={mmRevealed ? '隐藏密钥' : '显示密钥'}
+                        title={mmRevealed ? labelFor("隐藏密钥") : labelFor("显示密钥")}
                         onClick={() => toggleSet(setRevealed, 'minimax_api_key', !mmRevealed)}
                         className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded-[6px] p-1 text-fg-faint hover:bg-hover hover:text-fg cursor-pointer"
                       >
@@ -1886,14 +1873,14 @@ export function ProvidersSection({
                         void runMinimaxCheck(dKey || undefined);
                       }}
                     >
-                      {minimaxCheckLoading ? '检测中' : '检测连通性'}
+                      {minimaxCheckLoading ? labelFor("检测中") : '检测连通性'}
                     </Button>
 
                     {((mmSt?.configured && !mmCleared) || Boolean(mmDraft)) && (
                       <IconButton
                         tone="danger"
                         size="md"
-                        title={mmSt?.configured && !mmCleared ? '清除已保存的 Key' : '清空输入'}
+                        title={mmSt?.configured && !mmCleared ? labelFor("清除已保存的 Key") : labelFor("清空输入")}
                         onClick={() => {
                           if (mmSt?.configured && !mmCleared) {
                             toggleSet(setCleared, 'minimax_api_key', true);
@@ -2024,13 +2011,13 @@ export function ProvidersSection({
                                 : 'neutral'
                         }
                       >
-                        {klingEdited ? '待保存' : klConfigured
-                          ? '已配置'
+                        {klingEdited ? labelFor("待保存") : klConfigured
+                          ? labelFor("已配置")
                           : klAnyCleared
-                            ? '待清除'
+                            ? labelFor("待清除")
                             : klPartialAkSk
-                              ? '配置不完整'
-                              : '未配置'}
+                              ? labelFor("配置不完整")
+                              : labelFor("未配置")}
                       </Badge>
                     </div>
                     <div className="mt-1 flex flex-wrap gap-1 text-[10.5px] text-fg-muted">
@@ -2081,7 +2068,7 @@ export function ProvidersSection({
                           onClick={() => toggleSet(setCleared, 'kling_api_key', false)}
                           className="text-accent hover:underline cursor-pointer"
                         >
-                          撤销清除
+                          {labelFor("撤销清除")}
                         </button>
                       ) : undefined
                     }
@@ -2126,7 +2113,7 @@ export function ProvidersSection({
                           }}
                           placeholder={
                             klKeyCleared
-                              ? '点击右下角保存后将删除你的 Key'
+                              ? labelFor("点击右下角保存后将删除你的 Key")
                               : klKeySt?.configured
                                 ? `已配置 ${klKeySt.value}（留空保持不变）`
                                 : '粘贴可灵单一 API Key'
@@ -2135,7 +2122,7 @@ export function ProvidersSection({
                         />
                         <button
                           type="button"
-                          title={klKeyRevealed ? '隐藏密钥' : '显示密钥'}
+                          title={klKeyRevealed ? labelFor("隐藏密钥") : labelFor("显示密钥")}
                           onClick={() => toggleSet(setRevealed, 'kling_api_key', !klKeyRevealed)}
                           className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded-[6px] p-1 text-fg-faint hover:bg-hover hover:text-fg cursor-pointer"
                         >
@@ -2158,14 +2145,14 @@ export function ProvidersSection({
                         }
                         onClick={handleProbeKling}
                       >
-                        {klingCheckLoading ? '检测中' : '检测连通性'}
+                        {klingCheckLoading ? labelFor("检测中") : '检测连通性'}
                       </Button>
 
                       {(apiKeyConfigured || Boolean(klKeyDraft)) && (
                         <IconButton
                           tone="danger"
                           size="md"
-                          title={apiKeyConfigured ? '清除已保存的 Key' : '清空输入'}
+                          title={apiKeyConfigured ? labelFor("清除已保存的 Key") : labelFor("清空输入")}
                           onClick={() => {
                             if (apiKeyConfigured) {
                               toggleSet(setCleared, 'kling_api_key', true);
@@ -2200,7 +2187,7 @@ export function ProvidersSection({
                             }}
                             className="text-accent hover:underline cursor-pointer"
                           >
-                            撤销清除
+                            {labelFor("撤销清除")}
                           </button>
                         ) : undefined
                       }
@@ -2236,7 +2223,7 @@ export function ProvidersSection({
                           <IconButton
                             tone="danger"
                             size="md"
-                            title={akConfigured ? '清除已保存的 AK' : '清空输入'}
+                            title={akConfigured ? '清除已保存的 AK' : labelFor("清空输入")}
                             onClick={() => {
                               if (akConfigured) {
                                 toggleSet(setCleared, 'kling_access_key', true);
@@ -2273,7 +2260,7 @@ export function ProvidersSection({
                             }}
                             className="text-accent hover:underline cursor-pointer"
                           >
-                            撤销清除
+                            {labelFor("撤销清除")}
                           </button>
                         ) : undefined
                       }
@@ -2327,7 +2314,7 @@ export function ProvidersSection({
                           />
                           <button
                             type="button"
-                            title={klSkRevealed ? '隐藏密钥' : '显示密钥'}
+                            title={klSkRevealed ? labelFor("隐藏密钥") : labelFor("显示密钥")}
                             onClick={() => toggleSet(setRevealed, 'kling_secret_key', !klSkRevealed)}
                             className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded-[6px] p-1 text-fg-faint hover:bg-hover hover:text-fg cursor-pointer"
                           >
@@ -2350,14 +2337,14 @@ export function ProvidersSection({
                           }
                           onClick={handleProbeKling}
                         >
-                          {klingCheckLoading ? '检测中' : '检测连通性'}
+                          {klingCheckLoading ? labelFor("检测中") : '检测连通性'}
                         </Button>
 
                         {(skConfigured || Boolean(klSkDraft)) && (
                           <IconButton
                             tone="danger"
                             size="md"
-                            title={skConfigured ? '清除已保存的 SK' : '清空输入'}
+                            title={skConfigured ? '清除已保存的 SK' : labelFor("清空输入")}
                             onClick={() => {
                               if (skConfigured) {
                                 toggleSet(setCleared, 'kling_secret_key', true);
@@ -2579,7 +2566,7 @@ export function ProvidersSection({
                             disabled={isDeleting}
                             onClick={() => setConfirmDeleteCloneId(null)}
                           >
-                            取消
+                            {labelFor("取消")}
                           </Button>
                         </div>
                       ) : (
@@ -2602,9 +2589,10 @@ export function ProvidersSection({
         </div>
       </div>
 
+      </>}
       <div className="flex items-center gap-2 px-1 text-[12px] text-fg-faint">
         <KeyRound className="h-3.5 w-3.5 shrink-0" />
-        <span>团队与共享画布中仅调用你本人的密钥</span>
+        <span>{labelFor("团队与共享画布中仅调用你本人的密钥")}</span>
       </div>
     </div>
   );

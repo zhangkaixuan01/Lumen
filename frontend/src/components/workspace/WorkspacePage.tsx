@@ -1,3 +1,6 @@
+import { labelFor } from '@/lib/collaborationLabels';
+import { useCopy } from '@/lib/localeText';
+import { WorkspaceResume, rememberLocation } from './WorkspaceResume';
 import { agentErrorText } from '@/lib/agentFeedback';
 import { useWorkspaceDelete } from './WorkspaceDeleteProgress';
 import { useFolderMove } from './useFolderMove';
@@ -122,6 +125,10 @@ interface DragOverTarget {
 }
 
 export function WorkspacePage() {
+  return <WorkspaceResume><WorkspaceContents /></WorkspaceResume>;
+}
+
+function WorkspaceContents() {
   const workspaceSpace = useNavigationStore((s) => s.workspaceSpace);
   const workspaceFolder = useNavigationStore((s) => s.workspaceFolder);
   const setWorkspaceSpace = useNavigationStore((s) => s.setWorkspaceSpace);
@@ -165,6 +172,7 @@ export function WorkspacePage() {
   const openRequestEditModal = useRequestEditModalStore((s) => s.openRequestEditModal);
 
   const { locale, t } = useI18n();
+  const copy = useCopy();
 
   useEffect(() => {
     if (!isAuthenticated) return;
@@ -201,6 +209,11 @@ export function WorkspacePage() {
   const [sortBy, setSortBy] = useState<CanvasSort>('updated_desc');
   const folderId = workspaceFolder?.id;
   const teamId = workspaceSpace === 'team' ? effectiveTeamId : null;
+  useEffect(() => {
+    if (currentUser?.id && (workspaceSpace === 'personal' || teamId)) {
+      rememberLocation(currentUser.id, teamId, folderId);
+    }
+  }, [currentUser?.id, workspaceSpace, teamId, folderId]);
   const pages = useWorkspacePages({
     spaceType: workspaceSpace,
     folderId,
@@ -211,7 +224,9 @@ export function WorkspacePage() {
     enabled: filterKind !== 'folders',
   });
   const { canvases, setCanvases, reload: reloadCanvases } = pages;
-  const loading = foldersLoading || pages.loading;
+  // Background permission checks still lock project edits, but must not
+  // unmount a populated list and reset the user's scroll position.
+  const loading = pages.loading || (foldersLoading && !canvases.length && !folders.length);
   const selectingAll = pages.busy === 'all';
   // Project filters apply only at the root. Carrying a project name or "folders
   // only" into the project itself would hide every canvas and the filter control.
@@ -247,7 +262,13 @@ export function WorkspacePage() {
   const [inlineRenameValue, setInlineRenameValue] = useState('');
   const [shareDialogCanvasId, setShareDialogCanvasId] = useState<string | null>(null);
   const [togglingSharePublic, setTogglingSharePublic] = useState(false);
-  const [shareUrlCopied, setShareUrlCopied] = useState(false);
+  const [copiedCanvasId, setCopiedCanvasId] = useState('');
+  const shareUrlCopied = copiedCanvasId === shareDialogCanvasId;
+  useEffect(() => {
+    if (!copiedCanvasId) return;
+    const timeout = window.setTimeout(() => setCopiedCanvasId(''), 1800);
+    return () => window.clearTimeout(timeout);
+  }, [copiedCanvasId]);
   const [coverTargetCanvasId, setCoverTargetCanvasId] = useState<string | null>(null);
   const [deleteConfirm, setDeleteConfirm] = useState<
     | { kind: 'folder'; id: string; name: string; count: number }
@@ -318,6 +339,7 @@ export function WorkspacePage() {
       setFolders(list);
       setActiveFolderDetail(detail);
       if (detail) {
+        useNavigationStore.getState().syncRenamedWorkspaceFolder(detail.id, detail.name);
         const memories = syncedMemories ?? detail.settings?.memories;
         if (Array.isArray(memories)) {
           setFolderMemoriesById((prev) => ({ ...prev, [detail.id]: memories }));
@@ -330,6 +352,7 @@ export function WorkspacePage() {
       // Only a confirmed permission loss / deletion should navigate away from a project.
       const status = (err as { status?: number }).status;
       if (folderId && (status === 403 || status === 404)) {
+        useRuntimeStore.getState().showToast('原项目已移除或无法访问，已返回空间首页', 'warning');
         setWorkspaceFolder(null);
         if (workspaceSpace === 'team')
           void useTeamStore
@@ -347,6 +370,34 @@ export function WorkspacePage() {
   const loadWorkspaceData = useCallback(async () => {
     await Promise.all([loadFolders(), reloadCanvases()]);
   }, [loadFolders, reloadCanvases]);
+
+  useEffect(() => {
+    if (!isAuthenticated || selectionMode || openMenu || shareDialogCanvasId || inlineRenamingFolderId) return;
+    let active = true;
+    let pending = false;
+    const refresh = async () => {
+      if (document.hidden || pending || currentScope.current !== folderScope) return;
+      pending = true;
+      try {
+        if (teamId) {
+          await loadTeams();
+          if (!active || currentScope.current !== folderScope ||
+              useNavigationStore.getState().workspaceSpace !== 'team' ||
+              useTeamStore.getState().activeTeamId !== teamId) return;
+        }
+        if (active) await Promise.all([loadFolders(), pages.refresh()]);
+      } catch { if (active) setFolderError(true); }
+      finally { pending = false; }
+    };
+    window.addEventListener('focus', refresh);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      active = false;
+      document.removeEventListener('visibilitychange', refresh);
+      window.removeEventListener('focus', refresh);
+    };
+  }, [isAuthenticated, teamId, loadTeams, selectionMode, openMenu, shareDialogCanvasId,
+    inlineRenamingFolderId, folderScope, loadFolders, pages.refresh]);
 
   useEffect(() => {
     currentScope.current = folderScope;
@@ -752,7 +803,7 @@ export function WorkspacePage() {
       showToast(t.workspace.toastShareOwnerOnly, 'warning');
       return;
     }
-    setShareUrlCopied(false);
+    setCopiedCanvasId('');
     setShareDialogCanvasId(canvas.id);
   };
 
@@ -762,7 +813,7 @@ export function WorkspacePage() {
   ) => {
     if (togglingSharePublic || !isItemOwned(canvas)) return;
     setTogglingSharePublic(true);
-    setShareUrlCopied(false);
+    setCopiedCanvasId('');
     try {
       if (nextPublic) {
         await enableCanvasShareApi(canvas.id);
@@ -784,7 +835,7 @@ export function WorkspacePage() {
         );
       }
       showToast(
-        nextPublic ? '已开启公开只读分享链接' : '已关闭公开只读分享链接',
+        nextPublic ? labelFor("已开启公开只读分享链接") : labelFor("已关闭公开只读分享链接"),
         nextPublic ? 'success' : 'info',
       );
     } catch (err) {
@@ -800,14 +851,13 @@ export function WorkspacePage() {
 
   const handleCopyWorkspaceShareLink = async (canvas: CanvasSummary) => {
     if (!canvas.settings?.shared_public) {
-      showToast('开启上方公开分享开关后即可复制外部分享链接', 'warning');
+      showToast(labelFor("开启上方公开分享开关后即可复制外部分享链接"), 'warning');
       return;
     }
     const shareUrl = `${window.location.origin}${window.location.pathname}#share/${canvas.id}`;
     try {
       await navigator.clipboard.writeText(shareUrl);
-      setShareUrlCopied(true);
-      window.setTimeout(() => setShareUrlCopied(false), 1800);
+      setCopiedCanvasId(canvas.id);
       showToast(t.workspace.toastLinkCopied, 'success');
     } catch {
       showToast(`${t.workspace.shareLink}: ${shareUrl}`, 'info');
@@ -1928,9 +1978,9 @@ export function WorkspacePage() {
             )}
 
             {/* Header & Toolbar */}
-            <div className="mb-5 flex flex-wrap items-center justify-between gap-x-3 gap-y-2.5 lg:flex-nowrap">
+            <div className="mb-5 flex flex-wrap items-center justify-between gap-x-3 gap-y-2.5 xl:flex-nowrap">
               {/* Left: Mobile Rail Toggle + Breadcrumb + Read-Only Badge + Project Memory */}
-              <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+              <div className="flex w-full min-w-0 items-center gap-2 overflow-hidden xl:flex-1">
                 <IconButton
                   size="md"
                   className="shrink-0 border border-line bg-control md:hidden"
@@ -2045,9 +2095,9 @@ export function WorkspacePage() {
               </div>
 
               {/* Right Controls: Search + Filter + Sort + Grid/List + New Project + New Canvas */}
-              <div className="flex shrink-0 flex-wrap items-center gap-1.5 lg:flex-nowrap xl:gap-2">
+              <div className="flex w-full min-w-0 flex-wrap items-center gap-1.5 xl:w-auto xl:gap-2">
                 {/* Search Input */}
-                <div className="relative flex w-36 items-center sm:w-44 xl:w-52">
+                <div className="relative flex w-full items-center sm:w-44 xl:w-52">
                   <Search className="pointer-events-none absolute left-3 h-3.5 w-3.5 text-fg-faint" />
                   <Input
                     ref={searchInputRef}
@@ -3474,11 +3524,11 @@ export function WorkspacePage() {
             onClose={() => {
               if (!togglingSharePublic) {
                 setShareDialogCanvasId(null);
-                setShareUrlCopied(false);
+                setCopiedCanvasId('');
               }
             }}
             disableClose={togglingSharePublic}
-            title="分享只读与克隆链接"
+            title={copy('分享只读与克隆链接','分享唯讀與複製連結','Public viewing and cloning')}
             maxWidthClass="max-w-[460px]"
             zIndex={LAYERS.MODAL}
           >
@@ -3489,12 +3539,16 @@ export function WorkspacePage() {
                     {targetShareCanvas.title || t.workspace.untitledCanvas}
                   </span>
                   {targetPublicShared ? (
-                    <Badge tone="ok">公开只读已开启</Badge>
+                    <Badge tone="ok">{labelFor("公开只读已开启")}</Badge>
                   ) : (
-                    <Badge tone="neutral">私密未公开</Badge>
+                    <Badge tone="neutral">{copy('未对外公开','尚未對外公開','Public access off')}</Badge>
                   )}
                 </div>
 
+                {targetPublicShared && <a className="block text-xs text-accent" href={shareLinkUrl}
+                  target="_blank" rel="noreferrer">
+                  {copy('预览公开画布 · 持链接者可查看，登录后可克隆','預覽公開畫布 · 持連結者可查看，登入後可複製','Preview shared canvas · Anyone can view and signed-in users can clone')}
+                </a>}
                 {targetOwned && (
                   <div className="flex items-center justify-between gap-3 rounded-[12px] border border-line bg-panel p-3.5">
                     <div className="flex min-w-0 items-start gap-3">
@@ -3502,11 +3556,11 @@ export function WorkspacePage() {
                         <Globe className="h-4 w-4" />
                       </span>
                       <div className="min-w-0">
-                        <div className="text-[13px] font-semibold text-fg">开启公开只读分享</div>
+                        <div className="text-[13px] font-semibold text-fg">{labelFor("开启公开只读分享")}</div>
                         <p className="mt-0.5 text-[12px] leading-relaxed text-fg-muted">
                           {targetPublicShared
-                            ? '已开启：外部访客凭链接可只读浏览画布或克隆副本，关闭后立即失效。'
-                            : '当前为私密状态：外部访客无法通过链接访问，需手动开启才会公开。'}
+                            ? labelFor("已开启：外部访客凭链接可只读浏览画布或克隆副本，关闭后将停止新的访问，已克隆的副本仍保留。")
+                            : labelFor("当前为私密状态：外部访客无法通过链接访问，需手动开启才会公开。")}
                         </p>
                       </div>
                     </div>
@@ -3516,7 +3570,7 @@ export function WorkspacePage() {
                       onChange={(next) =>
                         void handleToggleWorkspaceCanvasShare(targetShareCanvas, next)
                       }
-                      ariaLabel="开启公开只读分享"
+                      ariaLabel={labelFor("开启公开只读分享")}
                     />
                   </div>
                 )}
@@ -3540,12 +3594,12 @@ export function WorkspacePage() {
                       }
                       onClick={() => void handleCopyWorkspaceShareLink(targetShareCanvas)}
                     >
-                      {shareUrlCopied ? '已复制链接' : '复制分享链接'}
+                      {shareUrlCopied ? labelFor("已复制链接") : labelFor("复制分享链接")}
                     </Button>
                   </div>
                   {!targetPublicShared && (
                     <p className="px-0.5 text-[11.5px] text-fg-faint">
-                      开启上方公开分享开关后即可复制外部分享链接
+                      {labelFor("开启上方公开分享开关后即可复制外部分享链接")}
                     </p>
                   )}
                 </div>

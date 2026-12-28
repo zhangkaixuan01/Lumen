@@ -1,3 +1,4 @@
+import { shortcut } from '@/lib/canvasShortcuts';
 import { canTransferCanvas } from '@/lib/canvasTransfer';
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -127,9 +128,11 @@ interface CanvasMenuState {
 }
 
 export function LeftSidebar({
+  forceCollapsed = false,
   willCollapse = false,
   isResizing = false,
 }: {
+  forceCollapsed?: boolean;
   willCollapse?: boolean;
   isResizing?: boolean;
 }) {
@@ -157,7 +160,7 @@ export function LeftSidebar({
 
   const openRequestEditModal = useRequestEditModalStore((s) => s.openRequestEditModal);
 
-  const sidebarCollapsed = useRuntimeStore((s) => s.sidebarCollapsed);
+  const sidebarCollapsed = useRuntimeStore((s) => forceCollapsed || s.sidebarCollapsed);
   const sidebarWidth = useRuntimeStore((s) => s.sidebarWidth);
   const setSidebarCollapsed = useRuntimeStore((s) => s.setSidebarCollapsed);
   const setSearchModalOpen = useRuntimeStore((s) => s.setSearchModalOpen);
@@ -576,7 +579,7 @@ export function LeftSidebar({
           <IconButton
             size="sm"
             onClick={() => setSidebarCollapsed(true)}
-            title="收起侧边栏 (Ctrl+\)"
+            title={shortcut('收起侧边栏 (Ctrl+\\)')}
             aria-label="收起侧边栏"
           >
             <PanelLeftClose className="h-4 w-4" />
@@ -592,7 +595,7 @@ export function LeftSidebar({
           >
             <Search className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
             <span className="flex-1 truncate">{t.canvas.search}</span>
-            <Kbd>Ctrl K</Kbd>
+            <Kbd>{shortcut('Ctrl K')}</Kbd>
           </button>
         </div>
 

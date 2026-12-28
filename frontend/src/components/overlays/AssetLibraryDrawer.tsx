@@ -1,3 +1,4 @@
+import { shortcut } from '@/lib/canvasShortcuts';
 import { assetDescription, assetEntries } from '@/lib/mediaFacts';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -2439,7 +2440,7 @@ export function AssetLibraryDrawer({
                               if (!savingTemplateEdit) setEditingTemplateId(null);
                             }
                           }}
-                          placeholder="模板说明（可选，Cmd/Ctrl+Enter 保存）..."
+                          placeholder={shortcut('模板说明（可选，Cmd/Ctrl+Enter 保存）...')}
                           className="w-full resize-none rounded-[7px] border border-line bg-control px-2.5 py-1.5 text-[12px] text-fg outline-none transition-colors focus:border-accent focus:bg-panel"
                         />
                         <div className="space-y-1">

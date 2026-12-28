@@ -260,6 +260,8 @@ export async function fetchThreadMessagesApi(
 }
 
 export interface TriggerCanvasReceptionRunOptions {
+  /** Synchronous last check after pending connector writes, before constructing the request. */
+  beforeSend?: () => void;
   retryOfRunId?: string;
   threadId?: string | null;
   selectedNodeIds?: string[];
@@ -277,6 +279,12 @@ export interface TriggerCanvasReceptionRunOptions {
   characterIds?: string[];
   styleCardIds?: string[];
   clientId?: string;
+}
+
+// Home imports and canvas reviews already define the entire scope. An omitted
+// focus list would pull excluded or newly selected nodes back into the request.
+export function explicitRunScope(selectedNodeIds: string[]) {
+  return { selectedNodeIds, focusedNodeIds: [] as string[] };
 }
 
 // Capture focus with the submission. Re-reading the current selection after a
@@ -304,6 +312,7 @@ export async function triggerReceptionRun(
   const submissionSession = getSessionGeneration();
   await awaitPendingMcpToggles();
   if (submissionSession !== getSessionGeneration()) throw new Error('登录状态已变更，请刷新后重试');
+  options?.beforeSend?.();
   const prefs = getAgentRunDefaults();
   const selectedIds = options?.selectedNodeIds ?? [];
   const focusedIds = resolveRunFocus(selectedIds, options?.focusedNodeIds, prefs);

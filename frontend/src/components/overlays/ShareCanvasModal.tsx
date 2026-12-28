@@ -1,3 +1,5 @@
+import { labelFor } from '@/lib/collaborationLabels';
+import { useCopy } from '@/lib/localeText';
 import { canTransferCanvas } from '@/lib/canvasTransfer';
 import { useAuthStore } from '@/store/useAuthStore';
 import { useEffect, useMemo, useState } from 'react';
@@ -40,6 +42,7 @@ export function ShareCanvasModal() {
   const effectiveTeamId =
     activeTeamId || teams.find((t) => t.is_default)?.id || teams[0]?.id || '';
 
+  const copy = useCopy();
   const isOwner = activeCanvasAccessRole === 'owner';
   const activeOwnerId = useCanvasStore((s) => s.activeCanvasOwnerId);
   const userId = useAuthStore((s) => s.user?.id);
@@ -48,7 +51,7 @@ export function ShareCanvasModal() {
   const canUsePublicShare = isOwner || isPublicShared;
 
   const [scope, setScope] = useState<ShareScope>('share_ro');
-  const [copied, setCopied] = useState(false);
+  const [copiedUrl, setCopiedUrl] = useState('');
   const [togglingPublicShare, setTogglingPublicShare] = useState(false);
   const [movedToast, setMovedToast] = useState(false);
   const [move, setMove] = useState<{ id: string; title: string; team: string; space: SpaceType } | null>(null);
@@ -62,7 +65,7 @@ export function ShareCanvasModal() {
     setTogglingPublicShare(false);
     setMovingSpace(false);
     setMovedToast(false);
-    setCopied(false);
+    setCopiedUrl('');
   }, [activeCanvasId]);
 
   useEffect(() => {
@@ -70,7 +73,7 @@ export function ShareCanvasModal() {
       setMove(null);
       return;
     }
-    setCopied(false);
+    setCopiedUrl('');
     if (!canUsePublicShare) {
       setScope((prev) => (prev === 'share_ro' ? 'thread' : prev));
     } else {
@@ -84,7 +87,7 @@ export function ShareCanvasModal() {
       if (isOwner) {
         useRuntimeStore
           .getState()
-          .showToast(err instanceof Error ? err.message : '加载团队列表失败', 'warning');
+          .showToast(err instanceof Error ? err.message : labelFor("加载团队列表失败"), 'warning');
       }
     });
   }, [open, teams.length, loadTeams, isOwner]);
@@ -110,26 +113,28 @@ export function ShareCanvasModal() {
     [nodes],
   );
 
-  const canvasTitle = activeCanvas?.title || '未命名画布';
+  const canvasTitle = activeCanvas?.title || labelFor("未命名画布");
 
-  const selectedNode = nodes.find((n) => n.selected);
+  const selectedNodes = nodes.filter(n => n.selected && !n.hidden);
+  const selectedNode = selectedNodes.length === 1 ? selectedNodes[0] : undefined;
   const originPrefix =
     typeof window !== 'undefined' ? `${window.location.origin}${window.location.pathname}` : '';
-  const shareUrl =
-    effectiveScope === 'share_ro'
-      ? `${originPrefix}#share/${activeCanvasId}`
-      : effectiveScope === 'node' && selectedNode
-        ? `${originPrefix}#canvas/${activeCanvasId}?node=${selectedNode.id}`
-        : activeThreadId
-          ? `${originPrefix}#canvas/${activeCanvasId}?thread=${activeThreadId}`
-          : `${originPrefix}#canvas/${activeCanvasId}`;
-
-  const scopeHint =
-    effectiveScope === 'node'
-      ? selectedNode
-        ? `生成直接定位到当前已选节点「${selectedNode.data.title || '未命名节点'}」的协作链接。`
-        : '请先在画布中选中一个节点，未选中时默认定位至当前对话视图。'
-      : null;
+  const shareUrl = effectiveScope === 'share_ro'
+    ? `${originPrefix}#share/${activeCanvasId}`
+    : effectiveScope === 'node'
+      ? (selectedNode ? `${originPrefix}#canvas/${activeCanvasId}?node=${encodeURIComponent(selectedNode.id)}` : '')
+      : (activeThreadId ? `${originPrefix}#canvas/${activeCanvasId}?thread=${encodeURIComponent(activeThreadId)}` : '');
+  const scopeHint = effectiveScope === 'node'
+    ? selectedNode ? copy('定位到','定位到','Locate') + ' · ' + (selectedNode.data.title || copy('未命名节点','未命名節點','Untitled node'))
+      : copy('请只选中一个节点再复制。','請只選取一個節點再複製。','Select exactly one node to copy a link.')
+    : effectiveScope === 'thread' && !activeThreadId ? copy('暂无可定位的对话','暫無可定位的對話','No active conversation') : null;
+  const copied = !!shareUrl && copiedUrl === shareUrl;
+  useEffect(() => {
+    if (!copiedUrl) return;
+    const timer = window.setTimeout(() => setCopiedUrl(''), 1800);
+    return () => window.clearTimeout(timer);
+  }, [copiedUrl]);
+  useEffect(() => setCopiedUrl(''), [shareUrl]);
 
   const captureCanvas = () => {
     const epoch = getCanvasEpoch();
@@ -142,7 +147,7 @@ export function ShareCanvasModal() {
     if (!activeCanvasId || !isOwner || togglingPublicShare) return;
     const isCurrent = captureCanvas();
     setTogglingPublicShare(true);
-    setCopied(false);
+    setCopiedUrl('');
     try {
       if (next) {
         await enableCanvasShareApi(activeCanvasId);
@@ -161,7 +166,7 @@ export function ShareCanvasModal() {
         }));
       });
       showToast(
-        next ? '已开启公开只读分享链接' : '已关闭公开只读分享链接',
+        next ? labelFor("已开启公开只读分享链接") : labelFor("已关闭公开只读分享链接"),
         next ? 'success' : 'info',
       );
     } catch (err) {
@@ -170,8 +175,8 @@ export function ShareCanvasModal() {
         err instanceof Error
           ? err.message
           : next
-            ? '开启公开分享链接失败'
-            : '关闭公开分享链接失败',
+            ? labelFor("开启公开分享链接失败")
+            : labelFor("关闭公开分享链接失败"),
         'warning',
       );
     } finally {
@@ -180,23 +185,22 @@ export function ShareCanvasModal() {
   };
 
   const handleCopy = async () => {
-    if (!activeCanvasId) return;
+    if (!activeCanvasId || !shareUrl) return;
     if (effectiveScope === 'share_ro') {
       if (!canUsePublicShare) {
-        showToast('仅画布创建者可开启公开外部分享链接', 'warning');
+        showToast(labelFor("仅画布创建者可开启公开外部分享链接"), 'warning');
         return;
       }
       if (!isPublicShared) {
-        showToast('开启上方公开分享开关后即可复制外部分享链接', 'warning');
+        showToast(labelFor("开启上方公开分享开关后即可复制外部分享链接"), 'warning');
         return;
       }
     }
     try {
       await navigator.clipboard.writeText(shareUrl);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1800);
+      setCopiedUrl(shareUrl);
     } catch {
-      showToast(`无法自动复制，请手动复制：${shareUrl}`, 'warning');
+      showToast(copy('请手动复制链接','請手動複製連結','Copy this link manually') + ' · ' + shareUrl, 'warning');
     }
   };
 
@@ -206,7 +210,7 @@ export function ShareCanvasModal() {
     if (nextSpace === 'team' && !effectiveTeamId) {
       useRuntimeStore
         .getState()
-        .showToast('当前尚未加入或创建团队，无法转移至团队空间', 'warning');
+        .showToast(labelFor("当前尚未加入或创建团队，无法转移至团队空间"), 'warning');
       return;
     }
     const isCurrent = captureCanvas();
@@ -229,22 +233,16 @@ export function ShareCanvasModal() {
       if (!isCurrent()) return;
       useRuntimeStore
         .getState()
-        .showToast(err instanceof Error ? err.message : '转移画布空间失败', 'warning');
+        .showToast(err instanceof Error ? err.message : labelFor("转移画布空间失败"), 'warning');
     } finally {
       if (useCanvasStore.getState().activeCanvasId === activeCanvasId) setMovingSpace(false);
     }
   };
 
-  const scopeOptions = canUsePublicShare
-    ? ([
-        { value: 'share_ro', label: '只读与克隆链接' },
-        { value: 'node', label: '选中结果' },
-        { value: 'thread', label: '当前对话' },
-      ] as const)
-    : ([
-        { value: 'node', label: '选中结果' },
-        { value: 'thread', label: '当前对话' },
-      ] as const);
+  const scopeOptions = [
+    { value: 'node', label: copy('选中结果','選取結果','Selected node') },
+    { value: 'thread', label: copy('当前对话','目前對話','Conversation') },
+  ] as const;
 
   return (
     <>
@@ -256,7 +254,7 @@ export function ShareCanvasModal() {
         disableClose={movingSpace || togglingPublicShare}
         zIndex={LAYERS.MODAL}
         maxWidthClass="max-w-[480px]"
-        title="分享、克隆与团队协作"
+        title={labelFor("分享、克隆与团队协作")}
       >
         <div className="space-y-4">
           {/* Canvas Preview Card */}
@@ -281,32 +279,43 @@ export function ShareCanvasModal() {
             <div className="min-w-0 flex-1">
               <div className="truncate text-[14px] font-semibold text-fg">{canvasTitle}</div>
               <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                <Badge tone="neutral">{visibleNodeCount} 节点</Badge>
+                <Badge tone="neutral">{visibleNodeCount} {labelFor("节点")}</Badge>
                 {isPublicShared ? (
-                  <Badge tone="ok">公开只读已开启</Badge>
+                  <Badge tone="ok">{labelFor("公开只读已开启")}</Badge>
                 ) : (
                   <Badge tone="neutral">
-                    {activeSpaceType === 'team' ? '团队共享空间' : '个人私密空间'}
+                    {activeSpaceType === 'team' ? labelFor("团队共享空间") : labelFor("个人私密空间")}
                   </Badge>
                 )}
               </div>
             </div>
           </div>
 
-          {/* Share Visibility SegmentedControl */}
-          <SegmentedControl<ShareScope>
-            fullWidth
-            size="md"
-            value={effectiveScope}
-            onChange={(next) => {
-              setCopied(false);
-              setScope(next);
-            }}
-            options={scopeOptions}
+          <SegmentedControl<'public' | 'internal'>
+            fullWidth size="md"
+            value={effectiveScope === 'share_ro' ? 'public' : 'internal'}
+            onChange={v => setScope(v === 'public' ? 'share_ro' : selectedNode ? 'node' : 'thread')}
+            options={[
+              { value: 'public', label: copy('对外公开','對外公開','Public link'), disabled: !canUsePublicShare },
+              { value: 'internal', label: copy('已有权限的人','已有權限的人','Collaborators') },
+            ]}
           />
+          {effectiveScope !== 'share_ro' && <>
+            <p className="text-xs leading-relaxed text-fg-muted">
+              {activeSpaceType === 'team' ? copy('团队成员默认只读，可批注。','團隊成員預設唯讀，可註解。','Team members can review and comment. ')
+                : copy('个人画布仅已有访问权限的账号可见。','個人畫布僅已有存取權的帳號可見。','Only accounts with access can open this canvas. ')}
+              {copy('链接只定位，不授予新权限，也不会隐藏其他画布内容。','連結只定位，不授予新權限，也不會隱藏其他畫布內容。','Links navigate within the canvas. They do not grant access or hide other content.')}
+            </p>
+            <SegmentedControl<ShareScope> fullWidth size="md" value={effectiveScope}
+              onChange={setScope} options={scopeOptions} />
+          </>}
+          {effectiveScope === 'share_ro' && isPublicShared &&
+            <a className="block text-xs text-accent" href={shareUrl} target="_blank" rel="noreferrer">
+              {copy('预览公开画布 · 持链接者可查看，登录后可克隆','預覽公開畫布 · 持連結者可查看，登入後可複製','Preview shared canvas · Anyone can view and signed-in users can clone')}
+            </a>}
 
           {!canUsePublicShare && (
-            <p className="text-[12px] text-warn">仅画布创建者可开启公开外部分享链接</p>
+            <p className="text-[12px] text-warn">{labelFor("仅画布创建者可开启公开外部分享链接")}</p>
           )}
 
           {scopeHint && (
@@ -321,11 +330,11 @@ export function ShareCanvasModal() {
                   <Globe className="h-4 w-4" />
                 </span>
                 <div className="min-w-0">
-                  <div className="text-[13px] font-semibold text-fg">开启公开只读分享</div>
+                  <div className="text-[13px] font-semibold text-fg">{labelFor("开启公开只读分享")}</div>
                   <p className="mt-0.5 text-[12px] leading-relaxed text-fg-muted">
                     {isPublicShared
-                      ? '已开启：外部访客凭链接可只读浏览画布或克隆副本，关闭后立即失效。'
-                      : '当前为私密状态：外部访客无法通过链接访问，需手动开启才会公开。'}
+                      ? labelFor("已开启：外部访客凭链接可只读浏览画布或克隆副本，关闭后将停止新的访问，已克隆的副本仍保留。")
+                      : labelFor("当前为私密状态：外部访客无法通过链接访问，需手动开启才会公开。")}
                   </p>
                 </div>
               </div>
@@ -333,7 +342,7 @@ export function ShareCanvasModal() {
                 checked={isPublicShared}
                 disabled={togglingPublicShare}
                 onChange={(next) => void handleTogglePublicShare(next)}
-                ariaLabel="开启公开只读分享"
+                ariaLabel={labelFor("开启公开只读分享")}
               />
             </div>
           )}
@@ -348,18 +357,18 @@ export function ShareCanvasModal() {
               <Button
                 variant="primary"
                 size="sm"
-                disabled={(effectiveScope === 'share_ro' && !isPublicShared) || togglingPublicShare}
+                disabled={!shareUrl || (effectiveScope === 'share_ro' && !isPublicShared) || togglingPublicShare}
                 icon={
                   copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />
                 }
                 onClick={() => void handleCopy()}
               >
-                {copied ? '已复制链接' : '复制分享链接'}
+                {copied ? labelFor("已复制链接") : labelFor("复制分享链接")}
               </Button>
             </div>
             {effectiveScope === 'share_ro' && !isPublicShared && (
               <p className="px-0.5 text-[11.5px] text-fg-faint">
-                开启上方公开分享开关后即可复制外部分享链接
+                {labelFor("开启上方公开分享开关后即可复制外部分享链接")}
               </p>
             )}
           </div>
@@ -374,8 +383,8 @@ export function ShareCanvasModal() {
                 <div className="min-w-0">
                   <div className="truncate text-[13px] font-semibold text-fg">
                     {activeSpaceType === 'personal'
-                      ? '移动到团队空间协作'
-                      : '当前位于团队共享空间'}
+                      ? labelFor("移动到团队空间协作")
+                      : labelFor("当前位于团队共享空间")}
                   </div>
                 </div>
               </div>
@@ -385,7 +394,7 @@ export function ShareCanvasModal() {
                 disabled={!team || !activeCanvas?.title.trim() || movingSpace}
                 title={
                   activeSpaceType === 'personal' && !effectiveTeamId
-                    ? '加入或创建团队后可转移至团队空间'
+                    ? labelFor("加入或创建团队后可转移至团队空间")
                     : undefined
                 }
                 onClick={() => activeCanvasId && activeCanvas && setMove({
@@ -393,10 +402,10 @@ export function ShareCanvasModal() {
                 })}
               >
                 {movedToast
-                  ? '已更新'
+                  ? labelFor("已更新")
                   : activeSpaceType === 'personal'
-                    ? '移至团队'
-                    : '移回个人'}
+                    ? labelFor("移至团队")
+                    : labelFor("移回个人")}
               </Button>
             </div>
           )}
@@ -408,12 +417,16 @@ export function ShareCanvasModal() {
         confirmDisabled={!moveReady}
         danger={false}
         loading={movingSpace}
-        confirmLabel="确认转移"
-        title={activeSpaceType === 'personal' ? '转移至团队空间' : '转移至个人空间'}
+        confirmLabel={labelFor("确认转移")}
+        title={activeSpaceType === 'personal' ? labelFor("转移至团队空间") : labelFor("转移至个人空间")}
         description={
-          !moveReady ? '画布或团队信息已变化，请刷新后重新选择。' : activeSpaceType === 'personal'
-            ? `确定要将画布「${move?.title}」转移至团队空间「${team?.name}」吗？转移后画布将移出当前个人项目，团队成员可查看，未获编辑权限的成员需申请并获批准后才能编辑。`
-            : `确定要将画布「${move?.title}」转移至个人空间吗？转移后其他团队成员将无法继续访问该画布。`
+          !moveReady ? labelFor("画布或团队信息已变化，请刷新后重新选择。") : activeSpaceType === 'personal'
+            ? copy(`确定要将画布「${move?.title}」转移至团队空间「${team?.name}」吗？转移后画布将移出当前个人项目，团队成员可查看，未获编辑权限的成员需申请并获批准后才能编辑。`,
+              `將「${move?.title}」移至「${team?.name}」後，畫布會移出個人專案。團隊成員可檢視與註解，編輯需先取得權限。`,
+              `Move “${move?.title}” to “${team?.name}”? The canvas leaves its personal project. Team members can review and comment. Editing requires approval.`)
+            : copy(`确定要将画布「${move?.title}」转移至个人空间吗？转移后其他团队成员将无法继续访问该画布。`,
+              `移回個人空間後，其他團隊成員會失去對「${move?.title}」的團隊存取權限。`,
+              `Move “${move?.title}” to your personal space? Other members will lose team access.`)
         }
         onCancel={() => {
           if (!movingSpace) setMove(null);

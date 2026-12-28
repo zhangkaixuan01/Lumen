@@ -1,3 +1,5 @@
+import { usePreferencesStore } from '@/store/usePreferencesStore';
+import { labelFor } from '@/lib/profileLabels';
 import { ConfirmDialogModal } from '@/components/common/ConfirmDialogModal';
 import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -22,17 +24,6 @@ const APP_VERSION = 'v0.1.0';
 const EvalSettingsSection = lazy(() => import('./EvalSettingsSection'));
 const McpConnectorsSection = lazy(() => import('./McpConnectorsSection'));
 
-const BASE_SECTION_TABS: readonly SegmentedOption<SettingsSection>[] = [
-  { value: 'profile', label: '个人资料' },
-  { value: 'preferences', label: '偏好' },
-  { value: 'memory', label: '记忆' },
-  { value: 'providers', label: '模型服务' },
-  { value: 'connectors', label: '连接器' },
-];
-
-/* ==========================================================================
-   Settings Modal Container (Segmented Top Bar + Bento Cards + Sticky Footer)
-   ========================================================================== */
 export function SettingsModal() {
   const open = useRuntimeStore((s) => s.settingsModalOpen);
   const section = useRuntimeStore((s) => s.settingsSection);
@@ -41,10 +32,18 @@ export function SettingsModal() {
   const logout = useAuthStore((s) => s.logout);
   const goHome = useCanvasStore((s) => s.goHome);
 
-  const sectionTabs = useMemo<readonly SegmentedOption<SettingsSection>[]>(() => {
-    if (!isAdmin) return BASE_SECTION_TABS;
-    return [...BASE_SECTION_TABS, { value: 'eval', label: '评测配置' }];
-  }, [isAdmin]);
+  const locale = usePreferencesStore(s => s.locale);
+  const sectionTabs = useMemo<SegmentedOption<SettingsSection>[]>(() => {
+    const tabs: SegmentedOption<SettingsSection>[] = [
+      { value: 'profile', label: labelFor('个人资料') },
+      { value: 'preferences', label: labelFor('偏好') },
+      { value: 'memory', label: labelFor('记忆') },
+      { value: 'providers', label: labelFor('模型服务') },
+      { value: 'connectors', label: labelFor('连接器') },
+    ];
+    if (isAdmin) tabs.push({ value: 'eval', label: labelFor('评测配置') });
+    return tabs;
+  }, [isAdmin, locale]);
 
   useEffect(() => {
     if (open && !isAdmin && section === 'eval') {
@@ -102,12 +101,12 @@ export function SettingsModal() {
         } catch (err) {
           const fallbackMsg =
             section === 'profile'
-              ? '保存个人资料失败'
+              ? labelFor("保存个人资料失败")
               : section === 'providers'
-                ? '保存模型服务配置失败'
+                ? labelFor("保存模型服务配置失败")
                 : section === 'eval'
-                  ? '保存评测配置失败'
-                  : '保存偏好设置失败';
+                  ? labelFor("保存评测配置失败")
+                  : labelFor("保存偏好设置失败");
           const msg = err instanceof Error ? err.message : fallbackMsg;
           setSaveError(msg);
           useRuntimeStore.getState().showToast(msg, 'warning');
@@ -207,7 +206,7 @@ export function SettingsModal() {
         setSaved(false);
       }, 1600);
     } catch (err) {
-      setSaveError(err instanceof Error ? err.message : '保存失败');
+      setSaveError(err instanceof Error ? err.message : labelFor("保存失败"));
     } finally {
       setSaving(false);
     }
@@ -224,7 +223,7 @@ export function SettingsModal() {
       <div
         role="dialog"
         aria-modal="true"
-        aria-label="设置"
+        aria-label={labelFor("设置")}
         style={{ zIndex: LAYERS.SETTINGS }}
         onClick={(e) => e.stopPropagation()}
         className={`fixed inset-0 flex items-center justify-center p-4 sm:p-6 transition-opacity duration-180 ${
@@ -244,7 +243,7 @@ export function SettingsModal() {
           {/* Top Bar */}
           <header className="flex min-h-[60px] shrink-0 items-center justify-between gap-3 border-b border-line px-5 py-3.5 sm:gap-4 sm:px-7">
             <div className="flex min-w-0 flex-1 items-center gap-3 sm:gap-4">
-              <span className="shrink-0 text-[16px] leading-8 font-semibold text-fg">设置</span>
+              <span className="shrink-0 text-[16px] leading-8 font-semibold text-fg">{labelFor("设置")}</span>
               <SegmentedControl
                 className="min-w-0 shrink overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
                 value={!isAdmin && section === 'eval' ? 'profile' : section}
@@ -260,8 +259,8 @@ export function SettingsModal() {
               size="md"
               disabled={saving || connectorBusy}
               onClick={handleClose}
-              title="关闭 (Esc)"
-              aria-label="关闭设置"
+              title={labelFor("关闭 (Esc)")}
+              aria-label={labelFor("关闭设置")}
               className="-mr-1.5"
             >
               <X className="h-4 w-4" />
@@ -343,19 +342,19 @@ export function SettingsModal() {
                 ) : saved && !sectionDirty ? (
                   <span className="inline-flex items-center gap-1.5 text-[12px] text-ok">
                     <Check className="h-3.5 w-3.5 shrink-0" />
-                    <span>已保存</span>
+                    <span>{labelFor("已保存")}</span>
                   </span>
                 ) : sectionDirty ? (
                   <span className="inline-flex items-center gap-2 text-[12px] text-fg-muted">
                     <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />
-                    <span>有未保存的修改，切换分区时自动保存</span>
+                    <span>{labelFor("有未保存的修改，切换分区时自动保存")}</span>
                   </span>
                 ) : null}
               </div>
 
               <div className="flex shrink-0 items-center gap-2">
                 <Button variant="ghost" disabled={saving} onClick={handleClose}>
-                  取消
+                  {labelFor("取消")}
                 </Button>
                 <Button
                   variant="primary"
@@ -363,7 +362,7 @@ export function SettingsModal() {
                   disabled={!saveFn || saving || !sectionDirty}
                   onClick={() => void handleSave()}
                 >
-                  {saved && !sectionDirty ? '已保存' : '保存'}
+                  {saved && !sectionDirty ? labelFor("已保存") : labelFor("保存")}
                 </Button>
               </div>
             </footer>
@@ -373,10 +372,10 @@ export function SettingsModal() {
 
       <ConfirmDialogModal
         open={discardOpen}
-        title="放弃未保存的修改？"
-        description="关闭设置会放弃当前分区中未保存的修改。"
-        confirmLabel="放弃修改"
-        cancelLabel="继续编辑"
+        title={labelFor("放弃未保存的修改？")}
+        description={labelFor("关闭设置会放弃当前分区中未保存的修改。")}
+        confirmLabel={labelFor("放弃修改")}
+        cancelLabel={labelFor("继续编辑")}
         onCancel={() => setDiscardOpen(false)}
         onConfirm={() => {
           setDiscardOpen(false);

@@ -1,3 +1,4 @@
+import { shortcut } from '@/lib/canvasShortcuts';
 import type { ReactNode, RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -336,7 +337,7 @@ export function NodeContextMenuPortal({
           <span>复制</span>
         </span>
         <span className="font-mono text-[11px] font-normal text-fg-faint tabular-nums">
-          Ctrl+C
+          {shortcut('Ctrl+C')}
         </span>
       </button>
 

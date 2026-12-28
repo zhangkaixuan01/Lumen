@@ -1,3 +1,5 @@
+import { labelFor } from '@/lib/auditLabels';
+import { chargeText } from './auditFormat';
 import { type ReactNode, Suspense, lazy, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -46,7 +48,6 @@ import {
   extractFullPromptText,
   extractMediaRefs,
   formatAuditTimeFull,
-  formatCostCny,
   formatLatency,
   getCategoryMeta,
   getCostBasisMeta,
@@ -63,6 +64,7 @@ interface AuditDetailDrawerProps {
   scope: AuditScope;
   teamId?: string | null;
   onClose: () => void;
+  onInspectRun: (runId: string) => void;
   onSelectAuditId: (nextAuditId: string) => void;
   onOpenCanvas: (canvasId: string) => Promise<void> | void;
 }
@@ -90,8 +92,8 @@ function CopyableMetaRow({
         </span>
         <button
           type="button"
-          title={`复制${label}`}
-          aria-label={`复制${label}`}
+          title={`${labelFor('复制')} ${label}`}
+          aria-label={`${labelFor('复制')} ${label}`}
           onClick={() => onCopy(value, label)}
           className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] text-fg-faint transition-colors hover:bg-hover hover:text-fg cursor-pointer"
         >
@@ -134,14 +136,14 @@ function AuditMediaThumb({
     <button
       type="button"
       onClick={onPreview}
-      title="点击放大查看"
-      aria-label={`放大查看 ${label || '图片'}`}
+      title={labelFor("点击放大查看")}
+      aria-label={`${labelFor('放大查看')} ${label || labelFor("图片")}`}
       className={`group relative flex w-full ${heightClass} items-center justify-center overflow-hidden rounded-[10px] border border-line bg-control text-left cursor-pointer transition-colors hover:border-line-strong`}
     >
       {imgFailed ? (
         <div className="flex flex-col items-center justify-center gap-1 px-2 text-center text-[11px] text-fg-faint">
           <ImageOff className="h-4 w-4 opacity-70" />
-          <span className="max-w-full truncate">{label || '预览加载失败'}</span>
+          <span className="max-w-full truncate">{label || labelFor("预览加载失败")}</span>
         </div>
       ) : (
         <img
@@ -165,6 +167,7 @@ export function AuditDetailDrawer({
   scope,
   teamId,
   onClose,
+  onInspectRun,
   onSelectAuditId,
   onOpenCanvas,
 }: AuditDetailDrawerProps) {
@@ -217,6 +220,7 @@ export function AuditDetailDrawer({
     if (!auditId) return;
     const seq = ++reqSeqRef.current;
     const controller = new AbortController();
+    setDetail(null);
     setLoading(true);
     setError('');
     setVendorUsageOpen(false);
@@ -231,7 +235,7 @@ export function AuditDetailDrawer({
       .catch((err) => {
         if (controller.signal.aborted || seq !== reqSeqRef.current) return;
         setDetail(null);
-        setError(err instanceof Error ? err.message : '加载调用详情失败');
+        setError(err instanceof Error ? err.message : labelFor("加载调用详情失败"));
       })
       .finally(() => {
         if (!controller.signal.aborted && seq === reqSeqRef.current) {
@@ -246,9 +250,9 @@ export function AuditDetailDrawer({
   const handleCopy = async (text: string, label: string) => {
     try {
       await navigator.clipboard.writeText(text);
-      showToast(`已复制${label}`, 'success');
+      showToast(`${labelFor('已复制')} ${label}`, 'success');
     } catch {
-      showToast('复制失败，请手动选中复制', 'warning');
+      showToast(labelFor("复制失败，请手动选中复制"), 'warning');
     }
   };
 
@@ -271,8 +275,8 @@ export function AuditDetailDrawer({
         r.label && r.label !== 'url' && r.label !== 'media'
           ? r.label
           : sectionPrefix === 'output'
-            ? `产出媒体 ${i + 1}`
-            : `参考素材 ${i + 1}`,
+            ? `${labelFor('产出媒体')} ${i + 1}`
+            : `${labelFor('参考素材')} ${i + 1}`,
       metaText: detail?.model_id || undefined,
     }));
     const targetIdx = previewable.findIndex((r) => r.url === targetUrl);
@@ -318,7 +322,7 @@ export function AuditDetailDrawer({
       <div
         role="dialog"
         aria-modal="true"
-        aria-label="调用审计详情"
+        aria-label={labelFor("调用审计详情")}
         style={{ zIndex: LAYERS.MODAL }}
         onPointerDown={(e) => {
           backdropPointerDownRef.current = e.target === e.currentTarget;
@@ -377,7 +381,7 @@ export function AuditDetailDrawer({
                     {isAdmin && detail.agent_spec_version_tag && (
                       <button
                         type="button"
-                        title="在 Agent 评测中心查看该 Spec 版本详情"
+                        title={labelFor("在 Agent 评测中心查看该 Spec 版本详情")}
                         onClick={() => {
                           onClose();
                           enterAdminEvals(
@@ -401,15 +405,15 @@ export function AuditDetailDrawer({
                   </div>
                 </>
               ) : (
-                <div className="text-[14px] font-semibold text-fg">调用审计详情</div>
+                <div className="text-[14px] font-semibold text-fg">{labelFor("调用审计详情")}</div>
               )}
             </div>
 
             <IconButton
               size="sm"
               onClick={onClose}
-              title="关闭 (Esc)"
-              aria-label="关闭详情抽屉"
+              title={labelFor("关闭 (Esc)")}
+              aria-label={labelFor("关闭详情抽屉")}
               className="-mt-0.5 -mr-1 shrink-0"
             >
               <X className="h-4 w-4" />
@@ -421,14 +425,12 @@ export function AuditDetailDrawer({
             <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 rounded-[12px] border border-line bg-control/60 px-3.5 py-2.5">
               <div className="flex items-baseline gap-2">
                 <span className="font-mono text-[20px] leading-none font-semibold tracking-[-0.02em] text-fg tabular-nums">
-                  {detail.cost_cny === 0 && (detail.cost_basis === 'unknown' || detail.status === 'running')
-                    ? '—'
-                    : formatCostCny(detail.cost_cny, true)}
+                  {chargeText(detail.cost_cny, detail.status, detail.cost_basis, true)}
                 </span>
                 <Badge tone={basisMeta.tone}>{basisMeta.full}</Badge>
               </div>
               <Badge tone={detail.key_source === 'byok' ? 'accent' : 'neutral'}>
-                {detail.key_source === 'byok' ? '自备 Key (BYOK)' : '平台 Key'}
+                {detail.key_source === 'byok' ? labelFor("自备 Key (BYOK)") : labelFor("平台 Key")}
               </Badge>
             </div>
           )}
@@ -457,7 +459,7 @@ export function AuditDetailDrawer({
                       );
                     }}
                   >
-                    已转入回归集（去查看）
+                    {labelFor("已转入回归集（去查看）")}
                   </Button>
                 ) : (
                   <Button
@@ -466,7 +468,7 @@ export function AuditDetailDrawer({
                     icon={<FlaskConical className="h-3.5 w-3.5 text-accent" />}
                     onClick={() => setEvalCaseModalOpen(true)}
                   >
-                    加入回归评测集
+                    {labelFor("加入回归评测集")}
                   </Button>
                 )
               ) : agentTurnSibling ? (
@@ -477,7 +479,7 @@ export function AuditDetailDrawer({
                 >
                   <span className="inline-flex items-center gap-1.5">
                     <FlaskConical className="h-3.5 w-3.5 shrink-0" />
-                    <span>切换到主对话记录后可转入评测集 →</span>
+                    <span>{labelFor("切换到主对话记录后可转入评测集 →")}</span>
                   </span>
                   <ArrowUpRight className="h-3.5 w-3.5 shrink-0" />
                 </button>
@@ -499,7 +501,7 @@ export function AuditDetailDrawer({
               <div className="flex items-start gap-2">
                 <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
                 <div className="min-w-0 flex-1">
-                  <div className="font-medium">加载审计详情失败</div>
+                  <div className="font-medium">{labelFor("加载审计详情失败")}</div>
                   <p className="mt-1 text-[12px] opacity-90">{error}</p>
                   <Button
                     variant="secondary"
@@ -508,7 +510,7 @@ export function AuditDetailDrawer({
                     onClick={() => setReloadTick((n) => n + 1)}
                     className="mt-3"
                   >
-                    重试
+                    {labelFor("重试")}
                   </Button>
                 </div>
               </div>
@@ -518,7 +520,7 @@ export function AuditDetailDrawer({
               {loading && (
                 <div className="flex items-center gap-1.5 text-[11.5px] text-fg-faint">
                   <Loader2 className="h-3 w-3 animate-spin" />
-                  <span>正在切换详情…</span>
+                  <span>{labelFor("正在切换详情…")}</span>
                 </div>
               )}
 
@@ -527,7 +529,7 @@ export function AuditDetailDrawer({
                 <div className="mb-2 flex items-center justify-between gap-2">
                   <h4 className="flex items-center gap-1.5 text-[12.5px] font-semibold text-fg">
                     <Hash className="h-3.5 w-3.5 text-fg-faint" />
-                    <span>对账与时间轴</span>
+                    <span>{labelFor("对账与时间轴")}</span>
                   </h4>
                   {detail.canvas_id && (
                     <Button
@@ -544,16 +546,16 @@ export function AuditDetailDrawer({
                         });
                       }}
                     >
-                      打开画布
+                      {labelFor("打开画布")}
                     </Button>
                   )}
                 </div>
 
                 <div className="divide-y divide-line/70">
-                  <CopyableMetaRow label="审计单号" value={detail.id} mono onCopy={handleCopy} />
+                  <CopyableMetaRow label={labelFor("审计单号")} value={detail.id} mono onCopy={handleCopy} />
                   {detail.vendor_task_id && (
                     <CopyableMetaRow
-                      label="第三方 Task ID"
+                      label={labelFor("第三方 Task ID")}
                       value={detail.vendor_task_id}
                       mono
                       onCopy={handleCopy}
@@ -561,7 +563,7 @@ export function AuditDetailDrawer({
                   )}
                   {detail.vendor_request_id && (
                     <CopyableMetaRow
-                      label="第三方 Request ID"
+                      label={labelFor("第三方 Request ID")}
                       value={detail.vendor_request_id}
                       mono
                       onCopy={handleCopy}
@@ -569,36 +571,36 @@ export function AuditDetailDrawer({
                   )}
                   {detail.parent_vendor_task_id && (
                     <CopyableMetaRow
-                      label="上游父 Task ID"
+                      label={labelFor("上游父 Task ID")}
                       value={detail.parent_vendor_task_id}
                       mono
                       onCopy={handleCopy}
                     />
                   )}
-                  <PlainMetaRow label="发起时间" value={formatAuditTimeFull(detail.started_at)} />
+                  <PlainMetaRow label={labelFor("发起时间")} value={formatAuditTimeFull(detail.started_at)} />
                   <PlainMetaRow
-                    label="完成时间"
+                    label={labelFor("完成时间")}
                     value={detail.completed_at ? formatAuditTimeFull(detail.completed_at) : '—'}
                   />
-                  <PlainMetaRow label="总耗时" value={formatLatency(detail.latency_ms)} />
+                  <PlainMetaRow label={labelFor("总耗时")} value={formatLatency(detail.latency_ms)} />
                   {detail.first_token_ms !== null && detail.first_token_ms !== undefined && (
                     <PlainMetaRow
-                      label="首字耗时 TTFT"
+                      label={labelFor("首字耗时 TTFT")}
                       value={formatLatency(detail.first_token_ms)}
                     />
                   )}
                   {showClientIp && detail.client_ip && (
                     <CopyableMetaRow
-                      label="客户端 IP"
+                      label={labelFor("客户端 IP")}
                       value={detail.client_ip}
                       mono
                       onCopy={handleCopy}
                     />
                   )}
-                  {actorName !== '—' && <PlainMetaRow label="触发用户" value={actorName} />}
+                  {actorName !== '—' && <PlainMetaRow label={labelFor("触发用户")} value={actorName} />}
                   {(folderName || canvasTitle || nodeTitle) && (
                     <PlainMetaRow
-                      label="项目 / 画布 / 节点"
+                      label={labelFor("项目 / 画布 / 节点")}
                       value={
                         <span className="inline-flex flex-wrap items-center justify-end gap-1 text-right">
                           {folderName && (
@@ -627,15 +629,15 @@ export function AuditDetailDrawer({
               {/* 2. Input Details */}
               <section className="rounded-[14px] border border-line bg-panel p-4 shadow-lm-sm">
                 <div className="mb-2.5 flex items-center justify-between gap-2">
-                  <h4 className="text-[12.5px] font-semibold text-fg">输入详情</h4>
+                  <h4 className="text-[12.5px] font-semibold text-fg">{labelFor("输入详情")}</h4>
                   {promptText && (
                     <button
                       type="button"
-                      onClick={() => void handleCopy(promptText, '输入文本')}
+                      onClick={() => void handleCopy(promptText, labelFor("输入文本"))}
                       className="inline-flex items-center gap-1 rounded-[6px] px-2 py-0.5 text-[11px] font-medium text-fg-muted hover:bg-hover hover:text-fg cursor-pointer"
                     >
                       <Copy className="h-3 w-3" />
-                      <span>复制文本</span>
+                      <span>{labelFor("复制文本")}</span>
                     </button>
                   )}
                 </div>
@@ -646,14 +648,14 @@ export function AuditDetailDrawer({
                   </div>
                 ) : (
                   <div className="rounded-[10px] border border-dashed border-line px-3 py-3 text-[12px] text-fg-faint">
-                    无文本提示词摘要
+                    {labelFor("无文本提示词摘要")}
                   </div>
                 )}
 
                 {inputMediaRefs.length > 0 && (
                   <div className="mt-3">
                     <div className="mb-1.5 text-[11px] font-medium text-fg-faint">
-                      参考素材 ({inputMediaRefs.length})
+                      {labelFor("参考素材 (")}{inputMediaRefs.length})
                     </div>
                     <div className="grid grid-cols-2 gap-2">
                       {inputMediaRefs.map((ref, idx) =>
@@ -671,7 +673,7 @@ export function AuditDetailDrawer({
                             key={`${detail.id}-${ref.url}-${idx}`}
                             type="button"
                             onClick={() => openMediaPreview(inputMediaRefs, ref.url, 'input')}
-                            title="点击放大播放预览"
+                            title={labelFor("点击放大播放预览")}
                             className="flex w-full items-center gap-2 rounded-[10px] border border-line bg-control/70 px-2.5 py-2 text-left text-[11.5px] text-fg-muted transition-colors hover:border-line-strong hover:text-fg cursor-pointer"
                           >
                             {ref.kind === 'video' ? (
@@ -705,16 +707,16 @@ export function AuditDetailDrawer({
               {hasParams && (
                 <section className="rounded-[14px] border border-line bg-panel p-4 shadow-lm-sm">
                   <div className="mb-2 flex items-center justify-between gap-2">
-                    <h4 className="text-[12.5px] font-semibold text-fg">请求参数 JSON</h4>
+                    <h4 className="text-[12.5px] font-semibold text-fg">{labelFor("请求参数 JSON")}</h4>
                     <button
                       type="button"
                       onClick={() =>
-                        void handleCopy(JSON.stringify(detail.params, null, 2), '请求参数 JSON')
+                        void handleCopy(JSON.stringify(detail.params, null, 2), labelFor("请求参数 JSON"))
                       }
                       className="inline-flex items-center gap-1 rounded-[6px] px-2 py-0.5 text-[11px] font-medium text-fg-muted hover:bg-hover hover:text-fg cursor-pointer"
                     >
                       <Copy className="h-3 w-3" />
-                      <span>复制 JSON</span>
+                      <span>{labelFor("复制 JSON")}</span>
                     </button>
                   </div>
                   <pre className="max-h-52 overflow-auto rounded-[10px] border border-line bg-control/60 p-3 font-mono text-[11.5px] leading-relaxed text-fg-muted">
@@ -725,7 +727,7 @@ export function AuditDetailDrawer({
 
               {/* 4. Billing & Usage Breakdown */}
               <section className="rounded-[14px] border border-line bg-panel p-4 shadow-lm-sm">
-                <h4 className="mb-2 text-[12.5px] font-semibold text-fg">计费与用量拆解</h4>
+                <h4 className="mb-2 text-[12.5px] font-semibold text-fg">{labelFor("计费与用量拆解")}</h4>
                 {pricingRows.length > 0 ? (
                   <div className="divide-y divide-line/70">
                     {pricingRows.map((row, idx) => (
@@ -734,7 +736,7 @@ export function AuditDetailDrawer({
                   </div>
                 ) : (
                   <div className="py-1 text-[12px] text-fg-faint">
-                    暂无详细计费拆解信息
+                    {labelFor("暂无详细计费拆解信息")}
                   </div>
                 )}
 
@@ -751,7 +753,7 @@ export function AuditDetailDrawer({
                         ) : (
                           <ChevronRight className="h-3.5 w-3.5" />
                         )}
-                        <span>原始厂商 usage JSON</span>
+                        <span>{labelFor("原始厂商 usage JSON")}</span>
                       </button>
                       {vendorUsageOpen && (
                         <button
@@ -765,7 +767,7 @@ export function AuditDetailDrawer({
                           className="inline-flex items-center gap-1 rounded-[6px] px-2 py-0.5 text-[11px] font-medium text-fg-muted hover:bg-hover hover:text-fg cursor-pointer"
                         >
                           <Copy className="h-3 w-3" />
-                          <span>复制</span>
+                          <span>{labelFor("复制")}</span>
                         </button>
                       )}
                     </div>
@@ -780,14 +782,14 @@ export function AuditDetailDrawer({
 
               {/* 5. Output / Error */}
               <section className="rounded-[14px] border border-line bg-panel p-4 shadow-lm-sm">
-                <h4 className="mb-2.5 text-[12.5px] font-semibold text-fg">输出 / 报错</h4>
+                <h4 className="mb-2.5 text-[12.5px] font-semibold text-fg">{labelFor("输出 / 报错")}</h4>
 
                 {(detail.error_code || detail.error_message) && (
                   <div className="mb-3 rounded-[10px] border border-danger/30 bg-danger/10 p-3 text-[12px] text-danger">
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-1.5 font-semibold">
                         <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-                        <span>{detail.error_code || '调用异常'}</span>
+                        <span>{detail.error_code || labelFor("调用异常")}</span>
                       </div>
                       {detail.error_message && (
                         <button
@@ -795,13 +797,13 @@ export function AuditDetailDrawer({
                           onClick={() =>
                             void handleCopy(
                               `${detail.error_code ? `[${detail.error_code}] ` : ''}${detail.error_message}`,
-                              '错误信息',
+                              labelFor("错误信息"),
                             )
                           }
                           className="inline-flex items-center gap-1 rounded-[5px] px-1.5 py-0.5 text-[11px] hover:bg-danger/15 cursor-pointer"
                         >
                           <Copy className="h-3 w-3" />
-                          <span>复制</span>
+                          <span>{labelFor("复制")}</span>
                         </button>
                       )}
                     </div>
@@ -819,14 +821,14 @@ export function AuditDetailDrawer({
                   </div>
                 ) : !detail.error_code && !detail.error_message && outputMediaRefs.length === 0 ? (
                   <div className="rounded-[10px] border border-dashed border-line px-3 py-3 text-[12px] text-fg-faint">
-                    暂无输出内容记录
+                    {labelFor("暂无输出内容记录")}
                   </div>
                 ) : null}
 
                 {outputMediaRefs.length > 0 && (
                   <div className="mt-3">
                     <div className="mb-1.5 text-[11px] font-medium text-fg-faint">
-                      产出媒体 ({outputMediaRefs.length})
+                      {labelFor("产出媒体 (")}{outputMediaRefs.length})
                     </div>
                     <div className="grid grid-cols-2 gap-2">
                       {outputMediaRefs.map((ref, idx) =>
@@ -836,7 +838,7 @@ export function AuditDetailDrawer({
                             url={ref.url}
                             label={ref.label}
                             heightClass="h-28"
-                            badgeText="放大查看"
+                            badgeText={labelFor("放大查看")}
                             onPreview={() => openMediaPreview(outputMediaRefs, ref.url, 'output')}
                           />
                         ) : ref.kind === 'video' || ref.kind === 'audio' ? (
@@ -844,7 +846,7 @@ export function AuditDetailDrawer({
                             key={`${detail.id}-${ref.url}-${idx}`}
                             type="button"
                             onClick={() => openMediaPreview(outputMediaRefs, ref.url, 'output')}
-                            title="点击放大播放预览"
+                            title={labelFor("点击放大播放预览")}
                             className="flex w-full items-center gap-2 rounded-[10px] border border-line bg-control/70 px-2.5 py-2 text-left text-[11.5px] text-fg-muted transition-colors hover:border-line-strong hover:text-fg cursor-pointer"
                           >
                             {ref.kind === 'video' ? (
@@ -875,12 +877,12 @@ export function AuditDetailDrawer({
               </section>
 
               {/* 6. Related Invocations in Same Run */}
-              {relatedLogs.length > 0 && (
+              {detail.run_id && (
                 <section className="rounded-[14px] border border-line bg-panel p-4 shadow-lm-sm">
                   <div className="mb-2.5 flex items-center justify-between gap-2">
                     <h4 className="flex items-center gap-1.5 text-[12.5px] font-semibold text-fg">
                       <Layers className="h-3.5 w-3.5 text-fg-faint" />
-                      <span>同次对话关联调用 ({relatedLogs.length})</span>
+                      <span>{labelFor("关联调用预览 (")}{relatedLogs.length})</span>
                     </h4>
                     {detail.run_id && (
                       <span className="font-mono text-[10.5px] text-fg-faint">
@@ -888,6 +890,10 @@ export function AuditDetailDrawer({
                       </span>
                     )}
                   </div>
+                  <button type="button" className="mb-2 text-xs text-accent"
+                    onClick={() => onInspectRun(detail.run_id!)}>
+                    {labelFor("查看本次创作 · 保留权限和日期，清除其他筛选")}
+                  </button>
                   <div className="space-y-1.5">
                     {relatedLogs.map((sib) => {
                       const sibCat = getCategoryMeta(sib.category);
@@ -930,7 +936,7 @@ export function AuditDetailDrawer({
                             </div>
                           </div>
                           <div className="shrink-0 font-mono text-[12px] font-medium text-fg tabular-nums">
-                            {formatCostCny(sib.cost_cny)}
+                            {chargeText(sib.cost_cny, sib.status, sib.cost_basis)} · {getCostBasisMeta(sib.cost_basis, sib.status, sib.error_code).short}
                           </div>
                         </button>
                       );

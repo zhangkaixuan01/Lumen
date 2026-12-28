@@ -619,7 +619,7 @@ export function StyleCardEditorModal({
     }
     const cleanAnchor = bibleMediumAnchor.trim();
     if (cleanAnchor.length < 4) {
-      const msg = '全局介质与色彩底色锚点至少需要 4 个字符（不超过 80 字）';
+      const msg = '风格描述至少需要 4 个字符（不超过 80 字）';
       setErrorMsg(msg);
       showToast(msg, 'warning');
       return;
@@ -757,7 +757,7 @@ export function StyleCardEditorModal({
   const modalSubtitle =
     mode === 'fork'
       ? '官方内置卡保持只读纯净；你可以基于其参数自由微调或结合参考图二次萃取，保存为个人或团队专属规范。'
-      : '上传 1~6 张品牌 Lookbook / 成片代表帧或勾选当前画布节点，一键逆向解构色板光影、镜头调度与版式基因。';
+      : '写下名称和想要的风格即可保存。用 # 引用只影响本轮，设为画布基调才会影响后续创作。';
 
   return (
     <Dialog
@@ -823,7 +823,11 @@ export function StyleCardEditorModal({
         </div>
       )}
 
-      {/* 1. AI 多模态萃取区 */}
+      <details className="space-y-2">
+      <summary className="cursor-pointer text-[13px] text-fg-muted">
+        可选 · 从参考图或文字提取风格（调用模型，可能产生费用）
+        {totalRefCount > 0 && ` · ${totalRefCount} 张参考图`}
+      </summary>
       <div className="rounded-[14px] border border-accent/25 bg-accent-soft/25 p-3.5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 text-[13px] font-semibold text-fg">
@@ -1018,6 +1022,8 @@ export function StyleCardEditorModal({
         </div>
       </div>
 
+      </details>
+
       {/* 2. 可编辑结构化字段 */}
       <div className="space-y-3.5">
         {/* Existing preview thumbnails notice when editing or forking */}
@@ -1152,7 +1158,7 @@ export function StyleCardEditorModal({
               maxLength={120}
               disabled={saving || extracting}
               onChange={(e) => setTitle(e.target.value)}
-              placeholder="如：奢品微距黑金光学 / 竖屏微短剧高频反打"
+              placeholder="例如，雨夜车站"
               className="!text-[12px]"
             />
           </div>
@@ -1204,7 +1210,7 @@ export function StyleCardEditorModal({
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div className="space-y-1">
             <div className="flex items-center justify-between text-[12px]">
-              <label className="font-medium text-fg-muted">一句话辨识度摘要</label>
+              <label className="font-medium text-fg-muted">一句话摘要（可选）</label>
               <span className="text-[11px] text-fg-faint tabular-nums">
                 {summaryL0.length}/136
               </span>
@@ -1215,7 +1221,7 @@ export function StyleCardEditorModal({
               disabled={saving || extracting}
               value={summaryL0}
               onChange={(e) => setSummaryL0(e.target.value)}
-              placeholder="概括该风格最核心的色彩、光影与适用题材场景..."
+              placeholder="在卡片列表中看到的简介"
               className="min-h-[72px] resize-y !px-3 !py-2 !text-[12px]"
             />
           </div>
@@ -1223,7 +1229,7 @@ export function StyleCardEditorModal({
           <div className="space-y-1">
             <div className="flex items-center justify-between text-[12px]">
               <label className="font-medium text-fg-muted">
-                全局介质与冲印底色锚点 <span className="text-danger">*</span>
+                想要的风格（4–80 字） <span className="text-danger">*</span>
               </label>
               <span
                 className={`text-[11px] tabular-nums ${
@@ -1239,12 +1245,33 @@ export function StyleCardEditorModal({
               disabled={saving || extracting}
               value={bibleMediumAnchor}
               onChange={(e) => setBibleMediumAnchor(e.target.value.slice(0, 80))}
-              placeholder="<=80字：跨镜头恒定的胶片/画材/渲染介质与全局色彩基调（设为画布基调时注入全片）"
+              placeholder="例如，冷蓝基调和一盏暖灯，安静的雨夜"
               className="min-h-[72px] resize-y !px-3 !py-2 !text-[12px]"
             />
           </div>
         </div>
 
+          <div className="space-y-1">
+            <label className="block text-[12px] font-medium text-fg-muted">
+              要保留或避免的细节
+            </label>
+            <Textarea
+              rows={3}
+              maxLength={220}
+              disabled={saving || extracting}
+              value={positiveGuardrails}
+              onChange={(e) => setPositiveGuardrails(e.target.value)}
+              placeholder="保持自然皮肤毛孔与真实织物纹理，高光平滑衰减不过曝，画面四周干净无杂乱字样..."
+              className="min-h-[76px] resize-y !px-3 !py-2 !text-[12px]"
+            />
+          </div>
+        <div className="rounded-xl bg-control p-3 text-xs leading-relaxed text-fg-muted">
+          <strong className="block text-fg">{title || '风格预览'}</strong>
+          {bibleMediumAnchor || '示例 · 冷蓝基调和一盏暖灯'}
+          {positiveGuardrails && <p>{positiveGuardrails}</p>}
+        </div>
+        <details key={kind} open={kind === 'format' || mode === 'edit'} className="space-y-3">
+          <summary className="cursor-pointer text-sm font-medium text-fg">专业参数 · 色彩、镜头、声音与版式</summary>
         {/* Row 4: Optical & Color + Camera & Staging */}
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div className="space-y-1">
@@ -1329,22 +1356,10 @@ export function StyleCardEditorModal({
             />
           </div>
 
-          <div className="space-y-1">
-            <label className="block text-[12px] font-medium text-fg-muted">
-              正向物理材质与护栏
-            </label>
-            <Textarea
-              rows={3}
-              maxLength={220}
-              disabled={saving || extracting}
-              value={positiveGuardrails}
-              onChange={(e) => setPositiveGuardrails(e.target.value)}
-              placeholder="保持自然皮肤毛孔与真实织物纹理，高光平滑衰减不过曝，画面四周干净无杂乱字样..."
-              className="min-h-[76px] resize-y !px-3 !py-2 !text-[12px]"
-            />
-          </div>
+
         </div>
 
+        </details>
         {/* Row 7: Tags */}
         <div className="space-y-1">
           <div className="flex items-center justify-between text-[12px]">

@@ -1,3 +1,4 @@
+import { labelFor } from '@/lib/profileLabels';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -255,7 +256,7 @@ export function UserAccountPopover({ variant = 'bar' }: UserAccountPopoverProps)
           className="inline-flex h-8 items-center gap-2 rounded-full border border-line bg-panel/80 px-1.5 text-[12px] font-medium text-fg shadow-2xs backdrop-blur-md transition-colors hover:border-line-strong hover:bg-panel sm:pr-1.5 sm:pl-3 cursor-pointer"
         >
           <span className="hidden max-w-[116px] truncate text-fg-muted sm:inline">
-            {activeTeamName}
+            {locale === 'en' ? 'Team · ' : locale === 'zh-TW' ? '團隊 · ' : '团队 · '}{activeTeamName}
           </span>
           <ChevronDown className="hidden h-3.5 w-3.5 text-fg-faint sm:block" />
           <Avatar src={user.avatar_url} name={displayName} seed={user.id} size={22} />
@@ -312,7 +313,7 @@ export function UserAccountPopover({ variant = 'bar' }: UserAccountPopoverProps)
                     className="inline-flex h-6 items-center gap-1 rounded-[6px] px-1.5 text-[11px] font-medium text-fg-muted hover:bg-hover hover:text-fg cursor-pointer"
                   >
                     <KeyRound className="h-3 w-3" />
-                    <span>{locale === 'en' ? 'Join' : '加入'}</span>
+                    <span>{locale === 'en' ? 'Join' : labelFor("加入")}</span>
                   </button>
                   <button
                     type="button"
@@ -451,7 +452,7 @@ export function UserAccountPopover({ variant = 'bar' }: UserAccountPopoverProps)
                 className="flex h-8 w-full items-center gap-2.5 rounded-[8px] px-2.5 text-left text-[13px] text-fg-muted hover:bg-hover hover:text-fg cursor-pointer"
               >
                 <BarChart3 className="h-4 w-4 shrink-0" />
-                <span>用量与审计</span>
+                <span>{labelFor("用量与审计")}</span>
               </button>
 
               {user.is_admin && (
@@ -464,7 +465,7 @@ export function UserAccountPopover({ variant = 'bar' }: UserAccountPopoverProps)
                   className="flex h-8 w-full items-center gap-2.5 rounded-[8px] px-2.5 text-left text-[13px] text-fg-muted hover:bg-hover hover:text-fg cursor-pointer"
                 >
                   <FlaskConical className="h-4 w-4 shrink-0" />
-                  <span>Agent 评测与版本</span>
+                  <span>{labelFor("Agent 评测与版本")}</span>
                 </button>
               )}
 

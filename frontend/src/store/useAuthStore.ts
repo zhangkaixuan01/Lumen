@@ -53,6 +53,7 @@ export type PendingIntent =
   | { type: 'open_share'; canvasId: string }
   | {
       type: 'submit_prompt';
+      importOnly?: boolean;
       prompt: string;
       attachedName?: string | null;
       uploadedFiles?: File[];

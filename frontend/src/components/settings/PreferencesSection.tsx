@@ -1,3 +1,5 @@
+import { labelFor } from '@/lib/profileLabels';
+import { generationChoices } from '@/config/agentPreferences';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Brain, Monitor, Moon, Sun, X } from 'lucide-react';
 import { currentSessionToken } from '@/api/client';
@@ -29,18 +31,6 @@ import { PANEL_CLS, FieldBlock } from './SettingsFields';
 /* ==========================================================================
    Section 2: 偏好
    ========================================================================== */
-const GEN_MODE_HINTS: Record<GenerationAutonomy, string> = {
-  smart: 'Agent 搭好节点与提示词后先弹勾选确认卡，可自由选择全部、部分或单个节点生成（默认）',
-  manual: 'Agent 只建节点并写好提示词与参数，完全由你在画布节点上逐个点击生成',
-  auto: '跳过确认卡，全流程自动拆解、生成并串联画布节点推进到底',
-};
-
-const GEN_MODE_OPTIONS: readonly SegmentedOption<GenerationAutonomy>[] = [
-  { value: 'smart', label: '生成前确认', title: GEN_MODE_HINTS.smart },
-  { value: 'manual', label: '仅写参数', title: GEN_MODE_HINTS.manual },
-  { value: 'auto', label: '全自动', title: GEN_MODE_HINTS.auto },
-];
-
 function resolveSavedThinking(val: unknown): DeepSeekThinkingEffort {
   return val === 'auto' || val === 'none' || val === 'low' || val === 'high' || val === 'max'
     ? val
@@ -158,10 +148,10 @@ export function PreferencesSection({
     if (budgetChanged && trimmedBudget !== '') {
       const num = Number(trimmedBudget);
       if (!Number.isFinite(num) || num <= 0) {
-        throw new Error('单次任务预算上限需大于 0 元，或留空表示不限');
+        throw new Error(labelFor("单次任务预算上限需大于 0 元，或留空表示不限"));
       }
       if (num > 100000) {
-        throw new Error('单次任务预算上限不能超过 100,000 元');
+        throw new Error(labelFor("单次任务预算上限不能超过 100,000 元"));
       }
       parsedBudget = Math.round(num * 100) / 100;
     }
@@ -186,12 +176,12 @@ export function PreferencesSection({
       const current = useCanvasStore.getState();
       if (current.activeCanvasId !== activeCanvasId || current.currentView !== 'canvas' ||
           !current.canEditActiveCanvas) {
-        throw new Error('个人默认已保存。当前画布或编辑权限已变更，未同步画布。');
+        throw new Error(labelFor("个人默认已保存。当前画布或编辑权限已变更，未同步画布。"));
       }
       if (current.canvasSettings.generation_mode !== genMode) {
         setPendingSync({ id: activeCanvasId, mode: genMode });
         const ok = await updateCanvasSettings({ generation_mode: genMode });
-        if (!ok) throw new Error('个人默认已保存，同步当前画布生成方式失败，请重试');
+        if (!ok) throw new Error(labelFor("个人默认已保存，同步当前画布生成方式失败，请重试"));
       }
       setPendingSync(null);
     }
@@ -224,20 +214,22 @@ export function PreferencesSection({
     () =>
       AGENT_THINKING_OPTIONS.map((opt) => ({
         value: opt.id,
-        label: opt.id === 'auto' ? '自适应' : opt.label,
-        title: opt.desc,
+        label: opt.id === 'auto' ? labelFor('自适应')
+          : locale === 'en' ? opt.labelEn : locale === 'zh-TW' ? opt.labelTw : opt.label,
+        title: locale === 'en' ? opt.descEn : locale === 'zh-TW' ? opt.descTw : opt.desc,
       })),
-    [],
+    [locale],
   );
 
+  const GEN_MODE_OPTIONS = generationChoices(locale);
   const mediaTierOptions = useMemo<SegmentedOption<MediaQualityTier>[]>(
     () =>
       MEDIA_QUALITY_TIER_OPTIONS.map((opt) => ({
         value: opt.id,
-        label: opt.label,
-        title: opt.desc,
+        label: locale === 'en' ? opt.labelEn : locale === 'zh-TW' ? opt.labelTw : opt.label,
+        title: locale === 'en' ? opt.descEn : locale === 'zh-TW' ? opt.descTw : opt.desc,
       })),
-    [],
+    [locale],
   );
 
   const agentModelOptions = useMemo<SegmentedOption<AgentModelSpec>[]>(
@@ -245,9 +237,9 @@ export function PreferencesSection({
       AGENT_MODEL_OPTIONS.map((opt) => ({
         value: opt.id,
         label: opt.shortLabel,
-        title: `${opt.label} · ${opt.desc}`,
+        title: locale === 'en' ? opt.descEn : locale === 'zh-TW' ? opt.descTw : opt.desc,
       })),
-    [],
+    [locale],
   );
 
   const selectedAgentBrainUnconfigured =
@@ -259,9 +251,9 @@ export function PreferencesSection({
       <div className="flex flex-col gap-5">
         {/* Card 1: 界面与外观 */}
         <div className={PANEL_CLS}>
-          <div className="mb-3.5 text-[14px] font-semibold text-fg">界面与外观</div>
+          <div className="mb-3.5 text-[14px] font-semibold text-fg">{labelFor("界面与外观")}</div>
 
-          <FieldBlock label="界面语言">
+          <FieldBlock label={labelFor("界面语言")}>
             <SegmentedControl
               fullWidth
               value={locale}
@@ -270,7 +262,7 @@ export function PreferencesSection({
             />
           </FieldBlock>
 
-          <FieldBlock label="外观主题" className="mt-3.5">
+          <FieldBlock label={labelFor("外观主题")} className="mt-3.5">
             <SegmentedControl
               fullWidth
               value={themeMode}
@@ -283,7 +275,7 @@ export function PreferencesSection({
         {/* Card 3: 全局创作指令 */}
         <div className={`${PANEL_CLS} flex flex-1 flex-col`}>
           <div className="mb-3 flex items-center justify-between gap-2">
-            <span className="text-[14px] font-semibold text-fg">全局创作指令</span>
+            <span className="text-[14px] font-semibold text-fg">{labelFor("全局创作指令")}</span>
             <span className="font-mono text-[11px] text-fg-faint tabular-nums">
               {instructions.length} / 8000
             </span>
@@ -293,7 +285,7 @@ export function PreferencesSection({
             maxLength={8000}
             rows={5}
             onChange={(e) => setInstructions(e.target.value)}
-            placeholder="例如：先出分镜脚本，等我确认后再生成视频；商业视觉默认采用 4:5 画幅与克制留白…"
+            placeholder={labelFor("例如：先出分镜脚本，等我确认后再生成视频；商业视觉默认采用 4:5 画幅与克制留白…")}
             className="flex-1 resize-none"
           />
           <div className="mt-3 flex items-center justify-between">
@@ -303,7 +295,7 @@ export function PreferencesSection({
               className="inline-flex items-center gap-1.5 text-[12px] font-medium text-accent hover:text-accent-hover cursor-pointer"
             >
               <Brain className="h-3.5 w-3.5" />
-              <span>管理结构化个人记忆 →</span>
+              <span>{labelFor("管理结构化个人记忆 →")}</span>
             </button>
           </div>
         </div>
@@ -312,13 +304,13 @@ export function PreferencesSection({
       {/* Right Column: Card 2: Agent 生成与思考策略 */}
       <div className={`${PANEL_CLS} flex flex-col justify-between`}>
         <div>
-          <div className="mb-3.5 text-[14px] font-semibold text-fg">Agent 生成与思考策略</div>
+          <div className="mb-3.5 text-[14px] font-semibold text-fg">{labelFor("Agent 生成与思考策略")}</div>
 
           <FieldBlock
             label={
               <span className="inline-flex items-center gap-1.5">
-                <span>Agent 主脑模型</span>
-                <HelpTip label="支持在 DeepSeek（Flash / V4 Pro）与火山方舟 Doubao Seed Evolving 全模态主脑间自由切换" />
+                <span>{labelFor("Agent 主脑模型")}</span>
+                <HelpTip label={labelFor("支持在 DeepSeek（Flash / V4 Pro）与火山方舟 Doubao Seed Evolving 全模态主脑间自由切换")} />
               </span>
             }
             className="mb-4"
@@ -327,15 +319,15 @@ export function PreferencesSection({
                 <span className="inline-flex flex-wrap items-center gap-1.5 text-warn">
                   <span>
                     {isVolcengineAgentModel(agentModel)
-                      ? '当前尚未配置火山方舟 API Key'
-                      : '当前尚未配置 DeepSeek API Key'}
+                      ? labelFor("当前尚未配置火山方舟 API Key")
+                      : labelFor("当前尚未配置 DeepSeek API Key")}
                   </span>
                   <button
                     type="button"
                     onClick={() => void onNavigateSection('providers')}
                     className="font-medium underline underline-offset-2 hover:opacity-85 cursor-pointer"
                   >
-                    前往配置 →
+                    {labelFor("前往配置 →")}
                   </button>
                 </span>
               ) : undefined
@@ -353,12 +345,12 @@ export function PreferencesSection({
           <FieldBlock
             label={
               <span className="inline-flex items-center gap-1.5">
-                <span>默认生成方式</span>
-                <HelpTip label="生成前确认：付费生图/视频前先弹勾选确认卡（默认）；仅写参数：只建节点填参数由你手动触发；全自动：跳过确认连续执行到底" />
+                <span>{labelFor("默认生成方式")}</span>
+                <HelpTip label={labelFor("确认后生成会先展示任务和估价。只写参数需要手动生成。自动生成可能直接产生费用。")} />
               </span>
             }
             meta={canSyncCanvasGenMode ? (
-              <>更改后同步至当前画布{canvasGenMode && '（当前：' + GEN_MODE_OPTIONS.find(
+              <>{labelFor("更改后同步至当前画布")}{canvasGenMode && labelFor("（当前：") + GEN_MODE_OPTIONS.find(
                 (item) => item.value === canvasGenMode,
               )?.label + '）'}</>
             ) : undefined}
@@ -374,8 +366,8 @@ export function PreferencesSection({
           <FieldBlock
             label={
               <span className="inline-flex items-center gap-1.5">
-                <span>默认出片档位</span>
-                <HelpTip label="智能分层：分镜草稿用 Flash 省钱、角色锚点与精修上旗舰（默认）；省钱优先：默认选用 Flash 模型；画质优先：默认选用旗舰模型" />
+                <span>{labelFor("默认选模策略")}</span>
+                <HelpTip label={labelFor("智能选择，分镜草稿用 Flash 省钱、角色锚点与精修上旗舰（默认）；优先省钱，默认选用 Flash 模型；优先质量，默认选用旗舰模型")} />
               </span>
             }
             className="mt-4"
@@ -391,8 +383,8 @@ export function PreferencesSection({
           <FieldBlock
             label={
               <span className="inline-flex items-center gap-1.5">
-                <span>默认思考强度</span>
-                <HelpTip label="自适应：按任务复杂度自动调节推理深度（默认）；关闭：直接输出零思考延迟；低 / 高 / 最大：固定推理深度档位" />
+                <span>{labelFor("默认思考强度")}</span>
+                <HelpTip label={labelFor("自适应：按任务复杂度自动调节推理深度（默认）；关闭：直接输出零思考延迟；低 / 高 / 最大：固定推理深度档位")} />
               </span>
             }
             className="mt-4"
@@ -409,8 +401,8 @@ export function PreferencesSection({
           <FieldBlock
             label={
               <span className="inline-flex items-center gap-1.5">
-                <span>单次任务预算上限（元）</span>
-                <HelpTip label="单轮累计费用达到上限 80% 时会发出温和提醒" />
+                <span>{labelFor("单次任务预算上限（元）")}</span>
+                <HelpTip label={labelFor("单轮累计费用达到上限 80% 时会发出温和提醒")} />
               </span>
             }
             className="mt-4"
@@ -433,13 +425,13 @@ export function PreferencesSection({
                     onSubmitEnter();
                   }
                 }}
-                placeholder="不限（0.5 ~ 100,000）"
+                placeholder={labelFor("不限（0.5 ~ 100,000）")}
                 className="pl-7 pr-8 font-mono tabular-nums"
               />
               {budgetInput.trim() !== '' && (
                 <button
                   type="button"
-                  title="清空为不限"
+                  title={labelFor("清空为不限")}
                   onClick={() => setBudgetInput('')}
                   className="absolute top-1/2 right-1.5 -translate-y-1/2 rounded-[6px] p-1 text-fg-faint hover:bg-hover hover:text-fg cursor-pointer"
                 >
@@ -456,22 +448,22 @@ export function PreferencesSection({
           <div className="space-y-3.5">
             <div className="flex items-center justify-between gap-4">
               <div className="inline-flex items-center gap-1.5 text-[13px] font-medium text-fg">
-                <span>沉淀创作习惯</span>
-                <HelpTip label="自动将高频确认的画风与规格记入个人记忆" />
+                <span>{labelFor("沉淀创作习惯")}</span>
+                <HelpTip label={labelFor("自动将高频确认的画风与规格记入个人记忆")} />
               </div>
               <Switch
                 checked={learnHabits}
                 onChange={setLearnHabits}
-                ariaLabel="沉淀创作习惯"
+                ariaLabel={labelFor("沉淀创作习惯")}
               />
             </div>
 
             <div className="flex items-center justify-between gap-4">
-              <div className="text-[13px] font-medium text-fg">附加 AI 水印</div>
+              <div className="text-[13px] font-medium text-fg">{labelFor("附加 AI 水印")}</div>
               <Switch
                 checked={watermark}
                 onChange={setWatermark}
-                ariaLabel="附加 AI 水印"
+                ariaLabel={labelFor("附加 AI 水印")}
               />
             </div>
           </div>

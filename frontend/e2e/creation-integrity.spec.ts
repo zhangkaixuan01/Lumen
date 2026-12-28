@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { test, expect, type Page, type APIRequestContext } from '@playwright/test';
 test.beforeEach(async ({ baseURL }) => {
   if (!baseURL || !/^http:\/\/127\.0\.0\.1:\d+$/.test(baseURL) || process.env.APP_ENV !== 'test')
@@ -482,6 +483,12 @@ test('conversation and spatial drafts survive closing and refreshing independent
   await expect(page.getByPlaceholder(/补充整体修改说明/)).toHaveValue('补充全局说明');
   const send = page.getByRole('button', { name: '发送给 Agent', exact: true });
   await expect(send).toBeEnabled();
+  await send.click();
+  const review = page.getByRole('dialog', { name: '确认交给 Agent 改图' });
+  await expect(review).toContainText('只改这处，不改背景');
+  await expect(review).toContainText('补充全局说明');
+  await review.getByRole('button', { name: '取消' }).click();
+  await expect(page.getByPlaceholder(/补充整体修改说明/)).toHaveValue('补充全局说明');
   const renamed = await request.patch(route + '/nodes/' + node.id, {
     headers, data: {
       title: '新版空间草稿',
@@ -836,4 +843,496 @@ test('media review keeps a cancelled sound request and replaces only a confirmed
   await handoff.click();
   await expect(input).toHaveValue(/音效节点.*屋檐滴水/);
   await expect(target).toHaveCount(0);
+});
+
+test.describe('phase C', () => {
+  test.beforeEach(({ page }) => {
+    page.setDefaultTimeout(6000);
+  });
+
+  test('home preserves a draft across setup and imports without a model', async ({ page, request }) => {
+    await seed(page, request);
+    const submissions: string[] = [];
+    page.on('request', (r) => {
+      if (r.method() === 'POST' && /\/(?:runs|chat|generate)(?:\/|$)/.test(r.url()))
+        submissions.push(r.url());
+    });
+    await page.goto('/?home');
+    const draft = page.locator('form textarea').first();
+    for (const name of ['图像', '音频', '视频']) {
+      await page.getByRole('button', { name, exact: true }).first().click();
+      await expect(draft).toHaveValue(/车站/);
+    }
+    await draft.fill('纯文本草稿');
+    await draft.press('Enter');
+    const setup = page.getByRole('dialog', { name: '设置' });
+    await setup.getByRole('button', { name: '稍后配置，返回创作' }).click();
+    await expect(draft).toHaveValue('纯文本草稿');
+    await draft.fill('');
+    await page
+      .locator('input[type="file"]')
+      .first()
+      .setInputFiles({
+        name: 'station.png',
+        mimeType: 'image/png',
+        buffer: await page.screenshot(),
+      });
+    await page.getByRole('button', { name: '仅导入画布' }).click();
+    await expect(page.locator('.react-flow__node')).toHaveCount(1);
+    await expect(setup).toBeHidden();
+    await page.reload();
+    await expect(page.locator('.react-flow__node')).toHaveCount(1);
+    expect(submissions).toEqual([]);
+  });
+
+  test('a configured Agent gets the saved home reference once and uses the selected provider', async ({ page, request }) => {
+    await seed(page, request);
+    await page.route('**/settings/providers', route =>
+      route.fulfill({ json: { fields: {}, deepseek_enabled: true, ark_enabled: false } }));
+    const runs: Record<string, unknown>[] = [];
+    await page.route('**/canvases/*/runs', route => {
+      if (route.request().method() !== 'POST') return route.continue();
+      runs.push(route.request().postDataJSON());
+      return route.fulfill({ json: { run_id: 'home-run', status: 'queued' } });
+    });
+    const ready = page.waitForResponse('**/settings/providers');
+    await page.goto('/?home');
+    await ready;
+    const draft = page.locator('form textarea').first();
+    await draft.fill('根据参考图说明光线');
+    await page.locator('input[type="file"]').first().setInputFiles({
+      name: 'light.png', mimeType: 'image/png', buffer: await page.screenshot(),
+    });
+    await expect(page.getByRole('button', { name: '仅导入画布' })).toBeEnabled();
+    await draft.press('Enter');
+    await expect.poll(() => runs.length).toBe(1);
+    const node = page.locator('.react-flow__node');
+    await expect(node).toHaveCount(1);
+    expect(runs).toEqual([expect.objectContaining({
+      message: '根据参考图说明光线',
+      model: expect.stringMatching(/^deepseek:/),
+      selected_node_ids: [await node.getAttribute('data-id')],
+    })]);
+    expect(runs[0]).not.toHaveProperty('focused_node_ids');
+  });
+
+  test('a rejected node save keeps the import draft and cannot submit partial references', async ({ page, request }) => {
+    await seed(page, request);
+    let runs = 0;
+    page.on('request', r => {
+      if (r.method() === 'POST' && r.url().endsWith('/runs')) runs++;
+    });
+    await page.route('**/canvases/*/nodes', route => route.request().method() === 'POST'
+      ? route.fulfill({ status: 409, json: { detail: '保存冲突' } })
+      : route.continue());
+    await page.goto('/?home');
+    await page.locator('input[type="file"]').first().setInputFiles({
+      name: 'reference-c.png', mimeType: 'image/png', buffer: await page.screenshot(),
+    });
+    await page.getByRole('button', { name: '仅导入画布' }).click();
+    await expect(page.getByText(/已保留首页草稿/).first()).toBeVisible();
+    await page.goBack();
+    await expect(page.getByRole('button', { name: '仅导入画布' })).toBeEnabled();
+    expect(runs).toBe(0);
+  });
+
+  test('a delayed provider read cannot start a run with optimistic defaults', async ({ page, request }) => {
+    await seed(page, request);
+    const actions: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    await page.route('**/settings/providers', async route => {
+      await gate;
+      await route.continue();
+    });
+    page.on('request', r => {
+      if (r.method() === 'POST' && /\/(canvases|runs)$/.test(r.url())) actions.push(r.url());
+    });
+    const reading = page.waitForRequest('**/settings/providers');
+    await page.goto('/?home');
+    await reading;
+    const draft = page.locator('form textarea').first();
+    const settings = page.getByRole('dialog', { name: '设置' });
+    try {
+      await draft.fill('先写一段旁白');
+      await draft.press('Enter');
+      await expect(settings).toBeVisible({ timeout: 4000 });
+    } finally {
+      release();
+    }
+    await settings.getByRole('button', { name: '稍后配置，返回创作' }).click();
+    await expect(draft).toHaveValue('先写一段旁白');
+    expect(actions).toEqual([]);
+  });
+
+  test('Agent and canvas remain reachable across widths and preserve a slash draft', async ({
+    page,
+    request,
+  }) => {
+    const { go } = await seed(page, request);
+    await go();
+    const panel = page.getByRole('button', { name: 'Agent 面板', exact: true });
+    const input = page.locator('textarea[data-reception-input]');
+    for (const width of [390, 600, 1024, 1440]) {
+      await page.setViewportSize({ width, height: 760 });
+      await expect(panel).toBeInViewport();
+      const title = page.getByRole('main').getByRole('button', { name: 'Review', exact: true });
+      const rail = page.locator('[data-creation-rail]');
+      const tools = rail.locator('button');
+      for (const element of [title, tools.first(), tools.last()]) {
+        await expect
+          .poll(() =>
+            element.evaluate((el) => {
+              const bounds = el.getBoundingClientRect();
+              return [0.15, 0.5, 0.85].every((p) =>
+                el.contains(
+                  document.elementFromPoint(bounds.x + bounds.width * p, bounds.y + bounds.height / 2),
+                ),
+              );
+            }),
+          )
+          .toBeTruthy();
+      }
+      await expect(input).toBeInViewport();
+      const collapse = page.getByRole('button', { name: /收起 Agent ·/ });
+      if (width < 720) {
+        await input.fill('/voice');
+        await expect(page.getByText('配音与旁白', { exact: true })).toBeInViewport();
+        await input.press('Enter');
+        await expect(input).toHaveValue(/配音/);
+        await input.fill('保留草稿');
+        await collapse.click();
+        await expect(panel).toHaveAttribute('aria-pressed', 'false');
+        await panel.click();
+      } else {
+        await expect(collapse).toBeHidden();
+      }
+      await expect(input).toHaveValue('保留草稿');
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    }
+  });
+
+  test('slash menu keeps the active command in view above a phone keyboard', async ({ page, request }) => {
+    const { go } = await seed(page, request);
+    await page.setViewportSize({ width: 390, height: 780 });
+    await go();
+    const input = page.locator('textarea[data-reception-input]');
+    await input.fill('/');
+    await page.setViewportSize({ width: 390, height: 359 });
+    const active = page.getByRole('option', { selected: true });
+    for (const key of ['Home', 'ArrowUp', 'ArrowDown']) {
+      await input.press(key);
+      await expect.poll(() => active.evaluate(el => {
+        const box = el.getBoundingClientRect();
+        return [box.top + 4, box.bottom - 4].every(y =>
+          el.contains(document.elementFromPoint(box.x + box.width / 2, y)));
+      })).toBeTruthy();
+    }
+    await input.press('Enter');
+    await expect(input).toHaveValue(/配音/);
+    await expect(input).toBeFocused();
+  });
+
+  test('caption search, scoped links and audio quick creation', async ({ page, request }) => {
+    const { go, create } = await seed(page, request);
+    const { id } = await create({
+      title: '车站',
+      node_type: 'video',
+      output: { subtitle_srt: '1\n00:00:03,000 --> 00:00:05,000\n远处的钟声' },
+    });
+    await go();
+    const more = page.getByRole('button', { name: '更多画布操作' });
+    if (await more.isVisible()) await more.click();
+    await page
+      .getByTitle(/搜索节点/)
+      .first()
+      .click();
+    const search = page.getByPlaceholder('搜索节点标题、提示词或文本内容...');
+    await search.fill('钟声');
+    const only = page.getByText('只搜标题');
+    await only.click();
+    await expect(page.getByText('未找到匹配的节点')).toBeVisible();
+    await only.click();
+    await expect(page.getByText(/远处的钟声/).first()).toBeVisible();
+    await search.press('Enter');
+    await expect(page.locator('.react-flow__node.selected')).toHaveAttribute('data-id', id);
+    if (await more.isVisible()) await more.click();
+    await page.getByTitle('分享与协作').first().click();
+    await page.getByText('已有权限的人', { exact: true }).click();
+    await page.getByText('选中结果', { exact: true }).click();
+    await expect(page.getByText(/不授予新权限/)).toBeVisible();
+    await expect(page.getByRole('button', { name: '复制分享链接' })).toBeEnabled();
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    const fit = page.getByRole('button', { name: '适应画布', exact: true });
+    await fit.focus();
+    await fit.dispatchEvent('keydown', { key: 's', isComposing: true, bubbles: true });
+    await expect(page.locator('.react-flow__node')).toHaveCount(1);
+    await fit.press('s');
+    await expect(page.locator('.react-flow__node')).toHaveCount(2);
+  });
+
+  test('internal links locate live nodes and report missing targets', async ({
+    page, request,
+  }) => {
+    const { go, create, card, route } = await seed(page, request);
+    const { id } = await create({ title: '定位目标', output: { text: '月台' } });
+    await go();
+    const path = '#canvas/' + route.split('/').pop() + '?node=';
+    await page.goto(path + id);
+    await expect(card(id)).toHaveClass(/selected/);
+    await page.goto(path + 'gone');
+    await expect(page.getByText(/链接中的节点或对话已不可用/)).toBeVisible();
+  });
+
+  test('Tab keeps a pin local and cancelling dispatch only publishes the review', async ({
+    page,
+    request,
+  }) => {
+    const { go, route, headers } = await seed(page, request);
+    await go();
+    // The initial Agent input can already own keyboard focus.
+    await page.getByRole('button', { name: '适应画布', exact: true }).press('c');
+    await page.locator('.react-flow__pane').click({ position: { x: 260, y: 210 } });
+    const pin = page.getByPlaceholder(/给团队评论/);
+    await expect(pin).toHaveAttribute('maxlength', '500');
+    await pin.fill('请保留晨雾');
+    await pin.dispatchEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true });
+    await pin.press('Tab');
+    await expect(pin).toHaveValue('请保留晨雾');
+    await page.getByRole('button', { name: '发布后确认交给 Agent' }).click();
+    await expect(page.getByText(/Agent 对话可能产生费用/)).toBeVisible();
+    await page.getByRole('button', { name: '取消', exact: true }).last().click();
+    const canvas = await (await request.get(route, { headers })).json();
+    expect(canvas.settings.comments.map((c: { text: string }) => c.text)).toEqual(['请保留晨雾']);
+    await expect(page.getByRole('dialog', { name: '设置' })).toBeHidden();
+    await expect(page.getByRole('button', { name: /审片批注 · 1 条待处理/ })).toHaveCount(1);
+  });
+});
+
+test('phase C · project location survives refresh and narrow tools fit a long name', async ({
+  page,
+  request,
+}) => {
+  const { headers } = await seed(page, request);
+  const name = '列车到站'.repeat(12);
+  const { id } = await (
+    await request.post('/api/v1/folders', { headers, data: { name, space_type: 'personal' } })
+  ).json();
+  const res = await request.post('/api/v1/canvases', {
+    headers,
+    data: { title: 'Story', folder_id: id },
+  });
+  expect(res.ok()).toBeTruthy();
+  await page.goto('/?start#workspace');
+  await page.locator('main').getByText(name, { exact: true }).first().click();
+  await expect(page.getByText('Story', { exact: true }).first()).toBeVisible();
+  await page.reload();
+  await expect(page.getByText('Story', { exact: true }).first()).toBeVisible();
+  const add = page.getByRole('button', { name: '新建画布', exact: true }).first();
+  for (const width of [390, 600, 1024]) {
+    await page.setViewportSize({ width, height: 780 });
+    await expect(add).toBeEnabled();
+    await expect
+      .poll(() =>
+        add.evaluate((el) => {
+          const r = el.getBoundingClientRect();
+          return (
+            r.x >= 0 &&
+            r.right <= innerWidth &&
+            r.bottom <= innerHeight &&
+            el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))
+          );
+        }),
+      )
+      .toBeTruthy();
+    await add.focus();
+    await expect(add).toBeFocused();
+  }
+});
+
+test('phase C · member receives new work on focus, can comment but cannot generate, and loses access on removal', async ({
+  page,
+  request,
+}) => {
+  const { me, newUser } = await seed(page, request);
+  const owner = await newUser('Beta');
+  const headers = { Authorization: 'Bearer ' + owner.access_token };
+  const name = '小站美术组';
+  const team = await (await request.post('/api/v1/teams', { headers, data: { name } })).json();
+  const members = '/api/v1/teams/' + team.id + '/members';
+  const added = await request.post(members, { headers, data: { identifier: me.user.username } });
+  expect(added.ok()).toBeTruthy();
+  await page.goto('/?start#workspace');
+  await page
+    .getByRole('button', { name: new RegExp(name + '$') })
+    .first()
+    .click();
+  await page.reload();
+  await expect(page.locator('main').getByText(name, { exact: true }).first()).toBeVisible();
+  const canvas = await request.post('/api/v1/canvases', {
+    headers,
+    data: { title: '新到站', space_type: 'team', team_id: team.id },
+  });
+  expect(canvas.ok()).toBeTruthy();
+  const { id } = await canvas.json();
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  const work = page.locator('main').getByText('新到站', { exact: true }).first();
+  await expect(work).toBeVisible();
+  await page.goto('/?review#canvas/' + id);
+  const apply = page.getByRole('button', { name: '申请编辑权限', exact: true }).first();
+  const review = page.getByRole('button', { name: '查看与批注' });
+  for (const width of [320, 390, 768, 1440]) {
+    await page.setViewportSize({ width, height: 780 });
+    for (const target of [review, apply]) {
+      await expect.poll(() => target.evaluate(el => {
+        const box = el.getBoundingClientRect();
+        return [box.x + 2, box.right - 2].every(x =>
+          el.contains(document.elementFromPoint(x, box.y + box.height / 2)));
+      })).toBeTruthy();
+    }
+  }
+  await apply.click();
+  await page.getByRole('button', { name: '发送申请' }).click();
+  await expect(page.getByText(/编辑权限审批中/).first()).toBeVisible();
+  await review.click();
+  const drawer = page.getByLabel('审片批注抽屉');
+  const note = drawer.getByPlaceholder(/只读审阅模式/);
+  await note.fill('再晚一点开灯');
+  await note.press('Enter');
+  await expect(drawer.getByText('再晚一点开灯')).toBeVisible();
+  await drawer.getByRole('button', { name: /回复/ }).first().click();
+  const reply = drawer.getByPlaceholder(/回复讨论/);
+  await expect(reply).toHaveAttribute('maxlength', '400');
+  await reply.fill('晚一秒即可');
+  await reply.press('Enter');
+  await expect(drawer.getByText('晚一秒即可')).toBeVisible();
+  await expect(drawer.getByRole('button', { name: /交给 Agent/ })).toHaveCount(0);
+  await page.goto('/?return#workspace');
+  await expect(work).toBeVisible();
+  const removed = await request.delete(members + '/' + me.user.id, { headers });
+  expect(removed.ok()).toBeTruthy();
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await expect(work).toHaveCount(0);
+  await expect(page.locator('main').getByText('Review', { exact: true }).first()).toBeVisible();
+});
+
+test('phase C · translated settings, sharing and audit respect user titles', async ({
+  page,
+  request,
+}) => {
+  const { go, create } = await seed(page, request);
+  await create({ title: '初稿', output: { text: '车站' } });
+  await page.evaluate(() => localStorage.setItem('lumen_locale', 'en'));
+  await go();
+  await expect(page.getByText('初稿', { exact: true }).first()).toBeVisible();
+  await page
+    .getByTitle(/分享与协作|Share and collaborate/)
+    .first()
+    .click();
+  const dialog = page.getByRole('dialog', { name: 'Share, clone and collaborate' });
+  await expect(dialog.getByRole('button', { name: 'Copy link' })).toBeDisabled();
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  await page.getByRole('button', { name: 'Alpha', exact: true }).click();
+  await page.getByRole('button', { name: 'Settings', exact: true }).first().click();
+  await expect(
+    page.getByRole('dialog', { name: 'Settings' }).getByPlaceholder('Your display name'),
+  ).toHaveValue('Alpha');
+  await page.evaluate(() => localStorage.setItem('lumen_locale', 'zh-TW'));
+  await page.goto('/?usage#audit');
+  await expect(page.getByText('用量與稽核', { exact: true }).first()).toBeVisible();
+  await expect(page.getByText('尚無模型呼叫記錄', { exact: true }).first()).toBeVisible();
+});
+
+test('phase C · a short style description is enough to save and reopen a style card', async ({
+  page,
+  request,
+}) => {
+  const { go } = await seed(page, request);
+  await go();
+  await page.getByRole('button', { name: '素材库 L', exact: true }).click();
+  await page.getByText('风格', { exact: true }).first().click();
+  await page.getByText('萃取/新建', { exact: true }).first().click();
+  const title = page.getByPlaceholder('例如，雨夜车站');
+  await title.fill('月台微光');
+  const desc = page.getByPlaceholder(/例如，冷蓝基调/);
+  await desc.fill('冷蓝基调和一盏暖灯');
+  await expect(page.getByRole('button', { name: '一键萃取风格基因' })).toBeHidden();
+  await page.getByRole('button', { name: '保存风格卡', exact: true }).click();
+  await expect(title).toBeHidden();
+  await page.getByTitle('编辑风格卡').first().click();
+  await expect(title).toHaveValue('月台微光');
+  await expect(desc).toHaveValue('冷蓝基调和一盏暖灯');
+});
+
+test('phase C · audit preserves date and access when grouping attempts and exporting', async ({
+  page,
+  request,
+}) => {
+  const { me } = await seed(page, request);
+  execFileSync(
+    '.venv/bin/python',
+    [
+      '-c',
+      `
+import asyncio, sys
+from app.core.database import get_session_factory
+from app.models.audit import UsageAuditLog
+async def example():
+    async with get_session_factory()() as db:
+        for i,status in enumerate(['success']*10 + ['failed']*2 + ['cancelled','running']):
+            db.add(UsageAuditLog(user_id=sys.argv[1],status=status,run_id="station" if i>=9 else "earlier",
+                  provider="deepseek",model_id="example",category="agent_chat",
+                  cost_basis="unknown" if i>=12 else "exact_usage",cost_cny=0 if i>=12 else 0.1))
+        await db.commit()
+asyncio.run(example())
+`,
+      me.user.id,
+    ],
+    { cwd: '../backend' },
+  );
+  await page.goto('/?run#audit');
+  await expect(page.getByText('成功率 83.3%', { exact: true })).toBeVisible();
+  await expect(page.getByText(/10 \/ 12 .*仅计成功与失败/)).toBeVisible();
+  const status = page.getByLabel('按状态筛选');
+  await status.selectOption('failed');
+  const rows = page.locator('tbody tr');
+  await expect(rows).toHaveCount(2);
+  await rows.first().click();
+  const inspect = page.getByRole('button', { name: /查看本次创作/ });
+  const grouped = page.waitForRequest(
+    (r) =>
+      r.url().includes('/audit/summary?') && new URL(r.url()).searchParams.get('run_id') === 'station',
+  );
+  await inspect.click();
+  const query = new URL((await grouped).url()).searchParams;
+  await expect(rows).toHaveCount(5);
+  await expect(page.getByText('成功率 33.3%', { exact: true })).toBeVisible();
+  const exported = page.waitForRequest((r) => r.url().includes('/audit/export?'));
+  await page.getByRole('button', { name: '导出 CSV' }).click();
+  const exportParams = new URL((await exported).url()).searchParams;
+  expect(Object.fromEntries(exportParams)).toEqual(Object.fromEntries(query));
+  // A failed transition to a different filter must not leave the last run's numbers on screen.
+  await page.route('**/audit/summary?*', route => route.fulfill({ status: 503, json: { detail: '暂时无法统计' } }), { times: 1 });
+  await page.getByRole('button', { name: '退出本次创作' }).click();
+  await expect(rows).toHaveCount(14);
+  await expect(page.getByText('暂时无法统计').first()).toBeVisible();
+  await expect(page.getByText('成功率 33.3%', { exact: true })).toHaveCount(0);
+  await page.getByRole('button', { name: '重试', exact: true }).first().click();
+  await expect(page.getByText('成功率 83.3%', { exact: true })).toBeVisible();
+});
+
+test('phase C · on phone entry a single note fits beside the canvas tools', async ({ page, request }) => {
+  const { create, go, card } = await seed(page, request);
+  const { id } = await create({ title: '旅程', output: { text: '晚安' } });
+  await page.setViewportSize({ width: 390, height: 780 });
+  await go();
+  await expect(card(id)).toBeVisible();
+  const rail = page.locator('[data-creation-rail]');
+  await expect.poll(async () => {
+    const tools = await rail.boundingBox();
+    const box = await card(id).boundingBox();
+    return !!tools && !!box && box.x >= tools.x + tools.width && box.x + box.width <= 390;
+  }).toBe(true);
 });

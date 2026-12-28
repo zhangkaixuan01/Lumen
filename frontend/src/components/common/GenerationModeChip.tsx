@@ -1,3 +1,4 @@
+import { useCopy } from '@/lib/localeText';
 import { useEffect, useRef } from 'react';
 import { Check, ChevronDown, FastForward, Hand, ShieldCheck } from 'lucide-react';
 import {
@@ -38,6 +39,7 @@ export function GenerationModeChip({
   const user = useAuthStore((s) => s.user);
   const prefGenMode = usePreferencesStore((s) => s.generationMode);
 
+  const copy = useCopy();
   const currentMode: GenerationAutonomy = resolveEffectiveGenerationMode(
     canvasGenMode,
     user?.preferences?.generation_mode,
@@ -108,7 +110,7 @@ export function GenerationModeChip({
                 type="button"
                 role="option"
                 aria-selected={isSelected}
-                title={opt.desc}
+                title={copy(opt.desc,opt.descTw,opt.descEn)}
                 onClick={() => void handleSelect(opt.id)}
                 className={`flex w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-1.5 text-left transition-colors cursor-pointer ${
                   isSelected
@@ -118,7 +120,7 @@ export function GenerationModeChip({
               >
                 <span className="inline-flex min-w-0 items-center gap-1.5 truncate">
                   {renderIcon(opt.id, 'h-3.5 w-3.5')}
-                  <span className="truncate">{opt.label}</span>
+                  <span className="truncate">{copy(opt.label,opt.labelTw,opt.labelEn)}</span>
                 </span>
                 {isSelected && (
                   <Check className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={2} />
@@ -135,7 +137,7 @@ export function GenerationModeChip({
         aria-haspopup="listbox"
         aria-expanded={open}
         onClick={onToggle}
-        title={`执行确认模式：${activeOpt.label}（${activeOpt.desc}）`}
+        title={`${copy('画布生成方式','畫布生成方式','Canvas generation')} · ${copy(activeOpt.label,activeOpt.labelTw,activeOpt.labelEn)} · ${copy(activeOpt.desc,activeOpt.descTw,activeOpt.descEn)}`}
         className={`inline-flex ${heightCls} shrink-0 items-center whitespace-nowrap rounded-full border text-[12px] font-medium transition-colors cursor-pointer disabled:opacity-50 ${
           compact
             ? 'w-[26px] justify-center px-0'
@@ -145,7 +147,7 @@ export function GenerationModeChip({
         } ${colorCls}`}
       >
         {renderIcon(currentMode, variant === 'floating' ? 'h-3 w-3' : 'h-3.5 w-3.5')}
-        {!compact && <span>{activeOpt.shortLabel}</span>}
+        {!compact && <span>{copy(activeOpt.shortLabel,activeOpt.shortLabelTw,activeOpt.shortLabelEn)}</span>}
         {!compact && variant === 'floating' && (
           <ChevronDown className="h-3 w-3 opacity-70" />
         )}

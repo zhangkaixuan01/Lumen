@@ -1,3 +1,4 @@
+import { localeText } from '@/lib/localeText';
 import { queueNodeWrites } from './canvasMutationQueue';
 import { resetEditBaselines } from '@/api/editBaselines';
 import { completeGraphEdit, rememberGraphEdit } from './canvasHistory';
@@ -252,6 +253,16 @@ export function enqueueBatchNodeMutation(
     },
     (err) => handleNodeMutationFailure(err, gen, originCanvasId),
     opts?.rethrow,
+  );
+}
+
+function warnMissingLinkTarget() {
+  useRuntimeStore.getState().showToast(
+    localeText(usePreferencesStore.getState().locale,
+      '链接中的节点或对话已不可用，请在画布中重新选择',
+      '連結中的節點或對話已無法使用，請在畫布中重新選取',
+      'The linked node or conversation is unavailable. Select another one on the canvas.'),
+    'warning',
   );
 }
 
@@ -734,7 +745,7 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
                 allThreads.find((t) => t.role === 'reception_desk') ?? allThreads[0];
               const mappedNodes = mapApiNodes(detail.nodes);
               const matchedNodeExists = Boolean(
-                targetNodeId && mappedNodes.some((n) => n.id === targetNodeId),
+                targetNodeId && mappedNodes.some((n) => n.id === targetNodeId && !n.hidden),
               );
 
               const resolvedCanEdit = detail.can_edit ?? snapshot?.can_edit ?? true;
@@ -893,6 +904,9 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
                 void get().loadCanvasCharacterCards(detail.id).catch(() => {});
               }
               useCanvasStore.temporal.getState().clear();
+              if ((targetNodeId && !matchedNodeExists) || (targetThreadId && !matchedThread)) {
+                warnMissingLinkTarget();
+              }
               if (matchedNodeExists) {
                 useRuntimeStore.getState().pulseHighlightNode(targetNodeId);
                 useRuntimeStore
@@ -922,8 +936,9 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
                     state.receptionOpen = true;
                     switchedThreadId = targetThreadId;
                   }
-                  if (targetNodeId && state.nodes.some((n) => n.id === targetNodeId)) {
+                  if (targetNodeId && state.nodes.some((n) => n.id === targetNodeId && !n.hidden)) {
                     matchedNodeExists = true;
+                    for (const edge of state.edges) if (edge.selected) edge.selected = false;
                     state.nodes = state.nodes.map((n) => ({
                       ...n,
                       selected: n.id === targetNodeId,
@@ -931,6 +946,9 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
                   }
                 });
               });
+              if ((targetNodeId && !matchedNodeExists) || (targetThreadId && !switchedThreadId)) {
+                warnMissingLinkTarget();
+              }
               if (switchedThreadId) {
                 useRuntimeStore.getState().syncComposerActiveThread(switchedThreadId);
               }

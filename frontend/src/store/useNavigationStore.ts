@@ -84,6 +84,7 @@ export function bumpSessionGeneration(): number {
 export interface NavigationStoreState {
   currentView: AppView;
   sharedCanvasId: string;
+  restoreWorkspace: boolean;
   workspaceSpace: SpaceType;
   workspaceFolder: WorkspaceFolderRef;
   workspaceFolderCanEdit: boolean;
@@ -144,6 +145,7 @@ export const useNavigationStore: UseBoundStore<StoreApi<NavigationStoreState>> =
   getOrCreateDevSingleton('useNavigationStore', () =>
     create<NavigationStoreState>()((set, get) => ({
   currentView: initialRoute.view,
+  restoreWorkspace: initialRoute.view === 'workspace',
   sharedCanvasId: initialRoute.sharedId,
   workspaceSpace: 'personal',
   workspaceFolder: null,
@@ -169,6 +171,7 @@ export const useNavigationStore: UseBoundStore<StoreApi<NavigationStoreState>> =
     set((state) => ({
       openingCanvasId: null,
       currentView: 'workspace',
+      restoreWorkspace: !opts && state.restoreWorkspace,
       workspaceSpace: opts?.space ?? state.workspaceSpace,
       workspaceFolder: opts && 'folder' in opts ? (opts.folder ?? null) : state.workspaceFolder,
       workspaceFolderCanEdit:
@@ -374,6 +377,7 @@ export const useNavigationStore: UseBoundStore<StoreApi<NavigationStoreState>> =
     set((state) => ({
       currentView: opts?.preserveView ? state.currentView : 'home',
       sharedCanvasId: '',
+      restoreWorkspace: false,
       workspaceSpace: 'personal',
       workspaceFolder: null,
       workspaceFolderCanEdit: true,

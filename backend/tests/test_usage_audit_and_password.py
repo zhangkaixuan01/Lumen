@@ -1241,6 +1241,11 @@ async def test_audit_scalability_sql_summary_team_space_parity_and_export_header
             assert kpi["avg_latency_ms"] == 800  # avg(1200, 400)
 
             trend_dates = [pt["date"] for pt in body["daily_trend"]]
+            assert kpi["platform_unsettled"] + kpi["byok_unsettled"] == 1
+            assert [day["unsettled_calls"] for day in body["daily_trend"]] == [1, 0]
+            models = {item["label"]: item for item in body["rankings"]["by_model"]}
+            assert models["seed-audio-1.5"]["unsettled_calls"] == 1
+            assert sum(item["unsettled_calls"] for item in models.values()) == 1
             assert trend_dates == ["2026-12-12", "2026-12-13"]
 
             # Deleted canvas & deleted user snapshots appear in rankings instead of being silently dropped
@@ -1248,6 +1253,20 @@ async def test_audit_scalability_sql_summary_team_space_parity_and_export_header
             assert any(c["is_deleted"] and "已删除分镜项目" in c["label"] for c in by_canvas)
             by_user = body["rankings"]["by_user"]
             assert any(u["is_deleted"] and "departed_user" in u["label"] for u in by_user)
+
+            # The same run id is present in a personal record and a team record.
+            # Every projection must intersect it with the caller's scope.
+            scope = f"scope=team&team_id={tid}&run_id=shared_run_xyz"
+            summary = await client.get(f"/api/v1/audit/summary?{scope}", headers=h_own)
+            assert summary.json()["kpi"]["total_calls"] == 1
+            rows = await client.get(f"/api/v1/audit/logs?{scope}", headers=h_own)
+            assert [item["run_id"] for item in rows.json()["items"]] == ["shared_run_xyz"]
+            exported = await client.get(f"/api/v1/audit/export?{scope}", headers=h_own)
+            table = list(csv.DictReader(io.StringIO(exported.content.decode("utf-8-sig"))))
+            assert [item["cost_cny"] for item in table] == ["2.500000"]
+            exported = await client.get(f"/api/v1/audit/export?scope=team&team_id={tid}", headers=h_own)
+            table = list(csv.DictReader(io.StringIO(exported.content.decode("utf-8-sig"))))
+            assert [item["cost_cny"] for item in table if item["cost_basis"] == "unknown"] == [""]
 
             # P1-2: /export headers (nosniff + truncation flag)
             r_exp_ok = await client.get("/api/v1/audit/export?scope=global", headers=h_adm)
@@ -1278,6 +1297,22 @@ async def test_audit_scalability_sql_summary_team_space_parity_and_export_header
             pending = await client.get("/api/v1/audit/summary?scope=personal&cost_basis=pending", headers=h_own)
             assert pending.json()["kpi"]["running_calls"] == 1
             assert pending.json()["kpi"]["unknown_cost_calls"] == 0
+            async with factory() as db:
+                db.add(
+                    UsageAuditLog(
+                        status="running",
+                        user_id=u_owner.id,
+                        category="video",
+                        model_id="reopened",
+                        provider="kling",
+                        cost_basis="exact_usage",
+                        cost_cny=1.25,
+                    )
+                )
+                await db.commit()
+            pending_export = await client.get("/api/v1/audit/export?scope=personal&cost_basis=pending", headers=h_own)
+            table = list(csv.DictReader(io.StringIO(pending_export.content.decode("utf-8-sig"))))
+            assert sorted(item["cost_cny"] for item in table) == ["", "1.250000"]
             pending_team = await client.get(
                 f"/api/v1/audit/summary?scope=team&team_id={tid}&cost_basis=pending", headers=h_own
             )

@@ -39,26 +39,31 @@ export const useTeamStore: UseBoundStore<StoreApi<TeamStoreState>> =
     create<TeamStoreState>()((set, get) => {
       let session = 0;
       let listRequest = 0;
+      let latestList: { request: number; pending: Promise<TeamItem[]> } | undefined;
       return {
         teams: [],
         activeTeamId: readStoredTeamId(),
 
-        loadTeams: async () => {
+        loadTeams: () => {
           const userSession = session;
           const request = ++listRequest;
-          const list = await fetchTeamsApi();
-          if (userSession !== session) return [];
-          if (request !== listRequest) return get().teams;
-          const curId = get().activeTeamId;
-          const validCurrent = list.find((t) => t.id === curId);
-          const fallback = list.find((t) => t.is_default) ?? list[0];
-          const resolvedId = validCurrent?.id ?? fallback?.id ?? '';
-          persistTeamId(resolvedId);
-          set({
-            teams: list,
-            activeTeamId: resolvedId,
+          const pending: Promise<TeamItem[]> = fetchTeamsApi().then((list) => {
+            if (userSession !== session) return [];
+            if (request !== listRequest) {
+              // A focus/notification refresh can overtake workspace restoration.
+              // An empty cache while it is loading is not evidence of revocation.
+              return latestList?.request === listRequest ? latestList.pending : get().teams;
+            }
+            const curId = get().activeTeamId;
+            const validCurrent = list.find((t) => t.id === curId);
+            const fallback = list.find((t) => t.is_default) ?? list[0];
+            const resolvedId = validCurrent?.id ?? fallback?.id ?? '';
+            persistTeamId(resolvedId);
+            set({ teams: list, activeTeamId: resolvedId });
+            return list;
           });
-          return list;
+          latestList = { request, pending };
+          return pending;
         },
 
         setActiveTeamId: (teamId) => {
@@ -112,6 +117,7 @@ export const useTeamStore: UseBoundStore<StoreApi<TeamStoreState>> =
 
         resetTeams: () => {
           session++;
+          latestList = undefined;
           listRequest++;
           persistTeamId('');
           set({ teams: [], activeTeamId: '' });

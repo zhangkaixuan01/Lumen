@@ -1,3 +1,4 @@
+import { shortcut } from '@/lib/canvasShortcuts';
 import type { TextBaseline } from '../studios/saveFullscreenText';
 import {
   type ReactNode,
@@ -1058,14 +1059,14 @@ export function FullscreenTextEditor({
             <span className="mx-0.5 h-4 w-px bg-line" />
 
             <HeaderFormatBtn
-              label="加粗 (Ctrl+B)"
+              label={shortcut('加粗 (Ctrl+B)')}
               active={fmt.bold}
               onAction={() => runExec('bold')}
             >
               <Bold className="h-3.5 w-3.5" strokeWidth={1.75} />
             </HeaderFormatBtn>
             <HeaderFormatBtn
-              label="斜体 (Ctrl+I)"
+              label={shortcut('斜体 (Ctrl+I)')}
               active={fmt.italic}
               onAction={() => runExec('italic')}
             >

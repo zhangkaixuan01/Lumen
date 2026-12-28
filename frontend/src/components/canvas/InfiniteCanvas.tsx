@@ -1,3 +1,4 @@
+import { creationKeys, shortcut } from '@/lib/canvasShortcuts';
 import { FrameCandidates } from './FrameCandidates';
 import { draggedPositions, flowNodes, VIRTUALIZE_ABOVE } from '@/lib/flowGeometry';
 import {
@@ -61,7 +62,6 @@ import { CanvasBottomRightControls } from '@/components/canvas/CanvasBottomRight
 import { CanvasCreationRail } from '@/components/canvas/CanvasCreationRail';
 import { CanvasTopBar } from '@/components/canvas/CanvasTopBar';
 import { ScissorEdge } from '@/components/canvas/edges/ScissorEdge';
-import { MultiSelectToolbar } from '@/components/canvas/MultiSelectToolbar';
 import { GroupNode } from '@/components/canvas/nodes/GroupNode';
 import { MediaNode } from '@/components/canvas/nodes/MediaNode';
 import { ErrorBoundary } from '@/components/common/ErrorBoundary';
@@ -93,7 +93,7 @@ import {
   isDerivedEdge,
   validateCanvasConnection,
 } from '@/lib/connectionValidator';
-import { dispatchCommentsToAgent } from '@/lib/dispatchCommentToAgent';
+import { useReviewDispatch } from '@/components/common/useReviewDispatch';
 import { layoutGraphWithElk } from '@/lib/elkLayout';
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
@@ -117,6 +117,9 @@ import type {
 
 export { normalizeCanvasShiftWheel };
 
+const MultiSelectToolbar = lazy(() =>
+  import('@/components/canvas/MultiSelectToolbar').then(m => ({ default: m.MultiSelectToolbar })),
+);
 const CircleToAgentOverlay = lazy(() =>
   import('@/components/canvas/CircleToAgentOverlay').then((m) => ({
     default: m.CircleToAgentOverlay,
@@ -1383,16 +1386,18 @@ function CanvasInner() {
   const isCanvasEmpty = useCanvasStore((s) => s.nodes.length === 0);
   const graphMetaVersion = useCanvasStore((s) => s.graphMetaVersion);
   const nodesSelectionActive = useStore((s) => s.nodesSelectionActive);
-  const hasMultiSelect = useMemo(() => {
+  const { hasMultiSelect, showSelectionTools } = useMemo(() => {
     void graphMetaVersion;
     let count = 0;
+    let selectedGroup = false;
     for (const n of useCanvasStore.getState().nodes) {
-      if (n.selected && !n.hidden && n.type === 'mediaNode') {
-        count += 1;
-        if (count >= 2) return true;
-      }
+      if (!n.selected || n.hidden) continue;
+      if (n.type === 'groupNode') selectedGroup = true;
+      if (n.type === 'mediaNode' && ++count >= 2) break;
     }
-    return count === 1 && nodesSelectionActive;
+    const hasMultiSelect = count >= 2 || (count === 1 && nodesSelectionActive);
+    // Keep React Flow's marquee cleanup mounted through deselection, including empty groups.
+    return { hasMultiSelect, showSelectionTools: hasMultiSelect || selectedGroup || nodesSelectionActive };
   }, [graphMetaVersion, nodesSelectionActive]);
   const [isDragging, setIsDragging] = useState(false);
 
@@ -1474,6 +1479,7 @@ function CanvasInner() {
   const [submittingPinMode, setSubmittingPinMode] = useState<'comment' | 'agent' | null>(null);
   const submittingPinRef = useRef(false);
   const [activeCommentId, setActiveCommentId] = useState<string | null>(null);
+  const { askAgent, reviewDialog } = useReviewDispatch();
   const [replyText, setReplyText] = useState('');
   const [submittingReply, setSubmittingReply] = useState(false);
   const submittingReplyRef = useRef(false);
@@ -2416,8 +2422,9 @@ function CanvasInner() {
     const originCanvasId = stateBefore.activeCanvasId || activeCanvasId;
     if (!draftPin || !originCanvasId) return;
     const pinSnapshot = draftPin;
-    const clean = draftPinText.trim().slice(0, 200);
-    const commentText = clean || '审片评论';
+    const clean = draftPinText.trim().slice(0, 500);
+    if (!clean) return;
+    const commentText = clean;
 
     submittingPinRef.current = true;
     setSubmittingPinMode(sendToAgent ? 'agent' : 'comment');
@@ -2468,7 +2475,7 @@ function CanvasInner() {
     }
 
     if (sendToAgent) {
-      await dispatchCommentsToAgent({
+      askAgent({
         comments: [createdPin],
         includeSelectedNodesWhenUnlinked: true,
         scopeLabel: createdPin.node_id ? '节点' : '画布',
@@ -2481,7 +2488,7 @@ function CanvasInner() {
     const stateBefore = useCanvasStore.getState();
     const originCanvasId = stateBefore.activeCanvasId || activeCanvasId;
     if (!stateBefore.canEditActiveCanvas || !originCanvasId) return;
-    const clean = replyText.trim().slice(0, 200);
+    const clean = replyText.trim().slice(0, 400);
     if (!clean) return;
     submittingReplyRef.current = true;
     setSubmittingReply(true);
@@ -2532,7 +2539,7 @@ function CanvasInner() {
       setEditingCommentId(null);
       return;
     }
-    const clean = editingCommentText.trim().slice(0, 200);
+    const clean = editingCommentText.trim().slice(0, 500);
     setEditingCommentId(null);
     if (!clean) return;
     try {
@@ -2594,17 +2601,13 @@ function CanvasInner() {
 
   const handleSendCommentToAgent = (cmt: CanvasCommentItem) => {
     if (!cmt?.id || sendingCommentRef.current.has(cmt.id)) return;
-    sendingCommentRef.current.add(cmt.id);
     setActiveCommentId(null);
-    void dispatchCommentsToAgent({
+    askAgent({
       comments: [cmt],
       includeSelectedNodesWhenUnlinked: true,
       scopeLabel: cmt.node_id ? '节点' : '画布',
-      onFinish: () => {
-        sendingCommentRef.current.delete(cmt.id);
-      },
-    }).finally(() => {
-      sendingCommentRef.current.delete(cmt.id);
+      onStart: () => { sendingCommentRef.current.add(cmt.id); },
+      onFinish: () => { sendingCommentRef.current.delete(cmt.id); },
     });
   };
 
@@ -2677,6 +2680,7 @@ function CanvasInner() {
         hasMultiSelect ? 'lumen-multi-selected' : ''
       }`}
     >
+      {reviewDialog}
       {/* Top Bar */}
       <CanvasTopBar
         onFocusNode={focusNodeSmooth}
@@ -2690,7 +2694,9 @@ function CanvasInner() {
       />
 
       {/* Multi-Select Floating Toolbar */}
-      <MultiSelectToolbar isDragging={isDragging} />
+      {showSelectionTools && <Suspense fallback={null}>
+        <MultiSelectToolbar isDragging={isDragging} />
+      </Suspense>}
 
       {/* Team Viewport Following / Spotlight Banners (isolated presence subscriber) */}
       <CollaboratorPresenceOverlay />
@@ -2896,7 +2902,7 @@ function CanvasInner() {
                 <div className="mt-2 space-y-1.5">
                   <textarea
                     rows={2}
-                    maxLength={200}
+                    maxLength={500}
                     value={editingCommentText}
                     onChange={(e) => setEditingCommentText(e.target.value)}
                     className="w-full resize-none rounded-[8px] border border-line bg-control p-2 text-[12px] text-fg outline-none focus:border-accent focus:bg-panel"
@@ -2943,7 +2949,7 @@ function CanvasInner() {
                   <div className="flex gap-1.5">
                     <input
                       type="text"
-                      maxLength={200}
+                      maxLength={400}
                       value={replyText}
                       disabled={submittingReply}
                       onChange={(e) => setReplyText(e.target.value)}
@@ -3109,10 +3115,10 @@ function CanvasInner() {
             </div>
             {(
               [
-                { mod: 'text', label: t.canvas.nodeText, icon: Type, kbd: 'T' },
-                { mod: 'image', label: t.canvas.nodeImage, icon: ImageIcon, kbd: 'I' },
-                { mod: 'video', label: t.canvas.nodeVideo, icon: Video, kbd: 'V' },
-                { mod: 'audio', label: t.canvas.nodeAudio, icon: Music, kbd: undefined },
+                { mod: 'text', label: t.canvas.nodeText, icon: Type, kbd: creationKeys.text },
+                { mod: 'image', label: t.canvas.nodeImage, icon: ImageIcon, kbd: creationKeys.image },
+                { mod: 'video', label: t.canvas.nodeVideo, icon: Video, kbd: creationKeys.video },
+                { mod: 'audio', label: t.canvas.nodeAudio, icon: Music, kbd: creationKeys.audio },
               ] as const
             ).map((it) => {
               const Icon = it.icon;
@@ -3172,7 +3178,7 @@ function CanvasInner() {
                 <ClipboardPaste className="h-3.5 w-3.5 shrink-0" />
                 <span>{clipboardCount > 1 ? `粘贴 (${clipboardCount})` : '粘贴'}</span>
               </span>
-              <Kbd>Ctrl+V</Kbd>
+              <Kbd>{shortcut('Ctrl+V')}</Kbd>
             </button>
           </div>,
           document.body,
@@ -3197,12 +3203,12 @@ function CanvasInner() {
                 {draftPin.nodeTitle ? `评论节点 · ${draftPin.nodeTitle}` : '添加画布评论'}
               </span>
               <span className="shrink-0 text-[11px] font-normal text-fg-faint tabular-nums">
-                {draftPinText.length}/200
+                {draftPinText.length}/500
               </span>
             </div>
             <textarea
               rows={2}
-              maxLength={200}
+              maxLength={500}
               autoFocus
               disabled={submittingPinMode !== null}
               value={draftPinText}
@@ -3213,13 +3219,9 @@ function CanvasInner() {
                   e.preventDefault();
                   if (submittingPinRef.current) return;
                   void handleSubmitPin(false);
-                } else if (e.key === 'Tab') {
-                  e.preventDefault();
-                  if (submittingPinRef.current) return;
-                  void handleSubmitPin(true);
                 }
               }}
-              placeholder="写下审片评论（Shift+Enter 换行，Enter 发布，Tab 交给 Agent）…"
+              placeholder="给团队评论（Enter 发布，Shift+Enter 换行）…"
               className="w-full resize-none rounded-[8px] border border-line bg-control p-2 text-[12px] text-fg placeholder:text-fg-faint outline-none focus:border-accent focus:bg-panel disabled:opacity-60"
             />
             <div className="mt-2.5 flex justify-end gap-1.5">
@@ -3227,7 +3229,7 @@ function CanvasInner() {
                 size="sm"
                 variant="secondary"
                 loading={submittingPinMode === 'comment'}
-                disabled={submittingPinMode !== null}
+                disabled={submittingPinMode !== null || !draftPinText.trim()}
                 onClick={() => void handleSubmitPin(false)}
               >
                 发布评论
@@ -3236,11 +3238,11 @@ function CanvasInner() {
                 size="sm"
                 variant="primary"
                 loading={submittingPinMode === 'agent'}
-                disabled={submittingPinMode !== null}
+                disabled={submittingPinMode !== null || !draftPinText.trim()}
                 icon={<Send className="h-3 w-3" />}
                 onClick={() => void handleSubmitPin(true)}
               >
-                交给 Agent
+                发布后确认交给 Agent
               </Button>
             </div>
           </div>,

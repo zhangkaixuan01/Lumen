@@ -1,51 +1,53 @@
+import { labelFor } from '@/lib/collaborationLabels';
+import { creationKeys, shortcut } from '@/lib/canvasShortcuts';
 import { useEffect } from 'react';
 import { Dialog, Kbd } from '@/components/ui';
 import { LAYERS } from '@/lib/layers';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 
-const SHORTCUT_GROUPS: readonly {
+function shortcutGroups(): readonly {
   title: string;
   rows: readonly [string, string][];
-}[] = [
+}[] { return [
   {
-    title: 'Agent 协作与引用',
+    title: labelFor("Agent 协作与引用"),
     rows: [
-      ['打开/收起右侧 Agent 面板', 'Ctrl + J'],
-      ['调用导演快捷指令模板', '/'],
-      ['引用角色资产卡或画布节点', '@'],
-      ['框选画面局部批注给 Agent', 'A'],
-      ['点击画布添加审片批注', 'C'],
+      [labelFor("打开或收起 Agent 面板"), 'Ctrl + J'],
+      [labelFor("聚焦 Agent，在输入框键入 / 选指令"), '/'],
+      [labelFor("在输入框引用角色卡或画布节点"), '@'],
+      [labelFor("框选画面局部批注给 Agent"), 'A'],
+      [labelFor("点击画布添加审片批注"), 'C'],
     ],
   },
   {
-    title: '创建、素材库与检索',
+    title: labelFor("创建、素材库与检索"),
     rows: [
-      ['快速新建节点菜单', 'N'],
-      ['新建文本 / 图片 / 视频节点', 'T / I / V'],
-      ['上传本地媒体到画布', 'U'],
-      ['打开素材库 / 模板 / 生成历史', 'L'],
-      ['搜索画布节点', 'Ctrl + K / Ctrl + F'],
-      ['打开个人设置与记忆管理', 'P'],
+      [labelFor("快速新建节点菜单"), 'N'],
+      [labelFor("新建文本 / 图片 / 音频 / 视频节点"), Object.values(creationKeys).join(' / ')],
+      [labelFor("上传本地媒体到画布"), 'U'],
+      [labelFor("打开素材库 / 模板 / 生成历史"), 'L'],
+      [labelFor("搜索画布节点"), 'Ctrl + K / Ctrl + F'],
+      [labelFor("打开个人设置与记忆管理"), 'P'],
     ],
   },
   {
-    title: '画布视图与编辑',
+    title: labelFor("画布视图与编辑"),
     rows: [
-      ['抓手平移画布', 'Space + 拖拽'],
-      ['框选多个节点 / 批量移动', '左键长按拖拽'],
-      ['垂直 / 水平滚动视口', '滚轮 / Shift + 滚轮'],
-      ['缩放画布视口', 'Ctrl + 滚轮'],
-      ['显示 / 隐藏小地图', 'M'],
-      ['展开 / 收起左侧项目栏', 'Ctrl + \\'],
-      ['撤销 / 重做', 'Ctrl + Z / Ctrl + Shift + Z'],
-      ['复制 / 粘贴选中节点', 'Ctrl + C / Ctrl + V'],
-      ['全屏审片时编辑 / 对比上一版', 'E / 按住 \\'],
+      [labelFor("抓手平移画布"), labelFor("Space + 拖拽")],
+      [labelFor("框选多个节点 / 批量移动"), labelFor("左键长按拖拽")],
+      [labelFor("垂直 / 水平滚动视口"), labelFor("滚轮 / Shift + 滚轮")],
+      [labelFor("缩放画布视口"), labelFor("Ctrl + 滚轮")],
+      [labelFor("显示 / 隐藏小地图"), 'M'],
+      [labelFor("展开 / 收起左侧项目栏"), 'Ctrl + \\'],
+      [labelFor("撤销 / 重做"), 'Ctrl + Z / Ctrl + Shift + Z'],
+      [labelFor("复制 / 粘贴选中节点"), 'Ctrl + C / Ctrl + V'],
+      [labelFor("全屏审片时编辑 / 对比上一版"), `E / ${labelFor('按住')} \\`],
     ],
   },
-];
+]; }
 
 function ShortcutCaps({ spec }: { spec: string }) {
-  const parts = spec.split(' / ');
+  const parts = shortcut(spec).split(' / ');
   return (
     <span className="inline-flex shrink-0 flex-wrap items-center justify-end gap-1">
       {parts.map((part, idx) => (
@@ -92,10 +94,10 @@ export function ShortcutsModal() {
       onClose={() => setOpen(false)}
       zIndex={LAYERS.MODAL}
       maxWidthClass="max-w-[580px]"
-      title="画布键盘快捷键"
+      title={labelFor("画布键盘快捷键")}
     >
       <div className="space-y-4">
-        {SHORTCUT_GROUPS.map((g) => (
+        {shortcutGroups().map((g) => (
           <div key={g.title}>
             <div className="mb-1.5 px-0.5 text-[12px] font-semibold text-fg-muted">
               {g.title}

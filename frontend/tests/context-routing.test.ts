@@ -4,7 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { BottomTaskComposer } from '@/components/canvas/BottomTaskComposer';
 import { FloatingWaitingApprovalCard, InlineWaitingApprovalBanner } from '@/components/chat/ApprovalCards';
-import { resolveRunFocus, triggerReceptionRun } from '@/api/agentRuns';
+import { explicitRunScope, resolveRunFocus, triggerReceptionRun } from '@/api/agentRuns';
 import { bumpSessionGeneration } from '@/store/useNavigationStore';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
@@ -40,6 +40,7 @@ beforeEach(() => {
   root = createRoot(host);
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')));
+  useRuntimeStore.getState().setProviderStatus({ loaded: true, deepseekEnabled: true, arkEnabled: true });
   useCanvasStore.setState({
     activeCanvasId: 'c', activeThreadId: 'B', receptionOpen: true, canEditActiveCanvas: true,
     nodes: ['node-a', 'node-b', 'node-f'].map((id) => ({
@@ -86,6 +87,24 @@ function renderComposer() {
     onFocusNode: vi.fn(), getViewportCenter: () => ({ x: 10, y: 20 }),
   })));
 }
+
+it('keeps retry pending until provider status is confirmed and the user continues', async () => {
+  const rt = useRuntimeStore.getState();
+  rt.setProviderStatus({ loaded: false, deepseekEnabled: true });
+  useCanvasStore.setState({ activeThreadId: 'A' });
+  rt.rememberPrompt(submission);
+  rt.setComposerBanner({ ...failure, retry: { launchId: submission.launchId } });
+  renderComposer();
+  await act(async () => button('重发')!.click());
+  expect(trigger).not.toHaveBeenCalled();
+  expect(useRuntimeStore.getState().settingsModalOpen).toBe(true);
+  act(() => rt.setProviderStatus({ loaded: true }));
+  expect(trigger).not.toHaveBeenCalled();
+  trigger.mockResolvedValueOnce(response);
+  await act(async () => { await rt.consumePendingByokAction()?.(); });
+  expect(trigger).toHaveBeenCalledOnce();
+  expect(trigger).toHaveBeenCalledWith('c', submission.text, expect.objectContaining({ threadId: 'A' }));
+});
 
 it('returns to the failed thread before resending its original references and records the new run', async () => {
   const rt = useRuntimeStore.getState();
@@ -256,6 +275,22 @@ it('does not dispatch an old launch after awaiting MCP settings', async () => {
   bumpSessionGeneration();
   await expect(pending).rejects.toThrow('登录状态已变更');
   expect(fetch).not.toHaveBeenCalled();
+});
+
+it('only sends the explicitly reviewed targets even if an excluded node is still selected', async () => {
+  useCanvasStore.setState({
+    nodes: [{ id: 'excluded', selected: true, type: 'mediaNode', position: { x: 0, y: 0 },
+      data: { title: 'Excluded', modality: 'image', prompt: '', executionMode: 'agent' } }],
+  });
+  expect(resolveRunFocus(['reviewed'])).toEqual(['excluded']);
+  const scope = explicitRunScope(['reviewed']);
+  const request = vi.mocked(fetch);
+  request.mockResolvedValueOnce(Response.json({ run_id: 'review', status: 'queued' }));
+  await triggerReceptionRun('c', '圈画说明', { ...scope, annotations: [{ note: '保持画幅' }] });
+  const body = JSON.parse(String(request.mock.calls.at(-1)?.[1]?.body));
+  expect(body.selected_node_ids).toEqual(['reviewed']);
+  expect(body).not.toHaveProperty('focused_node_ids');
+  expect(scope.focusedNodeIds).toEqual([]);
 });
 
 it('keeps the original surrounding focus for annotation and comment retries', () => {

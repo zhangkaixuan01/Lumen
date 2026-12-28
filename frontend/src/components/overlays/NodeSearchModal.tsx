@@ -1,4 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { labelFor } from '@/lib/collaborationLabels';
+import { findNodeText } from '@/lib/nodeSearch';
+import { useCopy } from '@/lib/localeText';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   CornerDownLeft,
@@ -22,11 +25,11 @@ import type { LumenNode } from '@/types/canvas';
 const EMPTY_NODES: LumenNode[] = [];
 
 const MODALITY_LABELS: Record<string, string> = {
-  image: '图片',
-  video: '视频',
-  text: '文本',
-  audio: '音频',
-  group: '分组',
+  get image() { return labelFor('图片'); },
+  get video() { return labelFor('视频'); },
+  get text() { return labelFor('文本'); },
+  get audio() { return labelFor('音频'); },
+  get group() { return labelFor('分组'); },
 };
 
 export function NodeSearchModal({ onFocusNode }: { onFocusNode: (nodeId: string) => void }) {
@@ -34,6 +37,9 @@ export function NodeSearchModal({ onFocusNode }: { onFocusNode: (nodeId: string)
   const setOpen = useRuntimeStore((s) => s.setSearchModalOpen);
   const nodes = useCanvasStore((s) => (open ? s.nodes : EMPTY_NODES));
 
+  const copy = useCopy();
+  const comments = useCanvasStore(s => open ? s.canvasSettings.comments : undefined);
+  const [titlesOnly, setTitlesOnly] = useState(false);
   const [q, setQ] = useState('');
   const [typeFilter, setTypeFilter] = useState<string>('all');
   const [cursor, setCursor] = useState(0);
@@ -43,6 +49,7 @@ export function NodeSearchModal({ onFocusNode }: { onFocusNode: (nodeId: string)
 
   useEffect(() => {
     if (!open) {
+      setTitlesOnly(false);
       backdropPointerDownRef.current = false;
       setQ('');
       setCursor(0);
@@ -64,9 +71,17 @@ export function NodeSearchModal({ onFocusNode }: { onFocusNode: (nodeId: string)
     LAYERS.MODAL,
   );
 
+  const hits = useMemo(() => findNodeText(nodes, comments ?? [], q, titlesOnly),
+    [nodes, comments, q, titlesOnly]);
+
   if (!prefsPresence.mounted || typeof document === 'undefined') return null;
 
   const kw = q.trim().toLowerCase();
+  const labels = {
+    title: copy('标题','標題','Title'), prompt: copy('提示词','提示詞','Prompt'),
+    text: copy('正文','內文','Text'), transcript: copy('听写','聽寫','Transcript'),
+    subtitle: copy('字幕','字幕','Subtitle'), comment: copy('批注','註解','Comment'),
+  };
   const matches = nodes.filter((n: LumenNode) => {
     if (n.hidden) return false;
     if (typeFilter === 'group' && n.type !== 'groupNode') return false;
@@ -77,11 +92,7 @@ export function NodeSearchModal({ onFocusNode }: { onFocusNode: (nodeId: string)
       return false;
     }
 
-    if (!kw) return true;
-    const title = String(n.data.title || '').toLowerCase();
-    const prompt = n.type === 'mediaNode' ? String(n.data.prompt || '').toLowerCase() : '';
-    const body = n.type === 'mediaNode' ? String(n.data.output?.text || '').toLowerCase() : '';
-    return title.includes(kw) || prompt.includes(kw) || body.includes(kw);
+    return !kw || hits.has(n.id);
   });
 
   const safeCursor = matches.length > 0 ? Math.min(cursor, matches.length - 1) : 0;
@@ -151,7 +162,7 @@ export function NodeSearchModal({ onFocusNode }: { onFocusNode: (nodeId: string)
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="搜索画布节点"
+      aria-label={labelFor("搜索画布节点")}
       style={{ zIndex: LAYERS.MODAL }}
       onPointerDown={(e) => {
         backdropPointerDownRef.current = e.target === e.currentTarget;
@@ -214,8 +225,8 @@ export function NodeSearchModal({ onFocusNode }: { onFocusNode: (nodeId: string)
                 }
               }
             }}
-            placeholder="搜索节点标题、提示词或文本内容..."
-            className="flex-1 bg-transparent text-[14px] leading-6 text-fg placeholder:text-fg-faint outline-none"
+            placeholder={labelFor("搜索节点标题、提示词或文本内容...")}
+            className="min-w-0 flex-1 bg-transparent text-[14px] leading-6 text-fg placeholder:text-fg-faint outline-none"
           />
           {q && (
             <button
@@ -226,14 +237,14 @@ export function NodeSearchModal({ onFocusNode }: { onFocusNode: (nodeId: string)
               }}
               className="rounded-[6px] border border-line bg-control px-2 py-0.5 text-[11px] font-medium text-fg-muted hover:text-fg cursor-pointer"
             >
-              清空
+              {labelFor("清空")}
             </button>
           )}
           <Kbd className="hidden sm:inline-flex">Esc</Kbd>
           <IconButton
             size="sm"
             onClick={() => setOpen(false)}
-            aria-label="关闭搜索"
+            aria-label={labelFor("关闭搜索")}
             className="-mr-1.5"
           >
             <X className="h-4 w-4" />
@@ -244,12 +255,12 @@ export function NodeSearchModal({ onFocusNode }: { onFocusNode: (nodeId: string)
         <div className="flex shrink-0 items-center justify-between gap-2 px-6 pt-4 pb-3">
           <div className="flex flex-wrap items-center gap-1.5">
             {[
-              { k: 'all', l: '全部', Icon: null },
-              { k: 'image', l: '图片', Icon: ImageIcon },
-              { k: 'video', l: '视频', Icon: Video },
-              { k: 'text', l: '文本', Icon: FileText },
-              { k: 'audio', l: '音频', Icon: Music },
-              { k: 'group', l: '分组', Icon: Folder },
+              { k: 'all', l: labelFor("全部"), Icon: null },
+              { k: 'image', l: labelFor("图片"), Icon: ImageIcon },
+              { k: 'video', l: labelFor("视频"), Icon: Video },
+              { k: 'text', l: labelFor("文本"), Icon: FileText },
+              { k: 'audio', l: labelFor("音频"), Icon: Music },
+              { k: 'group', l: labelFor("分组"), Icon: Folder },
             ].map((f) => {
               const FilterIcon = f.Icon;
               return (
@@ -271,26 +282,33 @@ export function NodeSearchModal({ onFocusNode }: { onFocusNode: (nodeId: string)
           </div>
           {matches.length > 0 && (
             <span className="shrink-0 text-[11px] text-fg-faint tabular-nums">
-              {matches.length} 项
+              {matches.length} {labelFor("项")}
             </span>
           )}
         </div>
 
+        <label className="mx-5 mb-2 flex items-center gap-2 text-[11px] text-fg-muted">
+          <input type="checkbox" checked={titlesOnly} onChange={e => { setTitlesOnly(e.target.checked); setCursor(0); }} />
+          {copy('只搜标题','只搜標題','Titles only')}
+          {!titlesOnly && <span>· {copy('当前可见节点，含已有字幕、听写和关联批注','目前可見節點，含已有字幕、聽寫和註解','Visible nodes, captions, transcripts and comments')}</span>}
+        </label>
         {/* Results List */}
         <div className="min-h-0 flex-1 max-h-[320px] space-y-1 overflow-y-auto px-4 pb-4">
           {matches.length === 0 ? (
             <EmptyState
               icon={<Search className="h-4 w-4" />}
-              title="未找到匹配的节点"
-              description={kw ? '试试更换关键词或切换上方筛选类型' : '当前画布暂无可定位的节点'}
+              title={labelFor("未找到匹配的节点")}
+              description={kw ? labelFor("试试更换关键词或切换上方筛选类型") : labelFor("当前画布暂无可定位的节点")}
               className="py-9"
             />
           ) : (
             matches.map((m, idx) => {
               const active = idx === safeCursor;
               const modKey = m.type === 'mediaNode' ? m.data.modality : 'group';
-              const snippet =
-                m.type === 'mediaNode'
+              const hit = hits.get(m.id);
+              const snippet = hit
+                ? labels[hit.source] + (hit.seconds === undefined ? '' : ' · ' + hit.seconds.toFixed(2) + 's') + ' · ' + hit.snippet
+                : m.type === 'mediaNode'
                   ? m.data.prompt || m.data.output?.text || ''
                   : `${(m.data.memberNodeIds ?? []).length} 个组内节点`;
               return (
@@ -310,7 +328,7 @@ export function NodeSearchModal({ onFocusNode }: { onFocusNode: (nodeId: string)
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
                       <span className="truncate text-[13px] font-medium text-fg">
-                        {m.data.title || '未命名节点'}
+                        {m.data.title || labelFor("未命名节点")}
                       </span>
                     </div>
                     {snippet && (

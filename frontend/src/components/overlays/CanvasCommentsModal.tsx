@@ -34,7 +34,7 @@ import {
   replyCanvasCommentApi,
   resolveCanvasCommentApi,
 } from '@/lib/api';
-import { dispatchCommentsToAgent } from '@/lib/dispatchCommentToAgent';
+import { useReviewDispatch } from '@/components/common/useReviewDispatch';
 import { formatRelativeTime } from '@/lib/formatTime';
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
@@ -74,6 +74,7 @@ export function CanvasCommentsModal({
 
   const presence = usePresence(commentsModalOpen, 200);
 
+  const { askAgent, reviewDialog } = useReviewDispatch();
   const [filterTab, setFilterTab] = useState<CommentFilterTab>('unresolved');
   const [loading, setLoading] = useState(false);
   const [newCommentText, setNewCommentText] = useState('');
@@ -339,7 +340,7 @@ export function CanvasCommentsModal({
     scopeLabel: '节点' | '画布',
   ) => {
     if (busyKey || targetComments.length === 0) return;
-    await dispatchCommentsToAgent({
+    askAgent({
       comments: targetComments,
       scopeLabel,
       onStart: () => {
@@ -366,7 +367,7 @@ export function CanvasCommentsModal({
 
   const targetFilterNode = targetNodeId ? nodesById.get(targetNodeId) : undefined;
   const composerTargetNode = composerNodeId ? nodesById.get(composerNodeId) : undefined;
-  const computedRight = receptionOpen ? receptionWidth + 12 : 12;
+  const computedRight = receptionOpen ? `clamp(12px, 100vw - 396px, ${receptionWidth + 12}px)` : 12;
 
   return (
     <>
@@ -383,7 +384,7 @@ export function CanvasCommentsModal({
       onKeyDown={(e) => {
         if (e.key !== 'Escape') e.stopPropagation();
       }}
-      className={`fixed top-13 bottom-3 flex w-[min(384px,calc(100vw-24px))] flex-col overflow-hidden rounded-[12px] border border-line-strong bg-elevated text-[12px] text-fg shadow-lm-lg transition-[opacity,transform,right] duration-180 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
+      className={`fixed top-13 bottom-3 max-[719px]:right-3! flex w-[min(384px,calc(100vw-24px))] flex-col overflow-hidden rounded-[12px] border border-line-strong bg-elevated text-[12px] text-fg shadow-lm-lg transition-[opacity,transform,right] duration-180 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
         presence.active
           ? 'translate-x-0 scale-100 opacity-100'
           : 'pointer-events-none translate-x-2 scale-[0.98] opacity-0'
@@ -509,7 +510,7 @@ export function CanvasCommentsModal({
           }}
           placeholder={
             canEditActiveCanvas
-              ? '输入修改批注（Enter 发布，可一键交给 Agent 修改）...'
+              ? '给团队评论（Enter 发布，交给 Agent 前会确认）...'
               : '只读审阅模式：输入你的审片意见（Enter 发布）...'
           }
           className="resize-none text-[12px]"
@@ -655,7 +656,7 @@ export function CanvasCommentsModal({
                     <Input
                       type="text"
                       autoFocus
-                      maxLength={300}
+                      maxLength={400}
                       value={replyDraft}
                       onChange={(e) =>
                         setReplyDraftById((prev) => ({ ...prev, [c.id]: e.target.value }))
@@ -670,7 +671,7 @@ export function CanvasCommentsModal({
                           setReplyOpenId(null);
                         }
                       }}
-                      placeholder="输入回复（Enter 发送）..."
+                      placeholder="回复讨论（最多 400 字，Enter 发送）..."
                       className="h-7 text-[12px]"
                     />
                     <Button
@@ -751,6 +752,7 @@ export function CanvasCommentsModal({
         document.body,
       )}
 
+      {reviewDialog}
       <ConfirmDialogModal
         open={Boolean(pendingDeleteComment)}
         danger

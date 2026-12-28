@@ -3,6 +3,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { authHeaders, parseErrorMessage, TOKEN_STORAGE_KEY } from '@/api/client';
 import { updateUserProfileApi, type AuthUser } from '@/api/auth';
 import { fetchProviderSettingsApi, updateProviderSettingsApi } from '@/api/settings';
+import { useNavigationStore } from '@/store/useNavigationStore';
 import { continueAfterAuth } from '@/components/auth/postAuthRedirect';
 import { useAuthStore as auth, watchExternalSession } from '@/store/useAuthStore';
 import { clearTabDrafts, draftKey, readDraft, saveDraft } from '@/store/tabDrafts';
@@ -138,6 +139,39 @@ it.each(['logout', 'switch', 'rotate'])('isolates session drafts on external %s'
     expect(readDraft(key)).toEqual(action === 'rotate' ? { prompt: '未发送' } : null);
   } finally {
     stop();
+    clearTabDrafts();
+  }
+});
+
+it('a failed internal link after login does not silently create an empty canvas', async () => {
+  auth.getState().setSession('a', user);
+  const nav = useNavigationStore.getState();
+  const create = vi.fn();
+  const open = vi.fn().mockRejectedValue(new Error('offline'));
+  useNavigationStore.setState({ openCanvasInWorkspace: open, createAndOpenCanvas: create });
+  try {
+    auth.getState().setPendingIntent({ type: 'enter_canvas', canvasId: 'station?node=platform' });
+    await continueAfterAuth();
+    expect(open).toHaveBeenCalledWith('station?node=platform');
+    expect(create).not.toHaveBeenCalled();
+  } finally {
+    useNavigationStore.setState(nav);
+  }
+});
+
+it('preserves a guest prompt if the provider lookup fails after login', async () => {
+  auth.getState().setSession('a', user);
+  const fetch = vi.fn().mockRejectedValue(new Error('offline'));
+  vi.stubGlobal('fetch', fetch);
+  auth.getState().setPendingIntent({ type: 'submit_prompt', prompt: 'Keep this draft' });
+  try {
+    await continueAfterAuth();
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(useRuntimeStore.getState().pendingByokAction).toBeTypeOf('function');
+    expect(readDraft(draftKey('home'))).toMatchObject({ prompt: 'Keep this draft' });
+  } finally {
+    useRuntimeStore.getState().setPendingByokAction(null);
+    useRuntimeStore.getState().openSettingsModal(false);
     clearTabDrafts();
   }
 });

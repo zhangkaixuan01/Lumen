@@ -75,9 +75,9 @@ it.each([
 
 it('saves an explicit mode once and retries only a failed canvas sync', async () => {
   const { patch, update } = preferences('smart', 'auto');
-  expect(button('生成前确认').getAttribute('aria-selected')).toBe('true');
+  expect(button('确认后生成').getAttribute('aria-selected')).toBe('true');
   update.mockResolvedValueOnce(false);
-  act(() => button('仅写参数').click());
+  act(() => button('只写参数').click());
   await act(async () => button('保存').click());
   expect(patch).toHaveBeenCalledWith({ generation_mode: 'manual' });
   expect(document.body.textContent).toContain('个人默认已保存');
@@ -112,7 +112,7 @@ it('does not sync an explicit mode into a canvas opened while the preference sav
   const { patch, update } = preferences('smart', 'auto');
   const reply = Promise.withResolvers<api.AuthUser>();
   patch.mockReturnValueOnce(reply.promise);
-  act(() => button('仅写参数').click());
+  act(() => button('只写参数').click());
   act(() => button('保存').click());
   act(() => useCanvasStore.setState({ activeCanvasId: 'other' }));
   await act(async () => reply.resolve({ ...useAuthStore.getState().user!, preferences: { generation_mode: 'manual' } }));
@@ -197,4 +197,44 @@ it('clears real Ark probe results and the saved-status summary as soon as the cr
   expect(document.body.textContent).not.toContain('Model from A');
   expect(document.body.textContent).not.toContain('个模型已开通');
   expect(document.body.textContent).toContain('配置已修改 · 请重新检测');
+});
+
+it('saves the requested provider without launching until explicit confirmation', async () => {
+  const { usePreferencesStore } = await import('@/store/usePreferencesStore');
+  const voices = await import('@/api/voiceClones');
+  vi.spyOn(voices, 'listVoiceClonesApi').mockResolvedValue([]);
+  usePreferencesStore.setState({ agentModel: 'deepseek:deepseek-flash' });
+  const initial = {
+    fields: {},
+    deepseek_enabled: false,
+    ark_enabled: false,
+    speech_enabled: false,
+    dashscope_enabled: false,
+  };
+  vi.spyOn(api, 'fetchProviderSettingsApi').mockResolvedValue(initial);
+  const update = vi.spyOn(api, 'updateProviderSettingsApi').mockResolvedValue({
+    ...initial,
+    deepseek_enabled: true,
+    fields: { deepseek_api_key: { configured: true, value: 'masked' } },
+  });
+  const run = vi.fn();
+  useRuntimeStore.getState().setPendingByokAction(run);
+  useRuntimeStore.getState().openSettingsModal(true, 'providers');
+  await act(async () => root.render(createElement(SettingsModal)));
+  const selector = '[name="lumen_api_token_volcengine_ark_api_key"]';
+  expect(document.querySelector(selector)).toBeNull();
+  await act(async () => button('查看其他可选服务').click());
+  expect(document.querySelector(selector)).not.toBeNull();
+  await act(async () => button('只看本次所需').click());
+  const field = document.querySelector<HTMLInputElement>('[name="lumen_api_token_deepseek_api_key"]')!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, 'fixture');
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await act(async () => button('保存').click());
+  expect(update).toHaveBeenCalledTimes(1);
+  expect(run).not.toHaveBeenCalled();
+  await act(async () => button('继续本次创作').click());
+  expect(run).toHaveBeenCalledTimes(1);
+  expect(useRuntimeStore.getState().pendingByokAction).toBeNull();
 });

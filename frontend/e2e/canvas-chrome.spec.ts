@@ -64,7 +64,8 @@ test('canvas toolbars stay reachable with Agent open and search selects the resu
   await page.setViewportSize({ width: 859, height: 714 });
   const moreCanvas = page.getByRole('button', { name: '更多画布操作' });
   if (await moreCanvas.isVisible()) await moreCanvas.click();
-  await page.getByTitle('搜索节点 (Ctrl+K)').click();
+  const modifier = await page.evaluate(() => /Mac|iPhone|iPad/i.test(navigator.platform) ? '⌘' : 'Ctrl');
+  await page.getByTitle(`搜索节点 (${modifier}+K)`).click();
   const search = page.getByPlaceholder('搜索节点标题、提示词或文本内容...');
   await search.fill('橙色邮筒');
   await search.press('Enter');

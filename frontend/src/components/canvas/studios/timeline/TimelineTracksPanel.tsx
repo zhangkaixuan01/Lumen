@@ -1,3 +1,4 @@
+import { shortcut } from '@/lib/canvasShortcuts';
 import {
   type DragEvent as ReactDragEvent,
   memo,
@@ -2113,7 +2114,7 @@ export function TimelineTracksPanel() {
           <IconButton
             size="xs"
             onClick={() => setPps((p) => clamp(Math.round(p * 1.25), PPS_MIN, PPS_MAX))}
-            title="放大时间轴 (+ / Ctrl+滚轮)"
+            title={shortcut('放大时间轴 (+ / Ctrl+滚轮)')}
             aria-label="放大时间轴"
           >
             <ZoomIn className="h-3.5 w-3.5" />
@@ -2150,9 +2151,9 @@ export function TimelineTracksPanel() {
                   <span>静音片段</span>
                   <span className="font-mono text-[10px] text-fg-muted">Del</span>
                   <span>删除片段</span>
-                  <span className="font-mono text-[10px] text-fg-muted">Ctrl+Z / Ctrl+Shift+Z</span>
+                  <span className="font-mono text-[10px] text-fg-muted">{shortcut('Ctrl+Z / Ctrl+Shift+Z')}</span>
                   <span>撤销 / 重做</span>
-                  <span className="font-mono text-[10px] text-fg-muted">Ctrl+滚轮</span>
+                  <span className="font-mono text-[10px] text-fg-muted">{shortcut('Ctrl+滚轮')}</span>
                   <span>缩放时间轴</span>
                 </div>
               </div>

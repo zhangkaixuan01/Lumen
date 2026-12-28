@@ -113,3 +113,16 @@
 .lumen-hand-panning .react-flow__node-toolbar {
   pointer-events: none !important;
 }
+
+/* Keep both ends of the tool rail clear of the project and viewport controls. */
+[data-short-stage] .lumen-creation-tools {
+  gap: 0;
+  padding-block: 4px;
+  max-height: calc(var(--lumen-stage-h) - 92px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+}
+[data-short-stage] .lumen-creation-tools > * { flex-shrink: 0; }
+[data-short-stage] .lumen-creation-tools > .bg-line { display: none; }
+[data-keyboard-stage] [data-creation-rail] { display: none; }

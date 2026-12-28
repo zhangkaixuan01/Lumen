@@ -1,8 +1,5 @@
+import { agentSetupHint } from '@/lib/agentSetup';
 import { draftKey, saveDraft, setHomeFiles } from '@/store/tabDrafts';
-import {
-  isAgentProviderConfigured,
-  isVolcengineAgentModel,
-} from '@/config/agentPreferences';
 import { fetchProviderSettingsApi, mapProviderSettingsToRuntimeStatus } from '@/lib/api';
 import { captureProviderSession } from '@/api/settings';
 import { useAuthStore } from '@/store/useAuthStore';
@@ -54,6 +51,7 @@ export async function continueAfterAuth(opts: ContinueAfterAuthOptions = {}): Pr
         if (!current()) return;
         await continuePromptIntoCanvas({
           prompt: intent.prompt,
+          importOnly: intent.importOnly,
           attachedName: intent.attachedName,
           uploadedFiles: intent.uploadedFiles,
           modelId: intent.modelId,
@@ -65,6 +63,10 @@ export async function continueAfterAuth(opts: ContinueAfterAuthOptions = {}): Pr
         });
       };
 
+      if (intent.importOnly) {
+        await runPromptContinuation();
+        return;
+      }
       if (
         intent.modelId === 'deepseek:deepseek-flash' ||
         intent.modelId === 'deepseek:deepseek-v4-pro' ||
@@ -73,25 +75,19 @@ export async function continueAfterAuth(opts: ContinueAfterAuthOptions = {}): Pr
         usePreferencesStore.getState().setAgentModel(intent.modelId as AgentModelSpec);
       }
       const targetAgentModel = intent.modelId || usePreferencesStore.getState().agentModel;
-      let effectiveAgentModel = targetAgentModel;
-
-      let agentProviderReady = true;
+      let setupHint: string;
       try {
         const prov = await fetchProviderSettingsApi();
         if (!current()) return;
         const mapped = mapProviderSettingsToRuntimeStatus(prov);
         useRuntimeStore.getState().setProviderStatus(mapped);
-        usePreferencesStore.getState().syncAgentModelForProviderStatus(mapped);
-        effectiveAgentModel = isAgentProviderConfigured(targetAgentModel, mapped)
-          ? targetAgentModel
-          : usePreferencesStore.getState().agentModel;
-        agentProviderReady = isAgentProviderConfigured(effectiveAgentModel, mapped);
+        setupHint = agentSetupHint(targetAgentModel, mapped);
       } catch {
         if (!current()) return;
-        agentProviderReady = true;
+        setupHint = agentSetupHint(targetAgentModel);
       }
 
-      if (!agentProviderReady) {
+      if (setupHint) {
         useRuntimeStore.getState().setPendingByokAction(async () => {
           try {
             await runPromptContinuation();
@@ -106,14 +102,7 @@ export async function continueAfterAuth(opts: ContinueAfterAuthOptions = {}): Pr
           }
         });
         goHome();
-        useRuntimeStore
-          .getState()
-          .showToast(
-            isVolcengineAgentModel(effectiveAgentModel)
-              ? '请先在设置中配置火山方舟 API Key'
-              : '请先在设置中配置 DeepSeek API Key',
-            'info',
-          );
+        useRuntimeStore.getState().showToast(setupHint, 'info');
         useRuntimeStore.getState().openSettingsModal(true, 'providers');
       } else {
         await runPromptContinuation();
@@ -140,16 +129,8 @@ export async function continueAfterAuth(opts: ContinueAfterAuthOptions = {}): Pr
       }
     } else if (intent?.type === 'enter_canvas') {
       if (intent.canvasId) {
-        try {
-          await openCanvasInWorkspace(intent.canvasId);
-        } catch {
-          if (!current()) return;
-          await createAndOpenCanvas({
-            title: untitledCanvasTitle,
-            spaceType: 'personal',
-            folderId: null,
-          });
-        }
+        // An internal review link never authorizes creating a replacement on a read error.
+        await openCanvasInWorkspace(intent.canvasId);
       } else {
         await createAndOpenCanvas({
           title: untitledCanvasTitle,

@@ -1,3 +1,5 @@
+import { agentSetupHint } from '@/lib/agentSetup';
+import { shortcut } from '@/lib/canvasShortcuts';
 import { withTimelineTarget } from '@/lib/timelineTarget';
 import { captureApprovalGuard } from '@/components/chat/useApprovalSelection';
 import { recordStopReceipt } from '@/store/stopReceipt';
@@ -61,7 +63,6 @@ import { LumenLogo } from '@/components/common/LumenLogo';
 import { IconButton, Tooltip } from '@/components/ui';
 import {
   isAgentProviderConfigured,
-  isVolcengineAgentModel
 } from '@/config/agentPreferences';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { useI18n } from '@/lib/i18n';
@@ -1358,6 +1359,7 @@ export function MainChatDrawer({
 
   const handleFocusCanvasNode = useCallback(
     (nodeId: string) => {
+      if (window.innerWidth < 720) useCanvasStore.getState().setReceptionOpen(false);
       pulseHighlightNode(nodeId);
       runWithoutTemporalHistory(() => {
         useCanvasStore.setState((s) => ({
@@ -2052,11 +2054,8 @@ export function MainChatDrawer({
 
     const curProvider = useRuntimeStore.getState().providerStatus;
     const curAgentModel = usePreferencesStore.getState().agentModel;
-    if (
-      !bypassByok &&
-      curProvider.loaded &&
-      !isAgentProviderConfigured(curAgentModel, curProvider)
-    ) {
+    const setupHint = agentSetupHint(curAgentModel, curProvider);
+    if (!bypassByok && setupHint) {
       useRuntimeStore
         .getState()
         .setPendingByokAction(() =>
@@ -2071,12 +2070,7 @@ export function MainChatDrawer({
               : {}),
           }).then(() => undefined),
         );
-      showToast(
-        isVolcengineAgentModel(curAgentModel)
-          ? '请先在设置中配置火山方舟 API Key，保存后将自动发送你的指令'
-          : '请先在设置中配置 DeepSeek API Key，保存后将自动发送你的指令',
-        'info',
-      );
+      showToast(setupHint, 'info');
       openSettingsModal(true, 'providers');
       return false;
     }
@@ -3053,7 +3047,7 @@ export function MainChatDrawer({
             </Tooltip>
           )}
 
-          <Tooltip label="收起面板" shortcut="Ctrl+J" side="bottom">
+          <Tooltip label="收起面板" shortcut={shortcut('Ctrl+J')} side="bottom">
             <IconButton
               size="sm"
               aria-label="收起面板"

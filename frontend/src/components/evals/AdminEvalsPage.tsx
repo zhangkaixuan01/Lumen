@@ -1,3 +1,4 @@
+import { datasetEmptyState } from './datasetEmptyState';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -2356,6 +2357,9 @@ export function AdminEvalsPage() {
     });
   }, [cases, datasetSuiteFilter, datasetSourceFilter, datasetSearch]);
 
+  const emptyDataset = datasetEmptyState(cases.filter(item => !item.is_archived).length,
+    datasetSuiteFilter, datasetSourceFilter, datasetSearch);
+
   const drawerComparisonItem = useMemo(
     () =>
       drawerCaseKey
@@ -3843,11 +3847,18 @@ export function AdminEvalsPage() {
               ) : casesError && cases.length === 0 ? (
                 <div className="p-5 text-[12.5px] text-danger">{casesError}</div>
               ) : filteredDatasetCases.length === 0 ? (
-                <EmptyState
-                  icon={<Database className="h-5 w-5" />}
-                  title="没有匹配的评测用例"
-                  description="可点击「同步 Git YAML」导入 60 条黄金回归集，或点击「新建用例」手动创建。"
-                />
+                <div>
+                  <EmptyState
+                    icon={<Database className="h-5 w-5" />}
+                    title={emptyDataset.title}
+                    description={emptyDataset.description}
+                  />
+                  {emptyDataset.reset && (
+                    <button className="mx-auto block pb-4 text-sm text-accent" onClick={() => {
+                      setDatasetSearch(''); setDatasetSourceFilter(''); setDatasetSuiteFilter('');
+                    }}>{emptyDataset.reset}</button>
+                  )}
+                </div>
               ) : (
                 <div className="overflow-x-auto">
                   <table className="w-full border-collapse text-left text-[12.5px]">

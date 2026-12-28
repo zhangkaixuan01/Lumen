@@ -1,3 +1,6 @@
+import { agentSetupHint } from '@/lib/agentSetup';
+import { useAgentOptions } from '@/hooks/useAgentOptions';
+import { shortcut } from '@/lib/canvasShortcuts';
 import { isStopCommand, withTimelineTarget } from '@/lib/timelineTarget';
 import { captureApprovalGuard } from '@/components/chat/useApprovalSelection';
 import { recordStopReceipt } from '@/store/stopReceipt';
@@ -108,11 +111,8 @@ import {
 import { warmStyleMentionCache } from '@/store/styleMentionCache';
 import { Badge, Button, IconButton, Kbd, Tooltip } from '@/components/ui';
 import {
-  AGENT_MODEL_OPTIONS,
-  AGENT_THINKING_OPTIONS,
   isAgentProviderConfigured,
   isVolcengineAgentModel,
-  MEDIA_QUALITY_TIER_OPTIONS,
   type MediaQualityTier,
 } from '@/config/models';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
@@ -1498,7 +1498,8 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     return detectSlashCommandQuery(composerDraft);
   }, [atMatch, canEditActiveCanvas, composerDraft, hashMatch, isSlashDismissed]);
 
-  const slashCandidates = useMemo(() => filterSlashCommands(slashQuery), [slashQuery]);
+  const { copy, agentModels, thinkingLevels, qualityTiers } = useAgentOptions();
+  const slashCandidates = useMemo(() => filterSlashCommands(slashQuery), [slashQuery, copy]);
 
   const handleSelectHashStyle = useCallback(
     (card: StyleCardItem) => {
@@ -1771,11 +1772,8 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
 
     const curProvider = useRuntimeStore.getState().providerStatus;
     const curAgentModel = usePreferencesStore.getState().agentModel;
-    if (
-      !opts?.bypassByok &&
-      curProvider.loaded &&
-      !isAgentProviderConfigured(curAgentModel, curProvider)
-    ) {
+    const setupHint = agentSetupHint(curAgentModel, curProvider);
+    if (!opts?.bypassByok && setupHint) {
       setPendingByokAction(() =>
         submitTaskToReceptionRef.current(clean, {
           bypassByok: true,
@@ -1799,12 +1797,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
           explicitThreadId: opts?.explicitThreadId,
         }).then(() => undefined),
       );
-      showToast(
-        isVolcengineAgentModel(curAgentModel)
-          ? '请先在设置中配置火山方舟 API Key，保存后将自动发送你的指令'
-          : '请先在设置中配置 DeepSeek API Key，保存后将自动发送你的指令',
-        'info',
-      );
+      showToast(setupHint, 'info');
       openSettingsModal(true, 'providers');
       return false;
     }
@@ -2585,12 +2578,12 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
   );
 
   const activeModelOpt =
-    AGENT_MODEL_OPTIONS.find((m) => m.id === agentModel) ?? AGENT_MODEL_OPTIONS[0];
+    agentModels.find((m) => m.id === agentModel) ?? agentModels[0];
   const activeThinkingOpt =
-    AGENT_THINKING_OPTIONS.find((o) => o.id === agentThinkingEffort) ?? AGENT_THINKING_OPTIONS[0];
+    thinkingLevels.find((o) => o.id === agentThinkingEffort) ?? thinkingLevels[0];
   const activeMediaTierOpt =
-    MEDIA_QUALITY_TIER_OPTIONS.find((o) => o.id === mediaQualityTier) ??
-    MEDIA_QUALITY_TIER_OPTIONS[0];
+    qualityTiers.find((o) => o.id === mediaQualityTier) ??
+    qualityTiers[0];
 
   const handleSelectMediaTier = useCallback(
     (tier: MediaQualityTier) => {
@@ -3022,7 +3015,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
 
                   <span className="mx-0.5 h-4 w-px bg-line" />
 
-                  <Tooltip label="展开 Agent 面板" shortcut="Ctrl+J">
+                  <Tooltip label="展开 Agent 面板" shortcut={shortcut('Ctrl+J')}>
                     <button
                       type="button"
                       onClick={() => setReceptionOpen(true)}
@@ -3030,7 +3023,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                     >
                       <PanelRightOpen className="h-3.5 w-3.5" />
                       <span className="hidden sm:inline">展开面板</span>
-                      <Kbd>Ctrl+J</Kbd>
+                      <Kbd>{shortcut('Ctrl+J')}</Kbd>
                     </button>
                   </Tooltip>
                 </div>
@@ -3430,7 +3423,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                           style={{ zIndex: LAYERS.INLINE_POPOVER }}
                           className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-2 w-60 rounded-[10px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
                         >
-                          {AGENT_MODEL_OPTIONS.map((opt) => {
+                          {agentModels.map((opt) => {
                             const selected = opt.id === agentModel;
                             const optConfigured =
                               !providerStatus.loaded ||
@@ -3498,7 +3491,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                           style={{ zIndex: LAYERS.INLINE_POPOVER }}
                           className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-2 w-44 rounded-[10px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
                         >
-                          {AGENT_THINKING_OPTIONS.map((opt) => {
+                          {thinkingLevels.map((opt) => {
                             const selected = opt.id === agentThinkingEffort;
                             return (
                               <button
@@ -3542,7 +3535,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                           setMediaTierPopoverOpen(false);
                           setGenModePopoverOpen(false);
                         }}
-                        title={`思考强度：${activeThinkingOpt.label}（${activeThinkingOpt.desc}）`}
+                        title={`${copy('思考强度','思考強度','Reasoning')} · ${activeThinkingOpt.label} · ${activeThinkingOpt.desc}`}
                         className="inline-flex h-7 items-center gap-1 rounded-full border border-line bg-control/75 px-2.5 text-[12px] font-medium text-fg-muted hover:border-line-strong hover:bg-panel hover:text-fg cursor-pointer"
                       >
                         {activeThinkingOpt.id === 'auto' ? (
@@ -3552,7 +3545,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                         ) : (
                           <Timer className="h-3 w-3 opacity-75" />
                         )}
-                        <span>思考:{activeThinkingOpt.shortLabel}</span>
+                        <span>{copy('思考','思考','Reasoning')} · {activeThinkingOpt.shortLabel}</span>
                         <ChevronDown className="h-3 w-3 opacity-70" />
                       </button>
                     </div>
@@ -3564,7 +3557,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                           style={{ zIndex: LAYERS.INLINE_POPOVER }}
                           className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-2 w-44 rounded-[10px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
                         >
-                          {MEDIA_QUALITY_TIER_OPTIONS.map((opt) => {
+                          {qualityTiers.map((opt) => {
                             const selected = opt.id === mediaQualityTier;
                             return (
                               <button
@@ -3605,7 +3598,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                           setThinkingPopoverOpen(false);
                           setGenModePopoverOpen(false);
                         }}
-                        title={`默认出片档位：${activeMediaTierOpt.label}（${activeMediaTierOpt.desc}）`}
+                        title={`${copy('默认选模策略','預設模型選擇','Model selection')} · ${activeMediaTierOpt.label} · ${activeMediaTierOpt.desc}`}
                         className={`inline-flex h-7 items-center gap-1 rounded-full border px-2.5 text-[12px] font-medium cursor-pointer ${
                           activeMediaTierOpt.id === 'economy'
                             ? 'border-ok/35 bg-ok/10 text-ok hover:bg-ok/16'
@@ -3619,7 +3612,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                         ) : (
                           <Layers className="h-3 w-3 shrink-0 text-accent" />
                         )}
-                        <span>出片:{activeMediaTierOpt.shortLabel}</span>
+                        <span>{copy('选模','選模','Model')} · {activeMediaTierOpt.shortLabel}</span>
                         <ChevronDown className="h-3 w-3 opacity-70" />
                       </button>
                     </div>
@@ -3688,7 +3681,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                       </IconButton>
                     </Tooltip>
 
-                    <Tooltip label="展开 Agent 面板" shortcut="Ctrl+J">
+                    <Tooltip label="展开 Agent 面板" shortcut={shortcut('Ctrl+J')}>
                       <button
                         type="button"
                         onClick={() => {
@@ -3699,7 +3692,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                       >
                         <PanelRightOpen className="h-3.5 w-3.5" />
                         <span>展开面板</span>
-                        <Kbd className="hidden sm:inline-flex">Ctrl+J</Kbd>
+                        <Kbd className="hidden sm:inline-flex">{shortcut('Ctrl+J')}</Kbd>
                       </button>
                     </Tooltip>
 
@@ -3784,18 +3777,10 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
 
       const curProvider = rt.providerStatus;
       const curAgentModel = usePreferencesStore.getState().agentModel;
-      if (
-        !bypassByok &&
-        curProvider.loaded &&
-        !isAgentProviderConfigured(curAgentModel, curProvider)
-      ) {
+      const setupHint = agentSetupHint(curAgentModel, curProvider);
+      if (!bypassByok && setupHint) {
         rt.setPendingByokAction(() => handleRetryPrompt(info, true));
-        rt.showToast(
-          isVolcengineAgentModel(curAgentModel)
-            ? '请先在设置中配置火山方舟 API Key，保存后将自动发送你的指令'
-            : '请先在设置中配置 DeepSeek API Key，保存后将自动发送你的指令',
-          'info',
-        );
+        rt.showToast(setupHint, 'info');
         rt.openSettingsModal(true, 'providers');
         return;
       }

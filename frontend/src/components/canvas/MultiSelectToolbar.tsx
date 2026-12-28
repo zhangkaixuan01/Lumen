@@ -1,3 +1,4 @@
+import { shortcut } from '@/lib/canvasShortcuts';
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { useStore, useStoreApi } from '@xyflow/react';
 import {
@@ -323,7 +324,7 @@ export const MultiSelectToolbar = memo(function MultiSelectToolbar({
       )}
 
       {canCopy && (
-        <Tooltip label="复制" shortcut="Ctrl+C">
+        <Tooltip label="复制" shortcut={shortcut('Ctrl+C')}>
           <IconButton size="sm" aria-label="复制" onClick={handleCopy}>
             <Copy className="h-3.5 w-3.5" />
           </IconButton>
@@ -331,7 +332,7 @@ export const MultiSelectToolbar = memo(function MultiSelectToolbar({
       )}
 
       {canGroup && (
-        <Tooltip label="编组" shortcut="Ctrl+G">
+        <Tooltip label="编组" shortcut={shortcut('Ctrl+G')}>
           <IconButton size="sm" aria-label="编组" onClick={handleGroup}>
             <Folder className="h-3.5 w-3.5" />
           </IconButton>

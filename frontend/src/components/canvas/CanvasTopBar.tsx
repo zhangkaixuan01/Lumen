@@ -1,3 +1,5 @@
+import { shortcut } from '@/lib/canvasShortcuts';
+import { useCopy } from '@/lib/localeText';
 import { permissionResultToast } from '@/lib/permissionResultToast';
 import {
   memo,
@@ -221,6 +223,7 @@ export const CanvasTopBar = memo(function CanvasTopBar({
   const activeTeamId = useTeamStore((s) => s.activeTeamId);
   const openRequestEditModal = useRequestEditModalStore((s) => s.openRequestEditModal);
   const { t } = useI18n();
+  const copy = useCopy();
 
   const [openPinGroup, setOpenPinGroup] = useState<Exclude<PinColor, null> | null>(null);
   const [pinMenuPos, setPinMenuPos] = useState<{ top: number; left: number }>({
@@ -591,11 +594,11 @@ export const CanvasTopBar = memo(function CanvasTopBar({
     <div
       style={{ zIndex: LAYERS.CANVAS_CHROME }}
       className={`pointer-events-none absolute inset-x-0 top-2.5 flex items-start justify-between gap-2 pr-3 transition-[padding] duration-[180ms] ease-[var(--ease-out-smooth)] ${
-        sidebarCollapsed ? 'pl-56 @max-[520px]/stage:pl-3' : 'pl-3'
+        sidebarCollapsed ? 'pl-[226px] @max-[520px]/stage:pl-[156px] @max-[340px]/stage:pl-[112px]' : 'pl-3'
       }`}
     >
       {/* Left Cluster: Project / Canvas Breadcrumb + Read-Only Status Badge + Pin Color Filter Chips */}
-      <div className={`pointer-events-auto flex min-w-0 flex-wrap items-center gap-2 ${sidebarCollapsed ? '@max-[520px]/stage:mt-11' : ''}`}>
+      <div className="pointer-events-auto flex min-w-0 flex-wrap items-center gap-2">
         <div className="flex h-8.5 min-w-0 max-w-full items-center gap-1.5 rounded-full border border-line-strong/70 bg-elevated/88 px-3 text-[12px] text-fg shadow-lm-md backdrop-blur-xl select-none">
           {!sidebarCollapsed && (
             <div className="hidden min-w-0 items-center gap-1.5 @[760px]/stage:flex">
@@ -676,27 +679,25 @@ export const CanvasTopBar = memo(function CanvasTopBar({
           )}
         </div>
         {!canEditActiveCanvas && (
-          <div className="flex h-8.5 items-center gap-2 rounded-full border border-warn/35 bg-elevated/88 px-3 text-[12px] text-fg shadow-lm-md backdrop-blur-xl">
-            {activeCanvasPendingRequestId ? (
-              <span className="inline-flex items-center gap-1.5 font-medium text-warn">
-                <Clock className="h-3.5 w-3.5 shrink-0" />
-                <span>编辑权限审批中（@{cleanOwnerName}）</span>
+          <div className="flex h-8.5 min-w-0 max-w-full items-center gap-2 rounded-full border border-warn/35 bg-elevated/95 px-3 text-[12px] text-fg shadow-lm-md backdrop-blur-xl @max-[900px]/stage:absolute @max-[900px]/stage:left-3 @max-[900px]/stage:top-10 @max-[900px]/stage:max-w-[calc(100%-24px)]">
+            <span className="inline-flex min-w-0 items-center gap-1.5 font-medium text-fg-muted">
+              {activeCanvasPendingRequestId
+                ? <Clock className="h-3.5 w-3.5 shrink-0 text-warn" />
+                : <Lock className="h-3.5 w-3.5 shrink-0 text-fg-faint" />}
+              <span className="max-w-[200px] truncate" title={`@${cleanOwnerName}`}>
+                {activeCanvasPendingRequestId
+                  ? copy('编辑权限审批中','編輯權限審核中','Edit request pending')
+                  : copy('只读浏览','唯讀瀏覽','Read only')}（@{cleanOwnerName}）
               </span>
-            ) : (
-              <>
-                <span className="inline-flex items-center gap-1.5 font-medium text-fg-muted">
-                  <Lock className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
-                  <span>只读浏览（@{cleanOwnerName}）</span>
-                </span>
-                <Button
-                  variant="primary"
-                  size="sm"
-                  onClick={handleOpenRequestModal}
-                  className="!h-6 !px-2.5 !text-[11px]"
-                >
-                  申请编辑权限
-                </Button>
-              </>
+            </span>
+            <button type="button" className="shrink-0 text-accent" onClick={() => openCommentsModal(true, null)}>
+              {copy('查看与批注','查看與註解','Review')}
+            </button>
+            {!activeCanvasPendingRequestId && (
+              <Button variant="primary" size="sm" onClick={handleOpenRequestModal}
+                className="!h-6 shrink-0 !px-2.5 !text-[11px]">
+                {copy('申请编辑权限','申請編輯權限','Request edit access')}
+              </Button>
             )}
           </div>
         )}
@@ -797,6 +798,7 @@ export const CanvasTopBar = memo(function CanvasTopBar({
           <button
             type="button"
             onClick={() => openStoryboardPlayer(selectedTimelineInputs(useCanvasStore.getState().nodes))}
+            aria-label={copy('分镜剪辑台','分鏡剪輯台','Timeline') + (playableVideoCount ? ' · ' + playableVideoCount : '')}
             title="分镜剪辑台 · 多轨精剪、配音配乐音效与导出成片 MP4"
             className={secondaryBtnCls}
           >
@@ -833,11 +835,12 @@ export const CanvasTopBar = memo(function CanvasTopBar({
         <button
           type="button"
           onClick={() => openCharacterModal(true)}
-          title="项目 / 画布角色资产卡 (@角色名 一致性锚定)"
+          aria-label={copy('角色卡','角色卡','Characters') + (characterCardCount ? ' · ' + characterCardCount : '')}
+            title="项目 / 画布角色资产卡 (@角色名 一致性锚定)"
           className={secondaryBtnCls}
         >
           <UserRound className="h-4 w-4 shrink-0" />
-          <span className="@[1160px]/stage:inline hidden">角色卡</span>
+          <span className="@[1160px]/stage:inline hidden">{copy('角色卡','角色卡','Characters')}</span>
           {characterCardCount > 0 && (
             <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-[5px] bg-accent-soft px-1 text-[11px] leading-none font-semibold text-accent tabular-nums">
               {characterCardCount}
@@ -850,6 +853,7 @@ export const CanvasTopBar = memo(function CanvasTopBar({
           <button
             type="button"
             onClick={() => openCommentsModal(true, null)}
+            aria-label={copy('审片批注','審片註解','Review comments') + (unresolvedCommentCount ? ' · ' + unresolvedCommentCount + copy(' 条待处理',' 則待處理',' open') : '')}
             title="画布审片批注抽屉"
             className={secondaryBtnCls}
           >
@@ -867,7 +871,7 @@ export const CanvasTopBar = memo(function CanvasTopBar({
         <button
           type="button"
           onClick={() => setSearchModalOpen(true)}
-          title="搜索节点 (Ctrl+K)"
+          title={shortcut(copy('搜索节点 (Ctrl+K)','搜尋節點 (Ctrl+K)','Search nodes (Ctrl+K)'))}
           className={secondaryBtnCls}
         >
           <Search className="h-4 w-4 shrink-0" />
@@ -882,10 +886,10 @@ export const CanvasTopBar = memo(function CanvasTopBar({
           size="sm"
           icon={<Share2 className="h-3.5 w-3.5" />}
           onClick={() => setShareModalOpen(true)}
-          title="分享与协作"
+          title={copy('分享与协作','分享與協作','Share and collaborate')}
           className="!px-2 text-fg"
         >
-          <span className="@[1160px]/stage:inline hidden">分享</span>
+          <span className="@[1160px]/stage:inline hidden">{copy('分享','分享','Share')}</span>
         </Button>
 
         {/* Notification Bell & User Account Avatar */}

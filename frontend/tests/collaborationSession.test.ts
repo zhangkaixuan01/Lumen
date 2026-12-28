@@ -31,6 +31,19 @@ it.each([true, false])('older team lists cannot replace newer selections (reset 
   expect(localStorage.getItem('lumen_active_team_id')).toBe('current');
 });
 
+it('an overlapping roster refresh cannot make the workspace mistake an empty cache for lost access', async () => {
+  const older = Promise.withResolvers<TeamItem[]>();
+  const newer = Promise.withResolvers<TeamItem[]>();
+  vi.spyOn(api, 'fetchTeamsApi').mockReturnValueOnce(older.promise).mockReturnValueOnce(newer.promise);
+  const restore = teams.getState().loadTeams();
+  const refresh = teams.getState().loadTeams();
+  older.resolve([team('old')]);
+  await older.promise;
+  newer.resolve([team('current')]);
+  expect(await restore).toEqual([team('current')]);
+  expect(await refresh).toEqual([team('current')]);
+});
+
 it('a creation finishing after logout cannot restore the previous team', async () => {
   const creation = Promise.withResolvers<TeamItem>();
   vi.spyOn(api, 'createTeamApi').mockReturnValueOnce(creation.promise);

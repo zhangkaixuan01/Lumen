@@ -44,7 +44,7 @@ Use `#` to choose a style and character cards to reuse a look or voice. Group re
 | Speech, voice cloning, and music | Seed Audio, CosyVoice, Qwen TTS, Volcengine ICL, MiniMax Speech / Music |
 | Video generation | Seedance, Kling, Hailuo, Wan |
 
-Available models, reference slots, and output sizes depend on the provider account and node settings. Each team member brings their own keys (BYOK). In preferences, choose whether to confirm media generation first, let the agent prepare parameters for manual generation, or run automatically. Chat and analysis can still incur charges in manual mode.
+Available models, reference slots, and output sizes depend on the provider account and node settings. Each team member brings their own keys (BYOK). In Preferences, choose **Ask first**, **Prepare only**, or **Auto-generate**. Chat and analysis can still incur charges with Prepare only.
 
 **If a submission goes unconfirmed, check its status and the provider’s activity log before trying again.** Another click may start a new paid job. Stopping a local wait or undoing a canvas edit cannot recall a request the provider has already accepted. Use estimates and usage logs to reconcile charges with your provider’s bill.
 

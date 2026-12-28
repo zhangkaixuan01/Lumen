@@ -1,3 +1,4 @@
+import { shortcut } from '@/lib/canvasShortcuts';
 import { historicalStepSummary } from './chatHelpers';
 import { useGenerationNow } from '@/hooks/useGenerationNow';
 import { elapsedSeconds, hasOtherLiveTask } from '@/lib/taskProgress';
@@ -1605,7 +1606,7 @@ export const FloatingRunProgressPill = memo(function FloatingRunProgressPill({
         <button
           type="button"
           onClick={onOpenDrawer}
-          title="展开完整对话 (Ctrl+J)"
+          title={shortcut('展开完整对话 (Ctrl+J)')}
           className="rounded-[6px] px-2 py-1 text-[11px] font-medium text-fg-muted hover:bg-control hover:text-fg cursor-pointer"
         >
           详情 ↗

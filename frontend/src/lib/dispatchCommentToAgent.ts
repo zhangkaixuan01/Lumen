@@ -1,13 +1,9 @@
+import { agentSetupHint } from '@/lib/agentSetup';
 import { getSessionGeneration } from '@/store/useNavigationStore';
-import { resolveRunFocus, stopReceptionRunApi, triggerReceptionRun } from '@/api/agentRuns';
-import {
-  isAgentProviderConfigured,
-  isVolcengineAgentModel,
-} from '@/config/agentPreferences';
-import { resolveEffectiveGenerationMode } from '@/lib/generationModeSync';
+import { explicitRunScope, stopReceptionRunApi, triggerReceptionRun } from '@/api/agentRuns';
+import { reviewPlan, waitForReviewWrites, type DispatchCommentsToAgentOptions } from './reviewPlan';
 import { resolveViewportFlowRect } from '@/lib/viewportGeometry';
-import { useAuthStore } from '@/store/useAuthStore';
-import { flushPendingNodeMutations, useCanvasStore } from '@/store/useCanvasStore';
+import { useCanvasStore } from '@/store/useCanvasStore';
 import { useChatStreamStore } from '@/store/useChatStreamStore';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 import {
@@ -16,21 +12,6 @@ import {
   useRuntimeStore,
 } from '@/store/useRuntimeStore';
 import type { CanvasCommentItem } from '@/types/canvas';
-
-export interface DispatchCommentsToAgentOptions {
-  comments: CanvasCommentItem[];
-  /** Optional custom prompt override; defaults to clean human-readable summary without internal IDs. */
-  promptOverride?: string;
-  /** Whether to include currently selected canvas nodes when dispatching an unlinked blank-canvas comment. */
-  includeSelectedNodesWhenUnlinked?: boolean;
-  /** Optional target scope label for batch wording (e.g. '节点' vs '画布'). */
-  scopeLabel?: '节点' | '画布';
-  bypassByok?: boolean;
-  /** Invoked when run submission begins (after BYOK & guard checks pass). */
-  onStart?: () => void;
-  /** Invoked in finally once submission settles. */
-  onFinish?: () => void;
-}
 
 export interface DispatchCommentsResult {
   dispatched: boolean;
@@ -76,7 +57,7 @@ function buildCommentPromptText(
 
 /**
  * Unified entry point for dispatching one or more canvas review comments to the Agent.
- * Handles BYOK guard + auto-resume, pending node mutation flush, structured `comment_ids`,
+ * Handles BYOK guard + explicit continuation, pending node mutation flush, structured `comment_ids`,
  * linked `selected_node_ids`, `pointAnchor`, `viewportRect`, optimistic user message,
  * streaming placeholder, launch cancellation race protection, and right-drawer reveal.
  */
@@ -86,7 +67,6 @@ export async function dispatchCommentsToAgent(
   const {
     comments,
     promptOverride,
-    includeSelectedNodesWhenUnlinked = false,
     scopeLabel = '画布',
     bypassByok = false,
     onStart,
@@ -105,40 +85,25 @@ export async function dispatchCommentsToAgent(
   const submissionSession = getSessionGeneration();
   const originCanvasId = canvasState.activeCanvasId;
   if (!originCanvasId) return { dispatched: false };
+  const plan = reviewPlan(options);
+  if (!plan.valid || options.reviewed !== plan.snapshot) {
+    rt.showToast('批注、目标或执行方式已变化，请重新核对', 'warning');
+    return { dispatched: false };
+  }
 
   const curAgentModel = usePreferencesStore.getState().agentModel;
-  if (
-    !bypassByok &&
-    rt.providerStatus.loaded &&
-    !isAgentProviderConfigured(curAgentModel, rt.providerStatus)
-  ) {
+  const setupHint = agentSetupHint(curAgentModel, rt.providerStatus);
+  if (!bypassByok && setupHint) {
     rt.setPendingByokAction(() =>
       dispatchCommentsToAgent({ ...options, bypassByok: true }).then(() => undefined),
     );
-    rt.showToast(
-      isVolcengineAgentModel(curAgentModel)
-        ? '请先在设置中配置火山方舟 API Key，保存后将自动交给 Agent 处理'
-        : '请先在设置中配置 DeepSeek API Key，保存后将自动交给 Agent 处理',
-      'info',
-    );
+    rt.showToast(setupHint, 'info');
     rt.openSettingsModal(true, 'providers');
     return { dispatched: false };
   }
 
   const commentIds = Array.from(new Set(validComments.map((c) => c.id)));
-  const linkedNodeIds = Array.from(
-    new Set(
-      validComments
-        .map((c) => c.node_id)
-        .filter((id): id is string => typeof id === 'string' && id.trim().length > 0),
-    ),
-  );
-  const selectedNodeIds =
-    linkedNodeIds.length > 0
-      ? linkedNodeIds
-      : includeSelectedNodesWhenUnlinked
-        ? canvasState.nodes.filter((n) => n.selected).map((n) => n.id)
-        : [];
+  const selectedNodeIds = plan.targets;
 
   const single = validComments.length === 1 ? validComments[0] : null;
   const pointAnchor =
@@ -189,15 +154,8 @@ export async function dispatchCommentsToAgent(
         hasQueuedOnThread),
   );
 
-  const focusedNodeIds = resolveRunFocus(selectedNodeIds);
-  rt.rememberPrompt({
-    canvasId: originCanvasId, threadId: targetTid, launchId,
-    text: promptText,
-    focusedNodeIds,
-    selectedNodeIds,
-    pointAnchor: pointAnchor ?? undefined,
-    commentIds,
-  });
+  const scope = explicitRunScope(selectedNodeIds);
+  let requested = false;
   rt.dismissFloatingAgentCard();
 
   if (targetTid) {
@@ -224,7 +182,7 @@ export async function dispatchCommentsToAgent(
   });
 
   try {
-    await flushPendingNodeMutations(selectedNodeIds.length > 0 ? selectedNodeIds : undefined);
+    await waitForReviewWrites(selectedNodeIds);
     const canvasAfterFlush = useCanvasStore.getState();
     const rtAfterFlush = useRuntimeStore.getState();
     if (submissionSession !== getSessionGeneration() || canvasAfterFlush.activeCanvasId !== originCanvasId) {
@@ -241,17 +199,25 @@ export async function dispatchCommentsToAgent(
     }
 
     const viewportRect = resolveViewportFlowRect();
-    const authState = useAuthStore.getState();
-    const generationMode = resolveEffectiveGenerationMode(
-      canvasAfterFlush.canvasSettings.generation_mode,
-      authState.user?.preferences?.generation_mode,
-      usePreferencesStore.getState().generationMode,
-    );
     const res = await triggerReceptionRun(originCanvasId, promptText, {
+      beforeSend: () => {
+        if (rt.isPendingLaunchCancelled(launchKey, launchId)) throw new Error('已取消发送');
+        const latest = reviewPlan(options);
+        if (!latest.valid || latest.snapshot !== plan.snapshot) {
+          throw new Error('批注、目标或执行方式已变化，请重新核对');
+        }
+        rt.rememberPrompt({
+          canvasId: originCanvasId, threadId: targetTid, launchId,
+          text: promptText,
+          ...scope,
+          pointAnchor: pointAnchor ?? undefined,
+          commentIds,
+        });
+        requested = true;
+      },
       threadId: targetTid || undefined,
-      focusedNodeIds,
-      selectedNodeIds,
-      generationMode,
+      ...scope,
+      generationMode: plan.mode,
       commentIds,
       pointAnchor,
       viewportRect,
@@ -335,9 +301,10 @@ export async function dispatchCommentsToAgent(
         rtErr.clearThreadStreaming(targetTid, 'pending');
       }
     }
+    if (rtErr.isPendingLaunchCancelled(launchKey, launchId)) return { dispatched: false };
     const msg = err instanceof Error ? err.message : '交给 Agent 处理失败';
     rtErr.showToast(msg, 'warning');
-    rtErr.setComposerBanner({ kind: 'error', retry: { launchId }, text: msg });
+    if (requested) rtErr.setComposerBanner({ kind: 'error', retry: { launchId }, text: msg });
     return { dispatched: false };
   } finally {
     onFinish?.();

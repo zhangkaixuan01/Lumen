@@ -1,3 +1,4 @@
+import { useAgentOptions } from '@/hooks/useAgentOptions';
 import { resolvePromptCharacterIds } from './drawerHelpers';
 import { ComposerScope } from '@/components/chat/ComposerScope';
 import {
@@ -77,14 +78,10 @@ import { warmStyleMentionCache } from '@/store/styleMentionCache';
 import { Button, Tooltip } from '@/components/ui';
 import {
   DEFAULT_GENERATION_MODE,
-  GENERATION_MODE_OPTIONS,
   isAgentProviderConfigured,
   isVolcengineAgentModel,
 } from '@/config/agentPreferences';
 import {
-  AGENT_MODEL_OPTIONS,
-  AGENT_THINKING_OPTIONS,
-  MEDIA_QUALITY_TIER_OPTIONS,
   type MediaQualityTier,
 } from '@/config/models';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
@@ -185,8 +182,9 @@ export const DrawerComposer = memo(function DrawerComposer({
     authUser?.preferences?.generation_mode,
     prefGenMode,
   );
+  const { copy, generationModes, agentModels, thinkingLevels, qualityTiers } = useAgentOptions();
   const activeGenModeOpt =
-    GENERATION_MODE_OPTIONS.find((o) => o.id === currentGenMode) ?? GENERATION_MODE_OPTIONS[0];
+    generationModes.find((o) => o.id === currentGenMode) ?? generationModes[0];
 
   const handleSelectDrawerGenMode = useCallback(
     async (mode: GenerationAutonomy) => {
@@ -700,7 +698,7 @@ export const DrawerComposer = memo(function DrawerComposer({
     return detectSlashCommandQuery(input);
   }, [atMatch, canEditActiveCanvas, hashMatch, input, isSlashDismissed, receptionOpen]);
 
-  const slashCandidates = useMemo(() => filterSlashCommands(slashQuery), [slashQuery]);
+  const slashCandidates = useMemo(() => filterSlashCommands(slashQuery), [slashQuery, copy]);
 
   // Dismiss @mention / #style / /slash menu on outside click — track open boolean only so typing never rebinds listener
   const isMentionOrSlashOpen =
@@ -1200,12 +1198,12 @@ export const DrawerComposer = memo(function DrawerComposer({
   };
 
   const activeAgentModelOpt =
-    AGENT_MODEL_OPTIONS.find((m) => m.id === agentModel) ?? AGENT_MODEL_OPTIONS[0];
+    agentModels.find((m) => m.id === agentModel) ?? agentModels[0];
   const activeThinkingOpt =
-    AGENT_THINKING_OPTIONS.find((o) => o.id === agentThinkingEffort) ?? AGENT_THINKING_OPTIONS[0];
+    thinkingLevels.find((o) => o.id === agentThinkingEffort) ?? thinkingLevels[0];
   const activeMediaTierOpt =
-    MEDIA_QUALITY_TIER_OPTIONS.find((o) => o.id === mediaQualityTier) ??
-    MEDIA_QUALITY_TIER_OPTIONS[0];
+    qualityTiers.find((o) => o.id === mediaQualityTier) ??
+    qualityTiers[0];
 
   const handleSelectDrawerMediaTier = useCallback(
     (tier: MediaQualityTier) => {
@@ -1613,13 +1611,13 @@ export const DrawerComposer = memo(function DrawerComposer({
                 {/* 1. Generation Confirmation Mode */}
                 <div>
                   <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-fg-faint">
-                    <span>媒体生成确认</span>
+                    <span>{copy('本画布 · 生成方式','此畫布 · 生成方式','Canvas generation')}</span>
                     <span className={currentGenMode === 'auto' ? 'text-warn' : 'text-fg-muted'}>
                       {activeGenModeOpt.label}
                     </span>
                   </div>
                   <div className="grid grid-cols-3 gap-1 rounded-[9px] bg-control/80 p-0.5">
-                    {GENERATION_MODE_OPTIONS.map((opt) => {
+                    {generationModes.map((opt) => {
                       const isSelected = opt.id === currentGenMode;
                       return (
                         <button
@@ -1655,11 +1653,11 @@ export const DrawerComposer = memo(function DrawerComposer({
                 {/* 2. Media Quality Tier */}
                 <div className="mt-2.5">
                   <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-fg-faint">
-                    <span>默认出片档位</span>
+                    <span>{copy('默认选模策略','預設模型選擇','Model selection')}</span>
                     <span className="text-fg-muted">{activeMediaTierOpt.label}</span>
                   </div>
                   <div className="grid grid-cols-3 gap-1 rounded-[9px] bg-control/80 p-0.5">
-                    {MEDIA_QUALITY_TIER_OPTIONS.map((opt) => {
+                    {qualityTiers.map((opt) => {
                       const isSelected = opt.id === mediaQualityTier;
                       return (
                         <button
@@ -1695,11 +1693,11 @@ export const DrawerComposer = memo(function DrawerComposer({
                 {/* 3. Thinking Intensity */}
                 <div className="mt-2.5">
                   <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-fg-faint">
-                    <span>思考强度</span>
+                    <span>{copy('思考强度','思考強度','Reasoning')}</span>
                     <span className="text-fg-muted">{activeThinkingOpt.label}</span>
                   </div>
                   <div className="grid grid-cols-5 gap-1 rounded-[9px] bg-control/80 p-0.5">
-                    {AGENT_THINKING_OPTIONS.map((opt) => {
+                    {thinkingLevels.map((opt) => {
                       const isSelected = opt.id === agentThinkingEffort;
                       return (
                         <button
@@ -1863,7 +1861,7 @@ export const DrawerComposer = memo(function DrawerComposer({
                     style={{ zIndex: LAYERS.INLINE_POPOVER }}
                     className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-2 w-56 rounded-[12px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
                   >
-                    {AGENT_MODEL_OPTIONS.map((opt) => {
+                    {agentModels.map((opt) => {
                       const isSelected = opt.id === agentModel;
                       const optConfigured =
                         !providerStatus.loaded || isAgentProviderConfigured(opt.id, providerStatus);
@@ -1945,7 +1943,8 @@ export const DrawerComposer = memo(function DrawerComposer({
                     setPlusMenuOpen(false);
                     setAgentModelMenuOpen(false);
                   }}
-                  title={`运行选项：${activeGenModeOpt.label} · 思考${activeThinkingOpt.shortLabel} · 出片${activeMediaTierOpt.shortLabel} · 联网${agentWebSearch ? '开' : '关'}`}
+                  title={[activeGenModeOpt.label, activeThinkingOpt.label, activeMediaTierOpt.label,
+                    agentWebSearch ? copy('联网开','聯網開','Web on') : copy('联网关','聯網關','Web off')].join(' · ')}
                   className={`relative inline-flex h-[26px] shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-full border text-[12px] font-medium transition-colors cursor-pointer ${
                     showCompactSettingsLabel ? 'px-2' : 'w-[26px] px-0'
                   } ${
@@ -1957,7 +1956,7 @@ export const DrawerComposer = memo(function DrawerComposer({
                   }`}
                 >
                   <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
-                  {showCompactSettingsLabel && <span>选项</span>}
+                  {showCompactSettingsLabel && <span>{copy('选项','選項','Options')}</span>}
                   {currentGenMode !== 'auto' &&
                     (agentWebSearch ||
                       mediaQualityTier === 'economy' ||
@@ -1977,7 +1976,7 @@ export const DrawerComposer = memo(function DrawerComposer({
                         style={{ zIndex: LAYERS.INLINE_POPOVER }}
                         className="lumen-anim-popover-up-left absolute bottom-full left-0 mb-2 w-40 rounded-[12px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
                       >
-                        {AGENT_THINKING_OPTIONS.map((opt) => {
+                        {thinkingLevels.map((opt) => {
                           const isSelected = opt.id === agentThinkingEffort;
                           return (
                             <button
@@ -2033,7 +2032,7 @@ export const DrawerComposer = memo(function DrawerComposer({
                         setGenModeMenuOpen(false);
                         setPlusMenuOpen(false);
                       }}
-                      title={`思考强度：${activeThinkingOpt.label}（${activeThinkingOpt.desc}）`}
+                      title={`${copy('思考强度','思考強度','Reasoning')} · ${activeThinkingOpt.label} · ${activeThinkingOpt.desc}`}
                       className={`inline-flex h-[26px] shrink-0 items-center whitespace-nowrap rounded-full border border-line bg-control/75 text-[12px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:bg-panel hover:text-fg cursor-pointer ${
                         thinkingLabelMode === 'icon' ? 'w-[26px] justify-center px-0' : 'gap-1 px-2'
                       }`}
@@ -2047,7 +2046,7 @@ export const DrawerComposer = memo(function DrawerComposer({
                         <span>
                           {thinkingLabelMode === 'short'
                             ? activeThinkingOpt.shortLabel
-                            : `思考 · ${activeThinkingOpt.shortLabel}`}
+                            : `${copy('思考','思考','Reasoning')} · ${activeThinkingOpt.shortLabel}`}
                         </span>
                       )}
                     </button>
@@ -2060,7 +2059,7 @@ export const DrawerComposer = memo(function DrawerComposer({
                         style={{ zIndex: LAYERS.INLINE_POPOVER }}
                         className="lumen-anim-popover-up-left absolute bottom-full left-1/2 mb-2 w-44 max-w-[calc(100vw-24px)] -translate-x-1/2 rounded-[12px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg"
                       >
-                        {MEDIA_QUALITY_TIER_OPTIONS.map((opt) => {
+                        {qualityTiers.map((opt) => {
                           const isSelected = opt.id === mediaQualityTier;
                           return (
                             <button
@@ -2116,7 +2115,7 @@ export const DrawerComposer = memo(function DrawerComposer({
                         setGenModeMenuOpen(false);
                         setPlusMenuOpen(false);
                       }}
-                      title={`默认出片档位：${activeMediaTierOpt.label}（${activeMediaTierOpt.desc}）`}
+                      title={`${copy('默认选模策略','預設模型選擇','Model selection')} · ${activeMediaTierOpt.label} · ${activeMediaTierOpt.desc}`}
                       className={`inline-flex h-[26px] shrink-0 items-center whitespace-nowrap rounded-full border text-[12px] font-medium transition-colors cursor-pointer ${
                         mediaTierLabelMode === 'icon'
                           ? 'w-[26px] justify-center px-0'
@@ -2138,7 +2137,7 @@ export const DrawerComposer = memo(function DrawerComposer({
                         <span>
                           {mediaTierLabelMode === 'short'
                             ? activeMediaTierOpt.shortLabel
-                            : `出片 · ${activeMediaTierOpt.shortLabel}`}
+                            : `${copy('选模','選模','Model')} · ${activeMediaTierOpt.shortLabel}`}
                         </span>
                       )}
                     </button>

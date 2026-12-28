@@ -1,3 +1,4 @@
+import { shortcut } from '@/lib/canvasShortcuts';
 import { describeShot } from './describeShot';
 import { originalClips, TimelineIntake, type Intake } from './TimelineIntake';
 import { audioOverruns } from './timelineAudio';
@@ -1217,7 +1218,7 @@ export function TimelineStudioModal() {
                 size="xs"
                 disabled={!state.canUndo}
                 onClick={state.undo}
-                title="撤销 (Ctrl+Z)"
+                title={shortcut('撤销 (Ctrl+Z)')}
                 aria-label="撤销"
               >
                 <Undo2 className="h-3.5 w-3.5" />
@@ -1226,7 +1227,7 @@ export function TimelineStudioModal() {
                 size="xs"
                 disabled={!state.canRedo}
                 onClick={state.redo}
-                title="重做 (Ctrl+Shift+Z)"
+                title={shortcut('重做 (Ctrl+Shift+Z)')}
                 aria-label="重做"
               >
                 <Redo2 className="h-3.5 w-3.5" />
@@ -1295,7 +1296,7 @@ export function TimelineStudioModal() {
           <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-accent/30 bg-accent-soft/75 px-4 py-2 text-[12px] text-fg">
             <span className="inline-flex items-center gap-1.5 font-medium">
               <RefreshCw className="h-3.5 w-3.5 text-accent" />
-              时间轴已被更新 (r{state.remoteUpdate.revision})（当前本地修改仍可通过 Ctrl+Z 找回）
+              时间轴已被更新 (r{state.remoteUpdate.revision}){shortcut('（当前本地修改仍可通过 Ctrl+Z 找回）')}
             </span>
             <div className="flex items-center gap-1.5">
               <Button size="sm" variant="primary" onClick={state.syncRemote} className="!h-6 !text-[11px]">
