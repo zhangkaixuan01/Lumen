@@ -149,6 +149,8 @@ class NodeAudioClipRequest(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False)
 
     mode: Literal["process", "extract_subtitles"] = "process"
+    preview_only: bool = False
+    output_purpose: Literal["voice", "music", "sfx", "unknown"] | None = None
     start_sec: float = Field(default=0.0, ge=0.0)
     end_sec: float | None = Field(default=None, gt=0.0)
     fade_in_sec: float = Field(default=0.0, ge=0.0, le=15.0)
@@ -1184,9 +1186,11 @@ async def execute_node_audio_clip(
     storage: StorageProvider | None = None,
     commit: bool = True,
 ) -> dict[str, Any]:
-    """Run lossless FFmpeg audio studio processing (`process`) or SRT extraction (`extract_subtitles`)."""
+    """Run FFmpeg audio studio processing (`process`) or SRT extraction (`extract_subtitles`)."""
+    if payload.preview_only and (payload.save_to_canvas or payload.mode != "process"):
+        raise HTTPException(status_code=422, detail="成品试听仅适用于不写回的音频处理")
     if node.node_type != "audio":
-        raise HTTPException(status_code=400, detail="仅音频节点支持无损裁剪、调音与字幕提取")
+        raise HTTPException(status_code=400, detail="仅音频节点支持裁剪、调音与字幕提取")
 
     node_id = node.id
     canvas_id = node.canvas_id
@@ -1297,6 +1301,10 @@ async def execute_node_audio_clip(
                                 detail="音频裁剪片段有效时长不能少于 0.2 秒，请检查起止时间范围",
                             )
 
+                        if payload.preview_only and (
+                            eff_end - start_sec > 30.001 or (payload.end_sec is None and probed_dur <= 0)
+                        ):
+                            raise HTTPException(status_code=400, detail="请选择不超过 30 秒的试听区间")
                         out_bytes, actual_dur = await asyncio.to_thread(
                             _run_audio_process_sync,
                             ffmpeg_exe=ffmpeg_exe,
@@ -1351,7 +1359,31 @@ async def execute_node_audio_clip(
     finally:
         reset_subprocess_cancel_token(ctx_tok)
 
+    if payload.preview_only:
+        # Same encoder, filters and range as an export. No asset, graph write or audit of raw bytes.
+        return {"preview_bytes": out_bytes}
+
     if payload.mode == "process":
+        planned = None if src_is_uploaded or aout.get("operation") else aparams.get("purpose")
+        eff_purpose = (
+            str(payload.output_purpose or aout.get("purpose") or aout.get("track_type") or planned or "")
+            .strip()
+            .lower()
+        )
+        if eff_purpose not in {
+            "voice",
+            "music",
+            "sfx",
+            "dubbing",
+            "speech",
+            "tts",
+            "sound_effect",
+            "instrumental",
+            "vocal",
+            "accompaniment",
+            "bgm",
+        }:
+            eff_purpose = "unknown"
         is_personal_export = (not payload.save_to_canvas) and bool(requester_user_id)
         audio_category = (
             f"users/{requester_user_id}/exports/audio_clips"
@@ -1397,6 +1429,10 @@ async def execute_node_audio_clip(
                     "source_node_id": None if is_personal_export else (new_nid or node_id),
                     "title": new_title,
                     "prompt": "FFmpeg 音频精修",
+                    "operation": "音频精修",
+                    "origin_version": aout.get("active_version"),
+                    "duration": round(actual_dur, 3),
+                    "purpose": eff_purpose,
                     "saved": False,
                     **({"source": "upload", "is_uploaded": True} if src_is_uploaded else {}),
                     **({"export_only": True} if is_personal_export else {}),
@@ -1409,7 +1445,7 @@ async def execute_node_audio_clip(
                 all_cvs_nodes = list(
                     (await db.scalars(select(CanvasNode).where(CanvasNode.canvas_id == canvas_id))).all()
                 )
-                dur_round = round(actual_dur, 2)
+                dur_round = round(actual_dur, 3)
                 dialogue = edited_dialogue(
                     aout,
                     start=start_sec,
@@ -1419,29 +1455,6 @@ async def execute_node_audio_clip(
                     output_duration=actual_dur,
                 )
                 carried_text = str(dialogue.get("transcript") or dialogue.get("text") or "").strip()
-                src_purpose = (
-                    str(
-                        ((node.config or {}).get("params") or {}).get("purpose")
-                        or (node.output or {}).get("purpose")
-                        or aparams.get("purpose")
-                        or aout.get("purpose")
-                        or ""
-                    )
-                    .strip()
-                    .lower()
-                )
-                if src_purpose == "music" and (
-                    re.match(
-                        r"^\s*(?:【[^】]*】\s*)?(?:配音|旁白|独白|台词|对白|人声)",
-                        str(node.title or ""),
-                    )
-                    or re.match(
-                        r"^\s*(?:【[^】]*】\s*)?(?:配音|旁白|独白|台词|对白|人声)",
-                        str(new_title or ""),
-                    )
-                ):
-                    src_purpose = "voice"
-                eff_purpose = src_purpose or "voice"
                 if live_node is not None:
                     pos_x, pos_y = _compute_semantic_position(
                         placement="right_of",
@@ -1466,6 +1479,9 @@ async def execute_node_audio_clip(
                     "asset_id": asset.id,
                     "duration": dur_round,
                     "purpose": eff_purpose,
+                    "operation": "音频精修",
+                    "origin_version": aout.get("active_version"),
+                    "origin_node_id": node_id,
                     **dialogue,
                     **({"source": "upload", "is_uploaded": True} if src_is_uploaded else {}),
                 }

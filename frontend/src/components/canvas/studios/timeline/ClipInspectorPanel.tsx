@@ -1,3 +1,5 @@
+import { useAuthStore } from '@/store/useAuthStore';
+import { deliveryName, deliveryStatus, PrintPreview, projectDelivery } from './Delivery';
 import { invalidCaption } from './subtitleImport';
 import { audioOverruns, extendLastToFitAudio } from './timelineAudio';
 import { useTimelineJobPolling } from './useTimelineJobPolling';
@@ -51,10 +53,10 @@ import {
 import { useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import type { LumenMediaNode } from '@/types/canvas';
-import { downloadTextFile, sanitizeFileBase } from './canvasMedia';
+import { downloadTextFile } from './canvasMedia';
 import {
   downloadStoryboardMarkdown,
-  openStoryboardPdfSheet,
+  storyboardDocument,
   type StoryboardExportInput,
   type StoryboardShot,
 } from './storyboardExport';
@@ -238,7 +240,7 @@ export function ClipInspectorPanel({
   onTabChange,
   saveMode,
   onSaveModeChange,
-  renderJob,
+  renderJob: activeRender,
   renderStarting,
   onStartRender,
   onCancelRender,
@@ -265,14 +267,25 @@ export function ClipInspectorPanel({
   const [srtImportOpen, setSrtImportOpen] = useState(false);
   const [srtDraft, setSrtDraft] = useState('');
   const [exportingSrt, setExportingSrt] = useState(false);
+  const [sheet, setSheet] = useState<{ html: string; input: StoryboardExportInput; documentKey: string } | null>(null);
+  const [downloads, setDownloads] = useState<Record<string, string>>({});
+  const [failures, setFailures] = useState<Record<string, string>>({});
+  const revision = (state.baseRevision ? 'r' + state.baseRevision : '草稿') + (state.dirty ? '-编辑中' : '');
+  // Consecutive unsaved edits can share a revision but have different content.
+  const documentKey = JSON.stringify([state.getSessionEpoch(), state.nodeId, state.getEditKey(), revision]);
+  const userId = useAuthStore(s => s.user?.id);
+  const jobs = useRuntimeStore(s => s.timelineRenderJobs);
+  const renderJob = useMemo(() => activeRender ?? projectDelivery(jobs, canvasId, state.nodeId, userId, 'render'),
+    [activeRender, jobs, canvasId, state.nodeId, userId]);
   const [preparingPdf, setPreparingPdf] = useState(false);
   const [downloadingMp4, setDownloadingMp4] = useState(false);
   const [downloadingZip, setDownloadingZip] = useState(false);
-  const [bundleJobId, setBundleJobId] = useState<string | null>(null);
+  const [startedBundleId, setBundleJobId] = useState<string | null>(null);
   const [bundleStarting, setBundleStarting] = useState(false);
-  const bundleJob = useRuntimeStore((s) =>
-    bundleJobId ? s.timelineRenderJobs[bundleJobId] : undefined,
-  );
+  const bundleJob = useMemo(() => startedBundleId ? jobs[startedBundleId] :
+    projectDelivery(jobs, canvasId, state.nodeId, userId, 'bundle'),
+    [startedBundleId, jobs, canvasId, state.nodeId, userId]);
+  const bundleJobId = bundleJob?.job_id ?? null;
 
   useTimelineJobPolling(canvasId, bundleJobId, bundleJob?.status, 'bundle');
 
@@ -339,16 +352,21 @@ export function ClipInspectorPanel({
     }
     if (!canvasId || !isAuthenticated) {
       const localSrt = serializeCuesToSrt(cues);
-      downloadTextFile(`${sanitizeFileBase(timelineTitle || canvasTitle, 'subtitles')}.srt`, localSrt);
-      notify('已导出 SRT 字幕文件', 'success');
+      downloadTextFile(`${deliveryName(timelineTitle || canvasTitle, revision)}.srt`, localSrt);
+      setFailures(d => ({ ...d, srt: '' }));
+      setDownloads((d) => ({ ...d, srt: documentKey }));
+      notify('SRT 字幕下载已发起', 'success');
       return;
     }
     setExportingSrt(true);
     try {
       const res = await exportTimelineSrtApi(canvasId, spec, timelineTitle.trim() || undefined);
-      downloadTextFile(res.filename || 'subtitles.srt', res.text);
-      notify('已导出 SRT 字幕文件', 'success');
+      downloadTextFile(`${deliveryName(timelineTitle || canvasTitle, revision)}.srt`, res.text);
+      setFailures(d => ({ ...d, srt: '' }));
+      setDownloads((d) => ({ ...d, srt: documentKey }));
+      notify('SRT 字幕下载已发起', 'success');
     } catch (err) {
+      setFailures(d => ({ ...d, srt: documentKey }));
       notify(err instanceof Error ? err.message : '导出字幕失败', 'warning');
     } finally {
       setExportingSrt(false);
@@ -393,6 +411,7 @@ export function ClipInspectorPanel({
         result: null,
         error: null,
         client_timeline_node_id: state.nodeId,
+        client_revision_label: revision,
       });
       setBundleJobId(res.job_id);
     } catch (err) {
@@ -457,7 +476,7 @@ export function ClipInspectorPanel({
         : '';
     return {
       canvasTitle: canvasTitle || '当前画布',
-      sheetTitle: timelineTitle.trim() || `${canvasTitle || '分镜'} · 分镜脚本`,
+      sheetTitle: (timelineTitle.trim() || canvasTitle || '分镜脚本') + ' · ' + revision,
       shots,
       totalDurationSec: layout.total_duration_sec,
       audioTitles,
@@ -472,10 +491,10 @@ export function ClipInspectorPanel({
     if (!input) return;
     setPreparingPdf(true);
     try {
-      const ok = await openStoryboardPdfSheet(input);
-      if (!ok) {
-        notify('浏览器拦截了打印窗口，请允许弹窗后重试', 'warning');
-      }
+      const html = await storyboardDocument(input);
+      setSheet({ html, input, documentKey });
+    } catch {
+      notify('分镜预览失败，可直接下载 Markdown 分镜单。', 'warning');
     } finally {
       setPreparingPdf(false);
     }
@@ -485,7 +504,8 @@ export function ClipInspectorPanel({
     const input = buildStoryboardInput();
     if (!input) return;
     downloadStoryboardMarkdown(input);
-    notify('已导出 Markdown 分镜单', 'success');
+    setDownloads((d) => ({ ...d, md: documentKey }));
+    notify('分镜单下载已发起', 'success');
   };
 
   const handleDownloadMp4 = async () => {
@@ -501,13 +521,16 @@ export function ClipInspectorPanel({
         undefined;
       await downloadMediaFile(
         url,
-        `${sanitizeFileBase(timelineTitle || canvasTitle, '成片')}.mp4`,
+        `${deliveryName(timelineTitle || canvasTitle, revision, renderJob)}.mp4`,
         {
           ...(targetCanvasId ? { canvasId: targetCanvasId } : {}),
           ...(targetNodeId ? { nodeId: targetNodeId } : {}),
         },
       );
+      setFailures(d => ({ ...d, mp4: '' }));
+      setDownloads((d) => ({ ...d, mp4: renderJob.job_id }));
     } catch (err) {
+      setFailures(d => ({ ...d, mp4: renderJob.job_id }));
       notify(err instanceof Error ? err.message : '下载成片 MP4 失败', 'warning');
     } finally {
       setDownloadingMp4(false);
@@ -527,13 +550,16 @@ export function ClipInspectorPanel({
         undefined;
       await downloadMediaFile(
         url,
-        `${sanitizeFileBase(timelineTitle || canvasTitle, 'project')}_fcpxml.zip`,
+        `${deliveryName(timelineTitle || canvasTitle, revision, bundleJob)}_fcpxml.zip`,
         {
           ...(targetCanvasId ? { canvasId: targetCanvasId } : {}),
           ...(targetNodeId ? { nodeId: targetNodeId } : {}),
         },
       );
+      setFailures(d => ({ ...d, zip: '' }));
+      setDownloads((d) => ({ ...d, zip: bundleJob.job_id }));
     } catch (err) {
+      setFailures(d => ({ ...d, zip: bundleJob.job_id }));
       notify(err instanceof Error ? err.message : '下载工程包 ZIP 失败', 'warning');
     } finally {
       setDownloadingZip(false);
@@ -2144,6 +2170,14 @@ export function ClipInspectorPanel({
           </div>
         )}
 
+        {sheet && <PrintPreview sheet={sheet} onDownload={() => setDownloads(d => ({ ...d, md: sheet.documentKey }))} onClose={() => setSheet(null)} />}
+        <section aria-label="交付记录" aria-live="polite" className="space-y-1 rounded-lg border border-line bg-control/50 p-2.5 text-[11px] leading-4 text-fg-muted">
+          <strong className="text-fg">交付记录 · {revision}</strong>
+          <p>MP4 · {renderStarting ? '正在提交' : deliveryStatus(renderJob, downloadingMp4, downloads.mp4, failures.mp4)}</p>
+          <p>ZIP · {bundleStarting ? '正在提交' : deliveryStatus(bundleJob, downloadingZip, downloads.zip, failures.zip)}</p>
+          <p>SRT · {exportingSrt ? '准备中' : !spec.subtitle?.cues.length ? '暂无字幕' : failures.srt === documentKey ? '失败，可重试' : downloads.srt === documentKey ? revision + ' 下载已发起' : '可导出'}</p>
+          <p>分镜单 · {preparingPdf ? '生成预览中' : !spec.video_clips.length ? '暂无镜头' : downloads.md === documentKey ? revision + ' 文稿下载已发起' : '可预览、打印或下载文稿'}</p>
+        </section>
         {/* Secondary Exports: SRT, FCPXML Bundle ZIP, Storyboard PDF & Markdown */}
         <div className="space-y-2 border-t border-line pt-2.5">
           <div className="flex items-center justify-between text-[11px] font-medium text-fg-muted">

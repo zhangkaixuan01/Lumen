@@ -152,7 +152,7 @@ export function placeUploadedNode(
 
 function getNodeAabb(node: LumenNode): { left: number; right: number; top: number; bottom: number } {
   let { width: w, height: cardH } = nodeSize(node);
-  if (node.type === 'mediaNode' && node.data.params?.is_uploaded) {
+  if (node.type === 'mediaNode' && (node.data.params?.is_uploaded || (node.data.output?.url && !node.measured?.width))) {
     const size = uploadCardSize(node.data.modality, node.data) ?? UNKNOWN_MEDIA_SIZE;
     w = Math.max(w, size.w);
     cardH = Math.max(cardH, size.h);
@@ -214,7 +214,7 @@ export function findNonOverlappingPosition(
   const startY = Math.round(safeY + Math.floor(safeIdx / 4) * stepY);
 
   const boxes = existingNodes
-    .filter((n) => !n.hidden && n.type !== 'groupNode')
+    .filter((n) => !n.hidden)
     .map(getNodeAabb);
 
   const overlapsAny = (cx: number, cy: number): boolean => {
@@ -262,4 +262,57 @@ export function findNonOverlappingPosition(
     }
   }
   return { x: startX, y: Math.ceil(bottom) };
+}
+
+// Find space for the entire batch before adding any node. Unknown media reserve
+// the maximum display size so late browser metadata never moves an edited node.
+export function layoutMediaBatch(
+  center: { x: number; y: number }, existing: LumenNode[],
+  items: { modality: NodeModality; patch: Partial<MediaNodeData> }[],
+) {
+  if (!items.length) return [];
+  const columns = Math.min(3, Math.ceil(Math.sqrt(items.length)));
+  const sizes = items.map(({ modality, patch }) => uploadCardSize(modality, patch));
+  const widths: number[] = [], heights: number[] = [];
+  sizes.forEach((size, i) => {
+    const col = i % columns, row = Math.floor(i / columns);
+    const { w, h } = size ?? UNKNOWN_MEDIA_SIZE;
+    widths[col] = Math.max(widths[col] ?? 0, w);
+    heights[row] = Math.max(heights[row] ?? 0, h);
+  });
+  const offset = (slots: number[], gap: number) => {
+    let total = 0;
+    const starts = slots.map((size) => { const x = total; total += Math.ceil(size) + gap; return x; });
+    return { starts, extent: total - gap };
+  };
+  const x = offset(widths, 56), y = offset(heights, 96);
+  const pos = findNonOverlappingPosition(
+    { x: center.x - x.extent / 2, y: center.y - y.extent / 2 }, existing, { w: x.extent, h: y.extent },
+  );
+  return items.map(({ modality, patch }, i) => {
+    const size = sizes[i];
+    return {
+      modality, position: { x: pos.x + x.starts[i % columns], y: pos.y + y.starts[Math.floor(i / columns)] },
+      patch: size && (modality === 'image' || modality === 'video')
+        ? { ...patch, cardWidth: size.w, cardHeight: size.h } : patch,
+    };
+  });
+}
+
+// Pasted groups and templates keep their internal geometry and share a single translation.
+export function placeGraphCopies(
+  copies: { node: LumenNode; apiPayload: { position_x?: number; position_y?: number } }[], existing: LumenNode[],
+) {
+  if (!copies.length || !existing.length) return;
+  const boxes = copies.map(({ node }) => getNodeAabb(node));
+  const x = Math.min(...boxes.map((b) => b.left)), y = Math.min(...boxes.map((b) => b.top)) + HEADER_ABOVE_CLEARANCE;
+  const pos = findNonOverlappingPosition({ x, y }, existing, {
+    w: Math.max(...boxes.map((b) => b.right)) - x,
+    h: Math.max(...boxes.map((b) => b.bottom)) - y - FOOTER_BELOW_CLEARANCE,
+  });
+  for (const { node, apiPayload } of copies) {
+    node.position = { x: node.position.x + pos.x - x, y: node.position.y + pos.y - y };
+    apiPayload.position_x = node.position.x;
+    apiPayload.position_y = node.position.y;
+  }
 }

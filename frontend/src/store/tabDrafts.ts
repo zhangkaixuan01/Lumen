@@ -5,7 +5,7 @@ const prefix = 'lumen.tab.v1:';
 const maxAge = 12 * 60 * 60 * 1000;
 const fallback = new Map<string, string>();
 
-export function draftKey(kind: 'home' | 'composer' | 'markup' | 'approval', canvas = '', id = '') {
+export function draftKey(kind: 'home' | 'composer' | 'markup' | 'approval' | 'sound', canvas = '', id = '') {
   const user = getAuthState()?.user?.id;
   return user && (kind === 'home' || (canvas && id))
     ? prefix + [user, canvas, kind, id].map(encodeURIComponent).join(':') : '';

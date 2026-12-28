@@ -37,15 +37,7 @@ function canvasToPngFile(canvas: HTMLCanvasElement, filename: string): Promise<F
 /**
  * Crop an image by normalized [0..1] rectangle (nx, ny, nw, nh).
  */
-export async function cropImageToFile(
-  url: string,
-  normRect: { x: number; y: number; w: number; h: number },
-  filename = 'cropped.png',
-): Promise<File> {
-  const img = await loadImageElement(url);
-  const natW = Math.max(1, img.naturalWidth || img.width || 1024);
-  const natH = Math.max(1, img.naturalHeight || img.height || 1024);
-
+export function cropPixels(natW: number, natH: number, normRect: { x: number; y: number; w: number; h: number }) {
   const nx = Number.isFinite(normRect.x) ? Math.max(0, Math.min(1, normRect.x)) : 0;
   const ny = Number.isFinite(normRect.y) ? Math.max(0, Math.min(1, normRect.y)) : 0;
   const nw = Number.isFinite(normRect.w) ? Math.max(0, Math.min(1, normRect.w)) : 1;
@@ -58,6 +50,19 @@ export async function cropImageToFile(
   const sw = Math.min(maxW, Math.max(Math.min(16, maxW), Math.round(nw * natW)));
   const sh = Math.min(maxH, Math.max(Math.min(16, maxH), Math.round(nh * natH)));
 
+  return { sx, sy, sw, sh };
+}
+
+export async function cropImageToFile(
+  url: string,
+  normRect: { x: number; y: number; w: number; h: number },
+  filename = 'cropped.png',
+): Promise<File> {
+  const img = await loadImageElement(url);
+  const natW = Math.max(1, img.naturalWidth || img.width || 1024);
+  const natH = Math.max(1, img.naturalHeight || img.height || 1024);
+
+  const { sx, sy, sw, sh } = cropPixels(natW, natH, normRect);
   const cvs = document.createElement('canvas');
   cvs.width = sw;
   cvs.height = sh;
@@ -670,6 +675,19 @@ export function isPlayableCanvasVideoNode(node: LumenNode): node is LumenMediaNo
     Boolean(url) &&
     (mime.startsWith('video/') || /^blob:/i.test(url) || VIDEO_FILE_URL_RE.test(url))
   );
+}
+
+// Keep the user's sound and subtitle choices when starting from selected shots.
+// A selected project is opened as saved and never gains clips by implication.
+export function selectedTimelineInputs(nodes: LumenNode[]): string[] {
+  const selected = nodes.filter((n): n is LumenMediaNode => n.type === 'mediaNode' && !!n.selected && !n.hidden);
+  const project = (n: LumenMediaNode) => n.data.modality === 'video' &&
+    !!(n.data.timelineSpec || n.data.params?.timeline_spec);
+  const shots = selected.filter(n => project(n) ||
+    (n.data.modality === 'image' && n.data.output?.url) || isPlayableCanvasVideoNode(n));
+  if (!shots.length || (shots.length === 1 && project(shots[0]))) return shots.map(n => n.id);
+  const ids = new Set(shots.map(n => n.id));
+  return selected.filter(n => ids.has(n.id) || n.data.modality === 'audio' || n.data.modality === 'text').map(n => n.id);
 }
 
 /**

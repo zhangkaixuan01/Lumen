@@ -2151,7 +2151,7 @@ async def clip_audio_node_endpoint(
     payload: NodeAudioClipRequest,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-) -> dict[str, Any]:
+) -> Any:
     if payload.save_to_canvas:
         node = await _get_executable_node(db, node_id, current_user.id)
     else:
@@ -2169,13 +2169,22 @@ async def clip_audio_node_endpoint(
             client_ip=get_current_client_ip(),
             user_provider_credentials=user_creds,
         ):
-            return await execute_node_audio_clip(
+            result = await execute_node_audio_clip(
                 db=db,
                 node=node,
                 payload=payload,
                 requester_user_id=current_user.id,
                 storage=get_storage_provider(),
             )
+            if payload.preview_only:
+                from fastapi.responses import Response
+
+                return Response(
+                    content=result["preview_bytes"],
+                    media_type="audio/mpeg" if payload.output_format == "mp3" else "audio/wav",
+                    headers={"Cache-Control": "no-store"},
+                )
+            return result
 
 
 @router.post(

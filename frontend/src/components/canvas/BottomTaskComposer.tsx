@@ -1,3 +1,4 @@
+import { isStopCommand, withTimelineTarget } from '@/lib/timelineTarget';
 import { captureApprovalGuard } from '@/components/chat/useApprovalSelection';
 import { recordStopReceipt } from '@/store/stopReceipt';
 import { agentErrorText, hasRetainedWork } from '@/lib/agentFeedback';
@@ -5,6 +6,8 @@ import { getSessionGeneration } from '@/store/useNavigationStore';
 import { promptForFailure } from '@/store/runtimeSubmissions';
 import type { SubmittedPrompt } from '@/store/runtimeState';
 import {
+  lazy,
+  Suspense,
   memo,
   type MutableRefObject,
   useCallback,
@@ -79,6 +82,7 @@ import {
   type AtMentionMatch,
   buildAtMentionCandidates,
   buildMentionRightGuard,
+  mentionStart,
   countMentionOccurrences,
   detectAtMentionAtCursor,
   spliceAtMention,
@@ -144,6 +148,10 @@ import type {
   StyleCardItem,
 } from '@/types/canvas';
 
+const ComposerScope = lazy(async () => ({
+  default: (await import('@/components/chat/ComposerScope')).ComposerScope,
+}));
+
 function escapeRegExp(raw: string): string {
   return raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -205,7 +213,7 @@ function extractReferencedCharacterIds(
     .map((tok) => `${escapeRegExp(tok)}${buildMentionRightGuard(tok)}`)
     .join('|');
   if (altPattern) {
-    const atRe = new RegExp(`@(${altPattern})`, 'gi');
+    const atRe = new RegExp(`${mentionStart}(${altPattern})`, 'gi');
     let m: RegExpExecArray | null;
     while ((m = atRe.exec(messageText)) !== null) {
       const start = m.index;
@@ -259,7 +267,7 @@ function extractReferencedCharacterIds(
     );
     let hitUnclaimed = false;
     for (const tok of namesToCheck) {
-      const re = new RegExp(`@${escapeRegExp(tok)}${buildMentionRightGuard(tok)}`, 'gi');
+      const re = new RegExp(`${mentionStart}${escapeRegExp(tok)}${buildMentionRightGuard(tok)}`, 'gi');
       let m: RegExpExecArray | null;
       while ((m = re.exec(messageText)) !== null) {
         const start = m.index;
@@ -1398,8 +1406,12 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
         mentionLinkedNodesRef.current.get(nodeId) ?? nodesById.get(nodeId)?.data.title ?? '';
       mentionLinkedNodesRef.current.delete(nodeId);
       removeComposerMentionLinkedNode(nodeId);
+      const isTimelineTarget = useRuntimeStore.getState().timelineTarget?.nodeId === nodeId;
+      if (isTimelineTarget) {
+        useRuntimeStore.getState().showToast('已移除精剪目标。如需继续，请从剪辑台重新选择', 'info');
+      }
       removeComposerRefNode(nodeId);
-      if (linkedTitle) {
+      if (linkedTitle && !isTimelineTarget) {
         const curDraft = useRuntimeStore.getState().composerDraft;
         const nextDraft = stripSingleMentionTokenFromText(curDraft, linkedTitle);
         if (nextDraft !== curDraft) {
@@ -1624,7 +1636,12 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
           ? ambientSelectedIds
           : []
     ).filter((id) => !selIdSet.has(id));
-    const trimmedRaw = rawMessage.trim();
+    const target = isFromComposer && !opts?.explicitNodeIds ? useRuntimeStore.getState().timelineTarget : undefined;
+    const trimmedRaw = withTimelineTarget(rawMessage, target, selIds);
+    if (target && !trimmedRaw) {
+      showToast('请补充精剪指令', 'info');
+      return false;
+    }
     const clean =
       trimmedRaw ||
       (selIds.length === 1
@@ -1636,7 +1653,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     const originCanvasId = useCanvasStore.getState().activeCanvasId || activeCanvasId;
     if (!clean || !originCanvasId) return false;
 
-    if (clean === '停下' || clean === '停止' || clean.toLowerCase() === 'stop') {
+    if (isStopCommand(clean)) {
       const stopTid =
         effectiveRunThreadId || validActiveThreadId || receptionThread?.id || '__default__';
       const rt = useRuntimeStore.getState();
@@ -3064,6 +3081,11 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                   />
                 ) : null}
 
+                <Suspense fallback={null}>
+                  <ComposerScope text={composerDraft} nodes={allMentionableNodes} refs={refItems.map(r => r.id)}
+                    ambient={ambientSelectedIds} cards={mergedCharacterCards}
+                    characterIds={extractReferencedCharacterIds(composerDraft, mergedCharacterCards, mentionedCharacterIdsRef.current)} />
+                </Suspense>
                 {ambientSelectedIds.length > 0 && (
                   <div
                     onClick={(e) => e.stopPropagation()}

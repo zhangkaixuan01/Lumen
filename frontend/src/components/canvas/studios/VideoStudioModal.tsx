@@ -1,3 +1,4 @@
+import { mediaSeconds, pixelSize } from '@/lib/mediaFacts';
 import { StudioSourceNotice, useStudioSource } from './studioSource';
 import { clipDuration, clipRange, clipSeconds, updateTail } from './clipRange';
 import { capturedFrameLabels } from '@/lib/mediaLabels';
@@ -69,7 +70,7 @@ import {
 import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
 import { LAYERS } from '@/lib/layers';
 import { captureVideoFrameToFile } from '@/lib/mediaTools';
-import { findNonOverlappingPosition } from '@/lib/viewportGeometry';
+import { placeImageCopy } from './imageCopy';
 import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
 import {
   runWithoutTemporalHistory,
@@ -444,7 +445,7 @@ export function VideoStudioModal() {
       requestViewportFocus({ nodeIds: createdNodeIds, highlight: true, ts: Date.now() });
     }
 
-    const successText = customSuccessText || '零模型消耗 · 已导出剪辑视频节点（重新编码）';
+    const successText = customSuccessText || '已保留原片，另存转码片段 · 未调用生成模型';
     showToast(successText, 'success');
   };
 
@@ -468,7 +469,7 @@ export function VideoStudioModal() {
       );
       if (!op.writable()) return;
       const [uploaded, decodedDims] = await Promise.all([
-        uploadAssetFile(file, { ...resolveActiveCanvasUploadSpace(), signal: op.signal }),
+        uploadAssetFile(file, { ...resolveActiveCanvasUploadSpace(), operation: '视频抓帧', signal: op.signal }),
         decodeImageFileDims(file),
       ]);
       if (!op.writable()) return;
@@ -491,53 +492,12 @@ export function VideoStudioModal() {
         inferCapturedFrameCanonicalRatio(frameW, frameH) ||
         (CAPTURED_FRAME_RATIOS.some(([r]) => r === specRatio) ? specRatio : null);
 
-      const targetCardW = 256;
-      const targetCardH =
-        frameW > 0 && frameH > 0
-          ? Math.max(150, Math.min(480, Math.round(targetCardW * (frameH / frameW))))
-          : 240;
-
       const curNodes = useCanvasStore.getState().nodes;
       const srcW = activeNode.measured?.width ?? activeNode.data.cardWidth ?? 336;
-      const pos = findNonOverlappingPosition(
+      const placement = placeImageCopy(curNodes, activeNode,
         { x: activeNode.position.x + srcW + 64, y: activeNode.position.y },
-        curNodes,
-        { w: targetCardW, h: targetCardH },
-      );
-      const nid = addNode('image', pos, {
-        title,
-        executionMode: 'manual',
-        prompt: `来自视频「${activeNode.data.title}」的${label}`,
-        params: {
-          is_uploaded: true,
-          source: 'video_frame',
-          ...(ratio ? { ratio } : {}),
-        },
-        output: {
-          asset_id: uploaded.id,
-          url: uploaded.url,
-          thumbnail_url: uploaded.thumbnail_url,
-          mime_type: file.type || 'image/png',
-          source: 'upload',
-          is_uploaded: true,
-          ...(frameW > 0 && frameH > 0 ? { width: frameW, height: frameH } : {}),
-          ...(ratio ? { ratio } : {}),
-          active_version: 1,
-          versions: [
-            {
-              version: 1,
-              prompt: label,
-              created_at: new Date().toISOString(),
-              url: uploaded.url,
-              thumbnail_url: uploaded.thumbnail_url,
-              mime_type: file.type || 'image/png',
-              source: 'upload',
-              ...(frameW > 0 && frameH > 0 ? { width: frameW, height: frameH } : {}),
-              ...(ratio ? { ratio } : {}),
-            },
-          ],
-        },
-      });
+        file, uploaded, frameW, frameH, ratio, title, `来自视频「${activeNode.data.title}」的${label}`, label);
+      const nid = addNode('image', placement.position, placement.patch);
       if (nid) {
         await connectDerivedProvenanceEdge(activeNode.id, nid);
         if (!op.current()) return;
@@ -601,7 +561,6 @@ export function VideoStudioModal() {
       if (!op.current()) return;
       const msg = err instanceof Error ? err.message : '导出修剪片段失败';
       showToast(msg, 'warning');
-      setComposerBanner({ kind: 'error', text: msg });
     } finally {
       if (op.ownsPanel()) {
         setBusyAction(null);
@@ -631,7 +590,6 @@ export function VideoStudioModal() {
       if (!op.current()) return;
       const msg = err instanceof Error ? err.message : '提取选段音轨失败';
       showToast(msg, 'warning');
-      setComposerBanner({ kind: 'error', text: msg });
     } finally {
       if (op.ownsPanel()) {
         setBusyAction(null);
@@ -656,7 +614,6 @@ export function VideoStudioModal() {
       if (!op.current()) return;
       const msg = err instanceof Error ? err.message : '视频分段切分失败';
       showToast(msg, 'warning');
-      setComposerBanner({ kind: 'error', text: msg });
     } finally {
       if (op.ownsPanel()) {
         setBusyAction(null);
@@ -823,7 +780,7 @@ export function VideoStudioModal() {
             { canvasId: originCanvasId, nodeId: activeNode.id },
           );
           if (!op.writable()) return;
-          const uploaded = await uploadAssetFile(frameFile, { ...resolveActiveCanvasUploadSpace(), signal: op.signal });
+          const uploaded = await uploadAssetFile(frameFile, { ...resolveActiveCanvasUploadSpace(), operation: '视频抓帧', signal: op.signal });
           if (!op.writable()) return;
           resolvedFrameUrl = uploaded.url;
         } catch {
@@ -1397,7 +1354,7 @@ export function VideoStudioModal() {
             </span>
             <Badge className="tabular-nums">
               {specRatio ? `${specRatio} · ` : ''}
-              {`${Math.max(1, Math.round(videoDuration))}s`}
+              {pixelSize(activeNode.data.output?.width, activeNode.data.output?.height)} · {mediaSeconds(videoDuration)}
             </Badge>
           </div>
 
@@ -1973,12 +1930,12 @@ export function VideoStudioModal() {
                       variant="secondary"
                       size="sm"
                       loading={busyAction === 'extract_audio'}
-                      disabled={busy || !canEditActiveCanvas || !isRealVideo}
+                      disabled={busy || !canEditActiveCanvas || !isRealVideo || activeNode.data.output?.has_audio === false}
                       onClick={() => void handleExtractAudioTrack()}
                       icon={<AudioLines className="h-3.5 w-3.5" />}
                       className="w-full"
                     >
-                      提取选段音轨 (WAV)
+                      {activeNode.data.output?.has_audio === false ? '原片无音轨，无法提取' : '提取选段音轨 (WAV)'}
                     </Button>
                   </div>
                 </div>

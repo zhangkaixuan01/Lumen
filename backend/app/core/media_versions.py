@@ -24,6 +24,12 @@ VERSIONED_MEDIA_OUTPUT_KEYS = (
     "duration",
     "width",
     "height",
+    "fps",
+    "has_audio",
+    "purpose",
+    "operation",
+    "origin_version",
+    "origin_node_id",
     "size_bytes",
     "seed",
     "vendor_task_id",
@@ -145,3 +151,20 @@ def activate_version(
     if params or "params" in config:
         config["params"] = params
     return config
+
+
+def video_resolution_label(width: int | None, height: int | None) -> str | None:
+    if not width or not height or width <= 0 or height <= 0:
+        return None
+    short = min(width, height)
+    if short >= 2000:
+        return "4K"
+    if short >= 1400:
+        return "2K"
+    if short >= 1000:
+        return "1080p"
+    if short >= 680:
+        return "720p"
+    if short >= 420:
+        return "480p"
+    return f"{short}p"

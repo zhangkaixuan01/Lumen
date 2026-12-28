@@ -1,3 +1,4 @@
+import { placeGraphCopies } from '@/lib/viewportGeometry';
 import { stripEdgeMetaForApi } from '@/lib/edgeMetadata';
 import { createCanvasEdgeApi, createCanvasNodeApi, deleteCanvasEdgeApi } from '@/lib/api';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
@@ -141,6 +142,16 @@ export function createCanvasClipboardActions(context: CanvasActionContext): Acti
       }
 
       for (const item of pendingNodes) {
+        const out = item.node.data.output;
+        if (out) {
+          for (const file of [out, ...(out.versions || [])]) {
+            if (!file.origin_node_id) continue;
+            const local = idMap.get(file.origin_node_id);
+            if (local) file.origin_node_id = local;
+            else if (!get().nodes.some(n => n.id === file.origin_node_id)) delete file.origin_node_id;
+          }
+          item.apiPayload.output = { ...out };
+        }
         if (item.node.data.timelineSpec) {
           const remapped = remapTimelineSpecNodeIds(item.node.data.timelineSpec, idMap);
           item.node.data.timelineSpec = remapped;
@@ -194,6 +205,7 @@ export function createCanvasClipboardActions(context: CanvasActionContext): Acti
         }
       }
 
+      placeGraphCopies(pendingNodes, get().nodes);
       // Batch all pasted nodes and edges into a SINGLE undo snapshot entry
       set((state) => {
         if (!position) {

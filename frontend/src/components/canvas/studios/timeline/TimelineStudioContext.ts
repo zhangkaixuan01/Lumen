@@ -50,6 +50,6 @@ export const TIMELINE_DND_MIME = 'application/x-lumen-timeline-item';
 
 export type TimelineDragPayload =
   | { kind: 'canvas_video'; nodeId: string }
-  | { kind: 'canvas_audio'; nodeId: string; role: 'voice' | 'music' | 'sfx' }
+  | { kind: 'canvas_audio'; nodeId: string; role: 'voice' | 'music' | 'sfx' | 'unknown' }
   | { kind: 'text_node'; nodeId: string }
   | { kind: 'builtin_sfx'; item: SfxCatalogItem };

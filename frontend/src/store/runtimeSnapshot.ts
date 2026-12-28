@@ -955,6 +955,7 @@ export function createRuntimeSnapshot(context: RuntimeActionContext): Actions {
                 spotlightInvite: null,
                 activeComposerThreadId: '',
                 composerDraftByThread: {},
+                timelineTarget: undefined,
                 composerDraft: '',
                 composerRefNodeIds: [],
                 composerMentionLinkedNodeIds: [],

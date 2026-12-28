@@ -1,3 +1,5 @@
+import { mediaSoundRole, resultSource, soundNames } from '@/lib/mediaFacts';
+import { switchAudioDraft } from './audioDrafts';
 import { planAudioEdges } from './audioEdgeRules';
 import { AudioTuningPanel } from './AudioTuningPanel';
 import {
@@ -190,6 +192,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   const [polishing, setPolishing] = useState(false);
   const [prePolishPrompt, setPrePolishPrompt] = useState<string | null>(null);
   const promptDirtyRef = useRef(false);
+  const [lastPurposeText, setLastPurposeText] = useState('');
   const localPromptRef = useRef(data.prompt ?? '');
   const latestServerPromptRef = useRef(data.prompt ?? '');
   localPromptRef.current = localPrompt;
@@ -2049,7 +2052,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                     {data.title || 'Audio'}
                   </span>
                   <span className="shrink-0 text-[11px] font-medium text-fg-faint">
-                    {displayPurposeMeta.label} · {displayAudioFormatLabel}
+                    {soundNames[mediaSoundRole(data)]} · {displayAudioFormatLabel}
                   </span>
                 </div>
                 {transcriptPreview ? (
@@ -2062,7 +2065,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                   </p>
                 ) : (
                   <p className="truncate text-[11px] text-fg-faint">
-                    {isUploadedAudio ? '本地音频素材' : activeModelMeta.label}
+                    {resultSource(data)}
                   </p>
                 )}
 
@@ -2691,16 +2694,20 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                               const rawCurPrompt = promptDirtyRef.current
                                 ? localPromptRef.current
                                 : localPromptRef.current || (data.prompt ?? '');
+                              const draft = nextPurpose !== purpose ? switchAudioDraft(
+                                id, purpose, nextPurpose, selectedModel, rawCurPrompt, data.params, m.id,
+                              ) : null;
+                              if (draft) setLastPurposeText(rawCurPrompt);
                               const promptSwitch = resolveAudioPromptForModelSwitch(
                                 id,
                                 m.id,
                                 nextPurpose,
-                                rawCurPrompt,
+                                draft?.text ?? rawCurPrompt,
                               );
                               const nextPromptPatch =
                                 promptSwitch.action !== 'unchanged'
                                   ? promptSwitch.nextPrompt
-                                  : undefined;
+                                  : draft?.text;
                               if (nextPromptPatch !== undefined) {
                                 promptDirtyRef.current = false;
                                 localPromptRef.current = nextPromptPatch;
@@ -2766,12 +2773,14 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                               });
                               updateNodeData(id, {
                                 model: m.id,
-                                params: nextParams,
+                                params: draft ? draft.apply(nextParams) : nextParams,
                                 ...(nextPromptPatch !== undefined
                                   ? { prompt: nextPromptPatch }
                                   : {}),
                               });
-                              if (promptSwitch.action === 'extracted') {
+                              if (draft?.otherModel || (nextVoice === 'auto' && voiceId !== 'auto')) {
+                                showToast('已切换模型，请重新核对用途与可用音色。', 'info');
+                              } else if (promptSwitch.action === 'extracted') {
                                 showToast(
                                   '已自动提取纯朗读台词（该语音引擎将直接合成朗读文本）',
                                   'info',
@@ -2860,6 +2869,10 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                     <span>{activePurposeMeta.label}</span>
                   </button>
 
+                  {lastPurposeText && !localPrompt && (
+                    <button type="button" className="nodrag text-[11px] text-accent"
+                      onClick={() => { setUserPrompt(lastPurposeText); setLastPurposeText(''); }}>沿用上一段文字</button>
+                  )}
                   {purposeMenuOpen && (
                     <div
                       style={{ zIndex: LAYERS.INLINE_POPOVER }}
@@ -2888,48 +2901,25 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                               const rawCurPrompt = promptDirtyRef.current
                                 ? localPromptRef.current
                                 : localPromptRef.current || (data.prompt ?? '');
-                              const promptSwitch = resolveAudioPromptForModelSwitch(
-                                id,
-                                selectedModel,
-                                opt.id,
-                                rawCurPrompt,
-                              );
-                              const nextPromptPatch =
-                                promptSwitch.action !== 'unchanged'
-                                  ? promptSwitch.nextPrompt
-                                  : undefined;
-                              if (nextPromptPatch !== undefined) {
-                                promptDirtyRef.current = false;
-                                localPromptRef.current = nextPromptPatch;
-                                setLocalPrompt(nextPromptPatch);
-                              }
+                              if (opt.id === purpose) { setPurposeMenuOpen(false); return; }
+                              const draft = switchAudioDraft(id, purpose, opt.id, selectedModel, rawCurPrompt,
+                                { ...data.params, ...(purpose === 'music' ? { lyrics: localLyricsRef.current } : {}) }, selectedModel);
+                              setLastPurposeText(rawCurPrompt);
+                              stopDictation({ discardPending: true });
+                              promptDirtyRef.current = false;
+                              localPromptRef.current = draft.text;
+                              setLocalPrompt(draft.text);
                               setPurpose(opt.id);
                               setIncludeVideo(nextIncVideo);
                               setPurposeMenuOpen(false);
-                              cleanupIncompatibleIncomingEdges(
-                                selectedModel,
-                                opt.id,
-                                'purpose',
-                                opt.label,
-                              );
-                              if (nextPromptPatch !== undefined) {
-                                updateNodeData(id, {
-                                  prompt: nextPromptPatch,
-                                  params: buildCleanAudioParams({
-                                    base: data.params ?? {},
-                                    nextPurpose: opt.id,
-                                    nextIncludeVideo: nextIncVideo,
-                                  }),
-                                });
-                                showToast(
-                                  promptSwitch.action === 'restored'
-                                    ? '已恢复原导演提示词'
-                                    : '已自动提取纯朗读台词（复刻引擎会逐字朗读文本）',
-                                  'info',
-                                );
-                              } else {
-                                syncAudioParams({ purpose: opt.id, include_video: nextIncVideo });
-                              }
+                              cleanupIncompatibleIncomingEdges(selectedModel, opt.id, 'purpose', opt.label);
+                              updateNodeData(id, {
+                                prompt: draft.text,
+                                params: draft.apply(buildCleanAudioParams({
+                                  base: data.params ?? {}, nextPurpose: opt.id, nextIncludeVideo: nextIncVideo,
+                                })),
+                              });
+                              if (draft.otherModel) showToast('已恢复文本，当前模型需要重新选择音色或参数。', 'info');
                             }}
                             className={`flex w-full items-center justify-between gap-2 rounded-[8px] px-2.5 py-2 text-left transition-colors cursor-pointer ${
                               isSel ? 'bg-control' : 'hover:bg-hover'

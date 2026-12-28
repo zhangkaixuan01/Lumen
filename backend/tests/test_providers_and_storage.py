@@ -680,8 +680,60 @@ async def test_hybrid_direct_upload_presign_complete_and_security(tmp_path, monk
             assert r_proxy.status_code == 200
             assert r_proxy.json() == {"mode": "proxy"}
 
+            from io import BytesIO
+
+            from PIL import Image
+
+            buf = BytesIO()
+            Image.new("RGB", (641, 359)).save(buf, "PNG")
+            raw_image = buf.getvalue()
+            normal = await client.post(
+                "/api/v1/assets/upload",
+                headers=h1,
+                data={"operation": "裁剪"},
+                files={"file": ("crop.png", raw_image, "image/png")},
+            )
+            assert normal.status_code == 201, normal.text
+            assert normal.json()["width"] == 641 and normal.json()["height"] == 359
+
+            # A standard JPEG typically needs more than the 512-byte magic prefix.
+            buf = BytesIO()
+            Image.new("RGB", (641, 359)).save(buf, "JPEG", icc_profile=b"x" * 3000)
+            jpeg = buf.getvalue()
+            photo = await client.post(
+                "/api/v1/assets/upload", headers=h1, files={"file": ("photo.jpg", jpeg, "image/jpeg")}
+            )
+            assert photo.status_code == 201, photo.text
+            assert (photo.json()["width"], photo.json()["height"]) == (641, 359)
+
             # Switch to mock TOS
             active_storage["provider"] = mock_tos
+            presign = await client.post(
+                "/api/v1/assets/upload-presign",
+                headers=h1,
+                json={
+                    "filename": "frame.jpg",
+                    "file_size": len(jpeg),
+                    "content_type": "image/jpeg",
+                    "operation": "视频抓帧",
+                },
+            )
+            pre_jpeg = presign.json()
+            key = pre_jpeg["upload_url"].split("tos-cn-beijing.volces.com/", 1)[1].split("?", 1)[0]
+            mock_tos.objects[key] = ObjectHead(size=len(jpeg), content_type="image/jpeg")
+            mock_tos.prefixes[key] = jpeg
+            complete = await client.post(
+                "/api/v1/assets/upload-complete", headers=h1, json={"upload_token": pre_jpeg["upload_token"]}
+            )
+            assert complete.status_code == 201, complete.text
+            direct = complete.json()
+            assert direct["width"] == 641 and direct["height"] == 359
+            async with factory() as db:
+                for aid, operation in [(normal.json()["id"], "裁剪"), (direct["id"], "视频抓帧")]:
+                    image_asset = await db.get(Asset, aid)
+                    row = assets_route._serialize_asset(image_asset)
+                    assert row["operation"] == operation and row["entry_kind"] == "derived"
+                    assert row["source"] == "upload" and row["width"] == 641 and row["height"] == 359
 
             # 2. Validation rejections: SVG XSS, 0-byte, oversized >500MB
             r_svg = await client.post(
@@ -797,3 +849,43 @@ async def test_hybrid_direct_upload_presign_complete_and_security(tmp_path, monk
             assert (rows[0].meta or {}).get("folder") == "粗剪素材"
     finally:
         await engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "fmt,options",
+    [
+        ("JPEG", {}),
+        ("GIF", {}),
+        ("PNG", {}),
+        ("WEBP", {}),
+        ("WEBP", {"lossless": True}),
+        ("WEBP", {"icc_profile": b"embedded"}),
+    ],
+)
+def test_bounded_image_probe_handles_partial_bodies(fmt, options):
+    from io import BytesIO
+
+    from PIL import Image
+
+    from app.api.v1.assets import _image_header_meta
+
+    buf = BytesIO()
+    Image.effect_noise((641, 359), 32).convert("RGB").save(buf, fmt, **options)
+    data = buf.getvalue()
+    assert len(data) > 1024
+    assert _image_header_meta(data[:1024]) == {"width": 641, "height": 359}
+    assert _image_header_meta(data[:16]) == {}
+
+
+def test_bounded_image_probe_applies_jpeg_orientation():
+    from io import BytesIO
+
+    from PIL import Image
+
+    from app.api.v1.assets import _image_header_meta
+
+    buf = BytesIO()
+    exif = Image.Exif()
+    exif[274] = 6
+    Image.new("RGB", (641, 359)).save(buf, "JPEG", exif=exif, icc_profile=b"x" * 3000)
+    assert _image_header_meta(buf.getvalue()[:4096]) == {"width": 359, "height": 641}

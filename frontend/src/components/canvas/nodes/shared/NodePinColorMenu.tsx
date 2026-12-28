@@ -5,12 +5,14 @@ import type { PinColor } from '@/types/canvas';
 
 export function TopBarIconBtn({
   label,
+  description,
   active = false,
   hideTooltip = false,
   onClick,
   children,
 }: {
   label: string;
+  description?: string;
   active?: boolean;
   hideTooltip?: boolean;
   onClick: () => void;
@@ -21,6 +23,7 @@ export function TopBarIconBtn({
       <button
         type="button"
         aria-label={label}
+        aria-description={description}
         onClick={(e) => {
           e.stopPropagation();
           onClick();
@@ -34,8 +37,8 @@ export function TopBarIconBtn({
         {children}
       </button>
       {!hideTooltip && (
-        <div className="pointer-events-none absolute bottom-full left-1/2 z-50 mb-2 -translate-x-1/2 whitespace-nowrap rounded-[6px] border border-line-strong bg-elevated px-2 py-1 text-[11px] font-medium text-fg opacity-0 shadow-lm-md transition-opacity duration-150 group-hover/tip:opacity-100">
-          {label}
+        <div className="pointer-events-none absolute bottom-full left-1/2 z-50 mb-2 -translate-x-1/2 whitespace-nowrap rounded-[6px] border border-line-strong bg-elevated px-2 py-1 text-[11px] font-medium text-fg opacity-0 shadow-lm-md transition-opacity duration-150 group-hover/tip:opacity-100 group-focus-within/tip:opacity-100">
+          {label}{description && ` · ${description}`}
         </div>
       )}
     </div>

@@ -741,20 +741,33 @@ async def test_node_audio_clip_ffmpeg_process_and_extract_subtitles(
 
             # 1) Lossless WAV process (trim + fade in/out + gain + dynaudnorm) with save_to_canvas=True
             published_events.clear()
-            proc_wav = await client.post(
+            settings = {
+                "mode": "process",
+                "start_sec": 0.2,
+                "end_sec": 2.2,
+                "fade_in_sec": 0.25,
+                "fade_out_sec": 0.3,
+                "volume_gain_db": 3.0,
+                "normalize_loudness": True,
+                "output_format": "wav",
+                "save_to_canvas": True,
+            }
+            preview = await client.post(
                 f"/api/v1/nodes/{aud_nid}/audio-clip",
                 headers=h_alice,
-                json={
-                    "mode": "process",
-                    "start_sec": 0.2,
-                    "end_sec": 2.2,
-                    "fade_in_sec": 0.25,
-                    "fade_out_sec": 0.3,
-                    "volume_gain_db": 3.0,
-                    "normalize_loudness": True,
-                    "output_format": "wav",
-                    "save_to_canvas": True,
-                },
+                json={**settings, "preview_only": True, "save_to_canvas": False},
+            )
+            assert preview.status_code == 200 and preview.headers["content-type"] == "audio/wav"
+            assert preview.headers["cache-control"] == "no-store" and preview.content[:4] == b"RIFF"
+            assert not published_events
+            invalid_preview = await client.post(
+                f"/api/v1/nodes/{aud_nid}/audio-clip",
+                headers=h_alice,
+                json={**settings, "preview_only": True},
+            )
+            assert invalid_preview.status_code == 422
+            proc_wav = await client.post(
+                f"/api/v1/nodes/{aud_nid}/audio-clip", headers=h_alice, json={**settings, "output_purpose": "sfx"}
             )
             assert proc_wav.status_code == 200
             pw_body = proc_wav.json()
@@ -776,6 +789,12 @@ async def test_node_audio_clip_ffmpeg_process_and_extract_subtitles(
                 rel_key = new_aud.output["object_key"]
                 disk_bytes = (local_storage.root / rel_key).read_bytes()
                 assert disk_bytes[:4] == b"RIFF"
+                assert preview.content == disk_bytes
+                assert new_aud.output["operation"] == "音频精修"
+                assert new_aud.output["versions"][0]["purpose"] == new_aud.output["purpose"] == "sfx"
+                assert new_aud.config["params"]["purpose"] == "sfx"
+                original = await db.get(CanvasNode, aud_nid)
+                assert original.config["params"]["purpose"] == "voice"
                 ed = await db.scalar(
                     select(CanvasEdge).where(
                         CanvasEdge.source_node_id == aud_nid,

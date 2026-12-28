@@ -1,3 +1,5 @@
+import { resolvePromptCharacterIds } from './drawerHelpers';
+import { ComposerScope } from '@/components/chat/ComposerScope';
 import {
   memo,
   type MutableRefObject,
@@ -827,10 +829,13 @@ export const DrawerComposer = memo(function DrawerComposer({
       removeComposerMentionLinkedNode(rid);
       const nd = nodesById.get(rid);
       const nodeTitle = nd?.data.title?.trim();
-      if (nodeTitle) {
+      if (nodeTitle && useRuntimeStore.getState().timelineTarget?.nodeId !== rid) {
         setInput((prev) => stripSingleMentionTokenFromText(prev, nodeTitle));
       }
       if (useRuntimeStore.getState().composerRefNodeIds.includes(rid)) {
+        if (useRuntimeStore.getState().timelineTarget?.nodeId === rid) {
+          useRuntimeStore.getState().showToast('已移除精剪目标。如需继续，请从剪辑台重新选择', 'info');
+        }
         removeComposerRefNode(rid);
       }
       if (selectedCanvasIds.includes(rid)) {
@@ -1363,6 +1368,9 @@ export const DrawerComposer = memo(function DrawerComposer({
             />
           ) : null}
 
+          <ComposerScope text={input} nodes={allMentionableNodes} refs={effectiveComposerRefIds}
+            ambient={ambientSelectedIds} cards={mergedCharacterCards}
+            characterIds={resolvePromptCharacterIds(input, mergedCharacterCards, composerCharacterIds)} />
           {ambientSelectedIds.length > 0 && (
             <div className="pointer-events-none absolute -top-2.5 right-9 left-3.5 z-10 flex items-center">
               <div className="pointer-events-auto inline-flex h-5 max-w-full items-center gap-1 rounded-full border border-line-strong bg-elevated px-2 text-[11px] text-fg-muted shadow-2xs">

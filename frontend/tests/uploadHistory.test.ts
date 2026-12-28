@@ -167,3 +167,34 @@ it.each([false, true])('redoes an upload after undo reconciles retained history 
   expect(requests[2].output).not.toHaveProperty('versions');
   expect(data().output?.url).toBe('/asset');
 });
+
+it.each([false, true])('handles an initial file snapshot received before the upload reply (replacement: %s)', async replacement => {
+  let unlock!: () => void;
+  const gate = new Promise<void>(resolve => { unlock = resolve; });
+  let server!: (output: NonNullable<MediaNodeData['output']>) => void;
+  const saved = new Promise<NonNullable<MediaNodeData['output']>>(resolve => { server = resolve; });
+  vi.mocked(fetch).mockImplementationOnce(async (_, init) => {
+    const body = JSON.parse(String(init?.body));
+    requests.push(body);
+    const { active_version_id, versions_count, versions_max_version, ...output } = body.output;
+    output.prompt = output.versions[0].prompt;
+    server(output);
+    await gate;
+    return Response.json({ id: 'n', config: body.config, output });
+  });
+  const uploading = upload();
+  const savedOutput = await saved;
+  const snapshot = { ...savedOutput, versions_count: 1, versions_max_version: 1,
+    ...(replacement ? { prompt: 'another edit' } : {}) };
+  state().upsertServerNodesAndEdges([{ id: 'n', output: snapshot }], []);
+  const undoing = history();
+  unlock();
+  await Promise.all([uploading, undoing]);
+  if (replacement) {
+    expect(data().output).toEqual(snapshot);
+    expect(requests[1]?.output).toBeUndefined();
+  } else {
+    expect(requests[1]).toMatchObject({ status: 'idle', output: {}, expected: { initial_upload: { asset_id: 'asset' } } });
+    expect(data().output?.url).toBeUndefined();
+  }
+});

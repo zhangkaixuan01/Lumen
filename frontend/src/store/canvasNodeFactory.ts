@@ -71,7 +71,7 @@ export function buildNewMediaNode(
     ...(initialPatch?.params ?? {}),
     ...(isUploadedAsset ? { is_uploaded: true, source: 'upload' } : {}),
   };
-  if (!isUploadedAsset && modality === 'audio' && !explicitNormalizedModel && defaultTierModel) {
+  if (!isUploadedAsset && !initialPatch?.output?.url && modality === 'audio' && !explicitNormalizedModel && defaultTierModel) {
     const audCaps = getAudioModelCapabilities(defaultTierModel);
     if (!audCaps.supportsMusic) {
       resolvedParams.purpose = 'voice';

@@ -55,7 +55,7 @@ it('keeps space for late metadata, including an unmounted first upload', () => {
   const audio = place([first], 'audio');
   const video = place([first, audio], 'video', false);
   expect(first.data.cardWidth).toBeUndefined();
-  for (const [w, h] of [[640, 360], [500, 1000], [2100, 900]]) {
+  for (const [w, h] of [[640, 360], [500, 1000], [2100, 900], [5000, 200], [200, 5000]]) {
     const size = fitNaturalMediaDims(w, h);
     const measured = { width: size.w, height: size.h };
     expectSeparated([{ ...first, measured }, audio, { ...video, measured }]);

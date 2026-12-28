@@ -1,7 +1,10 @@
+import { needsMediaInsets } from '@/lib/flowGeometry';
+import { FrameFormat } from '../FrameCandidates';
+import { pixelSize, mediaSeconds } from '@/lib/mediaFacts';
 import { mediaExtension } from '@/lib/mediaFileRules';
 import { useGenerationNow } from '@/hooks/useGenerationNow';
 import { elapsedSeconds } from '@/lib/taskProgress';
-import { capturedFrameLabels, formatMediaDuration } from '@/lib/mediaLabels';
+import { capturedFrameLabels } from '@/lib/mediaLabels';
 import { UnconfirmedSubmission } from '@/api/canvasElements';
 import { isDerivedEdge } from '@/lib/edgeMetadata';
 import { prepareDraftUpscale } from './videoDraftActions';
@@ -146,7 +149,6 @@ import {
   planVideoModelSwitch,
   planVideoParams,
   formatVideoResolutionDisplay,
-  deriveVideoResolutionLabel,
   formatBusyElapsed,
   type FrameRefItem,
   sameFrameRef,
@@ -468,9 +470,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   // Lightweight one-shot metadata probe for videos missing probed duration or resolution
   useEffect(() => {
     const needsDuration = !(Number(data.output?.duration) > 0) && videoDuration <= 0;
-    const needsResolution = !(
-      typeof data.output?.resolution === 'string' && data.output.resolution.trim()
-    ) && !probedResolution;
+    const needsResolution = !(data.output?.width && data.output.height) && !probedResolution;
     if (!hasVideo || !isRealVideo || !videoUrl || isLowDetail || (!needsDuration && !needsResolution)) {
       return;
     }
@@ -501,8 +501,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         setVideoDuration(dur);
       }
       if (vw > 0 && vh > 0) {
-        const resLbl = deriveVideoResolutionLabel(vw, vh);
-        if (resLbl) setProbedResolution(resLbl);
+        setProbedResolution(pixelSize(vw, vh));
         const fitted = fitNaturalMediaDims(vw, vh, { w: 336, h: 189 });
         setNaturalSize((prev) =>
           !prev || Math.abs(prev.w - fitted.w) > 2 || Math.abs(prev.h - fitted.h) > 2
@@ -526,7 +525,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     videoUrl,
     isLowDetail,
     data.output?.duration,
-    data.output?.resolution,
+    data.output?.width, data.output?.height,
     videoDuration,
     probedResolution,
   ]);
@@ -1110,6 +1109,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       allowedModalities: ['image'],
       initialSelectedIds: curFrame?.sourceNodeId ? [curFrame.sourceNodeId] : [],
       frameSlot: slot,
+      frameRatio: isSeedanceModern ? formatVideoRatioLabel(ratio) : undefined,
       maxSelect: 1,
       slotLabel: slot === 'first' ? '首帧' : '尾帧',
       onConfirmIds: (pickedIds) => {
@@ -1126,7 +1126,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         const imgNode = state.nodes.find(
           (n): n is LumenMediaNode => n.id === chosenId && n.type === 'mediaNode',
         );
-        if (!imgNode) return;
+        if (!imgNode || imgNode.data.modality !== 'image') return;
         const imgUrl = imgNode.data.output?.url || imgNode.data.output?.thumbnail_url || '';
         if (!imgUrl) return;
         const existingEdge = frameEdge(state.edges, id, { sourceNodeId: chosenId });
@@ -1816,7 +1816,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
             { canvasId: originCanvasId, nodeId: id },
           );
           if (!sameSource()) return;
-          const uploaded = await uploadAssetFile(frameFile, resolveActiveCanvasUploadSpace());
+          const uploaded = await uploadAssetFile(frameFile, { ...resolveActiveCanvasUploadSpace(), operation: '视频抓帧' });
           if (!sameSource()) return;
           resolvedFrameUrl = uploaded.url;
         } catch {
@@ -1972,7 +1972,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
               className="flex w-full items-center gap-2.5 rounded-[8px] px-3 py-2 text-left font-medium transition-colors duration-100 hover:bg-control disabled:opacity-40 cursor-pointer"
             >
               <Scissors className="h-4 w-4 shrink-0 text-fg-muted" strokeWidth={1.75} />
-              <span>无损修剪与提取帧</span>
+              <span>修剪副本与提取帧</span>
             </button>
             <button
               type="button"
@@ -2067,7 +2067,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
             loading="lazy"
             decoding="async"
             draggable={false}
-            className="h-full w-full rounded-[11px] object-cover select-none"
+            className={`h-full w-full rounded-[11px] select-none ${needsMediaInsets(displayCardSize) ? 'object-contain' : 'object-cover'}`}
           />
         ) : hasTimelineSpec ? (
           <Clapperboard className="h-6 w-6 text-accent" strokeWidth={1.75} />
@@ -2112,28 +2112,10 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       Boolean(data.agentName) ||
       Boolean(data.params?.planned_by_agent));
 
-  const realOutputResolution =
-    (typeof data.output?.resolution === 'string' && data.output.resolution.trim()) ||
-    probedResolution ||
-    '';
-  const completedOutputDuration = Number(data.output?.duration) || videoDuration || 0;
-  const realDurationLabel = formatMediaDuration(completedOutputDuration);
-  const videoCornerBadgeText = isUploadedVideo
-    ? realOutputResolution && realDurationLabel
-      ? `${realOutputResolution} · ${realDurationLabel}`
-      : realDurationLabel
-        ? `本地视频 · ${realDurationLabel}`
-        : realOutputResolution
-          ? `本地视频 · ${realOutputResolution}`
-          : '本地视频'
-    : `${realOutputResolution ? formatVideoResolutionDisplay(realOutputResolution) : formatVideoResolutionDisplay(resolution)} · ${
-        realDurationLabel ||
-        (isAudioLipSyncMode
-          ? '口型直驱'
-          : duration === -1
-            ? '自适应'
-            : `${Math.max(1, Math.round(duration))}s`)
-      }`;
+  const resultDimensions = probedResolution || pixelSize(data.output?.width, data.output?.height);
+  const videoCornerBadgeText = hasVideo
+    ? [resultDimensions, data.output?.fps ? `${data.output.fps} fps` : '', mediaSeconds(data.output?.duration || videoDuration)].filter(Boolean).join(' · ')
+    : `计划 ${formatVideoResolutionDisplay(resolution)} · ${isAudioLipSyncMode ? '口型直驱' : duration === -1 ? '自适应' : duration + 's'}`;
 
   const rawStageText = String(runtime?.stage || activeNodeTask?.stage || '').toLowerCase();
   const isGracefulLandingBusy =
@@ -2237,7 +2219,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                     <Clapperboard className="h-3.5 w-3.5" strokeWidth={1.75} />
                   </TopBarIconBtn>
 
-                  <TopBarIconBtn label="无损修剪" onClick={() => openVideoStudio(id, 'trim')}>
+                  <TopBarIconBtn label="修剪并转码为副本" onClick={() => openVideoStudio(id, 'trim')}>
                     <Scissors className="h-3.5 w-3.5" strokeWidth={1.75} />
                   </TopBarIconBtn>
 
@@ -2357,7 +2339,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         }
         renderVersionContent={(v) => (
           <span className="truncate">
-            v{v.version} · {formatVideoResolutionDisplay(v.resolution || '720p')}
+            v{v.version} · {pixelSize(v.width, v.height)}
           </span>
         )}
       />
@@ -2520,7 +2502,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                       }
                     }
                   }}
-                  className="h-full w-full object-cover select-none"
+                  className={`h-full w-full select-none ${needsMediaInsets(displayCardSize) ? 'object-contain' : 'object-cover'}`}
                 />
               ) : (
                 <div className="flex h-full w-full items-center justify-center bg-black/80">
@@ -2880,6 +2862,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                           </>
                         )}
                       </div>
+                      {isSeedanceModern && <FrameFormat ratio={formatVideoRatioLabel(ratio)} first={firstFrame} last={lastFrame} />}
                       {isHailuo23 && (
                         <span className="text-[11px] text-fg-faint">
                           仅支持单张首帧（首尾帧过渡请用 MiniMax H3）

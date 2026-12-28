@@ -1,3 +1,4 @@
+import { FrameCandidates } from './FrameCandidates';
 import { draggedPositions, flowNodes, VIRTUALIZE_ABOVE } from '@/lib/flowGeometry';
 import {
   type DragEvent,
@@ -1600,7 +1601,7 @@ function CanvasInner() {
       ) {
         return;
       }
-      if (e.key === 'Enter') {
+      if (e.key === 'Enter' && !(e.target instanceof HTMLElement && e.target.closest('button'))) {
         e.preventDefault();
         handleConfirmRefPick();
       }
@@ -3286,8 +3287,9 @@ function CanvasInner() {
       {refPickSession && (
         <div
           style={{ zIndex: LAYERS.INLINE_POPOVER }}
-          className="pointer-events-none absolute inset-x-0 bottom-5 flex justify-center px-4"
+          className="pointer-events-none absolute inset-x-0 bottom-5 flex flex-col items-center justify-center px-4"
         >
+          {refPickSession.frameSlot && <FrameCandidates session={refPickSession} />}
           <div className="lumen-anim-pill-float pointer-events-auto flex flex-wrap items-center gap-2.5 rounded-[12px] border border-accent/40 bg-elevated/95 px-3.5 py-2 text-[12px] text-fg shadow-lm-lg backdrop-blur-md">
             <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-accent" />
             <div className="flex flex-wrap items-center gap-2">

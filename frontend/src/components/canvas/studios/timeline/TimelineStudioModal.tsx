@@ -1,3 +1,5 @@
+import { describeShot } from './describeShot';
+import { originalClips, TimelineIntake, type Intake } from './TimelineIntake';
 import { audioOverruns } from './timelineAudio';
 import { SubtitleImportError } from './subtitleImport';
 import { getCanvasEpoch, getCanvasSessionGeneration } from '@/store/canvasSession';
@@ -123,6 +125,7 @@ export function TimelineStudioModal() {
   const [finalJobId, setFinalJobId] = useState<string | null>(null);
   const [renderStarting, setRenderStarting] = useState(false);
   const [assistingAgent, setAssistingAgent] = useState(false);
+  const [intake, setIntake] = useState<Intake | null>(null);
   const [confirmCloseOpen, setConfirmCloseOpen] = useState(false);
   const [closingSaveBusy, setClosingSaveBusy] = useState(false);
   const [tracksHeight, setTracksHeight] = useState(288);
@@ -531,6 +534,7 @@ export function TimelineStudioModal() {
         resizeCleanupRef.current?.();
         resizeCleanupRef.current = null;
         playback.pause();
+        setIntake(null);
         state.unload();
         setTrackedNodeId(null);
         latestNodeIdRef.current = null;
@@ -625,27 +629,38 @@ export function TimelineStudioModal() {
           ? cs.nodes.filter((n) => !extractRawTimelineSpec(n))
           : cs.nodes;
       const plan = planInitialTimeline(candidateNodes, cs.edges, initialNodeIds);
-      let built: TimelineSpec;
-      try {
-        built = buildInitialTimelineSpec(plan, measuredDurationsRef.current, {
-          onSubtitleWarning(message) {
-            if (!window.confirm(message + '\n确定按上述方式导入字幕吗？')) {
-              throw new SubtitleImportError('已跳过字幕导入，原文本节点已保留');
-            }
-          },
-        });
-      } catch (err) {
-        if (!(err instanceof SubtitleImportError)) throw err;
-        showToast(err.message, 'warning');
-        built = buildInitialTimelineSpec({ ...plan, subtitleNode: null }, measuredDurationsRef.current);
-      }
-      const initialTitle = `${curTitle} · 成片工程`;
-      latestNodeIdRef.current = null;
-      setTrackedNodeId(null);
-      setTimelineTitle(initialTitle);
-      setSaveMode(canEditNow ? 'new_node' : 'export_only');
-      setInspectorTab('export');
-      state.load(built, { nodeId: null, markClean: true, title: initialTitle });
+      const apply = (plan: Intake['plan']) => {
+        setIntake(null);
+        let built: TimelineSpec;
+        try {
+          built = buildInitialTimelineSpec(plan, measuredDurationsRef.current, {
+            onSubtitleWarning(message) {
+              if (!window.confirm(message + '\n确定按上述方式导入字幕吗？')) {
+                throw new SubtitleImportError('已跳过字幕导入，原文本节点已保留');
+              }
+            },
+          });
+        } catch (err) {
+          if (!(err instanceof SubtitleImportError)) throw err;
+          showToast(err.message, 'warning');
+          built = buildInitialTimelineSpec({ ...plan, subtitleNode: null }, measuredDurationsRef.current);
+        }
+        const initialTitle = `${curTitle} · 成片工程`;
+        latestNodeIdRef.current = null;
+        setTrackedNodeId(null);
+        setTimelineTitle(initialTitle);
+        setSaveMode(canEditNow ? 'new_node' : 'export_only');
+        setInspectorTab('export');
+        state.load(built, { nodeId: null, markClean: true, title: initialTitle });
+        if (plan.videos.length) {
+          const picked = plan.videos.some(n => initialNodeIds.includes(n.id));
+          const names = plan.videos.slice(0, 3).map(n => n.data.title).join('、');
+          showToast(`已按${picked ? '选区' : '画布'}加入 ${plan.videos.length} 段 · ${names}${plan.videos.length > 3 ? '…' : ''}`, 'info');
+        }
+      };
+      const parents = originalClips(plan, cs.edges);
+      if (parents.size) setIntake({ plan, parents, apply });
+      else apply(plan);
     }
 
     // Reattach any active final render job belonging to the current user and this session/node
@@ -892,120 +907,75 @@ export function TimelineStudioModal() {
 
   /* -------------------------- AI Assist & Close Guards -------------------------- */
 
-  const describeSelectedClip = useCallback((): string => {
-    const sel = state.selection;
-    if (!sel) return '';
-    if (sel.kind === 'video') {
-      const idx = state.spec.video_clips.findIndex((c) => c.clip_id === sel.id);
-      const clip = idx >= 0 ? state.spec.video_clips[idx] : null;
-      const lay = clip ? state.layout.by_id[clip.clip_id] : null;
-      if (!clip || !lay) return '';
-      return `选中镜头 ${clip.clip_id}「${clip.title || `镜头 ${idx + 1}`}」(${round2(lay.start_sec)}s–${round2(lay.end_sec)}s)`;
-    }
-    if (sel.kind === 'voice') {
-      const clip = state.spec.voice_clips.find((c) => c.clip_id === sel.id);
-      return clip ? `选中配音 ${clip.clip_id}「${clip.title || '配音'}」(${round2(clip.start_sec)}s)` : '';
-    }
-    if (sel.kind === 'sfx') {
-      const clip = state.spec.sfx_clips.find((c) => c.clip_id === sel.id);
-      return clip ? `选中音效 ${clip.clip_id}「${clip.title || '音效'}」(${round2(clip.start_sec)}s)` : '';
-    }
-    if (sel.kind === 'bgm') {
-      return state.spec.bgm ? `选中背景配乐「${state.spec.bgm.title || '配乐'}」` : '';
-    }
-    if (sel.kind === 'cue') {
-      const cue = state.spec.subtitle?.cues.find((c) => c.id === sel.id);
-      return cue
-        ? `选中字幕 ${cue.id}「${cue.text.slice(0, 24)}」(${round2(cue.start_sec)}s–${round2(cue.end_sec)}s)`
-        : '';
-    }
-    return '';
-  }, [state.layout.by_id, state.selection, state.spec]);
-
-  const handleAiAssistEdit = useCallback(async () => {
-    if (!canEdit) {
-      showToast('只读画布无法发起 Agent 协同精剪', 'warning');
-      return;
-    }
-    if (state.spec.video_clips.length === 0) {
-      showToast('请先添加至少 1 个视频镜头，再交给 AI 协助精剪', 'warning');
+  const handoffInFlight = useRef(false);
+  const handoffToAgent = useCallback(async (sound?: { description: string; durationSec: number }) => {
+    if (!canEdit || handoffInFlight.current) return;
+    const hasShots = state.spec.video_clips.length > 0;
+    if (!hasShots && !sound) {
+      showToast('请先添加至少 1 个镜头，再交给 AI 协助精剪', 'warning');
       return;
     }
     playback.pause();
-    if (state.dirty || !state.nodeId) {
+    const epoch = state.getSessionEpoch();
+    const edit = state.getEditKey();
+    const time = playback.getTime();
+    const originThread = useRuntimeStore.getState().activeComposerThreadId;
+    if (hasShots && (state.dirty || !state.nodeId || state.saveState === 'saving' || state.saveState === 'conflict')) {
+      handoffInFlight.current = true;
       setAssistingAgent(true);
-      const saved = await state.saveNow();
-      setAssistingAgent(false);
-      if (!saved) {
-        showToast('保存时间轴草稿失败，请先解决冲突或重试后再发起 AI 精剪', 'warning');
-        return;
+      try {
+        const saved = await state.saveNow();
+        if (epoch !== state.getSessionEpoch() || !useRuntimeStore.getState().storyboardOpen) return;
+        if (!saved) {
+          showToast('保存时间轴草稿失败，请先解决冲突或重试', 'warning');
+          return;
+        }
+        if (edit !== state.getEditKey()) {
+          showToast('保存期间有新修改，已保留在剪辑台。请核对后再交给 Agent', 'info');
+          return;
+        }
+      } finally {
+        handoffInFlight.current = false;
+        setAssistingAgent(false);
       }
     }
-    const targetNodeId = latestNodeIdRef.current || state.nodeId;
+    const targetNodeId = state.getNodeId() || latestNodeIdRef.current;
     const cs = useCanvasStore.getState();
-    const targetNode = targetNodeId ? cs.nodes.find((n) => n.id === targetNodeId) : undefined;
-    const nodeName = targetNode?.data.title?.trim() || timelineTitle.trim() || '成片工程';
-    const t = playback.getTime();
-    const playheadCtx = `播放头 ${formatTimecode(t)} (${round2(t)}s)`;
-    const selCtx = describeSelectedClip();
-    const promptPrefix = `请对 @${nodeName} 进行时间轴精剪（当前${playheadCtx}${selCtx ? `，${selCtx}` : ''}）：`;
-
     const rt = useRuntimeStore.getState();
-    if (targetNodeId) {
-      rt.addComposerRefNodes([targetNodeId]);
-      rt.addComposerMentionLinkedNode(targetNodeId);
+    const targetNode = targetNodeId ? cs.nodes.find(n => n.id === targetNodeId) : undefined;
+    if (!cs.canEditActiveCanvas || cs.activeCanvasId !== activeCanvasId ||
+        (originThread && rt.activeComposerThreadId !== originThread) ||
+        ((targetNodeId || hasShots) && !targetNode)) {
+      showToast('画布、成片或会话已变动，请核对后再试', 'warning');
+      return;
     }
-    rt.setComposerDraft(promptPrefix);
-    rt.setComposerBanner({
-      kind: 'delivered',
-      agentText: `已保存时间轴草稿并注入 @${nodeName} · ${playheadCtx} 上下文，补充精剪指令即可发送`,
-    });
+    const otherRefs = rt.composerRefNodeIds.some(id => id !== targetNodeId);
+    if (sound) {
+      if ((otherRefs || rt.composerDraft.trim() || rt.timelineTarget) &&
+          !window.confirm('拟音需求将替换输入框里的文字和节点引用，继续吗？')) return;
+      const name = targetNode?.data.title?.trim();
+      const tail = name ? `（生成后我将拖入 @${name} 的 ${round2(time)}s 处）` : '';
+      rt.clearComposerRefNodes();
+      if (targetNodeId) {
+        rt.addComposerRefNodes([targetNodeId]);
+        if (name) rt.addComposerMentionLinkedNode(targetNodeId);
+      }
+      rt.setComposerDraft(`请在画布上生成一段约 ${sound.durationSec} 秒的纯音效节点：${sound.description}${tail}`);
+      rt.setComposerBanner({ kind: 'delivered', agentText: '已将拟音需求填入对话框，核对后可发送给 Agent' });
+    } else if (targetNodeId) {
+      if (otherRefs && !window.confirm('精剪将替换输入框中的节点引用，保留原有文字。继续吗？')) return;
+      const detail = [`播放头 ${formatTimecode(time)}`,
+        describeShot(state.selection, state.spec, state.layout)].filter(Boolean).join(' · ');
+      rt.setComposerRefNodes([targetNodeId]);
+      rt.clearComposerMentionLinkedNodes();
+      useRuntimeStore.setState({ timelineTarget: { nodeId: targetNodeId, detail } });
+      rt.setComposerBanner(null);
+    }
+    for (const n of cs.nodes) if (n.selected) rt.excludeSelectedNodeId(n.id);
     cs.setReceptionOpen(true);
     rt.triggerComposerExpand();
     closeStoryboardPlayer();
-  }, [canEdit, closeStoryboardPlayer, describeSelectedClip, playback, showToast, state, timelineTitle]);
-
-  const handleRequestAiSfx = useCallback(
-    async (description: string, durationSec: number) => {
-      if (!canEdit) return;
-      playback.pause();
-      if (state.spec.video_clips.length > 0) {
-        if (state.dirty || state.saveState === 'saving' || state.saveState === 'conflict') {
-          const ok = await state.saveNow();
-          if (!ok) {
-            showToast('草稿保存失败，请先解决冲突后再试', 'warning');
-            return;
-          }
-        } else if (!state.nodeId) {
-          const ok = await state.saveNow();
-          if (!ok) {
-            showToast('草稿保存失败，请先解决冲突后再试', 'warning');
-            return;
-          }
-        }
-      }
-      const targetNodeId = latestNodeIdRef.current || state.nodeId;
-      const cs = useCanvasStore.getState();
-      const targetNode = targetNodeId ? cs.nodes.find((n) => n.id === targetNodeId) : undefined;
-      const nodeName = targetNode?.data.title?.trim();
-      const t = round2(playback.getTime());
-      const tail = nodeName ? `（生成后我将拖入 @${nodeName} 的 ${t}s 处）` : '';
-      const rt = useRuntimeStore.getState();
-      if (targetNodeId) {
-        rt.addComposerRefNodes([targetNodeId]);
-        if (nodeName) rt.addComposerMentionLinkedNode(targetNodeId);
-      }
-      rt.setComposerDraft(`请在画布上生成一段约 ${durationSec} 秒的纯音效节点：${description}${tail}`);
-      rt.setComposerBanner({
-        kind: 'delivered',
-        agentText: '已将 AI 拟音需求填入对话框，发送后将通过 Seed Audio 1.5 生成音效节点',
-      });
-      cs.setReceptionOpen(true);
-      rt.triggerComposerExpand();
-      closeStoryboardPlayer();
-    },
-    [canEdit, closeStoryboardPlayer, playback, showToast, state],
-  );
+  }, [activeCanvasId, canEdit, closeStoryboardPlayer, playback, showToast, state]);
 
   const requestClose = useCallback(() => {
     if (state.dirty && canEdit && state.spec.video_clips.length > 0) {
@@ -1018,6 +988,7 @@ export function TimelineStudioModal() {
   useEscapeLayer(
     storyboardOpen,
     () => {
+      if (intake) { closeStoryboardPlayer(); return true; }
       if (confirmCloseOpen) {
         setConfirmCloseOpen(false);
         return true;
@@ -1083,7 +1054,7 @@ export function TimelineStudioModal() {
       runAction,
       notify: showToast,
       previewRatio,
-      hotkeysBlocked: confirmCloseOpen,
+      hotkeysBlocked: confirmCloseOpen || !!intake,
     }),
     [
       activeCanvasId,
@@ -1102,6 +1073,7 @@ export function TimelineStudioModal() {
       runAction,
       showToast,
       previewRatio,
+      intake,
       confirmCloseOpen,
     ],
   );
@@ -1209,7 +1181,10 @@ export function TimelineStudioModal() {
           : 'pointer-events-none opacity-0'
       }`}
     >
+      {intake && <TimelineIntake intake={intake} cancel={closeStoryboardPlayer} />}
       <div
+        hidden={!!intake}
+        style={intake ? { display: 'none' } : undefined}
         onClick={(e) => e.stopPropagation()}
         className={`relative flex h-[min(936px,calc(100dvh-16px))] w-[min(1580px,calc(100vw-16px))] flex-col overflow-hidden rounded-[20px] border border-line-strong/85 bg-shell/98 text-fg shadow-lm-lg backdrop-blur-2xl transition-[opacity,transform] duration-200 ${
           presence.active ? 'scale-100 opacity-100' : 'scale-[0.985] opacity-0'
@@ -1259,6 +1234,14 @@ export function TimelineStudioModal() {
             </div>
 
             {renderDraftStatusPill()}
+            <details className="relative text-[11px] text-fg-muted">
+              <summary className="cursor-pointer">入剪清单 · {state.spec.video_clips.length} 段</summary>
+              <ol className="absolute top-full right-0 z-40 mt-2 max-h-64 w-60 overflow-auto rounded-lg border border-line bg-panel p-3 shadow-lm-lg">
+                {state.spec.video_clips.map((v, i) => <li key={v.clip_id} className="truncate py-1">
+                  {i + 1}. {v.title || '镜头'}{v.source_version ? ' · v' + v.source_version : ''}
+                </li>)}
+              </ol>
+            </details>
 
             <span className="mx-0.5 h-4 w-px bg-line" />
 
@@ -1266,7 +1249,7 @@ export function TimelineStudioModal() {
               size="sm"
               loading={assistingAgent}
               disabled={!canEdit || state.spec.video_clips.length === 0}
-              onClick={() => void handleAiAssistEdit()}
+              onClick={() => void handoffToAgent()}
               icon={<Sparkles className="h-3.5 w-3.5 text-accent" />}
               title={
                 canEdit
@@ -1383,7 +1366,7 @@ export function TimelineStudioModal() {
             <div className="flex min-h-0 flex-1 flex-col p-2.5 gap-1.5">
               {/* Upper 3-Column Stage: MediaBin | PreviewStage | ClipInspector */}
               <div className="grid min-h-[240px] flex-1 grid-cols-[264px_minmax(0,1fr)_320px] gap-2.5">
-                <MediaBinSidebar onRequestAiSfx={(desc, dur) => void handleRequestAiSfx(desc, dur)} />
+                <MediaBinSidebar onRequestAiSfx={(description, durationSec) => void handoffToAgent({ description, durationSec })} />
                 <PreviewStage
                   videoARef={videoARef}
                   videoBRef={videoBRef}

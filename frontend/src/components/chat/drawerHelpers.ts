@@ -1,4 +1,4 @@
-import { buildMentionRightGuard } from '@/components/common/AtMentionMenu';
+import { buildMentionRightGuard, mentionStart } from '@/components/common/AtMentionMenu';
 import {
   type CharacterCardItem,
   type LumenNode,
@@ -124,7 +124,7 @@ export function resolvePromptCharacterIds(
     .map((tok) => `${escapeMentionPattern(tok)}${buildMentionRightGuard(tok)}`)
     .join('|');
   if (atAltPattern) {
-    const atRe = new RegExp(`@(${atAltPattern})`, 'gi');
+    const atRe = new RegExp(`${mentionStart}(${atAltPattern})`, 'gi');
     let m: RegExpExecArray | null;
     while ((m = atRe.exec(text)) !== null) {
       const start = m.index;
@@ -198,7 +198,7 @@ export function hasCharacterAtMentionInText(
     }
   }
   for (const tok of tokens) {
-    const re = new RegExp(`@${escapeMentionPattern(tok)}${buildMentionRightGuard(tok)}`, 'i');
+    const re = new RegExp(`${mentionStart}${escapeMentionPattern(tok)}${buildMentionRightGuard(tok)}`, 'i');
     if (re.test(text)) return true;
   }
   return false;

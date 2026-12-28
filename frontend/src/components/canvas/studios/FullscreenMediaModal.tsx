@@ -69,7 +69,7 @@ import {
 import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
 import { LAYERS } from '@/lib/layers';
 import { captureVideoFrameToFile } from '@/lib/mediaTools';
-import { findNonOverlappingPosition } from '@/lib/viewportGeometry';
+import { placeImageCopy } from './imageCopy';
 import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
 import {
   useCanvasStore,
@@ -172,7 +172,10 @@ export function FullscreenMediaModal() {
       ...source.data, prompt: item.prompt ?? '', output: versionOutput(item, source.data.output),
     } };
   }, [source, previewVersion]);
-  const canEditActiveCanvas = canWriteCanvas && previewVersion == null && !node?.data.locked && !nodeLockedByAgent;
+  const canPromote = canWriteCanvas && !node?.data.locked && !nodeLockedByAgent;
+  const canEditPrimary = canPromote && previewVersion == null;
+  const canEditActiveCanvas = canEditPrimary && !comparingPrev &&
+    !(compareOpen && (source?.data.output?.versions?.length ?? 0) > 1);
 
   const loupeMediaNodes = useMemo(
     () =>
@@ -211,8 +214,8 @@ export function FullscreenMediaModal() {
   );
 
   useEffect(() => {
-    setEditMode(canEditActiveCanvas && fullscreenStartEdit);
-  }, [fullscreenNodeId, fullscreenStartEdit, node?.id, canEditActiveCanvas]);
+    setEditMode(canEditPrimary && fullscreenStartEdit);
+  }, [fullscreenNodeId, fullscreenStartEdit, node?.id, canEditPrimary]);
 
   comparingPrevRef.current = comparingPrev;
 
@@ -236,7 +239,7 @@ export function FullscreenMediaModal() {
       setSyncVideoPlaying(false);
       return;
     }
-    const fallbackDur = Number(node.data.output?.duration ?? node.data.params?.duration ?? 0);
+    const fallbackDur = Number(node.data.output?.duration ?? 0);
     setVidDuration(Number.isFinite(fallbackDur) && fallbackDur > 0 ? fallbackDur : 0);
     const vers = node.data.output?.versions ?? [];
     const curAct = node.data.output?.active_version ?? vers.length;
@@ -517,7 +520,6 @@ export function FullscreenMediaModal() {
 
   const versions = node.data.output?.versions ?? [];
   const activeVerNum = nodeActiveVer;
-  const displayedVersion = comparingPrev && prevVer ? prevVer : activeVerObj;
 
   const canCompareVersions =
     versions.length >= 2 && (node.data.modality === 'image' || node.data.modality === 'video');
@@ -531,6 +533,8 @@ export function FullscreenMediaModal() {
     versions[versions.length - 1] ??
     null;
 
+  const displayedVersion = isComparing ? rightVerObj : comparingPrev && prevVer ? prevVer : activeVerObj;
+  const displayedPrompt = isComparing || comparingPrev ? displayedVersion?.prompt ?? '' : node.data.prompt;
   const fallbackMediaUrl = node.data.output?.url || node.data.output?.thumbnail_url || '';
   const leftUrl = resolveVersionUrl(leftVerObj, fallbackMediaUrl);
   const rightUrl = resolveVersionUrl(rightVerObj, fallbackMediaUrl);
@@ -565,9 +569,10 @@ export function FullscreenMediaModal() {
     Boolean(rawTimelineSpec && Array.isArray(rawTimelineSpec.video_clips));
 
   const handleDownloadMedia = async () => {
-    if (!displayUrl || downloading) return;
-    const ext = mediaExtension(node.data.modality, displayUrl, activeMeta?.mime_type);
-    const verNum = comparingPrev && prevVer ? prevVer.version : activeVerNum || 1;
+    const downloadUrl = isComparing ? resolveVersionUrl(rightVerObj) : displayUrl;
+    if (!downloadUrl || downloading) return;
+    const ext = mediaExtension(node.data.modality, downloadUrl, displayedVersion?.mime_type ?? activeMeta?.mime_type);
+    const verNum = displayedVersion?.version ?? activeVerNum ?? 1;
     const baseName = `${node.data.title || node.data.modality}_v${verNum}`.replace(
       /[\\/:*?"<>|]+/g,
       '_',
@@ -575,8 +580,8 @@ export function FullscreenMediaModal() {
     const filename = baseName.toLowerCase().endsWith(`.${ext}`) ? baseName : `${baseName}.${ext}`;
     setDownloading(true);
     try {
-      await downloadMediaFile(displayUrl, filename, {
-        assetId: comparingPrev || previewVersion != null ? displayedVersion?.asset_id : node.data.output?.asset_id,
+      await downloadMediaFile(downloadUrl, filename, {
+        assetId: isComparing || comparingPrev || previewVersion != null ? displayedVersion?.asset_id : node.data.output?.asset_id,
         canvasId: activeCanvasId,
         nodeId: node.id,
       });
@@ -766,7 +771,7 @@ export function FullscreenMediaModal() {
         { canvasId: originCanvasId, nodeId: node.id },
       );
       if (!op.writable()) return;
-      const uploaded = await uploadAssetFile(file, { ...resolveActiveCanvasUploadSpace(), signal: op.signal });
+      const uploaded = await uploadAssetFile(file, { ...resolveActiveCanvasUploadSpace(), operation: '视频抓帧', signal: op.signal });
       if (!op.writable()) return;
 
       let bmpW = 0;
@@ -820,59 +825,16 @@ export function FullscreenMediaModal() {
         ratio = node.data.output.ratio.trim();
       }
 
-      const targetCardW = 256;
-      const targetCardH =
-        frameW > 0 && frameH > 0
-          ? Math.max(150, Math.min(480, Math.round(targetCardW * (frameH / frameW))))
-          : 240;
-
       const curNodes = useCanvasStore.getState().nodes;
       const latestSrc = curNodes.find((n) => n.id === node.id) ?? node;
       const srcW =
         latestSrc.measured?.width ??
         (latestSrc.type === 'mediaNode' ? (latestSrc.data.cardWidth ?? 336) : 336);
-      const pos = findNonOverlappingPosition(
+      const placement = placeImageCopy(curNodes, node,
         { x: latestSrc.position.x + srcW + 64, y: latestSrc.position.y },
-        curNodes,
-        { w: targetCardW, h: targetCardH },
-      );
-      const framePrompt = '来自视频「' + (node.data.title || '视频') + '」的' + label;
+        file, uploaded, frameW, frameH, ratio, frameTitle, `来自视频「${node.data.title}」的${label}`, label);
       if (!op.writable()) return;
-      const newId = addNode('image', pos, {
-        title: frameTitle,
-        executionMode: 'manual',
-        prompt: framePrompt,
-        params: {
-          is_uploaded: true,
-          source: 'video_frame',
-          ...(ratio ? { ratio } : {}),
-        },
-        output: {
-          asset_id: uploaded.id,
-          url: uploaded.url,
-          thumbnail_url: uploaded.thumbnail_url,
-          mime_type: file.type || 'image/png',
-          source: 'upload',
-          is_uploaded: true,
-          ...(frameW > 0 && frameH > 0 ? { width: frameW, height: frameH } : {}),
-          ...(ratio ? { ratio } : {}),
-          active_version: 1,
-          versions: [
-            {
-              version: 1,
-              prompt: framePrompt,
-              created_at: new Date().toISOString(),
-              url: uploaded.url,
-              thumbnail_url: uploaded.thumbnail_url,
-              mime_type: file.type || 'image/png',
-              source: 'upload',
-              is_uploaded: true,
-              ...(frameW > 0 && frameH > 0 ? { width: frameW, height: frameH } : {}),
-              ...(ratio ? { ratio } : {}),
-            },
-          ],
-        },
-      });
+      const newId = addNode('image', placement.position, placement.patch);
       if (!newId) throw new Error('未能创建抓拍节点，请核对画布编辑权限');
       await connectDerivedProvenanceEdge(node.id, newId);
       if (!op.current()) return;
@@ -891,9 +853,13 @@ export function FullscreenMediaModal() {
   };
 
   const handleSetMainVersion = async (verNum: number) => {
-    if (!canEditActiveCanvas) return;
+    if (!canPromote || verNum === primaryVersion) return;
+    const downstream = useCanvasStore.getState().edges.filter((edge) => edge.source === node.id).length;
+    if (!window.confirm(`将 v${verNum} 设为主版本？后续引用会使用该版本。当前有 ${downstream} 条下游连线，已有成品不会重新生成。`)) return;
     pendingSeekRestoreRef.current = null;
     if (await switchNodeActiveVersion(node.id, verNum)) {
+      const rt = useRuntimeStore.getState();
+      if (rt.fullscreenNodeId === node.id && rt.fullscreenPreviewVersion === previewVersion) openFullscreenNode(node.id, false);
       showToast(`已将 v${verNum} 设为当前节点主版本`, 'success');
     }
   };
@@ -979,7 +945,7 @@ export function FullscreenMediaModal() {
     : 'bg-[#0b0c0f] [color-scheme:dark]';
 
   const hasUpperDockRow = versions.length > 1 || (canEditActiveCanvas && editMode);
-  const hasLowerDockRow = Boolean(node.data.prompt) || canEditActiveCanvas;
+  const hasLowerDockRow = Boolean(displayedPrompt) || canEditActiveCanvas;
   const hasBottomDock = hasUpperDockRow || hasLowerDockRow;
 
   return createPortal(
@@ -1258,9 +1224,9 @@ export function FullscreenMediaModal() {
                   </div>
                 </div>
 
-                {canEditActiveCanvas && (
+                {canPromote && (
                   <div className="flex items-center gap-2">
-                    {leftVerObj && leftVerObj.version !== activeVerNum && (
+                    {leftVerObj && leftVerObj.version !== primaryVersion && (
                       <Button
                         variant="secondary"
                         size="sm"
@@ -1270,7 +1236,7 @@ export function FullscreenMediaModal() {
                         将左图 v{leftVerObj.version} 设为主版本
                       </Button>
                     )}
-                    {rightVerObj && rightVerObj.version !== activeVerNum && (
+                    {rightVerObj && rightVerObj.version !== primaryVersion && (
                       <Button
                         variant="secondary"
                         size="sm"
@@ -1296,7 +1262,7 @@ export function FullscreenMediaModal() {
                 ).map((item, idx) => {
                   const vNum = item.ver?.version ?? (idx === 0 ? leftVerNum : rightVerNum);
                   const isMain = vNum === primaryVersion;
-                  const promptStr = (item.ver?.prompt || node.data.prompt || '').trim();
+                  const promptStr = (item.ver?.prompt || '').trim();
                   return (
                     <div
                       key={`${item.side}_${vNum}`}
@@ -1318,7 +1284,7 @@ export function FullscreenMediaModal() {
                             <Check className="h-3 w-3" />
                             <span>当前主版本</span>
                           </Badge>
-                        ) : canEditActiveCanvas ? (
+                        ) : canPromote ? (
                           <Button
                             variant="secondary"
                             size="sm"
@@ -1375,7 +1341,7 @@ export function FullscreenMediaModal() {
                 ).map((item, idx) => {
                   const vNum = item.ver?.version ?? (idx === 0 ? leftVerNum : rightVerNum);
                   const isMain = vNum === primaryVersion;
-                  const promptStr = (item.ver?.prompt || node.data.prompt || '').trim();
+                  const promptStr = (item.ver?.prompt || '').trim();
                   const realVid = isVideoResource(
                     item.url,
                     item.ver?.mime_type ?? node.data.output?.mime_type,
@@ -1397,7 +1363,7 @@ export function FullscreenMediaModal() {
                             <Check className="h-3 w-3" />
                             <span>当前主版本</span>
                           </Badge>
-                        ) : canEditActiveCanvas ? (
+                        ) : canPromote ? (
                           <Button
                             variant="secondary"
                             size="sm"
@@ -1693,9 +1659,9 @@ export function FullscreenMediaModal() {
                     快进 10s
                   </Button>
                 </div>
-                {node.data.prompt && (
+                {displayedPrompt && (
                   <p className="text-center text-[12px] leading-relaxed text-fg-muted">
-                    文稿：{node.data.prompt}
+                    文稿：{displayedPrompt}
                   </p>
                 )}
               </div>
@@ -1737,14 +1703,18 @@ export function FullscreenMediaModal() {
                         active={v.version === activeVerNum}
                         onClick={() => {
                           pendingSeekRestoreRef.current = null;
-                          if (canEditActiveCanvas) void switchNodeActiveVersion(node.id, v.version);
-                          else openFullscreenNode(node.id, false, v.version);
+                          setCompareOpen(false);
+                          openFullscreenNode(node.id, false, v.version === primaryVersion ? undefined : v.version);
                         }}
                         className="tabular-nums"
                       >
-                        v{v.version}
+                        {v.version === primaryVersion ? '主版' : '预览'} v{v.version}
                       </Chip>
                     ))}
+                    {canPromote && previewVersion != null && previewVersion !== primaryVersion &&
+                      versions.some((v) => v.version === previewVersion) && (
+                      <Chip onClick={() => void handleSetMainVersion(previewVersion)}>将 v{previewVersion} 设为主版</Chip>
+                    )}
                   </div>
                 )}
 
@@ -1888,7 +1858,7 @@ export function FullscreenMediaModal() {
             {/* Lower Row: Copy Prompt + Agent Follow-up Input + Warm-Amber Send Button */}
             {hasLowerDockRow && (
               <div className="flex items-center gap-2">
-                {node.data.prompt && (
+                {displayedPrompt && (
                   <button
                     type="button"
                     onClick={async () => {
@@ -1896,7 +1866,7 @@ export function FullscreenMediaModal() {
                         if (!navigator.clipboard?.writeText) {
                           throw new Error('Clipboard unavailable');
                         }
-                        await navigator.clipboard.writeText(node.data.prompt);
+                        await navigator.clipboard.writeText(displayedPrompt);
                         setCopied(true);
                         window.setTimeout(() => setCopied(false), 1400);
                       } catch {
@@ -1913,7 +1883,7 @@ export function FullscreenMediaModal() {
                     ) : (
                       <Copy className="h-3.5 w-3.5 shrink-0" />
                     )}
-                    <span className="truncate">{copied ? '已复制提示词' : node.data.prompt}</span>
+                    <span className="truncate">{copied ? '已复制提示词' : displayedPrompt}</span>
                   </button>
                 )}
 

@@ -1,3 +1,4 @@
+import { assetDescription, assetEntries } from '@/lib/mediaFacts';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -513,7 +514,6 @@ export function AssetLibraryDrawer({
   const activeTab = useRuntimeStore((s) => s.libraryTab);
   const libraryRefreshTicks = useRuntimeStore((s) => s.libraryRefreshTicks);
   const openLibraryDrawer = useRuntimeStore((s) => s.openLibraryDrawer);
-  const setNodeRuntime = useRuntimeStore((s) => s.setNodeRuntime);
   const setComposerBanner = useRuntimeStore((s) => s.setComposerBanner);
   const showToast = useRuntimeStore((s) => s.showToast);
   const composerStyleRefs = useRuntimeStore((s) => s.composerStyleRefs);
@@ -528,7 +528,7 @@ export function AssetLibraryDrawer({
   const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
   const productionBible = useCanvasStore((s) => s.canvasSettings?.production_bible);
   const updateCanvasSettings = useCanvasStore((s) => s.updateCanvasSettings);
-  const addNode = useCanvasStore((s) => s.addNode);
+  const insertAssets = useCanvasStore((s) => s.insertAssets);
   const applyWorkflowTemplate = useCanvasStore((s) => s.applyWorkflowTemplate);
 
   const isAuthenticated = useAuthStore((s) => Boolean(s.token && s.user));
@@ -1097,6 +1097,7 @@ export function AssetLibraryDrawer({
     tpl.space_type !== 'public' &&
     Boolean(tpl.user_id && currentUserId && tpl.user_id === currentUserId);
 
+  const aliasCounts = useMemo(() => assetEntries(assets), [assets]);
   const selectableAssetIds = useMemo(() => assets.map((a) => a.id), [assets]);
 
   const selectableTemplateIds = useMemo(
@@ -1176,50 +1177,12 @@ export function AssetLibraryDrawer({
 
   if (!drawerPresence.mounted || typeof document === 'undefined') return null;
 
-  const insertAssetOntoCanvas = (item: AssetItem, offset = { dx: 0, dy: 0 }) => {
+  const insertAssetOntoCanvas = (item: AssetItem) => {
     if (!canEditActiveCanvas) {
       showToast('当前画布为只读浏览模式，申请编辑权限后可添加素材到画布', 'warning');
       return;
     }
-    const mod: NodeModality =
-      item.media_type === 'video'
-        ? 'video'
-        : item.media_type === 'audio'
-          ? 'audio'
-          : item.media_type === 'text'
-            ? 'text'
-            : 'image';
-    const center = getViewportCenter();
-    const nid = addNode(
-      mod,
-      { x: center.x + offset.dx, y: center.y + offset.dy },
-      {
-        title: item.title || '复用素材',
-        executionMode: 'manual',
-        prompt: item.prompt || '',
-        output: {
-          asset_id: item.id,
-          text: item.text || undefined,
-          url: item.url,
-          thumbnail_url: item.thumbnail_url || item.url,
-          ...(item.mime_type ? { mime_type: item.mime_type } : {}),
-          active_version: 1,
-          versions: [
-            {
-              version: 1,
-              prompt: item.prompt || item.title,
-              created_at: new Date().toISOString(),
-              text: item.text || undefined,
-              url: item.url,
-              thumbnail_url: item.thumbnail_url || item.url,
-              ...(item.mime_type ? { mime_type: item.mime_type } : {}),
-            },
-          ],
-        },
-      },
-    );
-    if (!nid) return;
-    setNodeRuntime(nid, { status: 'done', progress: 100 });
+    insertAssets([item], getViewportCenter());
   };
 
   const handleBatchApplyToCanvas = () => {
@@ -1229,12 +1192,7 @@ export function AssetLibraryDrawer({
     }
     const picked = assets.filter((a) => selectedAssetIds.includes(a.id));
     if (picked.length === 0) return;
-    picked.forEach((it, idx) => {
-      insertAssetOntoCanvas(it, {
-        dx: (idx % 3) * 290,
-        dy: Math.floor(idx / 3) * 260,
-      });
-    });
+    if (!insertAssets(picked, getViewportCenter()).length) return;
     setMultiSelectMode(false);
     setSelectedAssetIds([]);
     setComposerBanner({
@@ -2779,7 +2737,23 @@ export function AssetLibraryDrawer({
                     />
                     <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-fg">
                       {ast.title}
+                      <small className="block truncate text-[10px] font-normal text-fg-muted"
+                        title={assetDescription(ast, aliasCounts.get(ast.url))}>
+                        {assetDescription(ast, aliasCounts.get(ast.url))}
+                      </small>
                     </span>
+                    {ast.canvas_id === activeCanvasId && ast.source_node_id && <button type="button"
+                      className="shrink-0 text-[11px] text-accent" title="定位画布上的来源节点"
+                      onClick={e => {
+                        e.stopPropagation();
+                        const id = ast.source_node_id!;
+                        if (!useCanvasStore.getState().nodes.some(n => n.id === id)) {
+                          useRuntimeStore.getState().showToast('来源节点已移除，仍可使用素材副本', 'info');
+                          return;
+                        }
+                        setAssetDrawerOpen(false);
+                        useRuntimeStore.getState().requestViewportFocus({ nodeIds: [id], highlight: true, ts: Date.now() });
+                      }}>来源</button>}
                   </div>
 
                   {activeTab === 'assets' && !multiSelectMode && (

@@ -3,7 +3,7 @@ import {
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
   memo,
-  useRef,
+  useRef, useState, useEffect,
 } from 'react';
 import { Pause, Play, Volume2, VolumeX } from 'lucide-react';
 import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
@@ -46,14 +46,36 @@ export const AudioPlaybackScrubber = memo(function AudioPlaybackScrubber({
   const waveformRef = useRef<HTMLDivElement | null>(null);
   const isScrubbingRef = useRef(false);
 
-  const effectiveDuration = storeDuration > 0 ? storeDuration : metaDuration;
+  const [probe, setProbe] = useState<{ url: string; duration: number }>();
+  const [attempt, retry] = useState(0);
+  const probed = probe?.url === audioUrl ? probe.duration : undefined;
+  const effectiveDuration = storeDuration || metaDuration || probed || 0;
+  useEffect(() => {
+    const host = waveformRef.current;
+    if (!host || !audioUrl || metaDuration > 0 || storeDuration > 0 || isBusy) return;
+    const audio = document.createElement('audio');
+    audio.preload = 'metadata';
+    audio.onloadedmetadata = () => setProbe({ url: audioUrl, duration: Number.isFinite(audio.duration) ? audio.duration : 0 });
+    audio.onerror = () => setProbe({ url: audioUrl, duration: 0 });
+    const observer = typeof IntersectionObserver === 'undefined' ? null : new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) {
+        observer?.disconnect();
+        audio.src = audioUrl;
+      }
+    });
+    if (observer) observer.observe(host); else audio.src = audioUrl;
+    return () => {
+      observer?.disconnect(); audio.onloadedmetadata = audio.onerror = null;
+      audio.removeAttribute('src'); audio.load();
+    };
+  }, [audioUrl, metaDuration, storeDuration, isBusy, attempt]);
   const playbackRatio =
     effectiveDuration > 0 ? Math.min(1, Math.max(0, currentTime / effectiveDuration)) : 0;
 
   const handleTogglePlay = (e: ReactMouseEvent<HTMLButtonElement>) => {
     e.stopPropagation();
     if (!audioUrl) return;
-    useAudioPlaybackStore.getState().toggle(nodeId, audioUrl, metaDuration);
+    useAudioPlaybackStore.getState().toggle(nodeId, audioUrl, effectiveDuration);
   };
 
   const seekWaveformAtClientX = (clientX: number) => {
@@ -61,7 +83,7 @@ export const AudioPlaybackScrubber = memo(function AudioPlaybackScrubber({
     if (!box || box.width <= 0) return;
     const st = useAudioPlaybackStore.getState();
     const isSame = st.activeNodeId === nodeId && st.activeUrl === audioUrl;
-    const effDur = isSame && st.duration > 0 ? st.duration : metaDuration;
+    const effDur = isSame && st.duration > 0 ? st.duration : effectiveDuration;
     if (effDur <= 0) return;
     const r = Math.min(1, Math.max(0, (clientX - box.left) / box.width));
     const nextTime = r * effDur;
@@ -159,11 +181,11 @@ export const AudioPlaybackScrubber = memo(function AudioPlaybackScrubber({
             if (e.key === ' ' || e.code === 'Space') {
               e.preventDefault();
               e.stopPropagation();
-              st.toggle(nodeId, audioUrl, metaDuration);
+              st.toggle(nodeId, audioUrl, effectiveDuration);
               return;
             }
             const isSame = st.activeNodeId === nodeId && st.activeUrl === audioUrl;
-            const effDur = isSame && st.duration > 0 ? st.duration : metaDuration;
+            const effDur = isSame && st.duration > 0 ? st.duration : effectiveDuration;
             if (effDur <= 0) return;
             const baseTime = isSame ? st.currentTime : 0;
             if (e.key === 'ArrowRight') {
@@ -212,7 +234,10 @@ export const AudioPlaybackScrubber = memo(function AudioPlaybackScrubber({
       {/* Bottom Metadata & Controls Row */}
       <div className="nodrag flex items-center justify-between gap-2 border-t border-line pt-2">
         <span className="tabular-nums text-[11px] text-fg-muted select-none">
-          {formatAudioTime(currentTime)} / {formatAudioTime(effectiveDuration)}
+          {effectiveDuration > 0 ? `${formatAudioTime(currentTime)} / ${formatAudioTime(effectiveDuration)}` :
+            probed === 0 ? <button type="button" className="nodrag text-accent" onClick={(e) => {
+              e.stopPropagation(); setProbe(undefined); retry((n) => n + 1);
+            }}>重新读取时长</button> : '读取时长中…'}
         </span>
 
         <div className="flex items-center gap-1">

@@ -193,6 +193,7 @@ export interface CanvasStoreState {
   ) => void;
   loadNodeVersions: (nodeId: string) => Promise<NodeVersionItem[]>;
 
+  insertAssets: (items: import('@/types/canvas').AssetItem[], center: { x: number; y: number }) => string[];
   addNode: (
     modality: NodeModality,
     position?: { x: number; y: number },

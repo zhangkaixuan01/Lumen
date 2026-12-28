@@ -1,3 +1,4 @@
+import type { TimelineTarget } from '@/lib/timelineTarget';
 import type { RuntimeSnapshotResponse } from '@/lib/api';
 import type { TimelineRenderJob } from '@/api/timeline';
 import {
@@ -37,6 +38,7 @@ export interface RefPickSession {
   allowedModalities: NodeModality[];
   selectedSourceIds: string[];
   frameSlot?: 'first' | 'last';
+  frameRatio?: string;
   maxSelect?: number;
   slotLabel?: string;
   onConfirmIds?: (selectedIds: string[]) => void;
@@ -166,6 +168,7 @@ export type ImageStudioTool =
   | 'outpaint';
 
 export interface ComposerThreadDraftEntry {
+  timelineTarget?: TimelineTarget;
   draft: string;
   refNodeIds: string[];
   mentionLinkedNodeIds: string[];
@@ -274,6 +277,7 @@ export interface RuntimeStoreState {
   // Shared draft & explicit node refs across Bottom Command Bar and Right Agent Panel (isolated per thread)
   activeComposerThreadId: string;
   composerDraftByThread: Record<string, ComposerThreadDraftEntry>;
+  timelineTarget?: TimelineTarget;
   composerDraft: string;
   composerRefNodeIds: string[];
   composerMentionLinkedNodeIds: string[];
@@ -500,6 +504,7 @@ export interface RuntimeStoreState {
     allowedModalities: NodeModality[];
     initialSelectedIds: string[];
     frameSlot?: 'first' | 'last';
+    frameRatio?: string;
     maxSelect?: number;
     slotLabel?: string;
     onConfirmIds?: (selectedIds: string[]) => void;

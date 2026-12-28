@@ -74,6 +74,8 @@ export function DraftCleanupToolbarButton() {
   const localEditingNodeId = useRuntimeStore((s) => s.localEditingNodeId);
   const editingCollabLabelByNodeId = useRuntimeStore((s) => s.editingCollabLabelByNodeId);
   const composerRefNodeIds = useRuntimeStore((s) => s.composerRefNodeIds);
+  const activeComposerThreadId = useRuntimeStore(s => s.activeComposerThreadId);
+  const composerDraftByThread = useRuntimeStore(s => s.composerDraftByThread);
   const composerMentionLinkedNodeIds = useRuntimeStore((s) => s.composerMentionLinkedNodeIds);
   const tier = usePreferencesStore((s) => s.mediaQualityTier);
 
@@ -85,6 +87,7 @@ export function DraftCleanupToolbarButton() {
 
   const [open, setOpen] = useState(false);
   const [selection, setSelection] = useState<DraftCandidate[]>([]);
+  const [works, setWorks] = useState(false);
   const [review, setReview] = useState<ReturnType<typeof previewDraftRemoval> | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
 
@@ -94,13 +97,13 @@ export function DraftCleanupToolbarButton() {
       useCanvasStore.getState(),
       {
         nodeRuntime, awaitingApprovalNodeIds, providerStatus, localEditingNodeId,
-        editingCollabLabelByNodeId, composerRefNodeIds, composerMentionLinkedNodeIds,
+        editingCollabLabelByNodeId, composerRefNodeIds, composerMentionLinkedNodeIds, composerDraftByThread, activeComposerThreadId,
       },
       tier,
     );
   }, [
     awaitingApprovalNodeIds, graphMetaVersion, nodeRuntime, providerStatus, tier, comments,
-    localEditingNodeId, editingCollabLabelByNodeId, composerRefNodeIds, composerMentionLinkedNodeIds,
+    localEditingNodeId, editingCollabLabelByNodeId, composerRefNodeIds, composerMentionLinkedNodeIds, composerDraftByThread, activeComposerThreadId,
   ]);
 
   useEscapeLayer(
@@ -146,6 +149,7 @@ export function DraftCleanupToolbarButton() {
       return;
     }
     setRuntimeHoveredDraftNodeIds([]);
+    setWorks(candidates.every((c) => c.reason === 'orphan'));
     setSelection(candidates.filter((c) => c.reason === 'empty'));
     setOpen(true);
   };
@@ -154,9 +158,12 @@ export function DraftCleanupToolbarButton() {
     return null;
   }
 
-  const selected = selectedDrafts(candidates, selection);
+  const hasWorks = candidates.some(item => item.reason === 'orphan');
+  const showingWorks = works && hasWorks;
+  const visible = candidates.filter((item) => (item.reason === 'orphan') === showingWorks);
+  const selected = selectedDrafts(visible, selection);
   const selectedIds = new Set(selected.map((item) => item.id));
-  const allSelected = candidates.length > 0 && selected.length === candidates.length;
+  const allSelected = visible.length > 0 && selected.length === visible.length;
 
   const handleToggleItem = (item: DraftCandidate) => {
     setSelection(selectedIds.has(item.id)
@@ -193,7 +200,7 @@ export function DraftCleanupToolbarButton() {
     setSelection([]);
     void deletion.then((deleted) => {
       if (deleted && useCanvasStore.getState().activeCanvasId === activeCanvasId) {
-        showToast(`已清理 ${current.length} 个草稿（可按 Ctrl+Z 撤销）`, 'success');
+        showToast(`已清理 ${current.length} 个${showingWorks ? '未引用作品' : '草稿'}（可按 Ctrl+Z 撤销）`, 'success');
       }
     });
   };
@@ -255,11 +262,11 @@ export function DraftCleanupToolbarButton() {
               </span>
             </div>
             <div className="flex items-center gap-1">
-              {candidates.length > 0 && (
+              {visible.length > 0 && (
                 <button
                   type="button"
                   onClick={() =>
-                    setSelection(allSelected ? [] : candidates)
+                    setSelection(allSelected ? [] : visible)
                   }
                   className="rounded-[6px] px-1.5 py-0.5 text-[11px] text-fg-muted transition-colors hover:bg-control hover:text-fg cursor-pointer"
                 >
@@ -280,9 +287,20 @@ export function DraftCleanupToolbarButton() {
             </div>
           </div>
 
-          {candidates.length === 0 ? (
+          {hasWorks && (
+            <div className="mb-2 flex gap-1 rounded-lg bg-control p-1">
+              {[false, true].map((showWorks) => (
+                <button type="button" key={String(showWorks)} aria-pressed={showingWorks === showWorks}
+                  className="flex-1 rounded-md px-1 py-1 aria-pressed:bg-elevated aria-pressed:shadow-sm"
+                  onClick={() => { setWorks(showWorks); setSelection([]); setRuntimeHoveredDraftNodeIds([]); }}>
+                  {showWorks ? '未引用作品' : '待处理草稿'} ({candidates.filter((c) => (c.reason === 'orphan') === showWorks).length})
+                </button>
+              ))}
+            </div>
+          )}
+          {visible.length === 0 ? (
             <div className="rounded-[8px] border border-line bg-panel/70 px-3 py-5 text-center text-[12px] text-fg-faint">
-              暂未发现可清理的草稿或未引用节点
+              {hasWorks ? '暂无待处理草稿，未引用作品可单独查看' : '暂未发现可清理的草稿或未引用节点'}
             </div>
           ) : (
             <>
@@ -290,7 +308,7 @@ export function DraftCleanupToolbarButton() {
                 onMouseLeave={() => setRuntimeHoveredDraftNodeIds([])}
                 className="max-h-56 space-y-1 overflow-y-auto pr-0.5"
               >
-                {candidates.map((item) => {
+                {visible.map((item) => {
                   const checked = selectedIds.has(item.id);
                   const ModIcon = getModalityIcon(item.modality);
                   const badgeCls =
@@ -315,7 +333,7 @@ export function DraftCleanupToolbarButton() {
                     >
                       <input
                         type="checkbox"
-                        aria-label={`选择草稿 ${item.title}`}
+                        aria-label={`选择${showingWorks ? '未引用作品' : '草稿'} ${item.title}`}
                         checked={checked}
                         onChange={() => handleToggleItem(item)}
                         className="h-3.5 w-3.5 shrink-0 accent-[var(--lm-accent)] cursor-pointer"
@@ -331,6 +349,12 @@ export function DraftCleanupToolbarButton() {
                         className="min-w-0 flex-1 truncate text-left font-medium text-fg cursor-pointer"
                       >
                         {item.title}
+                        {(showingWorks || item.group) && (
+                          <small className="block truncate text-fg-faint">{[
+                            item.group, item.data.output?.text || item.data.prompt,
+                            item.data.created_at && new Date(item.data.created_at).toLocaleDateString(),
+                          ].filter(Boolean).join(' · ')}</small>
+                        )}
                       </button>
                       <span
                         className={`shrink-0 rounded-[5px] border px-1.5 py-0.5 text-[10px] font-medium ${badgeCls}`}

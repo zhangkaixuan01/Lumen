@@ -7,12 +7,16 @@ export const VIRTUALIZE_ABOVE = 55;
 
 export const MAX_MEDIA_CARD_SIZE = 420;
 
+export function needsMediaInsets({ w, h }: { w: number; h: number }) {
+  return (w === MAX_MEDIA_CARD_SIZE && h === 120) || (h === MAX_MEDIA_CARD_SIZE && w === 160);
+}
+
 export function fitNaturalMediaDims(
   nw: number,
   nh: number,
   fallback = { w: 256, h: 256 },
 ): { w: number; h: number } {
-  if (!nw || !nh) return fallback;
+  if (!(nw > 0 && nh > 0) || !Number.isFinite(nw / nh)) return fallback;
   const aspect = nw / nh;
   const targetArea = 76000;
   let w = Math.sqrt(targetArea * aspect);
@@ -37,7 +41,8 @@ export function fitNaturalMediaDims(
     h = MIN_H;
     w = h * aspect;
   }
-  return { w: Math.round(w), h: Math.round(h) };
+  // The minimum short edge may have pushed a panorama beyond the reserved box.
+  return { w: Math.min(MAX_W, Math.round(w)), h: Math.min(MAX_H, Math.round(h)) };
 }
 
 function initialNodeSize(node: LumenNode) {

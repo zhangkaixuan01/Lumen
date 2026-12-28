@@ -279,6 +279,7 @@ export interface UploadedAssetResponse {
   duration?: number | null;
   resolution?: string | null;
   fps?: number | null;
+  has_audio?: boolean | null;
 }
 
 export interface UploadedNodeOutputInput {
@@ -295,6 +296,7 @@ export interface UploadedNodeOutputInput {
   duration?: number | null;
   resolution?: string | null;
   fps?: number | null;
+  has_audio?: boolean | null;
 }
 
 export interface UploadedNodeOutputPatch {
@@ -310,6 +312,7 @@ export interface UploadedNodeOutputPatch {
   duration?: number;
   resolution?: string;
   fps?: number;
+  has_audio?: boolean;
   ratio?: string;
   active_version: number;
   versions: Array<{
@@ -320,6 +323,7 @@ export interface UploadedNodeOutputPatch {
     width?: number;
     height?: number;
     fps?: number;
+    has_audio?: boolean;
     ratio?: string;
     version: number;
     prompt: string;
@@ -435,6 +439,7 @@ export function buildUploadedNodeOutput(
     ...(duration !== undefined ? { duration } : {}),
     ...(resolution ? { resolution } : {}),
     ...(fps !== undefined ? { fps } : {}),
+    ...(typeof asset.has_audio === 'boolean' ? { has_audio: asset.has_audio } : {}),
     ...(ratio ? { ratio } : {}),
   };
   return {
@@ -537,6 +542,7 @@ export async function uploadAssetFile(
   opts?: {
     /** Only set when importing the file into a concrete canvas node. */
     nodeModality?: 'audio' | 'video' | 'image' | 'text';
+    operation?: '裁剪' | '宫格切分' | '重打光' | '画笔标注' | '调整尺寸' | '视频抓帧';
     spaceType?: SpaceType;
     folder?: string | null;
     teamId?: string | null;
@@ -565,6 +571,7 @@ export async function uploadAssetFile(
         content_type: file.type || '',
         file_size: file.size,
         space_type: opts?.spaceType ?? 'personal',
+        operation: opts?.operation,
         ephemeral: Boolean(opts?.ephemeral),
         canvas_id: opts?.canvasId || undefined,
         ...(opts?.teamId ? { team_id: opts.teamId } : {}),
@@ -616,6 +623,7 @@ export async function uploadAssetFile(
   if (opts?.spaceType) form.append('space_type', opts.spaceType);
   if (opts?.folder) form.append('folder', opts.folder);
   if (opts?.teamId) form.append('team_id', opts.teamId);
+  if (opts?.operation) form.append('operation', opts.operation);
   if (opts?.ephemeral) form.append('ephemeral', 'true');
   if (opts?.canvasId) form.append('canvas_id', opts.canvasId);
   const res = await fetch(`${API_BASE}/assets/upload`, {

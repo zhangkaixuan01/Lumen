@@ -8,7 +8,7 @@ type Canvas = Pick<CanvasStoreState, 'nodes' | 'edges' | 'canvasSettings'>;
 type Runtime = Pick<
   RuntimeStoreState,
   'nodeRuntime' | 'awaitingApprovalNodeIds' | 'providerStatus' | 'localEditingNodeId' |
-  'editingCollabLabelByNodeId' | 'composerRefNodeIds' | 'composerMentionLinkedNodeIds'
+  'editingCollabLabelByNodeId' | 'composerRefNodeIds' | 'composerMentionLinkedNodeIds' | 'composerDraftByThread' | 'activeComposerThreadId'
 >;
 const reasons = ['empty', 'failed', 'skipped', 'planned', 'orphan'] as const;
 type DraftReason = (typeof reasons)[number];
@@ -19,6 +19,7 @@ export interface DraftCandidate {
   modality: MediaNodeData['modality'];
   reason: DraftReason;
   reasonLabel: string;
+  group?: string;
   data: MediaNodeData;
 }
 
@@ -90,6 +91,11 @@ export function collectDraftCandidates(
 ) {
   const { nodeRuntime, awaitingApprovalNodeIds, providerStatus } = runtime;
   const referenced = new Set([...runtime.composerRefNodeIds, ...runtime.composerMentionLinkedNodeIds]);
+  for (const [id, draft] of Object.entries(runtime.composerDraftByThread)) {
+    if (id === runtime.activeComposerThreadId) continue;
+    for (const id of draft.refNodeIds) referenced.add(id);
+    for (const id of draft.mentionLinkedNodeIds) referenced.add(id);
+  }
   const media = nodes.filter((n): n is LumenMediaNode => n.type === 'mediaNode');
   const visible = media.filter((n) => !n.hidden);
   const incoming = new Map<string, string[]>();
@@ -105,10 +111,15 @@ export function collectDraftCandidates(
   // The referenced nodes may not be connected by a visible canvas edge.
   const protectedIds = new Set<string>();
   const stack: string[] = [];
-  const grouped = new Set<string>();
+  const grouped = new Map<string, string>();
+  const groups = new Map<string, string>();
   for (const n of nodes) {
     if (n.type === 'groupNode') {
-      for (const id of n.data.memberNodeIds ?? []) grouped.add(id);
+      groups.set(n.id, n.data.title);
+      for (const id of n.data.memberNodeIds ?? []) {
+        grouped.set(id, n.data.title);
+        if (referenced.has(n.id)) referenced.add(id);
+      }
       continue;
     }
     const output = n.data.output as Record<string, unknown> | undefined;
@@ -141,7 +152,7 @@ export function collectDraftCandidates(
     const rt = nodeRuntime[id];
     const out = data.output;
     if (
-      protectedIds.has(id) || commented.has(id) || referenced.has(id) ||
+      protectedIds.has(id) || commented.has(id) || referenced.has(id) || (n.parentId && referenced.has(n.parentId)) ||
       runtime.localEditingNodeId === id || runtime.editingCollabLabelByNodeId[id] ||
       data.locked || data.pinColors?.length || data.pinColor ||
       data.params?.is_uploaded || data.params?.source === 'upload' || out?.is_uploaded || out?.source === 'upload' ||
@@ -152,7 +163,9 @@ export function collectDraftCandidates(
     const { modality } = data;
     const title = data.title || '未命名节点';
     const add = (reason: DraftReason, reasonLabel: string) =>
-      candidates.push({ id, data, title, modality, reason, reasonLabel });
+      candidates.push({ id, data, title, modality, reason, reasonLabel,
+        group: (n.parentId && groups.get(n.parentId)) || grouped.get(id),
+      });
     const parents = incoming.get(id) ?? [];
     const hasOutput = Boolean(
       out?.url || out?.thumbnail_url || out?.asset_id ||

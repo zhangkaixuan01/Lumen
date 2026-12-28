@@ -18,7 +18,16 @@ export type NodeStatus =
 
 export type ExecutionMode = 'manual' | 'agent';
 
-export interface NodeVersionItem {
+export interface MediaFacts {
+  purpose?: string;
+  has_audio?: boolean;
+  fps?: number;
+  operation?: string;
+  origin_node_id?: string;
+  origin_version?: number;
+}
+
+export interface NodeVersionItem extends MediaFacts {
   asset_id?: string;
   generation_provider?: string;
   fps?: number;
@@ -71,10 +80,12 @@ export interface MediaNodeData extends Record<string, unknown> {
    * Only present on 成片工程 / timeline draft nodes; versions' snapshots stay server-side.
    */
   timelineSpec?: Record<string, unknown> | null;
-  output?: {
+  output?: MediaFacts & {
     asset_id?: string;
+    prompt?: string;
     text?: string;
     transcript?: string;
+    subtitle_srt?: string;
     reasoning?: string;
     url?: string;
     thumbnail_url?: string;
@@ -174,7 +185,16 @@ export interface FolderItem {
   updated_at: string;
 }
 
-export interface AssetItem {
+export interface AssetItem extends MediaFacts {
+  width?: number;
+  height?: number;
+  duration?: number;
+  resolution?: string;
+  model_id?: string;
+  source?: string;
+  track_type?: string;
+  entry_kind?: 'upload' | 'snapshot' | 'derived' | 'generated' | 'copy';
+  source_node_id?: string;
   id: string;
   canvas_id?: string | null;
   media_type: string;

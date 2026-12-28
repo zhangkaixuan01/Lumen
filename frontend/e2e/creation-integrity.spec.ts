@@ -505,3 +505,312 @@ test('share dialog identifies the canvas, team, and actual edit permission befor
   expect(response.request().postDataJSON()).toMatchObject({ expected_titles: { [id]: 'Review' }, target_team_id: team.id });
   expect(await (await request.get(route, { headers })).json()).toMatchObject({ space_type: 'team', team_id: team.id });
 });
+
+test('media review keeps a preview local until main-version confirmation', async ({ page, request }) => {
+  const { go, create, card } = await seed(page, request);
+  const img = await page.screenshot();
+  await page.route('**/sample-*.png', r => r.fulfill({ body: img, contentType: 'image/png' }));
+  const versions = [1, 2].map(version => ({ id: 'img' + version, version, url: '/sample-' + version + '.png',
+    width: 1440, height: 900, mime_type: 'image/png', prompt: '试稿' + version }));
+  const item = await create({ node_type: 'image', title: '山林',
+    output: { ...versions[1], active_version: 2, active_version_id: 'img2', versions } });
+  await go();
+  await card(item.id).click();
+  const open = page.getByRole('button', { name: '全屏查看', exact: true });
+  await open.click({ timeout: 5000 });
+  const dialog = page.getByRole('dialog', { name: /全屏审片/ });
+  await dialog.getByText('滑块对比', { exact: true }).click();
+  await dialog.getByTitle('左右互换对比版本').click();
+  await expect(dialog.getByText('下载 v1', { exact: true })).toBeVisible();
+  await expect(dialog.getByText('拆分 v1 为新节点', { exact: true })).toBeVisible();
+  await expect(dialog.getByTitle('点击复制提示词')).toHaveText('试稿1');
+  await expect(dialog.getByText('打开工坊', { exact: true })).toHaveCount(0);
+  await dialog.getByText('并排对比', { exact: true }).click();
+  await expect(dialog.getByText('当前主版本')).toHaveCount(1);
+  await dialog.getByText('单画面', { exact: true }).click();
+  await expect(dialog.getByText('打开工坊', { exact: true })).toBeVisible();
+  await dialog.getByText('预览 v1', { exact: true }).click({ timeout: 5000 });
+  await expect(dialog.getByText('下载 v1', { exact: true })).toBeVisible();
+  page.once('dialog', d => d.dismiss());
+  await dialog.getByText('将 v1 设为主版').click();
+  await expect(dialog.getByText('主版 v2')).toBeVisible();
+  page.once('dialog', d => d.accept());
+  await dialog.getByText('将 v1 设为主版').click();
+  await expect(dialog.getByText('主版 v1')).toBeVisible();
+  await page.reload();
+  await card(item.id).click();
+  await open.click();
+  await expect(dialog.getByText('主版 v1')).toBeVisible();
+});
+
+test('media review provides unbound-name recovery without mistaking email for a reference', async ({ page, request }) => {
+  const { go, create } = await seed(page, request);
+  await create({ title: '车站', output: { text: '广播词' } });
+  await go();
+  const input = page.getByPlaceholder(/继续描述，输入/);
+  await input.fill('a+b@mail.com');
+  await expect(page.getByText(/未绑定.*将按文字发送/)).toHaveCount(0);
+  await input.fill('a+b@mail.com  润色 @mail.com');
+  await expect(page.getByText(/@mail\.com 未绑定/).first()).toBeVisible();
+  await page.getByRole('button', { name: '搜索绑定' }).click();
+  await page.getByRole('button', { name: '车站', exact: true }).click({ timeout: 5000 });
+  await expect(input).toHaveValue(/^a\+b@mail\.com  润色 @车站/);
+  await expect(page.getByText(/@mail\.com 未绑定/)).toHaveCount(0);
+  await expect(page.locator('summary').filter({ hasText: '引用 车站' }).first()).toBeVisible();
+});
+
+test('media review allows a same-source choice before loading the timeline', async ({ page, request }) => {
+  const { go, create } = await seed(page, request);
+  const base = await create({ title: '母片', node_type: 'video', output: { url: '/base.mp4', duration: 4.5 } });
+  await create({ title: '修剪版', node_type: 'video', position_x: 720, output: {
+    url: '/trim.mp4', duration: 4.08, operation: '视频修剪', origin_node_id: base.id } });
+  await go();
+  await page.getByTitle(/分镜剪辑台 · 多轨/).click({ timeout: 5000 });
+  await expect(page.getByText('确认入剪镜头')).toBeVisible();
+  await expect(page.getByText('使用 1 段')).toBeVisible();
+  await page.getByRole('checkbox', { name: /母片/ }).check();
+  await page.getByText('使用 2 段').click();
+  await expect(page.getByText('确认入剪镜头')).toHaveCount(0);
+  await expect(page.getByText('交付记录', { exact: false }).first()).toBeVisible();
+});
+
+test('media review opens a printable sheet and downloads a document in the same page', async ({ page, request }) => {
+  const { go, create } = await seed(page, request);
+  const img = await page.screenshot();
+  await page.route('**/sample.png', r => r.fulfill({ body: img, contentType: 'image/png' }));
+  await create({ node_type: 'image', title: '分镜一', output: { url: '/sample.png', width: 1440, height: 900 } });
+  await go();
+  await page.getByTitle(/分镜剪辑台 · 多轨/).click({ timeout: 5000 });
+  await page.getByRole('button', { name: '分镜脚本 PDF' }).click({ timeout: 5000 });
+  await expect(page.frameLocator('iframe[title="分镜脚本打印页"]').locator('body')).toContainText('分镜一');
+  const download = page.waitForEvent('download');
+  await page.getByRole('button', { name: '下载文稿' }).click();
+  expect((await download).suggestedFilename()).toMatch(/\.md$/);
+  await page.getByText('返回工程', { exact: true }).click();
+  await expect(page.getByRole('dialog', { name: /Timeline Studio/ })).toBeVisible();
+});
+
+test('media review restores purpose text and speaker across sound effect and music edits', async ({ page, request }) => {
+  const { go, create, card } = await seed(page, request);
+  const a = await create({ node_type: 'audio', title: '语音稿', status: 'idle',
+    config: { model: 'volcengine:doubao-seed-audio-1-5-261128', prompt: '一段对白',
+      params: { purpose: 'voice', voice_id: 'zh_female_warm', speed_ratio: 1.2 } } });
+  await go();
+  await card(a.id).click();
+  const switchTask = async (label: string) => {
+    await page.getByTitle('切换音频任务类型').click({ timeout: 5000 });
+    const saved = page.waitForRequest(r => r.method() === 'PATCH' && r.url().endsWith('/nodes/' + a.id) &&
+      r.postDataJSON().config?.params?.purpose, { timeout: 5000 });
+    await page.getByRole('button', { name: new RegExp('^' + label + '\\s') }).first().click({ timeout: 5000 });
+    return (await saved).postDataJSON().config;
+  };
+  const fx = await switchTask('音效');
+  expect(fx.prompt).toBe('');
+  expect(fx.params.voice_id).toBeUndefined();
+  expect((await switchTask('音乐')).prompt).toBe('');
+  const voice = await switchTask('语音');
+  expect(voice.prompt).toBe('一段对白');
+  expect(voice.params).toMatchObject({ purpose: 'voice', voice_id: 'zh_female_warm', speed_ratio: 1.2 });
+});
+
+test('media review selects a named frame and returns to the video with the manual ratio intact', async ({ page, request }) => {
+  const { go, create, card } = await seed(page, request);
+  const img = await page.screenshot();
+  await page.route('**/frame.png', r => r.fulfill({ body: img, contentType: 'image/png' }));
+  await create({ node_type: 'image', title: '候选风景', position_x: 800,
+    output: { url: '/frame.png', width: 1920, height: 1080, active_version: 2,
+      versions: [{ version: 2, url: '/frame.png', width: 1920, height: 1080 }] } });
+  const target = await create({ node_type: 'video', title: '首帧测试', status: 'idle',
+    config: { model: 'volcengine:doubao-seedance-2-5-260628', params: { video_mode: 'first_last', ratio: '9:16' } } });
+  await go();
+  const video = card(target.id);
+  await video.click();
+  const before = await video.boundingBox();
+  await page.getByTitle('从画布选择图片作为首帧').click({ timeout: 5000 });
+  await page.getByLabel('搜索首尾帧图片').fill('风景');
+  await page.getByRole('button', { name: '候选风景 · v2', exact: true }).click();
+  await page.getByRole('button', { name: '定位', exact: true }).click();
+  await page.getByRole('button', { name: '完成 (1)' }).click();
+  await expect(page.getByText(/手选 9:16.*首帧 16:9.*可能裁切/)).toBeVisible();
+  await expect.poll(async () => Math.abs((await video.boundingBox())!.x - before!.x)).toBeLessThan(3);
+  await page.getByTitle('移除首帧').click();
+  await expect(page.getByText(/手选 9:16.*绑定后/)).toBeVisible();
+});
+
+test('media review passes only the selected shot into a saved edit and removes the target without changing free text', async ({ page, request }) => {
+  const { go, create, card } = await seed(page, request);
+  const img = await page.screenshot();
+  await page.route('**/test-shot-*.png', r => r.fulfill({ body: img, contentType: 'image/png' }));
+  const make = (position: number, title: string) => create({ node_type: 'image', title, position_x: position,
+    output: { url: '/test-shot-' + position + '.png', width: 1440, height: 900 } });
+  const selected = await make(50, '第一镜');
+  await make(610, '未选择的风景');
+  await go();
+  await card(selected.id).click();
+  await page.getByTitle(/分镜剪辑台 · 多轨/).click();
+  await expect(page.getByText('入剪清单 · 1 段')).toBeVisible();
+  await page.getByRole('button', { name: 'AI 协助精剪' }).click();
+  const target = page.locator('summary').filter({ hasText: '精剪目标' }).first();
+  await expect(target).toContainText('播放头');
+  await expect(target).not.toContainText('选区提示');
+  const input = page.getByPlaceholder(/继续描述，输入/);
+  await input.fill('缩短到两秒');
+  await page.reload();
+  await expect(target).toContainText('播放头');
+  await page.getByTitle('从本次提问移除').first().click({ timeout: 5000 });
+  await expect(input).toHaveValue('缩短到两秒');
+  await expect(target).toHaveCount(0);
+});
+
+test('media review shows binding and literal choices while typing in the bottom composer', async ({ page, request }) => {
+  const { go } = await seed(page, request);
+  await go();
+  const panel = page.getByRole('button', { name: 'Agent 面板', exact: true });
+  await expect(panel).toHaveAttribute('aria-pressed', 'true');
+  await panel.click();
+  await expect(panel).toHaveAttribute('aria-pressed', 'false');
+  await page.getByText(/继续描述，输入/).filter({ visible: true }).first().click({ timeout: 5000 });
+  const input = page.locator('textarea:not([data-reception-input]):visible').first();
+  const bar = input.locator('..');
+  await input.fill('场景 @月台');
+  await expect(bar.getByText(/@月台 未绑定/)).toBeVisible();
+  await bar.getByRole('button', { name: '保留原文' }).click();
+  await expect(input).toHaveValue('场景 @月台');
+  await bar.getByRole('button', { name: /重新绑定/ }).click();
+  await bar.getByRole('button', { name: '新建文本节点' }).click();
+  await expect(bar.locator('summary').filter({ hasText: '引用 月台' })).toBeVisible();
+  await expect(page.locator('.react-flow__node')).toHaveCount(1);
+});
+
+test('media review can undo an upload after the server saves but before its reply', async ({ page, request }) => {
+  const { go, create, card, route, headers } = await seed(page, request);
+  const { id } = await create({ node_type: 'image', status: 'idle', title: '导入时序' });
+  await go();
+  const target = card(id);
+  const file = { name: 'delayed.png', mimeType: 'image/png', buffer: await target.screenshot() };
+  let release!: () => void, saved!: () => void;
+  const gate = new Promise<void>(done => { release = done; });
+  const committed = new Promise<void>(done => { saved = done; });
+  await page.route('**/nodes/' + id, async r => {
+    const request = r.request();
+    if (request.method() !== 'PATCH' || !request.postDataJSON().output?.url) return r.continue();
+    const reply = await r.fetch();
+    saved();
+    await gate;
+    await r.fulfill({ response: reply });
+  });
+  try {
+    await target.locator('input[type="file"]').setInputFiles(file);
+    await committed;
+    const fit = page.getByRole('button', { name: '适应画布', exact: true });
+    await fit.focus();
+    await fit.press('ControlOrMeta+z');
+  } finally { release(); }
+  await expect.poll(async () => (await (await request.get(route, { headers })).json()).nodes[0].output).toEqual({});
+});
+
+test('media review batches library files into free space and restores layout after reload', async ({ page, request }) => {
+  const { go, headers, route, create } = await seed(page, request);
+  const prior = await create({ title: '保留位置', config: { locked: true }, output: { text: '固定' } });
+  const files = new Map<string, [number, number]>();
+  for (const [width, height] of [[640, 360], [320, 568], [128, 502], [960, 125]]) {
+    const buffer = await page.screenshot({ type: 'jpeg', clip: { x: 0, y: 0, width, height } });
+    const upload = await request.post('/api/v1/assets/upload', { headers,
+      multipart: { file: { name: 'card-' + width + '.jpg', mimeType: 'image/jpeg', buffer } } });
+    expect(upload.ok()).toBeTruthy();
+    files.set((await upload.json()).id, [width, height]);
+  }
+  await go();
+  await page.getByRole('button', { name: '素材库 L', exact: true }).click();
+  await expect(page.getByText(/上传文件.*640×360/).first()).toBeVisible({ timeout: 6000 });
+  await page.getByRole('button', { name: '选择多项', exact: true }).click();
+  await page.getByRole('button', { name: '全选', exact: true }).click();
+  await page.getByRole('button', { name: '上画布', exact: true }).click();
+  const readNodes = async () => (await (await request.get(route, { headers })).json()).nodes;
+  await expect.poll(async () => (await readNodes()).length).toBe(5);
+  await page.reload();
+  await expect(page.locator('.react-flow__node')).toHaveCount(5);
+  const nodes = await readNodes();
+  const boxes = [];
+  for (const node of nodes) {
+    if (node.id === prior.id) {
+      expect([node.position_x, node.position_y]).toEqual([120, 120]);
+    } else {
+      expect([node.output.width, node.output.height]).toEqual(files.get(node.output.asset_id));
+      expect(node.output.versions[0].width).toBe(node.output.width);
+    }
+    const { position_x: x, position_y: y, width: w, height: h } = node;
+    for (const box of boxes) {
+      expect(x + w <= box.x || box.x + box.w <= x || y + h <= box.y || box.y + box.h <= y).toBe(true);
+    }
+    boxes.push({ x, y, w, h });
+  }
+});
+
+test('media review keeps newer edits in the timeline while a handoff save is in flight', async ({ page, request }) => {
+  const { go, create } = await seed(page, request);
+  const img = await page.screenshot();
+  await page.route('**/late-shot.png', r => r.fulfill({ body: img, contentType: 'image/png' }));
+  await create({ node_type: 'image', title: '傍晚',
+    output: { url: '/late-shot.png', width: 1440, height: 900 } });
+  await go();
+  await page.getByTitle(/分镜剪辑台 · 多轨/).click();
+  const saved = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await page.route('**/timeline-draft', async route => {
+    const response = await route.fetch();
+    saved.resolve();
+    await release.promise;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  const assist = page.getByRole('button', { name: 'AI 协助精剪' });
+  const title = page.getByPlaceholder(/成片工程/);
+  try {
+    await assist.click();
+    await saved.promise;
+    await title.fill('黄昏回望');
+  } finally {
+    release.resolve();
+  }
+  await expect(page.getByText(/保存期间有新修改/)).toBeVisible({ timeout: 4000 });
+  await expect(title).toHaveValue('黄昏回望');
+  await assist.click();
+  const target = page.locator('summary').filter({ hasText: '精剪目标' }).first();
+  await expect(target).toContainText('黄昏回望');
+  await expect(target).toContainText('时间轴工程 · 1 段');
+  const input = page.getByPlaceholder(/继续描述，输入/);
+  await input.fill('保留 @黄昏回望  这几个字');
+  await page.getByTitle('从本次提问移除').first().click();
+  await expect(input).toHaveValue('保留 @黄昏回望  这几个字');
+  await expect(target).toHaveCount(0);
+});
+
+test('media review keeps a cancelled sound request and replaces only a confirmed fine edit', async ({ page, request }) => {
+  const { go, create } = await seed(page, request);
+  const img = await page.screenshot();
+  await page.route('**/rain-shot.png', r => r.fulfill({ body: img, contentType: 'image/png' }));
+  await create({ node_type: 'image', title: '雨夜',
+    output: { url: '/rain-shot.png', width: 1440, height: 900 } });
+  await go();
+  const timeline = page.getByTitle(/分镜剪辑台 · 多轨/);
+  await timeline.click();
+  await page.getByRole('button', { name: 'AI 协助精剪' }).click();
+  const target = page.locator('summary').filter({ hasText: '精剪目标' }).first();
+  await expect(target).toContainText('时间轴工程');
+  const input = page.getByPlaceholder(/继续描述，输入/);
+  await input.fill('延长最后一镜');
+  await timeline.click();
+  await page.getByTitle('内置音效', { exact: true }).click();
+  await page.getByRole('button', { name: 'AI 生成音效', exact: true }).click();
+  const sound = page.getByPlaceholder(/描述想要的真实拟音/);
+  await sound.fill('屋檐滴水');
+  const handoff = page.getByRole('button', { name: '交给 Agent', exact: true });
+  page.once('dialog', d => d.dismiss());
+  await handoff.click();
+  await expect(sound).toHaveValue('屋檐滴水');
+  await expect(input).toHaveValue('延长最后一镜');
+  page.once('dialog', d => d.accept());
+  await handoff.click();
+  await expect(input).toHaveValue(/音效节点.*屋檐滴水/);
+  await expect(target).toHaveCount(0);
+});

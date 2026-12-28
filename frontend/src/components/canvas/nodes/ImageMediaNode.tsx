@@ -1,3 +1,4 @@
+import { needsMediaInsets } from '@/lib/flowGeometry';
 import { mediaExtension } from '@/lib/mediaFileRules';
 import { markImageInView } from '@/lib/generationTiming';
 import { type DragEvent, memo, useEffect, useMemo, useRef, useState } from 'react';
@@ -970,7 +971,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
             decoding="async"
             draggable={false}
             className={`h-full w-full rounded-[11px] select-none ${
-              isTransparentBg ? 'object-contain' : 'object-cover'
+              isTransparentBg || needsMediaInsets(displayCardSize) ? 'object-contain' : 'object-cover'
             }`}
           />
         ) : (
@@ -1044,7 +1045,8 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                 </>
               )}
               <TopBarIconBtn
-                label={isArkSeedream55Blocked ? ARK_SEEDREAM55_EXCLUSIVE_HINT : '透明抠图'}
+                label="透明抠图"
+                description={isArkSeedream55Blocked ? ARK_SEEDREAM55_EXCLUSIVE_HINT : undefined}
                 onClick={() => {
                   if (isArkSeedream55Blocked) {
                     showToast(ARK_SEEDREAM55_EXCLUSIVE_HINT, 'info');
@@ -1064,7 +1066,8 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                 />
               </TopBarIconBtn>
               <TopBarIconBtn
-                label={isArkSeedream55Blocked ? ARK_SEEDREAM55_EXCLUSIVE_HINT : '图层拆解'}
+                label="图层拆解"
+                description={isArkSeedream55Blocked ? ARK_SEEDREAM55_EXCLUSIVE_HINT : undefined}
                 onClick={() => {
                   if (isArkSeedream55Blocked) {
                     showToast(ARK_SEEDREAM55_EXCLUSIVE_HINT, 'info');
@@ -1297,7 +1300,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                   }
                 }}
                 className={`h-full w-full select-none ${
-                  isTransparentBg ? 'object-contain' : 'object-cover'
+                  isTransparentBg || needsMediaInsets(displayCardSize) ? 'object-contain' : 'object-cover'
                 }`}
               />
               {canEditActiveCanvas && !data.locked && !lockedByAgent && !isBusy && (

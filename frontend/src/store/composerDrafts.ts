@@ -1,3 +1,4 @@
+import { activeTarget } from '@/lib/timelineTarget';
 import { getCanvasStoreState } from './canvasStoreRegistry';
 import { draftKey, dropDraft, readDraft, saveDraft } from './tabDrafts';
 import type { ComposerThreadDraftEntry, RuntimeStoreState } from './runtimeState';
@@ -17,6 +18,7 @@ export function restoreComposer(threadId: string, inMemory?: ComposerThreadDraft
   const linked = saved.mentionLinkedNodeIds.filter((id) => nodes.has(id));
   const missing = refs.length !== saved.refNodeIds.length || linked.length !== saved.mentionLinkedNodeIds.length;
   return {
+    timelineTarget: activeTarget(saved.timelineTarget, refs),
     draft: saved.draft,
     refNodeIds: refs,
     mentionLinkedNodeIds: linked,
@@ -29,12 +31,13 @@ export function restoreComposer(threadId: string, inMemory?: ComposerThreadDraft
 export function persistComposer(state: RuntimeStoreState, prev: RuntimeStoreState) {
   const tid = state.activeComposerThreadId;
   if (!tid || (tid === prev.activeComposerThreadId &&
-    state.composerDraft === prev.composerDraft && state.composerRefNodeIds === prev.composerRefNodeIds &&
+    state.timelineTarget === prev.timelineTarget && state.composerDraft === prev.composerDraft && state.composerRefNodeIds === prev.composerRefNodeIds &&
     state.composerMentionLinkedNodeIds === prev.composerMentionLinkedNodeIds &&
     state.composerStyleRefs === prev.composerStyleRefs)) return;
   const key = composerKey(tid);
   if (!key) return;
   const entry: ComposerThreadDraftEntry = {
+    timelineTarget: state.timelineTarget,
     draft: state.composerDraft, refNodeIds: state.composerRefNodeIds,
     mentionLinkedNodeIds: state.composerMentionLinkedNodeIds, styleRefs: state.composerStyleRefs,
   };

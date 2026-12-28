@@ -56,6 +56,14 @@ function matchesWrittenOutput(written: unknown, live: unknown) {
     const { versions_count = 1, versions_max_version = 1, ...output } = value as NonNullable<MediaNodeData['output']>;
     if (output.source !== 'upload' || output.active_version !== 1 || output.versions?.length !== 1 ||
         versions_count !== 1 || versions_max_version !== 1) return value;
+    const file = output.versions[0];
+    if (file.source !== 'upload' || file.version !== 1 || output.versions_trimmed) return value;
+    // An SSE projection can arrive before the upload PATCH resolves. Mirror only
+    // the first-import normalization accepted by _validate_initial_upload_undo.
+    if (output.active_version_id == null) delete output.active_version_id;
+    if (output.versions_trimmed === false) delete output.versions_trimmed;
+    if (!Object.hasOwn(output, 'prompt') && file.prompt !== undefined) output.prompt = file.prompt;
+    if (output.is_draft === false && !Object.hasOwn(file, 'is_draft')) delete output.is_draft;
     return output;
   };
   return isJsonValueEqual(single(confirmed), single(live));

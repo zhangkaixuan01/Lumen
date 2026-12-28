@@ -147,7 +147,7 @@ export function versionOutput(item: NodeVersionItem, history?: MediaNodeData['ou
     'model_id', 'generation_provider', 'vendor_task_id', 'track_type', 'track_description',
     'dubbed_video_url', 'output_format', 'seed', 'last_frame_url', 'transcript',
     'subtitle_srt', 'subtitle_source_srt', 'subtitle_text', 'duration', 'ratio',
-    'resolution', 'width', 'height', 'fps', 'extra_image_urls', 'is_draft', 'reasoning',
+    'resolution', 'width', 'height', 'fps', 'purpose', 'has_audio', 'operation', 'origin_node_id', 'origin_version', 'extra_image_urls', 'is_draft', 'reasoning',
   ]) {
     if (Object.hasOwn(item, key)) metadata[key] = (item as unknown as Record<string, unknown>)[key];
   }

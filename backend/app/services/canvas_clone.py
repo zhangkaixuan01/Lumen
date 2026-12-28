@@ -108,6 +108,12 @@ async def copy_canvas_media(
 
 
 def remap_derived_links(output: dict[str, Any], nodes: dict[str, str], edges: dict[str, str]) -> None:
+    versions = output.get("versions")
+    for media in [output, *(versions if isinstance(versions, list) else [])]:
+        if isinstance(media, dict):
+            source = str(media.pop("origin_node_id", "") or "")
+            if source in nodes:
+                media["origin_node_id"] = nodes[source]
     subtitle_edge = str(output.pop("spawned_subtitle_edge_id", "") or "")
     if subtitle_edge in edges:
         output["spawned_subtitle_edge_id"] = edges[subtitle_edge]

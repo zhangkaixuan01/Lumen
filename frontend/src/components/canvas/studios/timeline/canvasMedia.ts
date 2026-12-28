@@ -1,3 +1,4 @@
+import { mediaSoundRole, type SoundRole } from '@/lib/mediaFacts';
 /**
  * Canvas-node helpers shared by the Timeline Studio (moved out of the legacy StoryboardPlayerModal).
  */
@@ -44,24 +45,10 @@ export function isSubtitleLikeTextNode(node: LumenMediaNode): boolean {
   return title.includes('字幕') || body.includes('-->') || body.includes('字幕');
 }
 
-export type AudioRole = 'music' | 'sfx' | 'voice';
+export type AudioRole = SoundRole;
 
-/** Classify an audio node by `params.purpose` (+ light heuristics on track metadata/title). */
 export function resolveAudioRole(node: LumenMediaNode): AudioRole {
-  const params = node.data.params ?? {};
-  const purpose = String(params.purpose ?? params.audio_task_type ?? '')
-    .trim()
-    .toLowerCase();
-  if (purpose === 'music' || purpose === 'bgm') return 'music';
-  if (purpose === 'sfx' || purpose === 'sound_effect') return 'sfx';
-  if (purpose === 'voice' || purpose === 'tts' || purpose === 'dubbing') return 'voice';
-  const trackType = String(node.data.output?.track_type ?? '').toLowerCase();
-  if (trackType.includes('music') || trackType.includes('bgm')) return 'music';
-  if (trackType.includes('sfx')) return 'sfx';
-  const title = node.data.title || '';
-  if (/配乐|BGM|背景音乐|音乐/i.test(title)) return 'music';
-  if (/音效|SFX/i.test(title)) return 'sfx';
-  return 'voice';
+  return mediaSoundRole(node.data);
 }
 
 export function resolveAbsoluteAssetUrl(rawUrl?: string | null): string {
@@ -139,12 +126,12 @@ function ratioFromDimensions(width: unknown, height: unknown): string | null {
 
 export function resolveShotAspectRatio(node: LumenMediaNode): string {
   const out = node.data.output as (Record<string, unknown> & typeof node.data.output) | undefined;
+  const dimRatio = ratioFromDimensions(out?.width, out?.height);
+  if (dimRatio) return dimRatio;
   const outRatio = out?.ratio;
   if (typeof outRatio === 'string' && outRatio.trim() && outRatio !== 'auto' && outRatio !== 'adaptive') {
     return outRatio.trim();
   }
-  const dimRatio = ratioFromDimensions(out?.width, out?.height);
-  if (dimRatio) return dimRatio;
   const paramRatio = node.data.params?.ratio;
   if (typeof paramRatio === 'string' && paramRatio.trim() && paramRatio !== 'adaptive' && paramRatio !== 'auto') {
     return paramRatio.trim();

@@ -33,6 +33,7 @@ from app.agents.perception import (
 )
 from app.core.database import release_readonly_tx
 from app.core.events import CanvasEvent
+from app.core.media_versions import video_resolution_label
 from app.models.asset import Asset
 from app.models.base import generate_id
 from app.models.canvas import CanvasEdge, CanvasNode
@@ -98,14 +99,17 @@ def is_svg_video_output(out: dict[str, Any]) -> bool:
     return clean_path.endswith(".svg") or url.startswith("data:image/svg+xml")
 
 
-def _probe_video_details_sync(ffmpeg_exe: str, clip_path: Path) -> tuple[bool, float, int | None, int | None]:
-    """Return `(has_audio_stream, duration_seconds, width, height)` (rotation-aware) via `ffmpeg -i`."""
+def _probe_video_details_sync(
+    ffmpeg_exe: str, clip_path: Path
+) -> tuple[bool, float, int | None, int | None, float | None]:
+    """Return `(has_audio_stream, duration_seconds, width, height, fps)` (rotation-aware) via `ffmpeg -i`."""
     proc = run_ffmpeg_killable(
         [ffmpeg_exe, "-hide_banner", "-i", str(clip_path)],
         timeout=30,
     )
     stderr = proc.stderr or ""
-    has_audio = "Audio:" in stderr
+    has_audio = bool(re.search(r"Stream #\d+:\d+.*Audio:", stderr))
+    fps: float | None = None
     dur = 0.0
     m = _DURATION_RE.search(stderr)
     if m:
@@ -120,6 +124,9 @@ def _probe_video_details_sync(ffmpeg_exe: str, clip_path: Path) -> tuple[bool, f
             w_val, h_val = int(dm.group(1)), int(dm.group(2))
             if w_val > 0 and h_val > 0:
                 vw, vh = w_val, h_val
+                rate = re.search(r",\s*(\d+(?:\.\d+)?)\s*fps\b", rest)
+                if rate and 0 < float(rate.group(1)) <= 240:
+                    fps = round(float(rate.group(1)), 3)
                 break
     if vw and vh:
         rot_deg: float | None = None
@@ -138,24 +145,7 @@ def _probe_video_details_sync(ffmpeg_exe: str, clip_path: Path) -> tuple[bool, f
                     rot_deg = None
         if rot_deg is not None and int(round(abs(rot_deg))) % 180 == 90:
             vw, vh = vh, vw
-    return has_audio, dur, vw, vh
-
-
-def _resolution_label_from_dims(width: int | None, height: int | None) -> str | None:
-    if not width or not height or width <= 0 or height <= 0:
-        return None
-    short = min(width, height)
-    if short >= 2000:
-        return "4K"
-    if short >= 1400:
-        return "2K"
-    if short >= 1000:
-        return "1080p"
-    if short >= 680:
-        return "720p"
-    if short >= 420:
-        return "480p"
-    return f"{short}p"
+    return has_audio, dur, vw, vh, fps
 
 
 def _infer_ratio_from_dims(width: int | None, height: int | None) -> str | None:
@@ -175,7 +165,7 @@ def _infer_ratio_from_dims(width: int | None, height: int | None) -> str | None:
 
 def probe_video_stream_sync(ffmpeg_exe: str, clip_path: Path) -> tuple[bool, float]:
     """Return `(has_audio_stream, duration_seconds)` by inspecting `ffmpeg -i` stderr."""
-    has_audio, dur, _, _ = _probe_video_details_sync(ffmpeg_exe, clip_path)
+    has_audio, dur, _, _, _ = _probe_video_details_sync(ffmpeg_exe, clip_path)
     return has_audio, dur
 
 
@@ -312,6 +302,7 @@ def _run_video_clips_pipeline_sync(
     work_dir: Path,
     require_subtitles: bool = False,
     through_eof: bool = False,
+    output_meta: list[dict[str, Any]] | None = None,
 ) -> list[tuple[str, bytes, bytes | None, float]]:
     """Execute FFmpeg trim/split/subtitle-burn jobs inside `work_dir` (`cwd=work_dir`)."""
     outputs: list[tuple[str, bytes, bytes | None, float]] = []
@@ -431,7 +422,14 @@ def _run_video_clips_pipeline_sync(
             raise RuntimeError(f"FFmpeg 视频处理失败（片段 {idx + 1}）：{err_tail}")
 
         thumb_bytes = _extract_thumbnail_png_sync(ffmpeg_exe, out_mp4, seg_dir / "thumb.png")
-        _, probed_dur = probe_video_stream_sync(ffmpeg_exe, out_mp4)
+        audio, probed_dur, width, height, fps = _probe_video_details_sync(ffmpeg_exe, out_mp4)
+        if output_meta is not None:
+            facts: dict[str, Any] = {"has_audio": audio}
+            if width and height:
+                facts.update(width=width, height=height, resolution=video_resolution_label(width, height))
+            if fps:
+                facts["fps"] = fps
+            output_meta.append(facts)
         eff_dur = round(probed_dur if probed_dur > 0 else seg_dur, 2)
         outputs.append((seg_title, out_mp4.read_bytes(), thumb_bytes, eff_dur))
 
@@ -538,6 +536,7 @@ async def execute_node_video_clip(
 
     extracted_audio_bytes: bytes = b""
     extracted_audio_dur: float = 0.0
+    output_meta: list[dict[str, Any]] = []
     rendered_clips: list[tuple[str, bytes, bytes | None, float]] = []
     probed_src_w: int | None = None
     probed_src_h: int | None = None
@@ -574,7 +573,7 @@ async def execute_node_video_clip(
                             work_dir=tmpdir,
                         )
                     else:
-                        has_audio, probed_total_dur, probed_src_w, probed_src_h = await asyncio.to_thread(
+                        has_audio, probed_total_dur, probed_src_w, probed_src_h, _ = await asyncio.to_thread(
                             _probe_video_details_sync, ffmpeg_exe, src_path
                         )
                         total_dur = (
@@ -629,6 +628,7 @@ async def execute_node_video_clip(
                             clip_specs=clip_specs,
                             raw_subtitle_text=raw_sub_text,
                             require_subtitles=payload.mode == "burn_subtitles",
+                            output_meta=output_meta,
                             through_eof=payload.end_sec is None and not payload.segments,
                             work_dir=tmpdir,
                         )
@@ -698,8 +698,13 @@ async def execute_node_video_clip(
                     "user_id": requester_user_id,
                     "source_node_id": None if is_personal_export else (new_audio_nid or node_id),
                     "extracted_from_node_id": node_id,
+                    "operation": "提取音轨",
+                    "origin_version": vout.get("active_version"),
+                    "origin_node_id": node_id,
                     "title": audio_title,
                     "prompt": "视频音轨提取 (extract_audio)",
+                    "purpose": "unknown",
+                    **({"source": "upload", "is_uploaded": True} if src_is_uploaded else {}),
                     "duration": dur_round,
                     "saved": False,
                     **({"export_only": True} if is_personal_export else {}),
@@ -735,9 +740,12 @@ async def execute_node_video_clip(
                     "size_bytes": stored_audio.size,
                     "asset_id": asset.id,
                     "duration": dur_round,
-                    "purpose": "voice",
+                    "purpose": "unknown",
                     "source": "extract_audio",
                     "extracted_from_node_id": node_id,
+                    "operation": "提取音轨",
+                    "origin_version": vout.get("active_version"),
+                    "origin_node_id": node_id,
                     **({"is_uploaded": True} if src_is_uploaded else {}),
                 }
                 audio_ver = {
@@ -761,7 +769,7 @@ async def execute_node_video_clip(
                         "prompt": audio_title,
                         "params": {
                             "format": out_fmt,
-                            "purpose": "voice",
+                            "purpose": "unknown",
                             "duration": max(1, round(extracted_audio_dur)),
                             **({"is_uploaded": True, "source": "upload"} if src_is_uploaded else {}),
                         },
@@ -861,8 +869,6 @@ async def execute_node_video_clip(
         if probed_src_h and probed_src_h >= 2
         else (int(vout["height"]) if isinstance(vout.get("height"), int | float) and vout["height"] > 0 else None)
     )
-    eff_res = _resolution_label_from_dims(eff_out_w, eff_out_h) or src_res
-    eff_ratio = src_explicit_ratio or _infer_ratio_from_dims(eff_out_w, eff_out_h) or src_ratio
 
     uploaded_keys = []
     db_persisted = False
@@ -904,6 +910,20 @@ async def execute_node_video_clip(
         )
 
         for idx, (seg_title, stored_mp4, thumb_url, dur_sec) in enumerate(uploaded_clips):
+            media = output_meta[idx]
+            width, height = media.get("width", eff_out_w), media.get("height", eff_out_h)
+            eff_res = video_resolution_label(width, height) or src_res
+            eff_ratio = _infer_ratio_from_dims(width, height) or src_ratio
+            clip_meta = {
+                "operation": {"split": "视频切分", "burn_subtitles": "字幕成片"}.get(payload.mode, "视频修剪"),
+                "origin_node_id": node_id,
+                "origin_version": vout.get("active_version"),
+                "resolution": eff_res,
+                "duration": dur_sec,
+                **({"width": width, "height": height} if width and height else {}),
+                **({"source": "upload", "is_uploaded": True} if src_is_uploaded else {}),
+                **media,
+            }
             new_nid = generate_id("nod") if payload.save_to_canvas else None
             asset = Asset(
                 canvas_id=None if is_personal_export else canvas_id,
@@ -920,10 +940,7 @@ async def execute_node_video_clip(
                     "title": seg_title,
                     "prompt": f"视频剪辑 ({payload.mode})",
                     "saved": False,
-                    **({"width": eff_out_w, "height": eff_out_h} if eff_out_w and eff_out_h else {}),
-                    "duration": dur_sec,
-                    "resolution": eff_res,
-                    **({"source": "upload", "is_uploaded": True} if src_is_uploaded else {}),
+                    **clip_meta,
                     **({"export_only": True} if is_personal_export else {}),
                 },
             )
@@ -953,11 +970,8 @@ async def execute_node_video_clip(
                     "mime_type": "video/mp4",
                     "size_bytes": stored_mp4.size,
                     "asset_id": asset.id,
-                    "duration": dur_sec,
                     "ratio": eff_ratio,
-                    "resolution": eff_res,
-                    **({"width": eff_out_w, "height": eff_out_h} if eff_out_w and eff_out_h else {}),
-                    **({"source": "upload", "is_uploaded": True} if src_is_uploaded else {}),
+                    **clip_meta,
                 }
                 ver_item = {
                     "version": 1,

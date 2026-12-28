@@ -612,6 +612,7 @@ export async function clipVideoNodeApi(
 
 export interface NodeAudioClipPayload {
   mode: 'process' | 'extract_subtitles';
+  output_purpose?: 'voice' | 'music' | 'sfx' | 'unknown';
   start_sec?: number;
   end_sec?: number | null;
   fade_in_sec?: number;
@@ -631,6 +632,16 @@ export interface NodeAudioClipResponse {
   subtitle_text?: string | null;
   duration_seconds: number;
   size_bytes: number;
+}
+
+export async function previewAudioClip(nodeId: string, payload: NodeAudioClipPayload, signal: AbortSignal) {
+  const response = await fetch(`${API_BASE}/nodes/${encodeURIComponent(nodeId)}/audio-clip`, {
+    signal, method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ ...payload, mode: 'process', save_to_canvas: false, preview_only: true }),
+  });
+  if (!response.ok) throw new Error(await parseErrorMessage(response, '成品试听处理失败'));
+  if (!response.headers.get('Content-Type')?.startsWith('audio/')) throw new Error('未取得试听音频');
+  return response.blob();
 }
 
 export async function clipAudioNodeApi(

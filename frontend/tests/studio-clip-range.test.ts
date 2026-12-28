@@ -38,8 +38,9 @@ it.each(['audio', 'video'] as const)('uses metadata without rounding the default
     Object.defineProperty(element, 'duration', { value: actual });
     await act(async () => element.dispatchEvent(new Event('loadedmetadata')));
     expect(document.body.textContent).toContain(String(actual));
-    const label = audio ? '导出精修音频节点' : '导出修剪片段';
+    const label = audio ? '导出精修副本' : '导出修剪片段';
     const button = Array.from(document.querySelectorAll('button')).find(b => b.textContent?.includes(label));
+    expect(button, label).toBeDefined();
     api.mockRejectedValueOnce(new Error('offline'));
     await act(async () => button!.click());
     const payload = api.mock.calls[0][1];

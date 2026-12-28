@@ -31,6 +31,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from app.api.deps import get_accessible_node, has_canvas_access
 from app.core.config import get_settings
 from app.core.database import get_db, release_readonly_tx
+from app.core.media_versions import video_resolution_label
 from app.core.redis import get_redis
 from app.core.security import create_scoped_token, decode_scoped_token, get_current_user
 from app.models.asset import Asset
@@ -77,7 +78,7 @@ UPLOAD_READ_CHUNK_BYTES = 1024 * 1024  # 1 MB
 UPLOAD_SPOOL_MAX_BYTES = 8 * 1024 * 1024  # 8 MB RAM spool threshold before spilling to disk
 _DIRECT_UPLOAD_PROBE_DOWNLOAD_MAX_BYTES = 32 * 1024 * 1024  # 32 MB fallback probe cap
 _DOWNLOAD_PROXY_CHUNK_BYTES = 64 * 1024  # 64 KB streaming chunk size
-_MEDIA_META_FIELDS = ("width", "height", "duration", "resolution", "fps")
+_MEDIA_META_FIELDS = ("width", "height", "duration", "resolution", "fps", "has_audio")
 _FFMPEG_DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
 _FFMPEG_VIDEO_DIM_RE = re.compile(r"Video:.*?\b(\d{2,5})x(\d{2,5})\b")
 _FFMPEG_VIDEO_FPS_RE = re.compile(r"Video:.*?,\s*(\d+(?:\.\d+)?)\s*fps\b")
@@ -89,19 +90,6 @@ _FFMPEG_ROTATE_TAG_RE = re.compile(
     r"^\s*rotate\s*:\s*(-?\d+(?:\.\d+)?)\s*$",
     re.IGNORECASE | re.MULTILINE,
 )
-
-
-def _compute_resolution_label(width: int | None, height: int | None) -> str | None:
-    if not width or not height or width <= 0 or height <= 0:
-        return None
-    short_side = min(width, height)
-    if short_side >= 2000:
-        return "4K"
-    if short_side >= 1000:
-        return "1080p"
-    if short_side >= 640:
-        return "720p"
-    return "480p"
 
 
 def _parse_ffmpeg_media_meta(stderr_txt: str, *, media_type: str) -> dict[str, Any]:
@@ -145,7 +133,7 @@ def _parse_ffmpeg_media_meta(stderr_txt: str, *, media_type: str) -> dict[str, A
             try:
                 fps_val = float(m_fps.group(1))
                 if 0 < fps_val <= 240:
-                    fps = round(fps_val, 2)
+                    fps = round(fps_val, 3)
             except Exception:
                 pass
 
@@ -153,7 +141,7 @@ def _parse_ffmpeg_media_meta(stderr_txt: str, *, media_type: str) -> dict[str, A
         "width": width,
         "height": height,
         "duration": duration,
-        "resolution": _compute_resolution_label(width, height),
+        "resolution": video_resolution_label(width, height),
         "fps": fps,
     }
 
@@ -290,6 +278,8 @@ def _probe_uploaded_media_meta_sync(
                 stderr_txt = proc.stderr or ""
 
             parsed = _parse_ffmpeg_media_meta(stderr_txt, media_type=media_type)
+            if media_type == "video" and re.search(r"Stream #0:\d+.*Video:", stderr_txt):
+                parsed["has_audio"] = bool(re.search(r"Stream #0:\d+.*Audio:", stderr_txt))
             return {
                 "poster_bytes": poster_bytes,
                 **parsed,
@@ -571,7 +561,54 @@ def _resolve_upload_content_type(filename: str | None, raw_content_type: str | N
     return (guessed or "application/octet-stream").strip().lower()
 
 
+ImageOperation = Literal["裁剪", "宫格切分", "重打光", "画笔标注", "调整尺寸", "视频抓帧"]
+
+
+# Enough room for typical EXIF/ICC segments ahead of the JPEG frame header.
+_IMAGE_HEADER_BYTES = 128 * 1024
+
+
+def _partial_webp_meta(data: bytes) -> dict[str, int]:
+    """Pillow needs the whole WebP container. Read the first chunk for large files."""
+    if len(data) < 30 or data[:4] != b"RIFF" or data[8:12] != b"WEBP":
+        return {}
+    kind = data[12:16]
+    if kind == b"VP8 " and data[23:26] == b"\x9d\x01\x2a":
+        width = int.from_bytes(data[26:28], "little") & 0x3FFF
+        height = int.from_bytes(data[28:30], "little") & 0x3FFF
+    elif kind == b"VP8L" and data[20] == 0x2F:
+        packed = int.from_bytes(data[21:25], "little")
+        width, height = (packed & 0x3FFF) + 1, ((packed >> 14) & 0x3FFF) + 1
+    elif kind == b"VP8X" and not data[20] & 0x08:  # EXIF orientation may be beyond the prefix.
+        width = int.from_bytes(data[24:27], "little") + 1
+        height = int.from_bytes(data[27:30], "little") + 1
+    else:
+        return {}
+    return {"width": width, "height": height} if 0 < width <= 16384 and 0 < height <= 16384 else {}
+
+
+def _image_header_meta(prefix: bytes | None) -> dict[str, Any]:
+    """Read dimensions from the already bounded header. Incomplete headers remain unknown."""
+    if not prefix:
+        return {}
+    from io import BytesIO
+
+    from PIL import Image
+
+    if prefix[:4] == b"RIFF" and int.from_bytes(prefix[4:8], "little") + 8 > len(prefix):
+        return _partial_webp_meta(prefix)
+    try:
+        with Image.open(BytesIO(prefix), formats=("PNG", "JPEG", "WEBP", "GIF")) as image:
+            width, height = image.size
+            if image.info.get("exif") and image.getexif().get(274) in (5, 6, 7, 8):
+                width, height = height, width
+            return {"width": width, "height": height}
+    except Exception:  # Metadata is optional even for a valid but incomplete header.
+        return {}
+
+
 class UploadPresignRequest(BaseModel):
+    operation: ImageOperation | None = None
     filename: str = Field(..., min_length=1, max_length=255)
     content_type: str = Field(default="", max_length=128)
     file_size: int = Field(..., ge=0)
@@ -729,6 +766,19 @@ def _serialize_asset(a: Asset, *, can_delete: bool = True) -> dict[str, Any]:
         "can_delete": can_delete,
         "created_at": a.created_at.isoformat(),
     }
+    for key in ("source", "entry_kind", "operation", "purpose", "model_id", "track_type", "origin_version"):
+        if meta.get(key) is not None:
+            data[key] = meta[key]
+    if a.canvas_id and meta.get("source_node_id"):
+        data["source_node_id"] = meta["source_node_id"]
+    if not data.get("entry_kind"):
+        if meta.get("operation"):
+            data["entry_kind"] = "derived"
+        elif meta.get("model_id") or meta.get("generation_provider"):
+            data["entry_kind"] = "generated"
+        elif meta.get("is_uploaded"):
+            data["entry_kind"] = "upload"
+            data["source"] = "upload"
     return _attach_probed_media_meta(data, meta)
 
 
@@ -1116,6 +1166,7 @@ async def upload_asset_file(
     space_type: str = Form(default="personal"),
     team_id: str | None = Form(default=None),
     folder: str | None = Form(default=None),
+    operation: ImageOperation | None = Form(default=None),
     ephemeral: bool = Form(default=False),
     canvas_id: str | None = Form(default=None),
     current_user: User = Depends(get_current_user),
@@ -1160,6 +1211,7 @@ async def upload_asset_file(
     try:
         with tempfile.SpooledTemporaryFile(max_size=UPLOAD_SPOOL_MAX_BYTES) as spool:
             head_buf = bytearray()
+            header_limit = _IMAGE_HEADER_BYTES if media_type == "image" else 512
             total_size = 0
             while True:
                 to_read = min(UPLOAD_READ_CHUNK_BYTES, max_bytes - total_size + 1)
@@ -1170,13 +1222,15 @@ async def upload_asset_file(
                 if total_size > max_bytes:
                     max_mb = max_bytes // (1024 * 1024)
                     raise HTTPException(status_code=413, detail=f"{media_type} 文件大小不能超过 {max_mb}MB")
-                if len(head_buf) < 512:
-                    head_buf.extend(chunk[: 512 - len(head_buf)])
+                if len(head_buf) < header_limit:
+                    head_buf.extend(chunk[: header_limit - len(head_buf)])
                 await asyncio.to_thread(spool.write, chunk)
 
             if total_size <= 0:
                 raise HTTPException(status_code=400, detail="上传文件为空")
             _validate_upload_magic_bytes(bytes(head_buf), media_type=media_type, ext=file_ext)
+            if media_type == "image":
+                probed_meta = await asyncio.to_thread(_image_header_meta, bytes(head_buf))
 
             if hasattr(storage, "put_file"):
                 await asyncio.to_thread(spool.seek, 0)
@@ -1254,6 +1308,9 @@ async def upload_asset_file(
         meta_dict: dict[str, Any] = {
             "user_id": current_user.id,
             "title": clean_title,
+            "source": "upload",
+            "entry_kind": "upload",
+            **({"entry_kind": "derived", "operation": operation} if media_type == "image" and operation else {}),
             "space_type": eff_space,
             "folder": clean_folder,
             "saved": True,
@@ -1360,6 +1417,7 @@ async def create_asset_upload_presign(
         "space_type": eff_space,
         "team_id": eff_team_id,
         "folder": clean_folder,
+        "operation": payload.operation,
         "ephemeral": bool(payload.ephemeral),
         "canvas_id": verified_ephemeral_cid,
     }
@@ -1499,10 +1557,13 @@ async def complete_asset_direct_upload(
                     await _cleanup_bad_upload()
                     raise HTTPException(status_code=400, detail="不支持的文件格式")
 
+            prefix = None
             # Verify binary magic bytes for direct-uploaded media via range-GET (P1-8 / Contract 1).
             if media_type in ("image", "video", "audio") and hasattr(storage, "get_prefix_bytes"):
                 ext = Path(object_key).suffix.lower() or Path(clean_title).suffix.lower() or None
-                prefix = await storage.get_prefix_bytes(object_key, max_bytes=512)
+                prefix = await storage.get_prefix_bytes(
+                    object_key, max_bytes=_IMAGE_HEADER_BYTES if media_type == "image" else 512
+                )
                 if prefix is None:
                     supports_prefix = getattr(
                         type(storage), "get_prefix_bytes", None
@@ -1522,6 +1583,7 @@ async def complete_asset_direct_upload(
             public_url = storage.get_public_url(object_key)
             thumbnail_url = storage.get_thumbnail_url(object_key) if effective_ct.startswith("image/") else None
 
+            image_meta = await asyncio.to_thread(_image_header_meta, prefix) if media_type == "image" else {}
             if is_ephemeral:
                 return {
                     "id": f"eph_{uuid.uuid4().hex[:16]}",
@@ -1529,10 +1591,12 @@ async def complete_asset_direct_upload(
                     "title": clean_title,
                     "url": public_url,
                     "thumbnail_url": thumbnail_url or public_url,
+                    **image_meta,
                 }
 
             # Graded probing AFTER `release_readonly_tx(db)` and BEFORE `pg_advisory_xact_lock` / DB writes.
-            probed_meta: dict[str, Any] = {}
+            operation = claims.get("operation")
+            probed_meta: dict[str, Any] = image_meta
             new_poster_key: str | None = None
             if media_type in ("video", "audio"):
                 probed_meta = await _probe_storage_object_graded(
@@ -1564,6 +1628,9 @@ async def complete_asset_direct_upload(
             meta_dict: dict[str, Any] = {
                 "user_id": current_user.id,
                 "title": clean_title,
+                "source": "upload",
+                "entry_kind": "upload",
+                **({"entry_kind": "derived", "operation": operation} if media_type == "image" and operation else {}),
                 "space_type": eff_space,
                 "folder": clean_folder,
                 "saved": True,
@@ -1752,12 +1819,23 @@ async def save_node_to_assets(
         "folder": folder,
         "saved": True,
     }
+    _attach_probed_media_meta(meta_dict, out)
+    meta_dict.update(entry_kind="snapshot", origin_version=out.get("active_version"))
+    for key in ("source", "model_id", "operation", "track_type", "purpose"):
+        if out.get(key):
+            meta_dict[key] = out[key]
+    if out.get("is_uploaded"):
+        meta_dict["source"] = "upload"
+    if not meta_dict.get("purpose") and meta_dict.get("source") != "upload":
+        meta_dict["purpose"] = ((node.config or {}).get("params") or {}).get("purpose")
     if eff_team_id:
         meta_dict["team_id"] = eff_team_id
 
     same_space_canvas = (
         node_cvs is not None and space == node_cvs.space_type and (space != "team" or eff_team_id == node_cvs.team_id)
     )
+    if same_space_canvas:
+        meta_dict["source_node_id"] = node.id
     asset = Asset(
         canvas_id=node.canvas_id if same_space_canvas else None,
         media_type=node.node_type,
@@ -2610,6 +2688,7 @@ async def duplicate_asset(
     else:
         copy_canvas_id = src.canvas_id
 
+    copy_meta["entry_kind"] = "copy"
     copy_row = Asset(
         canvas_id=copy_canvas_id,
         media_type=src.media_type,

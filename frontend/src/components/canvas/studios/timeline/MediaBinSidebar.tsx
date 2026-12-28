@@ -43,7 +43,8 @@ const TABS: { id: BinTab; label: string; title: string; Icon: typeof Film }[] = 
   { id: 'sfx', label: '音效', title: '内置音效', Icon: Sparkles },
 ];
 
-const ROLE_LABEL: Record<'voice' | 'music' | 'sfx', string> = {
+const ROLE_LABEL: Record<'voice' | 'music' | 'sfx' | 'unknown', string> = {
+  unknown: '用途未选',
   voice: '配音',
   music: '配乐',
   sfx: '音效',
@@ -259,7 +260,7 @@ export function MediaBinSidebar({ onRequestAiSfx }: MediaBinSidebarProps) {
         draggable
         onDragStart={(e) => setDragPayload(e, payload)}
         className="flex items-center gap-2 rounded-[10px] border border-transparent px-1.5 py-1.5 transition-colors hover:border-line hover:bg-control/60 cursor-grab active:cursor-grabbing"
-        title={`拖到 A1 配音 / A2 音效 / A3 配乐轨道；点击 + 按「${ROLE_LABEL[role]}」添加到播放头`}
+        title="拖入指定轨道或选择用途，A1 配音、A2 音效、A3 配乐"
       >
         <IconButton
           size="xs"
@@ -280,19 +281,15 @@ export function MediaBinSidebar({ onRequestAiSfx }: MediaBinSidebarProps) {
             {used > 0 && <span className="text-accent">· 已用</span>}
           </div>
         </div>
-        {role !== 'music' && (
-          <button
-            type="button"
-            onClick={() => addAtPlayhead(payload, 'A3')}
-            title="设为背景配乐（A3）"
-            className="rounded-[6px] px-1.5 py-0.5 text-[11px] text-fg-faint hover:bg-hover hover:text-fg cursor-pointer"
-          >
-            配乐
-          </button>
-        )}
-        <IconButton size="xs" onClick={() => addAtPlayhead(payload)} title="添加到播放头位置" aria-label="添加到时间轴">
+        <select value="" className="max-w-20 rounded bg-control p-1 text-[11px] text-fg"
+          aria-label={`选择 ${n.data.title} 的音轨`}
+          onChange={(e) => { if (e.target.value) addAtPlayhead(payload, e.target.value as 'A1' | 'A2' | 'A3'); }}>
+          <option value="">{role === 'unknown' ? '选择音轨' : '换轨加入'}</option>
+          <option value="A1">A1 配音</option><option value="A2">A2 音效</option><option value="A3">A3 配乐</option>
+        </select>
+        {role !== 'unknown' && <IconButton size="xs" onClick={() => addAtPlayhead(payload)} title={`作为${ROLE_LABEL[role]}添加到播放头`} aria-label="添加到时间轴">
           <Plus className="h-3.5 w-3.5" />
-        </IconButton>
+        </IconButton>}
       </div>
     );
   };
@@ -542,12 +539,8 @@ export function MediaBinSidebar({ onRequestAiSfx }: MediaBinSidebarProps) {
                 <Button
                   size="sm"
                   variant="primary"
-                  disabled={!aiDesc.trim()}
-                  onClick={() => {
-                    onRequestAiSfx(aiDesc.trim(), aiDur);
-                    setAiOpen(false);
-                    setAiDesc('');
-                  }}
+                  disabled={!canEdit || !aiDesc.trim()}
+                  onClick={() => onRequestAiSfx(aiDesc.trim(), aiDur)}
                 >
                   交给 Agent
                 </Button>

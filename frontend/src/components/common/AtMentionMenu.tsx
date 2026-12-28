@@ -101,6 +101,11 @@ function hasSpaceCandidatePrefixOrMatch(
   return false;
 }
 
+// Match mentions consistently when searching, binding and unlinking. An
+// address such as a+b@studio.cn must never become a reference.
+export const mentionStart = '(?<![A-Za-z0-9_.+%-])@';
+const trailingMention = new RegExp(`${mentionStart}([^\\n@]{0,48})$`);
+
 /**
  * Detect `@query` immediately preceding the textarea caret position.
  * Supports space-containing node/character titles (e.g. `@方案 A · 胶片暖调`) while
@@ -113,7 +118,7 @@ export function detectAtMentionAtCursor(
 ): AtMentionMatch | null {
   const caret = typeof selectionStart === 'number' ? selectionStart : text.length;
   const before = text.slice(0, caret);
-  const match = before.match(/@([^\n@]{0,48})$/);
+  const match = before.match(trailingMention);
   if (!match || match.index === undefined) return null;
   const rawQuery = match[1] ?? '';
   if (/^\s/.test(rawQuery) || /\s{2,}/.test(rawQuery)) return null;
@@ -307,7 +312,7 @@ export function buildMentionRightGuard(cleanName: string): string {
 export function countMentionOccurrences(text: string, rawTitle: string): number {
   const clean = rawTitle.replace(/^@+/, '').trim();
   if (!clean || !text) return 0;
-  const re = new RegExp(`@${escapeMentionRegExp(clean)}${buildMentionRightGuard(clean)}`, 'g');
+  const re = new RegExp(`${mentionStart}${escapeMentionRegExp(clean)}${buildMentionRightGuard(clean)}`, 'g');
   return text.match(re)?.length ?? 0;
 }
 
@@ -315,9 +320,9 @@ export function stripSingleMentionTokenFromText(text: string, rawTitle: string):
   const clean = rawTitle.replace(/^@+/, '').trim();
   if (!clean || !text) return text;
   const re = new RegExp(
-    `@${escapeMentionRegExp(clean)}${buildMentionRightGuard(clean)}(?:[ \\t])?`,
+    `${mentionStart}${escapeMentionRegExp(clean)}${buildMentionRightGuard(clean)}(?:[ \\t])?`,
   );
-  return text.replace(re, '').replace(/[ \t]{2,}/g, ' ');
+  return text.replace(re, '');
 }
 
 function renderHighlightedMatch(text: string, normQuery: string) {

@@ -1,3 +1,4 @@
+import { withTimelineTarget } from '@/lib/timelineTarget';
 import { captureApprovalGuard } from '@/components/chat/useApprovalSelection';
 import { recordStopReceipt } from '@/store/stopReceipt';
 import { groupRetryHistory } from '@/lib/agentFeedback';
@@ -1978,6 +1979,9 @@ export function MainChatDrawer({
       explicitNodeIds ??
       bridge?.getEffectiveRefIds() ??
       Array.from(new Set(useRuntimeStore.getState().composerRefNodeIds));
+    if (fromComposer && !explicitNodeIds) {
+      text = withTimelineTarget(text, useRuntimeStore.getState().timelineTarget, baseNodeIds);
+    }
     const rawAmbientSelectedIds =
       retryOpts?.focusedNodeIds !== undefined
         ? retryOpts.focusedNodeIds

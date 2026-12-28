@@ -818,3 +818,71 @@ test('mixed uploads stay separated after fit and reload', async ({ page, request
   await page.reload();
   await checkLayout();
 });
+
+test('media review keeps cutout names accessible and local copies usable without provider keys', async ({ page, request }) => {
+  await openUploadedImage(page, request);
+  for (const label of ['透明抠图', '图层拆解']) {
+    const btn = page.getByRole('button', { name: label, exact: true });
+    await expect(btn).toBeVisible();
+    await expect(btn).toHaveAccessibleDescription(/方舟/);
+  }
+  await page.getByRole('button', { name: '裁剪', exact: true }).click();
+  await expect(page.getByText(/本地处理并上传.*无模型费/)).toBeVisible();
+  await expect(page.getByText(/预估 ¥.*以服务商账单为准/)).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /应用裁剪/ })).toBeEnabled();
+  await page.getByRole('tab', { name: '扩图', exact: true }).click();
+  await expect(page.getByText(/预估 ¥.*以服务商账单为准/)).toBeVisible();
+  await expect(page.getByRole('button', { name: /智能扩图（生成/ })).toBeDisabled();
+});
+
+test('media review previews a real WAV at precise times without adding assets to the canvas', async ({ page, request }, info) => {
+  const { headers } = await login(page, request);
+  const response = await request.post('/api/v1/canvases', { headers, data: { title: '选段试听' } });
+  const { id } = await response.json();
+  const file = info.outputPath('ambient.wav');
+  const ffmpeg = execFileSync('.venv/bin/python',
+    ['-c', 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())'],
+    { cwd: '../backend', encoding: 'utf8' }).trim();
+  execFileSync(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', 'anoisesrc=d=3:r=24000:seed=11', '-c:a', 'pcm_s16le', file]);
+  await page.goto('/#canvas/' + id);
+  const saved = page.waitForResponse(r => r.request().method() === 'POST' && r.url().endsWith('/canvases/' + id + '/nodes'));
+  await page.locator('[data-creation-rail] input[type=file]').setInputFiles(file);
+  expect((await saved).ok()).toBeTruthy();
+  const audio = page.locator('.react-flow__node');
+  await expect(audio).toContainText('00:03.00');
+  await audio.click({ position: { x: 15, y: 15 } });
+  await page.getByRole('button', { name: '音频剪辑与淡入淡出' }).click({ timeout: 5000 });
+  const start = page.getByLabel('起点秒', { exact: true });
+  await start.fill('0.44');
+  await start.press('Enter');
+  await start.press('ArrowRight');
+  await page.getByLabel('终点秒', { exact: true }).fill('2.15');
+  await page.getByLabel('终点秒', { exact: true }).press('Enter');
+  const audition = page.waitForResponse(r => r.url().endsWith('/audio-clip'), { timeout: 8000 });
+  await page.getByRole('button', { name: '成品试听' }).click();
+  const preview = await audition;
+  expect(preview.ok()).toBeTruthy();
+  expect(preview.request().postDataJSON()).toMatchObject({ preview_only: true, save_to_canvas: false,
+    start_sec: 0.45, end_sec: 2.15 });
+  const processed = page.locator('fieldset audio[controls]');
+  await expect(processed).toBeVisible();
+  await expect(audio).toHaveCount(1);
+  const dialog = page.getByRole('dialog', { name: '音频剪辑与字幕提取工坊' });
+  const original = dialog.locator('audio[controls]').first();
+  await processed.evaluate(async (el: HTMLAudioElement) => { el.loop = true; await el.play(); });
+  await original.evaluate(async (el: HTMLAudioElement) => { el.loop = true; await el.play(); });
+  await expect(processed).toHaveJSProperty('paused', true);
+  await processed.evaluate(async (el: HTMLAudioElement) => { await el.play(); });
+  await expect(original).toHaveJSProperty('paused', true);
+  await dialog.getByLabel('精修副本用途').selectOption('sfx');
+  const exportResult = page.waitForResponse(r => r.url().endsWith('/audio-clip'));
+  await dialog.getByRole('button', { name: /导出精修副本/ }).click();
+  const exported = await exportResult;
+  expect(exported.ok()).toBeTruthy();
+  expect(exported.request().postDataJSON()).toMatchObject({ output_purpose: 'sfx', save_to_canvas: true });
+  const resultId = (await exported.json()).node_id;
+  await expect(page.locator(`.react-flow__node[data-id="${resultId}"]`)).toContainText('音效');
+  await page.reload();
+  await expect(page.locator(`.react-flow__node[data-id="${resultId}"]`)).toContainText('音效');
+  await expect(audio.filter({ hasText: '用途未选' })).toHaveCount(1);
+});

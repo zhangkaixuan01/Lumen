@@ -1,3 +1,5 @@
+import { mediaSoundRole, soundNames, type SoundRole } from '@/lib/mediaFacts';
+import { ProcessedAudition } from './ProcessedAudition';
 import { useStudioWaveform } from './useStudioWaveform';
 import { isUploadedMedia } from '@/lib/mediaNodeRules';
 import { studioSourceKey, StudioSourceNotice, useStudioSource } from './studioSource';
@@ -102,6 +104,7 @@ export function AudioStudioModal() {
   const [normalizeLoudness, setNormalizeLoudness] = useState(false);
   const [speed, setSpeed] = useState(1.0);
   const [pitchSemitones, setPitchSemitones] = useState(0);
+  const [outputPurpose, setOutputPurpose] = useState<SoundRole | ''>('');
   const [outputFormat, setOutputFormat] = useState<'wav' | 'mp3'>('wav');
 
   // Inline "选段复刻为我的音色" panel state
@@ -192,6 +195,7 @@ export function AudioStudioModal() {
     setNormalizeLoudness(false);
     setSpeed(1.0);
     setPitchSemitones(0);
+    setOutputPurpose('');
     setOutputFormat(curNode?.data.params?.format === 'mp3' ? 'mp3' : 'wav');
     const rawOut = curNode?.data.output as
       | (NonNullable<LumenMediaNode['data']['output']> & {
@@ -330,23 +334,24 @@ export function AudioStudioModal() {
     showToast(toastText, 'success');
   };
 
+  const processParams = {
+    mode: 'process' as const,
+    ...clipRange(startSec, endSec, audioDuration),
+    fade_in_sec: fadeInSec,
+    fade_out_sec: fadeOutSec,
+    volume_gain_db: volumeGainDb,
+    normalize_loudness: normalizeLoudness,
+    speed: Number(speed.toFixed(2)),
+    pitch_semitones: pitchSemitones,
+    output_format: outputFormat,
+  };
+
   const handleExportProcessedAudio = async () => {
     if (!guardWritable() || busy || enrollingClone) return;
     setBusy(true);
     const op = beginOperation(activeNode.id);
     try {
-      const res = await clipAudioNodeApi(activeNode.id, {
-        mode: 'process',
-        ...clipRange(startSec, endSec, audioDuration),
-        fade_in_sec: fadeInSec,
-        fade_out_sec: fadeOutSec,
-        volume_gain_db: volumeGainDb,
-        normalize_loudness: normalizeLoudness,
-        speed: Number(speed.toFixed(2)),
-        pitch_semitones: pitchSemitones,
-        output_format: outputFormat,
-        save_to_canvas: true,
-      }, op.signal);
+      const res = await clipAudioNodeApi(activeNode.id, { ...processParams, output_purpose: outputPurpose || undefined, save_to_canvas: true }, op.signal);
       await finalizeAudioClipSuccess(op, res, '零模型消耗 · 已导出精修音频节点');
     } catch (err) {
       if (!op.current()) return;
@@ -466,7 +471,7 @@ export function AudioStudioModal() {
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="音频无损剪辑与字幕提取工坊"
+      aria-label="音频剪辑与字幕提取工坊"
       style={{ zIndex: LAYERS.STUDIO }}
       onPointerDown={(e) => {
         backdropPointerDownRef.current = e.target === e.currentTarget;
@@ -723,9 +728,12 @@ export function AudioStudioModal() {
                   )}
                 </button>
               </div>
+              {activeTool === 'trim' && <ProcessedAudition key={source.key} nodeId={activeNode.id}
+                payload={processParams} start={startSec} end={endSec} duration={audioDuration}
+                onStart={setStartSec} onEnd={setEndSec} sourceRef={audioRef} busy={busy || enrollingClone} />}
               {activeTool === 'trim' && (
                 <p className="text-[11px] leading-relaxed text-white/65">
-                  试听包含选段和变速。淡入淡出、增益、响度和音调调整在导出时生效。
+                  即时试听包含选段和变速。成品试听和导出会同时应用淡入淡出、增益、响度和音调。
                 </p>
               )}
             </div>
@@ -858,7 +866,7 @@ export function AudioStudioModal() {
                       <div className="flex items-center justify-between text-[11px] text-fg-muted">
                         <span className="inline-flex items-center gap-1">
                           <Gauge className="h-3 w-3" />
-                          <span>无损变速</span>
+                          <span>音频变速</span>
                         </span>
                         <div className="flex items-center gap-1.5">
                           {speed !== 1.0 && (
@@ -883,7 +891,7 @@ export function AudioStudioModal() {
                         disabled={busy}
                         value={speed}
                         onChange={(v) => setSpeed(Number(v.toFixed(2)))}
-                        ariaLabel="无损变速倍率"
+                        ariaLabel="音频变速倍率"
                       />
                     </div>
 
@@ -932,6 +940,18 @@ export function AudioStudioModal() {
                   </div>
                 </div>
 
+                <label className="flex items-center justify-between gap-2 text-xs text-fg-muted">
+                  精修副本用途
+                  <select className="rounded-md border border-line bg-control p-1.5 text-fg" aria-label="精修副本用途"
+                    value={outputPurpose} disabled={busy || enrollingClone}
+                    onChange={e => setOutputPurpose(e.target.value as SoundRole | '')}>
+                    <option value="">沿用原素材 · {soundNames[mediaSoundRole(activeNode.data)]}</option>
+                    <option value="voice">配音 · A1</option>
+                    <option value="sfx">音效 · A2</option>
+                    <option value="music">配乐 · A3</option>
+                    <option value="unknown">用途未选</option>
+                  </select>
+                </label>
                 {/* Output Format SegmentedControl */}
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[12px] font-medium text-fg-muted">导出封装格式</span>
@@ -1183,7 +1203,7 @@ export function AudioStudioModal() {
                   icon={<Scissors className="h-3.5 w-3.5" />}
                   className="w-full"
                 >
-                  零消耗导出精修音频节点
+                  导出精修副本 · 不消耗模型额度
                 </Button>
               ) : (
                 <Button

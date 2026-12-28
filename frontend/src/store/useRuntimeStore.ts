@@ -265,6 +265,7 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
       spotlightInvite: null,
       activeComposerThreadId: '',
       composerDraftByThread: {},
+      timelineTarget: undefined,
       composerDraft: '',
       composerRefNodeIds: [],
       composerMentionLinkedNodeIds: [],
@@ -613,6 +614,7 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
           }
 
           return {
+            timelineTarget: state.timelineTarget && nextRefs.includes(state.timelineTarget.nodeId) ? state.timelineTarget : undefined,
             composerRefNodeIds: nextRefs,
             composerMentionLinkedNodeIds: nextMentionLinked,
             ...(draftMapChanged ? { composerDraftByThread: nextDraftByThread } : {}),
@@ -1086,6 +1088,7 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
           spotlightInvite: null,
           activeComposerThreadId: '',
           composerDraftByThread: {},
+          timelineTarget: undefined,
           composerDraft: '',
           composerRefNodeIds: [],
           composerMentionLinkedNodeIds: [],

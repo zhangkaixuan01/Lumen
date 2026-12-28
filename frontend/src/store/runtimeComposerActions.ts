@@ -1,3 +1,4 @@
+import { activeTarget } from '@/lib/timelineTarget';
 import { composerKey, restoreComposer } from './composerDrafts';
 import { dropDraft } from './tabDrafts';
 import { OFFICIAL_FORMAT_STYLE_IDS, registerKnownStyleMeta } from './styleReferences';
@@ -53,6 +54,7 @@ export function createRuntimeComposerActions(context: RuntimeActionContext): Act
         set({ activeComposerThreadId: cleanNext,
           ...(saved && !existing.composerDraft && !existing.composerRefNodeIds.length &&
             !existing.composerMentionLinkedNodeIds.length && !existing.composerStyleRefs.length ? {
+            timelineTarget: saved.timelineTarget,
             composerDraft: saved.draft, composerRefNodeIds: saved.refNodeIds,
             composerMentionLinkedNodeIds: saved.mentionLinkedNodeIds, composerStyleRefs: saved.styleRefs,
           } : {}) });
@@ -75,6 +77,7 @@ export function createRuntimeComposerActions(context: RuntimeActionContext): Act
           state.composerStyleRefs.length > 0;
         if (hasPrevContent) {
           nextMap[prevTid] = {
+            timelineTarget: state.timelineTarget,
             draft: state.composerDraft,
             refNodeIds: state.composerRefNodeIds,
             mentionLinkedNodeIds: state.composerMentionLinkedNodeIds,
@@ -87,6 +90,7 @@ export function createRuntimeComposerActions(context: RuntimeActionContext): Act
         return {
           activeComposerThreadId: cleanNext,
           composerDraftByThread: nextMap,
+          timelineTarget: restored?.timelineTarget,
           composerDraft: restored?.draft ?? '',
           composerRefNodeIds: restored?.refNodeIds ?? [],
           composerMentionLinkedNodeIds: restored?.mentionLinkedNodeIds ?? [],
@@ -106,6 +110,7 @@ export function createRuntimeComposerActions(context: RuntimeActionContext): Act
         if (state.activeComposerThreadId === cleanTid) {
           return {
             composerDraftByThread: nextMap,
+            timelineTarget: undefined,
             composerDraft: '',
             composerRefNodeIds: [],
             composerMentionLinkedNodeIds: [],
@@ -131,6 +136,7 @@ export function createRuntimeComposerActions(context: RuntimeActionContext): Act
         const nextRefs = Array.from(new Set(nodeIds));
         const refSet = new Set(nextRefs);
         return {
+          timelineTarget: activeTarget(s.timelineTarget, nextRefs),
           composerRefNodeIds: nextRefs,
           composerMentionLinkedNodeIds: s.composerMentionLinkedNodeIds.filter((id) =>
             refSet.has(id),
@@ -140,11 +146,12 @@ export function createRuntimeComposerActions(context: RuntimeActionContext): Act
       }),
     removeComposerRefNode: (nodeId) =>
       set((s) => ({
+        timelineTarget: s.timelineTarget?.nodeId === nodeId ? undefined : s.timelineTarget,
         composerRefNodeIds: s.composerRefNodeIds.filter((id) => id !== nodeId),
         composerMentionLinkedNodeIds: s.composerMentionLinkedNodeIds.filter((id) => id !== nodeId),
       })),
     clearComposerRefNodes: () =>
-      set({ composerRefNodeIds: [], composerMentionLinkedNodeIds: [] }),
+      set({ timelineTarget: undefined, composerRefNodeIds: [], composerMentionLinkedNodeIds: [] }),
     addComposerMentionLinkedNode: (nodeId) =>
       set((s) =>
         s.composerMentionLinkedNodeIds.includes(nodeId)
@@ -246,6 +253,7 @@ export function createRuntimeComposerActions(context: RuntimeActionContext): Act
       allowedModalities,
       initialSelectedIds,
       frameSlot,
+      frameRatio,
       maxSelect,
       slotLabel,
       onConfirmIds,
@@ -259,6 +267,7 @@ export function createRuntimeComposerActions(context: RuntimeActionContext): Act
           allowedModalities,
           selectedSourceIds: Array.from(new Set(initialSelectedIds)),
           frameSlot,
+          frameRatio,
           maxSelect,
           slotLabel,
           onConfirmIds,

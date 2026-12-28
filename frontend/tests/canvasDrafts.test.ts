@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { ComposerScope } from '@/components/chat/ComposerScope';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -217,4 +218,56 @@ it.each([true, false])('protects unrelated edges when jumping via canvas search 
   const canvas = useCanvasStore.getState();
   expect(canvas.nodes.filter((n) => n.selected).map((n) => n.id)).toEqual([locked ? 'src' : 'hit']);
   expect(canvas.edges).toEqual([{ ...link, selected: locked }]);
+});
+
+it('requires a separate choice for unreferenced finished works during cleanup', () => {
+  const result = node('result', { title: '已完成封面', output: { url: '/cover.jpg' } });
+  useCanvasStore.setState({ ...form, nodes: [...form.nodes, result] });
+  act(() => root.render(createElement(DraftCleanupToolbarButton)));
+  click('可清理草稿');
+  expect(document.body.textContent).not.toContain('已完成封面');
+  click('未引用作品');
+  expect(document.body.textContent).toContain('已完成封面');
+  expect(document.body.textContent).not.toContain('文本 · 配音');
+  click('待处理草稿');
+  expect(document.body.textContent).not.toContain('已完成封面');
+  expect(removeNodes).not.toHaveBeenCalled();
+});
+
+it('explains usable group members, sound transcript availability and scene defaults before send', () => {
+  useCanvasStore.setState({ canvasSettings: { production_bible: { visual_style: '墨色' } } });
+  const nodes = [
+    node('empty', { title: '同名' }),
+    node('sound', { title: '同名', modality: 'audio', output: { url: '/a.wav', duration: 3 } }),
+    { id: 'group', type: 'groupNode' as const, position: { x: 0, y: 0 },
+      data: { title: '参考组', memberNodeIds: ['empty', 'sound'] } },
+  ];
+  act(() => root.render(createElement(ComposerScope, {
+    text: '看看', nodes, refs: ['group'], ambient: ['sound'], cards: [], characterIds: [],
+  })));
+  const scope = host.querySelector('summary')!.textContent;
+  expect(scope).toContain('1/2 项有输出');
+  expect(scope).toContain('暂无内容');
+  expect(scope).toContain('未附转写');
+  expect(scope).toContain('同名 2');
+  expect(scope).toContain('基调 墨色');
+  expect(scope).not.toContain('已听写');
+});
+
+it('keeps results referenced by a group or another open composer draft out of cleanup', () => {
+  const graph = { canvasSettings: initial.canvasSettings, nodes: [
+    node('image', { output: { url: '/image' } }),
+    node('sound', { output: { url: '/sound' } }),
+    node('unused', { output: { url: '/unused' } }),
+    { id: 'g', type: 'groupNode' as const, position: { x: 0, y: 0 },
+      data: { title: '参考组', memberNodeIds: ['image'] } },
+  ], edges: [] };
+  const { candidates } = collectDraftCandidates(graph, {
+    ...runtime, composerRefNodeIds: ['g'], activeComposerThreadId: 'current',
+    composerDraftByThread: {
+      other: { draft: '保留', refNodeIds: ['sound'], mentionLinkedNodeIds: [], styleRefs: [] },
+      current: { draft: '旧快照', refNodeIds: ['unused'], mentionLinkedNodeIds: [], styleRefs: [] },
+    },
+  }, 'auto');
+  expect(candidates.map(c => c.id)).toEqual(['unused']);
 });

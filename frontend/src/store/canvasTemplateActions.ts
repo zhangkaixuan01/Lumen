@@ -1,3 +1,4 @@
+import { placeGraphCopies } from '@/lib/viewportGeometry';
 import { stripEdgeMetaForApi } from '@/lib/edgeMetadata';
 import { createCanvasEdgeApi, createCanvasNodeApi, deleteCanvasEdgeApi } from '@/lib/api';
 import { sanitizeTemplateCharacterCard, sanitizeTemplateNodeParams } from '@/lib/templateSerializer';
@@ -337,6 +338,7 @@ export function createCanvasTemplateActions(context: CanvasActionContext): Actio
       }
 
       // Batch all template nodes, edges, and groups into a SINGLE undo snapshot entry
+      placeGraphCopies([...pendingMediaNodes, ...pendingGroups], get().nodes);
       set((state) => {
         if (deselectExistingForAutoWrap) {
           for (const nd of state.nodes) {

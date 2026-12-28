@@ -1042,12 +1042,27 @@ async def test_node_video_clip_endpoint_trim_split_burn_subtitles_and_rbac(
             async with session_factory() as s:
                 trim_nd = await s.get(CanvasNode, trim_item["node_id"])
                 assert trim_nd is not None
+                out = trim_nd.output
+                assert out["width"] == 320 and out["height"] == 180
+                assert out["has_audio"] is True and out["fps"] == 24
+                assert out["origin_node_id"] == vid_nd.id
+                assert out["versions"][0]["duration"] == out["duration"]
+                assert out["versions"][0]["operation"] == "视频修剪"
                 split_nodes = [await s.get(CanvasNode, it["node_id"]) for it in split_items]
                 assert all(sn is not None and sn.position_x > vid_nd.position_x for sn in split_nodes)
                 placed_coords = [
                     (round(n.position_x, 1), round(n.position_y, 1)) for n in [trim_nd, *split_nodes] if n is not None
                 ]
                 assert len(set(placed_coords)) == 4  # collision-free right_of placement against trim_nd & siblings
+
+            snapshot = await client.post(f"/api/v1/assets/from-node/{trim_nd.id}", headers=h_owner)
+            assert snapshot.status_code == 201, snapshot.text
+            facts = snapshot.json()
+            assert facts["entry_kind"] == "snapshot"
+            assert facts["has_audio"] and facts["fps"] == 24
+            assert facts["origin_version"] == 1 and facts["operation"] == "视频修剪"
+            assert facts["duration"] == out["duration"]
+            assert "object_key" not in facts
 
             # 5) `burn_subtitles` mode: empty -> 400; Chinese plain dialogue via `subtitle_node_id` -> 200 + 2 edges!
             r_sub_empty = await client.post(
@@ -1233,3 +1248,39 @@ async def test_workflow_templates_multi_team_rbac_and_agent_apply(
     finally:
         app.dependency_overrides.clear()
         await engine.dispose()
+
+
+@pytest.mark.parametrize("w,h,fps,audio", [(640, 360, 24, False), (360, 640, 25, True), (641, 359, 30, True)])
+def test_upload_and_trim_report_encoded_pixels_and_tracks(tmp_path: Path, w: int, h: int, fps: int, audio: bool):
+    from app.api.v1.assets import _probe_uploaded_media_meta_sync
+    from app.services.video_clip import _probe_video_details_sync, _run_video_clips_pipeline_sync
+
+    exe = imageio_ffmpeg.get_ffmpeg_exe()
+    path = tmp_path / "source.mp4"
+    cmd = [exe, "-loglevel", "error", "-f", "lavfi", "-i", f"testsrc=size={w}x{h}:rate={fps}:duration=4.5"]
+    if audio:
+        cmd += ["-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono:d=4.5", "-c:a", "aac"]
+    subprocess.run(
+        [*cmd, "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv444p", str(path)], check=True, timeout=30
+    )
+    source = _probe_uploaded_media_meta_sync(path, media_type="video", extract_poster=False)
+    assert source["resolution"] == f"{min(w, h)}p"
+    assert (source["width"], source["height"], source["fps"], source.get("has_audio")) == (w, h, fps, audio)
+    facts = []
+    cuts = _run_video_clips_pipeline_sync(
+        ffmpeg_exe=exe,
+        src_video_path=path,
+        has_audio=audio,
+        clip_specs=[(0, 4.05, "片段")],
+        raw_subtitle_text="",
+        work_dir=tmp_path,
+        output_meta=facts,
+    )
+    out = tmp_path / "check.mp4"
+    out.write_bytes(cuts[0][1])
+    measured = _probe_video_details_sync(exe, out)
+    assert measured == (facts[0]["has_audio"], cuts[0][-1], facts[0]["width"], facts[0]["height"], facts[0]["fps"])
+    assert measured[0] is audio and measured[-1] == fps
+    assert facts[0]["resolution"] == f"{min(measured[2:4])}p"
+    assert measured[2:4] == (w // 2 * 2, h // 2 * 2)
+    assert abs(measured[1] - 4.05) < 2 / fps

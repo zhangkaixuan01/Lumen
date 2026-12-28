@@ -49,7 +49,7 @@ import {
 } from '@/lib/api';
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
-import { isPlayableCanvasVideoNode } from '@/lib/mediaTools';
+import { isPlayableCanvasVideoNode, selectedTimelineInputs } from '@/lib/mediaTools';
 import { useAuthStore } from '@/store/useAuthStore';
 import { mergeActiveCharacterCards, useCanvasStore } from '@/store/useCanvasStore';
 import { useChatStreamStore } from '@/store/useChatStreamStore';
@@ -105,13 +105,15 @@ export const CanvasTopBar = memo(function CanvasTopBar({
   // Subscribe to graphMetaVersion (O(1), unchanged on 60-120Hz pure node drag!)
   const graphMetaVersion = useCanvasStore((s) => s.graphMetaVersion);
 
-  const { playableVideoCount, hasTimelineNode, pinGroups } = useMemo(() => {
+  const { playableVideoCount, hasTimelineNode, hasImage, pinGroups } = useMemo(() => {
     void graphMetaVersion;
     let videoCount = 0;
+    let hasImage = false;
     let timelineFound = false;
     const map = new Map<Exclude<PinColor, null>, LumenMediaNode[]>();
     for (const n of useCanvasStore.getState().nodes) {
       if (n.type !== 'mediaNode' || n.hidden) continue;
+      if (n.data.modality === 'image' && n.data.output?.url) hasImage = true;
       if (isPlayableCanvasVideoNode(n)) {
         videoCount += 1;
       }
@@ -135,7 +137,7 @@ export const CanvasTopBar = memo(function CanvasTopBar({
         map.set(c, list);
       }
     }
-    return { playableVideoCount: videoCount, hasTimelineNode: timelineFound, pinGroups: map };
+    return { hasImage, playableVideoCount: videoCount, hasTimelineNode: timelineFound, pinGroups: map };
   }, [graphMetaVersion]);
 
   const hasBlockingOverlay = useRuntimeStore((s) =>
@@ -791,10 +793,10 @@ export const CanvasTopBar = memo(function CanvasTopBar({
         )}
 
         {/* Timeline Studio */}
-        {(playableVideoCount >= 2 || hasTimelineNode) && (
+        {(playableVideoCount > 0 || hasImage || hasTimelineNode) && (
           <button
             type="button"
-            onClick={() => openStoryboardPlayer()}
+            onClick={() => openStoryboardPlayer(selectedTimelineInputs(useCanvasStore.getState().nodes))}
             title="分镜剪辑台 · 多轨精剪、配音配乐音效与导出成片 MP4"
             className={secondaryBtnCls}
           >

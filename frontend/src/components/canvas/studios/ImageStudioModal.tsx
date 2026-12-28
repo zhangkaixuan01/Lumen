@@ -1,3 +1,4 @@
+import { ImageStudioPlan, imageFileBase } from './ImageStudioPlan';
 import { exportGrid, gridExportMessage, type GridExport } from './gridExport';
 import { StudioSourceNotice, useStudioSource } from './studioSource';
 import { connectDerivedProvenanceEdge, submitStudioNode, type StudioOperation, markStudioResultDone, useStudioOperation } from './studioActions';
@@ -59,7 +60,6 @@ import {
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { usePresence } from '@/hooks/usePresence';
 import { uploadAssetFile } from '@/lib/api';
-import { buildUploadedNodeOutput } from '@/api/library';
 import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
 import { LAYERS } from '@/lib/layers';
 import {
@@ -71,7 +71,7 @@ import {
   resizeImageToFile,
   splitGridImageToFiles,
 } from '@/lib/mediaTools';
-import { findNonOverlappingPosition } from '@/lib/viewportGeometry';
+import { placeImageCopy } from './imageCopy';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import { type ImageStudioTool, useRuntimeStore } from '@/store/useRuntimeStore';
 import type { LumenMediaNode, LumenNode, NodeVersionItem } from '@/types/canvas';
@@ -837,7 +837,9 @@ export function ImageStudioModal() {
     // A temporary lock is a failed cell, not a new session. Do not start
     // uploading another file while the source is locked.
     if (!op.writable()) return;
-    const uploaded = await uploadAssetFile(file, { ...resolveActiveCanvasUploadSpace(), signal: op.signal });
+    const operation = activeTool === 'split' ? '宫格切分' : activeTool === 'crop' ? '裁剪' :
+      activeTool === 'relight' ? '重打光' : activeTool === 'resize' ? '调整尺寸' : '画笔标注';
+    const uploaded = await uploadAssetFile(file, { ...resolveActiveCanvasUploadSpace(), operation, signal: op.signal });
     if (!op.writable()) return;
     let w =
       typeof uploaded.width === 'number' && Number.isFinite(uploaded.width) && uploaded.width > 0
@@ -857,37 +859,12 @@ export function ImageStudioModal() {
       }
     }
     const inferredRatio = w > 0 && h > 0 ? inferCanonicalImageRatio(w, h) : null;
-    const outputPatch = buildUploadedNodeOutput(
-      { ...uploaded, width: w, height: h }, { file, prompt: titleSuffix },
-    );
-    if (inferredRatio) {
-      outputPatch.ratio = inferredRatio;
-      outputPatch.versions[0].ratio = inferredRatio;
-    }
-    const targetCardW = 256;
-    const targetCardH =
-      w > 0 && h > 0 ? Math.max(150, Math.min(480, Math.round(targetCardW * (h / w)))) : 256;
-    const targetPos = findNonOverlappingPosition(
-      { x: activeNode.position.x + posOffset.dx, y: activeNode.position.y + posOffset.dy },
-      useCanvasStore.getState().nodes,
-      { w: targetCardW, h: targetCardH },
-    );
     if (!op.writable()) return;
-    const nid = addNode(
-      'image',
-      targetPos,
-      {
-        title: `${activeNode.data.title} · ${titleSuffix}`,
-        executionMode: 'manual',
-        prompt: `${activeNode.data.prompt || activeNode.data.title} (${titleSuffix})`,
-        params: {
-          is_uploaded: true,
-          source: 'upload',
-          ...(inferredRatio ? { ratio: inferredRatio } : {}),
-        },
-        output: outputPatch,
-      },
-    );
+    const placement = placeImageCopy(useCanvasStore.getState().nodes, activeNode,
+      { x: activeNode.position.x + posOffset.dx, y: activeNode.position.y + posOffset.dy },
+      file, uploaded, w, h, inferredRatio, `${activeNode.data.title} · ${titleSuffix}`,
+      `${activeNode.data.prompt || activeNode.data.title} (${titleSuffix})`, operation);
+    const nid = addNode('image', placement.position, placement.patch);
     if (!nid) throw new Error('未能创建图片节点，请核对画布编辑权限');
     onCreated?.();
     // A local crop, tile or lighting export is a finished upload. It may have
@@ -916,12 +893,13 @@ export function ImageStudioModal() {
     setCropRect(computeAspectCropRect(preset, liveW, liveH));
   };
 
+  const fileBase = imageFileBase(activeNode.data.title, activeNode.data.output?.active_version);
   const handleConfirmCrop = async () => {
     if (!canEditActiveCanvas) return;
     const op = beginOperation(activeNode.id);
     setBusy(true);
     try {
-      const file = await cropImageToFile(activeImgUrl, cropRect, `${activeNode.id}_crop.png`);
+      const file = await cropImageToFile(activeImgUrl, cropRect, `${fileBase}_裁剪.png`);
       if (!op.writable()) return;
       await spawnUploadedImageNode(op, file, '裁剪');
       if (!op.writable()) return;
@@ -988,7 +966,7 @@ export function ImageStudioModal() {
       const file = await relightImageToFile(
         activeImgUrl,
         { lightX: lightPos.x, lightY: lightPos.y, brightness, warmth, rimLight },
-        `${activeNode.id}_relight.png`,
+        `${fileBase}_打光.png`,
       );
       if (!op.writable()) return;
       await spawnUploadedImageNode(op, file, '光影导出');
@@ -1297,7 +1275,7 @@ export function ImageStudioModal() {
     ctx.clearRect(0, 0, cvs.width, cvs.height);
   };
 
-  const handleSubmitBrushTask = async () => {
+  const handleSubmitBrushTask = async (saveCopy = false) => {
     if (!canEditActiveCanvas || !maskCanvasRef.current) return;
     const op = beginOperation(activeNode.id);
     setBrushWarning(null);
@@ -1328,10 +1306,10 @@ export function ImageStudioModal() {
         const compFile = await compositeMaskOverlayToFile(
           activeImgUrl,
           maskCanvasRef.current,
-          `${activeNode.id}_${activeTool}.png`,
+          `${fileBase}_标注.png`,
         );
         if (!op.writable()) return;
-        const trimmedEditPrompt = editPrompt.trim();
+        const trimmedEditPrompt = saveCopy ? '' : editPrompt.trim();
         if (!trimmedEditPrompt) {
           await spawnUploadedImageNode(op, compFile, '画笔标注');
           if (!op.writable()) return;
@@ -1474,7 +1452,7 @@ export function ImageStudioModal() {
         activeImgUrl,
         targetW,
         targetH,
-        `${activeNode.id}_${targetW}x${targetH}.png`,
+        `${fileBase}_${targetW}x${targetH}.png`,
       );
       if (!op.writable()) return;
       await spawnUploadedImageNode(op, file, `${targetW}×${targetH}`);
@@ -1497,6 +1475,22 @@ export function ImageStudioModal() {
     }
   };
 
+  const cutoutParams = (layers: boolean) => {
+    const base = buildCleanStudioBaseParams(activeNode.data.params, SEEDREAM_55_MODEL_ID, resolveSourceNodeRatio());
+    delete base.background;
+    if (!layers) return { ...base, studio_mode: 'cutout', cutout: true, transparent_bg: true };
+    delete base.transparent_bg;
+    if (String(base.size ?? '').trim().toUpperCase() === '4K') delete base.size;
+    if (String(base.resolution ?? '').trim().toUpperCase() === '4K') delete base.resolution;
+    return {
+      ...base, layer_decomposition: true,
+      layer_decomposition_options: {
+        max_images: Math.max(4, Math.min(30, Math.round(layerMaxImages))),
+        text_recognition: layerTextRecognition,
+      },
+    };
+  };
+
   const handleSmartCutoutGenerate = () => {
     if (!canEditActiveCanvas || busy) return;
     if (isArkCutoutBlocked) {
@@ -1506,14 +1500,7 @@ export function ImageStudioModal() {
     }
     const model = SEEDREAM_55_MODEL_ID;
     const prompt = '保留原图主体完整轮廓、细节与发丝边缘，精准去除背景输出纯透明底 PNG';
-    const nextParams: Record<string, unknown> = {
-      ...buildCleanStudioBaseParams(activeNode.data.params, model, resolveSourceNodeRatio()),
-      studio_mode: 'cutout',
-      cutout: true,
-      transparent_bg: true,
-      reference_images: [activeImgUrl],
-    };
-    delete nextParams.background;
+    const nextParams = { ...cutoutParams(false), reference_images: [activeImgUrl] };
     const newId = branchDownstreamNode(activeNode.id, 'image');
     if (!newId) return;
     setNodeRuntime(newId, {
@@ -1544,24 +1531,7 @@ export function ImageStudioModal() {
     }
     const model = SEEDREAM_55_MODEL_ID;
     const prompt = layerPrompt.trim();
-    const clampedMaxImages = Math.max(4, Math.min(30, Math.round(layerMaxImages)));
-    const nextParams: Record<string, unknown> = {
-      ...buildCleanStudioBaseParams(activeNode.data.params, model, resolveSourceNodeRatio()),
-      layer_decomposition: true,
-      layer_decomposition_options: {
-        max_images: clampedMaxImages,
-        text_recognition: layerTextRecognition,
-      },
-      reference_images: [activeImgUrl],
-    };
-    delete nextParams.transparent_bg;
-    delete nextParams.background;
-    if (String(nextParams.size ?? '').trim().toUpperCase() === '4K') {
-      delete nextParams.size;
-    }
-    if (String(nextParams.resolution ?? '').trim().toUpperCase() === '4K') {
-      delete nextParams.resolution;
-    }
+    const nextParams = { ...cutoutParams(true), reference_images: [activeImgUrl] };
     const newId = branchDownstreamNode(activeNode.id, 'image');
     if (!newId) return;
     setNodeRuntime(newId, {
@@ -1616,6 +1586,10 @@ export function ImageStudioModal() {
     activeTool === 'angle' ||
     (activeTool === 'annotate' && editPrompt.trim().length > 0);
 
+  const planModel = activeTool === 'cutout' ? SEEDREAM_55_MODEL_ID : resolveSelectedStudioAiModel();
+  const planBlock = activeTool === 'cutout' ? (isArkCutoutBlocked ? ARK_CUTOUT_EXCLUSIVE_HINT : undefined) :
+    providerStatus.loaded && !isNodeModelProviderConfigured('image', planModel, providerStatus)
+      ? getMissingProviderHintForNodeModel('image', planModel) : undefined;
   const renderStudioAiModelAndSizeSection = () => {
     if (!showStudioAiModelSelector) return null;
     return (
@@ -2824,11 +2798,16 @@ export function ImageStudioModal() {
 
             {/* Sticky Primary CTA Footer */}
             <div className="sticky bottom-0 mt-4 space-y-2 border-t border-line bg-panel pt-3 pb-5">
+              <ImageStudioPlan tool={activeTool} title={activeNode.data.title} model={planModel}
+                quoteParams={activeTool === 'cutout' ? cutoutParams(cutoutSubMode === 'layers') : { size: effectiveStudioSize }}
+                size={effectiveStudioSize} input={origSizeKnown ? origSize : null} output={{ w: targetW, h: targetH }}
+                rect={cropRect} grid={gridDim} hasPrompt={!!editPrompt.trim()} ratio={outpaintRatio}
+                layers={cutoutSubMode === 'layers'} blocked={planBlock} configure={() => openSettingsModal(true, 'providers')} />
               {activeTool === 'outpaint' && (
                 <Button
                   variant="primary"
                   loading={busy}
-                  disabled={!canEditActiveCanvas}
+                  disabled={!canEditActiveCanvas || !!planBlock}
                   onClick={() => void handleOutpaintGenerate()}
                   icon={<Maximize2 className="h-3.5 w-3.5" />}
                   className="w-full"
@@ -2904,7 +2883,7 @@ export function ImageStudioModal() {
                   </Button>
                   <Button
                     variant="primary"
-                    disabled={busy || !canEditActiveCanvas}
+                    disabled={busy || !canEditActiveCanvas || !!planBlock}
                     onClick={handleRelightAiGenerate}
                     icon={<Sparkles className="h-3.5 w-3.5" />}
                     className="w-full"
@@ -2914,22 +2893,27 @@ export function ImageStudioModal() {
                 </>
               )}
 
+              {activeTool === 'annotate' && editPrompt.trim() && (
+                <Button variant="secondary" className="w-full" disabled={busy || !canEditActiveCanvas}
+                  onClick={() => void handleSubmitBrushTask(true)}>仅保存标注副本</Button>
+              )}
               {isBrushTool && (
                 <Button
                   variant="primary"
                   loading={busy}
-                  disabled={!canEditActiveCanvas}
+                  disabled={!canEditActiveCanvas || (showStudioAiModelSelector && !!planBlock)}
                   onClick={() => void handleSubmitBrushTask()}
                   className="w-full"
                 >
-                  {activeTool === 'erase' ? '擦除并生成新节点' : '确认执行'}
+                  {activeTool === 'erase' ? 'AI 擦除并生成' : activeTool === 'inpaint' ? 'AI 局部重绘' :
+                    editPrompt.trim() ? '按标注 AI 生成' : '保存标注副本'}
                 </Button>
               )}
 
               {activeTool === 'angle' && (
                 <Button
                   variant="primary"
-                  disabled={busy || !canEditActiveCanvas}
+                  disabled={busy || !canEditActiveCanvas || !!planBlock}
                   onClick={handleMultiAngleGenerate}
                   icon={<Camera className="h-3.5 w-3.5" />}
                   className="w-full"

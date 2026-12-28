@@ -1,3 +1,4 @@
+import { fromAsset } from '@/lib/mediaFacts';
 import { canEditMediaNode, versionOutput, versionSource } from '@/lib/mediaNodeRules';
 import { confirmVersionSelection, versionBaseline, mediaEdit } from './canvasHistory';
 import { isSeedAudio15Model } from '@/config/models/names';
@@ -6,7 +7,7 @@ import { resolveSmartDefaultNodeModel } from '@/config/models/selection';
 import { createCanvasNodeApi, updateCanvasNodeApi } from '@/lib/api';
 import { SEED_AUDIO_1_5_MODEL_ID } from '@/lib/connectionValidator';
 import { nodeSize } from '@/lib/flowGeometry';
-import { findNonOverlappingPosition, placeUploadedNode } from '@/lib/viewportGeometry';
+import { findNonOverlappingPosition, layoutMediaBatch, placeUploadedNode } from '@/lib/viewportGeometry';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import type { MediaNodeData } from '@/types/canvas';
@@ -22,6 +23,7 @@ import { stopStaleAudioForNode } from './canvasPlayback';
 
 type Actions = Pick<CanvasStoreState,
   | 'addNode'
+  | 'insertAssets'
   | 'branchDownstreamNode'
   | 'branchUpstreamNode'
   | 'fanInDownstreamNode'
@@ -52,7 +54,7 @@ export function createCanvasNodeActions(context: CanvasActionContext): Actions {
       x: 240 + (existingNodes.length % 4) * 290,
       y: 160 + Math.floor(existingNodes.length / 4) * 270,
     };
-    const placement = initialPatch && isUploadPatch(initialPatch)
+    const placement = initialPatch && (selectCopy || isUploadPatch(initialPatch))
       ? placeUploadedNode(pos, existingNodes, modality, initialPatch)
       : { position: pos, patch: initialPatch };
     const { node, apiPayload } = buildNewMediaNode(
@@ -81,6 +83,23 @@ export function createCanvasNodeActions(context: CanvasActionContext): Actions {
   }
   return {
     addNode: (...args) => createNode(false, ...args),
+
+    insertAssets: (items, center) => {
+      const { canEditActiveCanvas, activeCanvasId, nodes } = get();
+      if (!canEditActiveCanvas || !items.length) return [];
+      const pool = [...nodes];
+      const batch = layoutMediaBatch(center, nodes, items.map(fromAsset)).map(({ modality, position, patch }) => {
+        const created = buildNewMediaNode(pool, modality, position, patch);
+        pool.push(created.node);
+        return created;
+      });
+      set((state) => { state.nodes.push(...batch.map(({ node }) => node)); });
+      for (const { node, apiPayload } of batch) {
+        if (apiPayload.status === 'done') useRuntimeStore.getState().setNodeRuntime(node.id, { status: 'done', progress: 100 });
+        if (activeCanvasId) void enqueueNodeMutation(node.id, () => createCanvasNodeApi(activeCanvasId, apiPayload));
+      }
+      return batch.map(({ node }) => node.id);
+    },
 
     branchDownstreamNode: (sourceNodeId, modality, edgeMeta, extraPatch) => {
       if (!get().canEditActiveCanvas) return '';
@@ -329,7 +348,7 @@ export function createCanvasNodeActions(context: CanvasActionContext): Actions {
       return createNode(
         true,
         target.data.modality,
-        { x: target.position.x + 48, y: target.position.y + 48 },
+        { x: target.position.x + nodeSize(target).width + 56, y: target.position.y },
         {
           ...target.data,
           created_at: undefined,
@@ -354,18 +373,19 @@ export function createCanvasNodeActions(context: CanvasActionContext): Actions {
           /^volcengine:ep-/i.test(normVersionModel))
           ? normVersionModel
           : target.data.model;
-      const newId = get().addNode(
-        target.data.modality,
-        { x: target.position.x + 300, y: target.position.y + 40 },
-        {
+      const placement = placeUploadedNode(
+        { x: target.position.x + nodeSize(target).width + 56, y: target.position.y },
+        get().nodes, target.data.modality, {
           modality: target.data.modality,
           title: `${target.data.title} · v${versionItem.version}`,
           executionMode: 'manual',
           prompt: versionItem.prompt,
           model: resolvedModel,
-          output: versionOutput({ ...snapshot, version: 1 }),
+          output: versionOutput({ ...snapshot, version: 1, origin_node_id: target.id,
+            origin_version: versionItem.version, operation: '版本拆分' }),
         },
       );
+      const newId = get().addNode(target.data.modality, placement.position, placement.patch);
       if (newId) {
         useRuntimeStore.getState().setNodeRuntime(newId, { status: 'done', progress: 100 });
       }

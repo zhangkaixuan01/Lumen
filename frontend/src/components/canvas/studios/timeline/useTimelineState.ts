@@ -425,6 +425,7 @@ export function useTimelineState({
   const undo = useCallback(() => dispatch({ type: 'undo', focus: currentFocus() }), [currentFocus]);
   const redo = useCallback(() => dispatch({ type: 'redo', focus: currentFocus() }), [currentFocus]);
 
+  const getEditKey = useCallback(() => `${seqRef.current}:${draftTitleRef.current.trim()}`, []);
   const saveNow = useCallback(async (): Promise<boolean> => {
     const readSaveState = (): TimelineSaveState => saveStateRef.current;
     const cid = canvasIdRef.current;
@@ -435,7 +436,7 @@ export function useTimelineState({
     if (readSaveState() === 'conflict') return false;
 
     if (savingRef.current && inflightSavePromiseRef.current) {
-      const currentKey = `${seqRef.current}:${draftTitleRef.current.trim()}`;
+      const currentKey = getEditKey();
       if (inflightSaveKeyRef.current === currentKey) {
         return inflightSavePromiseRef.current;
       }
@@ -587,7 +588,7 @@ export function useTimelineState({
 
     inflightSavePromiseRef.current = runPromise;
     return runPromise;
-  }, [canEdit, clearRetryTimer, setBaseRevision, setNodeId, setSavedTitle]);
+  }, [canEdit, clearRetryTimer, getEditKey, setBaseRevision, setNodeId, setSavedTitle]);
   const saveNowRef = useRef(saveNow);
   saveNowRef.current = saveNow;
 
@@ -814,6 +815,7 @@ export function useTimelineState({
     toggleTrackMute,
     toggleTrackSolo,
     getLatestSpec,
+    getEditKey,
     getBaseRevision,
     getNodeId,
     getSeq,

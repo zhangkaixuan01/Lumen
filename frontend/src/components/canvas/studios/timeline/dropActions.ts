@@ -88,6 +88,7 @@ export function buildDropAction(
         return addVideoClip(spec, info, idx);
       }
       case 'canvas_audio': {
+        if (payload.role === 'unknown' && !['A1', 'A2', 'A3'].includes(target?.track ?? '')) return { error: '请选择配音、音效或配乐轨道' };
         const info = env.resolveMedia(payload.nodeId);
         if (!info || !info.url) return { error: '该音频节点暂无可用素材' };
         const track =

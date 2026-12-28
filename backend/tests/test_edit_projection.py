@@ -23,6 +23,10 @@ def _previous():
         "is_draft": True,
         "vendor_task_id": "paid",
         "subtitle_srt": "old subtitle",
+        "has_audio": False,
+        "fps": 25,
+        "origin_node_id": "older",
+        "operation": "视频修剪",
         "active_version_id": "orig",
         "active_version": 1,
         "versions": [paid, {"version": 4, "url": "fourth"}],
@@ -37,6 +41,7 @@ def _verify(node):
     assert out["derived_from_audio_node_id"] == "sound"
     assert out["url"] == out["versions"][-1]["url"] == "new"
     assert not {"is_draft", "vendor_task_id", "active_version_id", "subtitle_srt"}.intersection(out)
+    assert not {"fps", "has_audio", "operation", "origin_node_id"}.intersection(out)
     assert out["versions"][0]["vendor_task_id"] == "paid"
     assert [v["version"] for v in out["versions"]] == [1, 4, 5]
 
@@ -129,3 +134,9 @@ def test_subtitle_links_remap_and_drop_missing_groups():
     )
     remap_derived_links(out, {"old-sub": "sub"}, {"old-edge": "edge"})
     assert out == {"spawned_subtitle_edge_id": "edge", "spawned_subtitle_node_id": "sub"}
+
+
+def test_media_origin_links_are_rebased_for_cloned_versions():
+    out = {"origin_node_id": "parent", "versions": [{"origin_node_id": "parent"}, {"origin_node_id": "other"}]}
+    remap_derived_links(out, {"parent": "local"}, {})
+    assert out == {"origin_node_id": "local", "versions": [{"origin_node_id": "local"}, {}]}

@@ -205,6 +205,7 @@ export interface TimelineRenderJob {
   error: string | null;
   /** Frontend-only: timeline node this job was started from (not part of server payload). */
   client_timeline_node_id?: string | null;
+  client_revision_label?: string;
 }
 
 export function isTerminalTimelineJobStatus(status: TimelineJobStatus | string | undefined): boolean {

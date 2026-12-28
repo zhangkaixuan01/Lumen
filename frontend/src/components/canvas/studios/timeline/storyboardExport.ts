@@ -1,3 +1,5 @@
+import { formatMediaTime } from '@/lib/mediaLabels';
+import { resultSource } from '@/lib/mediaFacts';
 /**
  * Storyboard sheet exports (Markdown + printable PDF view), moved from the legacy StoryboardPlayerModal.
  */
@@ -27,12 +29,7 @@ export interface StoryboardExportInput {
   subtitleTitle?: string;
 }
 
-function formatDurationClock(sec: number): string {
-  const safe = Math.max(0, Math.round(sec));
-  const m = Math.floor(safe / 60);
-  const s = safe % 60;
-  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-}
+export const formatDurationClock = formatMediaTime;
 
 function escapeHtml(raw: string): string {
   return raw
@@ -54,7 +51,7 @@ export function downloadStoryboardMarkdown(input: StoryboardExportInput): void {
   lines.push(`# ${sheetTitle}`, '');
   lines.push(`- **所属画布**：${canvasTitle || '未命名画布'}`);
   lines.push(`- **镜头总数**：${shots.length} 镜`);
-  lines.push(`- **预计总时长**：${formatDurationClock(totalDurationSec)}（约 ${totalDurationSec.toFixed(1)}s）`);
+  lines.push(`- **预计总时长**：${formatDurationClock(totalDurationSec)}（${totalDurationSec.toFixed(2)}s）`);
   lines.push(`- **导出时间**：${exportedAt}`);
   if (input.audioTitles.length > 0) lines.push(`- **音轨**：${input.audioTitles.join('、')}`);
   if (input.subtitleTitle) lines.push(`- **台词字幕**：${input.subtitleTitle}`);
@@ -63,32 +60,29 @@ export function downloadStoryboardMarkdown(input: StoryboardExportInput): void {
   lines.push('| --- | --- | --- | --- | --- |');
   shots.forEach((shot, idx) => {
     lines.push(
-      `| #${String(idx + 1).padStart(2, '0')} | ${escapeMarkdownTableCell(shot.title || `镜头 ${idx + 1}`)} | ${shot.durationSec.toFixed(1)}s | ${escapeMarkdownTableCell(resolveShotAspectRatio(shot.node))} | ${escapeMarkdownTableCell(shot.node.data.prompt || '—')} |`,
+      `| #${String(idx + 1).padStart(2, '0')} | ${escapeMarkdownTableCell(shot.title || `镜头 ${idx + 1}`)} | ${shot.durationSec.toFixed(2)}s | ${escapeMarkdownTableCell(resolveShotAspectRatio(shot.node))} | ${escapeMarkdownTableCell(shot.node.data.prompt || '—')} |`,
     );
   });
   lines.push('', '## 逐镜创作明细', '');
   shots.forEach((shot, idx) => {
-    const modelId =
-      shot.node.data.output?.model_id ||
-      shot.node.data.model ||
-      (shot.node.data.modality === 'image' ? '图片素材' : '默认视频模型');
+    const modelId = resultSource(shot.node.data);
     lines.push(`### 镜头 ${String(idx + 1).padStart(2, '0')} · ${shot.title || `镜头 ${idx + 1}`}`);
     lines.push(
-      `- **时间码**：\`${formatDurationClock(shot.startSec)} – ${formatDurationClock(shot.startSec + shot.durationSec)}\`（${shot.durationSec.toFixed(1)}s）`,
+      `- **时间码**：\`${formatDurationClock(shot.startSec)} – ${formatDurationClock(shot.startSec + shot.durationSec)}\`（${shot.durationSec.toFixed(2)}s）`,
     );
-    lines.push(`- **画幅 / 模型**：${resolveShotAspectRatio(shot.node)} · ${modelId}`);
+    lines.push(`- **画幅 / 来源**：${resolveShotAspectRatio(shot.node)} · ${modelId}`);
     if (shot.node.data.prompt?.trim()) lines.push(`- **画面与运镜提示词**：${shot.node.data.prompt.trim()}`);
     lines.push('');
   });
   if (input.subtitleText.trim()) {
     lines.push('## 台词字幕', '', '```text', input.subtitleText.trim(), '```', '');
   }
-  const base = sanitizeFileBase(canvasTitle || '分镜', '分镜');
+  const base = sanitizeFileBase(sheetTitle || canvasTitle || '分镜', '分镜');
   downloadTextFile(`${base}_分镜脚本.md`, lines.join('\n'), 'text/markdown;charset=utf-8');
 }
 
-/** Opens a printable HTML storyboard sheet (user saves as PDF). Returns false when popup was blocked. */
-export async function openStoryboardPdfSheet(input: StoryboardExportInput): Promise<boolean> {
+// The browser may block popups, especially after asynchronous poster capture.
+export async function storyboardDocument(input: StoryboardExportInput): Promise<string> {
   const { canvasTitle, sheetTitle, shots, totalDurationSec } = input;
   const posterUrls = await Promise.all(
     shots.map(async (shot) => {
@@ -116,7 +110,7 @@ export async function openStoryboardPdfSheet(input: StoryboardExportInput): Prom
       const title = escapeHtml(shot.title || `镜头 ${idx + 1}`);
       const ratio = escapeHtml(resolveShotAspectRatio(shot.node));
       const timeRange = escapeHtml(
-        `${formatDurationClock(shot.startSec)} – ${formatDurationClock(shot.startSec + shot.durationSec)} (${shot.durationSec.toFixed(1)}s)`,
+        `${formatDurationClock(shot.startSec)} – ${formatDurationClock(shot.startSec + shot.durationSec)} (${shot.durationSec.toFixed(2)}s)`,
       );
       const prompt = escapeHtml(shot.node.data.prompt?.trim() || '（未填写画面提示词）');
       const poster = posterUrls[idx] ? escapeHtml(posterUrls[idx]) : '';
@@ -186,9 +180,7 @@ export async function openStoryboardPdfSheet(input: StoryboardExportInput): Prom
   </style>
 </head>
 <body>
-  <div class="toolbar no-print">
-    <span class="subline">提示：在打印面板中选择「另存为 PDF」即可导出高清图文分镜单</span>
-    <button type="button" class="print-btn" onclick="window.print()">打印 / 另存为 PDF</button>
+  <div hidden>
   </div>
   <main class="sheet">
     <header class="sheet-header">
@@ -204,24 +196,7 @@ export async function openStoryboardPdfSheet(input: StoryboardExportInput): Prom
     <section class="shot-list">${shotCardsHtml}</section>
     ${appendix}
   </main>
-  <script>
-    (function () {
-      var printed = false;
-      function triggerPrint() { if (printed) return; printed = true; window.focus(); window.print(); }
-      window.addEventListener('load', function () { setTimeout(triggerPrint, 280); });
-      setTimeout(triggerPrint, 1200);
-    })();
-  </script>
 </body>
 </html>`;
-
-  const htmlBlob = new Blob([htmlDoc], { type: 'text/html;charset=utf-8' });
-  const blobUrl = URL.createObjectURL(htmlBlob);
-  const win = window.open(blobUrl, '_blank');
-  if (!win) {
-    URL.revokeObjectURL(blobUrl);
-    return false;
-  }
-  window.setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
-  return true;
+  return htmlDoc;
 }
