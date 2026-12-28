@@ -310,6 +310,11 @@ test('voice cleanup stays retryable after a cloud failure and settings reload', 
 test('upload to an empty node survives undo, redo and reload without a phantom file', async ({ page, request }) => {
   const { go, create, card, route, headers } = await seed(page, request);
   const { id } = await create({ node_type: 'image', status: 'idle', title: 'Upload history' });
+  const drawer = Promise.withResolvers<void>();
+  await page.route('**/MainChatDrawer-*.js*', async r => {
+    await drawer.promise;
+    await r.continue();
+  }, { times: 1 });
   await go();
   const target = card(id);
   await expect(target).toBeVisible();
@@ -323,17 +328,31 @@ test('upload to an empty node survives undo, redo and reload without a phantom f
   await expect.poll(async () => (await readNode()).output?.url).toBeTruthy();
   const uploaded = (await readNode()).output;
   expect(uploaded.versions).toHaveLength(1);
-  // Leave the auto-focused chat composer. Its native undo belongs to the draft.
+  // The zoom controls are on the canvas but outside React Flow.
   const fit = page.getByRole('button', { name: '适应画布', exact: true });
   await fit.click();
   await fit.focus();
   await expect(fit).toBeFocused();
+  drawer.resolve();
+  const composer = page.locator('[data-reception-input]');
+  await expect(composer).toBeVisible();
+  await page.evaluate(() => new Promise<void>(resolve => {
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+  }));
+  await expect(fit).toBeFocused({ timeout: 2000 });
   await page.keyboard.press('ControlOrMeta+z');
   await expect.poll(async () => (await readNode()).output).toEqual({});
   await page.keyboard.press('ControlOrMeta+Shift+z');
   await expect.poll(async () => (await readNode()).output?.url).toBe(uploaded.url);
   await page.keyboard.press('ControlOrMeta+z');
   await expect.poll(async () => (await readNode()).output).toEqual({});
+  await page.keyboard.press('/');
+  await expect(composer).toBeFocused();
+  const panel = page.getByRole('button', { name: 'Agent 面板', exact: true });
+  await panel.click();
+  await expect(panel).toHaveAttribute('aria-pressed', 'false');
+  await panel.click();
+  await expect(composer).toBeFocused();
   await page.reload();
   await expect(target).toBeVisible();
   expect((await readNode()).output).toEqual({});
@@ -614,6 +633,7 @@ test('media review restores purpose text and speaker across sound effect and mus
 });
 
 test('media review selects a named frame and returns to the video with the manual ratio intact', async ({ page, request }) => {
+  page.setDefaultTimeout(8000);
   const { go, create, card } = await seed(page, request);
   const img = await page.screenshot();
   await page.route('**/frame.png', r => r.fulfill({ body: img, contentType: 'image/png' }));
@@ -630,10 +650,13 @@ test('media review selects a named frame and returns to the video with the manua
   await page.getByLabel('搜索首尾帧图片').fill('风景');
   await page.getByRole('button', { name: '候选风景 · v2', exact: true }).click();
   await page.getByRole('button', { name: '定位', exact: true }).click();
+  await expect.poll(async () => Math.abs((await video.boundingBox())!.x - before!.x)).toBeGreaterThan(100);
   await page.getByRole('button', { name: '完成 (1)' }).click();
   await expect(page.getByText(/手选 9:16.*首帧 16:9.*可能裁切/)).toBeVisible();
   await expect.poll(async () => Math.abs((await video.boundingBox())!.x - before!.x)).toBeLessThan(3);
-  await page.getByTitle('移除首帧').click();
+  const remove = page.getByTitle('移除首帧');
+  await expect(remove).toBeInViewport({ ratio: 0.99 });
+  await remove.click();
   await expect(page.getByText(/手选 9:16.*绑定后/)).toBeVisible();
 });
 

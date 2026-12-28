@@ -1063,9 +1063,10 @@ export const DrawerComposer = memo(function DrawerComposer({
           setHashMatch(m ? null : detectHashStyleAtCursor(el.value, el.selectionStart));
         }
         const activeEl = document.activeElement;
-        // The drawer loads lazily. A canvas control may already own keyboard
-        // shortcuts by the time the initial focus callback runs.
-        if (!requestedFocus && activeEl?.closest('.react-flow')) return;
+        // The drawer can finish loading after a canvas interaction. Preserve
+        // focus on the entire stage, including controls outside React Flow.
+        if (!requestedFocus && activeEl?.closest('[data-canvas-stage]') &&
+            !activeEl.closest('[data-agent-panel-toggle]')) return;
         if (
           activeEl instanceof HTMLInputElement ||
           (activeEl instanceof HTMLTextAreaElement && activeEl !== el)

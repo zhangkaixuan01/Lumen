@@ -901,6 +901,7 @@ export const CanvasTopBar = memo(function CanvasTopBar({
           size="sm"
           active={receptionOpen}
           onClick={handleToggleAgentPanel}
+          data-agent-panel-toggle
           title={t.canvas.agentPanelToggle}
           aria-label={t.canvas.agentPanelToggle}
           aria-pressed={receptionOpen}

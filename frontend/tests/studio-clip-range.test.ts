@@ -16,6 +16,7 @@ vi.mock('@/lib/api', async (original) => ({
 
 it.each(['audio', 'video'] as const)('uses metadata without rounding the default %s export tail', async (modality) => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const renderErrors = vi.spyOn(console, 'error');
   const root = createRoot(document.createElement('div'));
   const audio = modality === 'audio';
   const api = audio ? vi.mocked(clipAudioNodeApi) : vi.mocked(clipVideoNodeApi);
@@ -47,7 +48,9 @@ it.each(['audio', 'video'] as const)('uses metadata without rounding the default
     expect(payload.start_sec).toBe(0);
     expect(payload).not.toHaveProperty('end_sec');
     if (!audio) expect(document.body.textContent).toContain('重新编码');
+    expect(renderErrors.mock.calls.flat().join(' ')).not.toContain('same key');
   } finally {
+    renderErrors.mockRestore();
     await act(async () => root.unmount());
     useRuntimeStore.getState().openAudioStudio(null);
     useRuntimeStore.getState().openVideoStudio(null);

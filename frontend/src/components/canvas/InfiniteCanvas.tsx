@@ -2665,6 +2665,7 @@ function CanvasInner() {
 
   return (
     <main
+      data-canvas-stage
       ref={stageRef}
       onDragOver={(e) => {
         if (canEditActiveCanvas && e.dataTransfer.types.includes('Files')) e.preventDefault();

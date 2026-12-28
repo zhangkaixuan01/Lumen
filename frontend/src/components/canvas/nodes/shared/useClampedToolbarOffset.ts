@@ -37,6 +37,13 @@ export function useToolbarViewportLayout(
   const [nearTopViewport, setNearTopViewport] = useState(false);
   const [nearBottomViewport, setNearBottomViewport] = useState(false);
 
+  // A viewport jump may schedule another measurement before React applies the
+  // last requested offset. Only subtract the translation already in the DOM.
+  const applied = useRef({ x: 0, y: 0 });
+  useLayoutEffect(() => {
+    applied.current = enabled ? { x: offsetX, y: offsetY } : { x: 0, y: 0 };
+  }, [enabled, offsetX, offsetY]);
+
   const currentOffsetXRef = useRef(0);
   const currentOffsetYRef = useRef(0);
   const nearTopRef = useRef(false);
@@ -75,10 +82,10 @@ export function useToolbarViewportLayout(
     if (rect.width <= 0) return;
 
     // Recover unclamped screen bounds by subtracting our own previously applied translate offsets
-    const naturalLeft = rect.left - currentOffsetXRef.current;
-    const naturalRight = rect.right - currentOffsetXRef.current;
-    const naturalTop = rect.top - currentOffsetYRef.current;
-    const naturalBottom = rect.bottom - currentOffsetYRef.current;
+    const naturalLeft = rect.left - applied.current.x;
+    const naturalRight = rect.right - applied.current.x;
+    const naturalTop = rect.top - applied.current.y;
+    const naturalBottom = rect.bottom - applied.current.y;
     const toolbarWidth = naturalRight - naturalLeft;
     const toolbarHeight = naturalBottom - naturalTop;
 
@@ -164,9 +171,8 @@ export function useToolbarViewportLayout(
       const rf = rfStore.getState();
       // Never move the active text field on account of a background insert.
       if (el.contains(document.activeElement)) {
-        const anchored = naturalLeft + currentOffsetXRef.current;
-        if (anchored >= minLeft && anchored + toolbarWidth <= effectiveMaxRight) {
-          nextOffsetX = currentOffsetXRef.current;
+        if (rect.left >= minLeft && rect.right <= effectiveMaxRight) {
+          nextOffsetX = applied.current.x;
         }
       } else {
         const localLeft = naturalLeft - stageRect.left;

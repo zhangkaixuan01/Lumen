@@ -662,7 +662,7 @@ export function AudioStudioModal() {
 
             <div className="w-full space-y-2.5">
               <audio
-                key={studioSourceKey(activeNode.data.output)}
+                key={`source:${activeNode.id}:${studioSourceKey(activeNode.data.output)}`}
                 ref={audioRef}
                 src={activeAudioUrl}
                 controls
@@ -728,7 +728,7 @@ export function AudioStudioModal() {
                   )}
                 </button>
               </div>
-              {activeTool === 'trim' && <ProcessedAudition key={source.key} nodeId={activeNode.id}
+              {activeTool === 'trim' && <ProcessedAudition key={`processed:${activeNode.id}:${source.key}`} nodeId={activeNode.id}
                 payload={processParams} start={startSec} end={endSec} duration={audioDuration}
                 onStart={setStartSec} onEnd={setEndSec} sourceRef={audioRef} busy={busy || enrollingClone} />}
               {activeTool === 'trim' && (
