@@ -67,7 +67,8 @@ import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
 import { validateMediaUploadFile } from '@/lib/mediaTools';
 import { preloadCanvasStudioChunks, scheduleIdleStudioPreload } from '@/lib/preloadStudio';
-import { useAuthStore } from '@/store/useAuthStore';
+import { clearHomeDraft, draftKey, getHomeFiles, readDraft, remainingAttachmentNames, saveDraft, setHomeFiles } from '@/store/tabDrafts';
+import { useAuthStore, type PendingIntent } from '@/store/useAuthStore';
 import { useNavigationStore } from '@/store/useNavigationStore';
 import {
   AGENT_MODEL_OPTIONS,
@@ -105,6 +106,14 @@ function formatFileSizeShort(bytes: number): string {
 }
 
 export function HomeLanding() {
+  // A late /auth/me response may correct the cached identity for the same login.
+  // Only text composed here from a blank field survives that correction.
+  const userId = useAuthStore((s) => s.user?.id);
+  const live = useRef<{ token: string; text: string } | null>(null);
+  return <HomeEditor key={userId ?? 'guest'} live={live} />;
+}
+
+function HomeEditor({ live }: { live: { current: { token: string; text: string } | null } }) {
   const enterWorkspace = useNavigationStore((s) => s.enterWorkspace);
   const enterAuth = useNavigationStore((s) => s.enterAuth);
   const createAndOpenCanvas = useNavigationStore((s) => s.createAndOpenCanvas);
@@ -127,17 +136,32 @@ export function HomeLanding() {
   const mediaQualityTier = usePreferencesStore((s) => s.mediaQualityTier);
   const setMediaQualityTier = usePreferencesStore((s) => s.setMediaQualityTier);
   const prefGenerationMode = usePreferencesStore((s) => s.generationMode);
-  const generationMode = resolveEffectiveGenerationMode(undefined, undefined, prefGenerationMode);
+
   const { locale, t } = useI18n();
 
   const hasWarmCache = Boolean(
     isAuthenticated && currentUserId && cachedHomeRecent?.userId === currentUserId,
   );
 
-  const [prompt, setPrompt] = useState('');
+  const homeKey = draftKey('home');
+  const [saved] = useState(() => readDraft<Extract<PendingIntent, { type: 'submit_prompt' }> &
+    { fileNames?: string[] }>(homeKey));
+  const [prompt, setPrompt] = useState(() => typeof saved?.prompt === 'string'
+    ? saved.prompt : token && live.current?.token === token ? live.current.text : '');
+  const [missing, setMissing] = useState<string[]>(() =>
+    Array.isArray(saved?.fileNames) ? saved.fileNames.filter((name) => typeof name === 'string') : []);
+  const [draftMode, setDraftMode] = useState(
+    saved?.generationMode === 'smart' || saved?.generationMode === 'manual' || saved?.generationMode === 'auto'
+      ? saved.generationMode : undefined,
+  );
+  const generationMode = draftMode ?? resolveEffectiveGenerationMode(undefined, undefined, prefGenerationMode);
   const [isComposing, setIsComposing] = useState(false);
   const [isInputFocused, setIsInputFocused] = useState(false);
-  const [selectedStyleRefs, setSelectedStyleRefs] = useState<SelectedStyleRef[]>([]);
+  const [selectedStyleRefs, setSelectedStyleRefs] = useState<SelectedStyleRef[]>(() =>
+    Array.isArray(saved?.styleRefs)
+      ? saved.styleRefs.filter((s) => typeof s?.style_id === 'string' && typeof s.title === 'string').slice(0, 3)
+      : [],
+  );
   const [hashMatch, setHashMatch] = useState<HashStyleMatch | null>(null);
   const [attachedItems, setAttachedItems] = useState<HomeAttachmentItem[]>([]);
   const [videoDurations, setVideoDurations] = useState<Record<string, number>>({});
@@ -207,6 +231,18 @@ export function HomeLanding() {
 
   // Reset composer defaults on mount while preserving user's saved default thinking effort
   useEffect(() => {
+    if (saved) {
+      const prefs = usePreferencesStore.getState();
+      const effort = saved.thinkingEffort;
+      if (effort === 'auto' || effort === 'none' || effort === 'low' || effort === 'high' || effort === 'max') {
+        prefs.setAgentThinkingEffort(effort);
+      }
+      if (typeof saved.webSearch === 'boolean') prefs.setAgentWebSearch(saved.webSearch);
+      const model = saved.modelId;
+      if (model === 'deepseek:deepseek-flash' || model === 'deepseek:deepseek-v4-pro' ||
+          model === 'volcengine:doubao-seed-evolving') prefs.setAgentModel(model);
+      return;
+    }
     if (useRuntimeStore.getState().pendingByokAction) return;
     usePreferencesStore.getState().resetAgentComposerDefaults();
     const savedEffort = useAuthStore.getState().user?.preferences?.agent_thinking_effort;
@@ -263,12 +299,9 @@ export function HomeLanding() {
     };
   }, [isAuthenticated, currentUserId]);
 
-  // Hydration can replace a cached identity without leaving the home view.
-  // Clear the old selection before paint, without discarding typed text.
   useLayoutEffect(() => {
-    setSelectedStyleRefs((refs) => refs.length ? [] : refs);
-    setHashMatch(null);
-  }, [isAuthenticated, currentUserId]);
+    live.current = token && !saved ? { token, text: prompt } : null;
+  }, [live, token, saved, prompt]);
 
   useEffect(() => {
     if (!isAuthenticated) return;
@@ -427,6 +460,7 @@ export function HomeLanding() {
   const handleSelectHomeGenMode = (mode: GenerationModeSpec) => {
     setGenModeOpen(false);
     if (mode === generationMode) return;
+    setDraftMode(undefined);
     void switchGenerationMode(mode);
   };
 
@@ -490,8 +524,10 @@ export function HomeLanding() {
   }, []);
 
   const hasHomeClearable =
-    prompt.length > 0 || attachedItems.length > 0 || selectedStyleRefs.length > 0;
+    prompt.length > 0 || attachedItems.length > 0 || selectedStyleRefs.length > 0 || missing.length > 0;
   const handleClearHomeComposer = useCallback(() => {
+    setMissing([]);
+    setDraftMode(undefined);
     setPrompt('');
     setSelectedStyleRefs([]);
     setHashMatch(null);
@@ -600,7 +636,7 @@ export function HomeLanding() {
     });
   }, [phraseIdx, rotatingPrompts]);
 
-  const appendValidFiles = (incoming: File[]) => {
+  const appendValidFiles = (incoming: File[], restoring = false) => {
     const valid: { file: File; modality: 'image' | 'video' | 'audio' }[] = [];
     for (const f of incoming) {
       const check = validateMediaUploadFile(f);
@@ -636,6 +672,12 @@ export function HomeLanding() {
             modality,
           };
         });
+        setMissing((names) => {
+          // Subtract only hydrated files, also when React replays the mount effect.
+          const original = restoring && Array.isArray(saved?.fileNames)
+            ? saved.fileNames.filter((name) => typeof name === 'string') : names;
+          return remainingAttachmentNames(original, created.map(({ file }) => file));
+        });
         const next = [...prev, ...created];
         attachedItemsRef.current = next;
         setAttachedItems(next);
@@ -643,10 +685,35 @@ export function HomeLanding() {
     }
   };
 
+  // Keep File objects in memory across navigation. A hard reload needs a fresh user selection.
+  useEffect(() => {
+    const files = saved ? getHomeFiles(homeKey) : [];
+    if (files.length) {
+      attachedItemsRef.current = [];
+      appendValidFiles(files, true);
+    }
+  }, [homeKey]);
+  useEffect(() => {
+    if (!homeKey || homeKey !== draftKey('home') || attachedItemsRef.current !== attachedItems) return;
+    if (!prompt && !attachedFiles.length && !missing.length && !selectedStyleRefs.length) {
+      clearHomeDraft(homeKey);
+      return;
+    }
+    setHomeFiles(homeKey, attachedFiles);
+    saveDraft(homeKey, { prompt, fileNames: [...attachedFiles.map((f) => f.name), ...missing],
+      styleRefs: selectedStyleRefs, modelId: agentModel, thinkingEffort: agentThinkingEffort,
+      webSearch: agentWebSearch, generationMode });
+  }, [homeKey, prompt, attachedItems, attachedFiles, missing, selectedStyleRefs, agentModel,
+    agentThinkingEffort, agentWebSearch, generationMode]);
+
   const executeHomeSubmitRef = useRef<(bypassByok?: boolean) => Promise<void>>(async () => {});
 
   const executeHomeSubmit = async (bypassByok = false) => {
     if (submitting) return;
+    if (missing.length) {
+      useRuntimeStore.getState().showToast('请重新添加缺失的附件，或选择移除引用后继续', 'warning');
+      return;
+    }
     const trimmed = prompt.trim();
     const hasPayload = Boolean(
       trimmed || attachedFiles.length > 0 || selectedStyleRefs.length > 0,
@@ -891,6 +958,14 @@ export function HomeLanding() {
               }}
             />
 
+            {missing.length > 0 ? (
+              <div role="alert" className="mb-2 break-words text-xs text-fg-muted">
+                已恢复需求，请重新添加附件「{missing.join('、')}」
+                <button type="button" className="ml-2 text-accent" onClick={() => setMissing([])}>移除缺失引用</button>
+              </div>
+            ) : saved && hasHomeClearable ? (
+              <p className="mb-2 text-xs text-fg-muted">已恢复此标签页的草稿 · 尚未发送</p>
+            ) : null}
             <form
               onSubmit={(e) => void handleSubmit(e)}
               onDragOver={(e) => {

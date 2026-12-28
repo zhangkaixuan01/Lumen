@@ -1,3 +1,4 @@
+import { clearTabDrafts } from './tabDrafts';
 import { create } from 'zustand';
 import { invalidateStyleMentionCache } from '@/store/styleMentionCache';
 import { type AuthUser, fetchCurrentUser, storedSessionToken, TOKEN_STORAGE_KEY } from '@/lib/api';
@@ -41,6 +42,7 @@ function resetAllUserSessionStores(opts?: { preserveView?: boolean }): void {
   usePreferencesStore.getState().resetAgentComposerDefaults();
   usePreferencesStore.getState().resetUserSessionPreferences();
   resetUserMemorySync();
+  clearTabDrafts();
 }
 
 export type PendingIntent =
@@ -316,8 +318,13 @@ registerAuthAccessor(() => useAuthStore.getState());
 export function watchExternalSession(reload = () => window.location.reload()) {
   let reloading = false;
   const check = () => {
-    if (reloading || storedSessionToken() === useAuthStore.getState().token) return;
+    const token = storedSessionToken();
+    if (reloading || token === useAuthStore.getState().token) return;
     reloading = true;
+    // sessionStorage survives reloads, including a logout or account switch in a different tab.
+    let nextUserId: unknown;
+    try { nextUserId = JSON.parse(safeStorageGet(USER_STORAGE_KEY) ?? 'null')?.id; } catch { /* no identity */ }
+    if (!token || !nextUserId || nextUserId !== useAuthStore.getState().user?.id) clearTabDrafts();
     reload();
   };
   const onStorage = (event: StorageEvent) => {

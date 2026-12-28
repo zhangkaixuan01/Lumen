@@ -54,9 +54,11 @@ from app.orchestration.session_policy import dependent_scope
 from app.orchestration.session_policy import requires_high_cost_approval as requires_high_cost_approval
 from app.orchestration.video_pricing import load_video_quote_context
 from app.providers.registry import get_registry_for_credentials
+from app.services.canvas_lock import begin_sqlite_canvas_write
 
 if TYPE_CHECKING:
     from app.models.user import User
+    from app.schemas.execution import ReviewedTask
 
 _ORIG_REQUIRE_USER_CREDENTIALS_FOR_GENERATION = require_user_credentials_for_generation
 
@@ -243,6 +245,52 @@ def _refresh_changeset_node_timestamps(
         state["changeset"] = cs_list
 
 
+def verify_approval_selection(
+    scope: ApprovalScope,
+    approved: list[str] | None,
+    skipped: list[str] | None,
+    reviewed: dict[str, ReviewedTask],
+) -> None:
+    selected = set(approved or [])
+    excluded = set(skipped or [])
+    if (
+        not selected
+        or selected != set(reviewed)
+        or selected != {t.id for t in scope.approved}
+        or selected & excluded
+        or selected | excluded != {t.id for t in scope.awaiting}
+        or any(
+            reviewed[t.id].target_node_id != t.target_node_id
+            or (t.target_node_id is not None and t.target_node_id not in scope.nodes)
+            or (
+                reviewed[t.id].depends_on is not None
+                and set(reviewed[t.id].depends_on or []) != set(t.depends_on or [])
+            )
+            for t in scope.approved
+        )
+    ):
+        raise HTTPException(409, "待审批任务、目标或依赖已变化，请刷新后重新选择")
+
+
+def verify_reviewed_quote(review: ReviewedTask, estimate: float, params: dict[str, Any], prompt: str | None) -> None:
+    resolution = str(params.get("resolution") or params.get("size") or "")
+    if review.prompt is not None and review.prompt.strip() != (prompt or "").strip():
+        raise HTTPException(409, "提示词已变化，请刷新后重新核对")
+    if review.ratio and review.ratio != str(params.get("ratio") or params.get("aspect_ratio") or ""):
+        raise HTTPException(409, "画幅已变化，请刷新后重新核对")
+    if review.resolution and review.resolution.lower() != resolution.lower():
+        raise HTTPException(409, "清晰度已变化，请刷新后重新核对")
+    if review.duration is not None:
+        try:
+            same_duration = float(params.get("duration") or 0) == review.duration
+        except (TypeError, ValueError):
+            same_duration = False
+        if not same_duration:
+            raise HTTPException(409, "时长已变化，请刷新后重新核对")
+    if not math.isclose(review.estimated_cny, estimate, rel_tol=0, abs_tol=0.00005):
+        raise HTTPException(409, f"单项预估已变化（¥{review.estimated_cny:.4f} → ¥{estimate:.4f}），请刷新后重新核对")
+
+
 async def approve_run_pending_generations(
     *,
     db: AsyncSession,
@@ -253,6 +301,7 @@ async def approve_run_pending_generations(
     task_params: dict[str, dict[str, Any]] | None = None,
     current_user: User | None = None,
     prepared_scope: ApprovalScope | None = None,
+    reviewed_tasks: dict[str, ReviewedTask] | None = None,
 ) -> list[str]:
     """Atomically approve selected `waiting_approval` tasks, cascade-skip locked/deselected tasks, & reset quota."""
     stmt = select(AgentRun).where(AgentRun.id == run.id).execution_options(populate_existing=True)
@@ -264,6 +313,8 @@ async def approve_run_pending_generations(
 
     state = dict(locked_run.state or {})
     scope = prepared_scope or await load_scope(db, locked_run, approved_task_ids, skipped_task_ids, lock=True)
+    if reviewed_tasks is not None:
+        verify_approval_selection(scope, approved_task_ids, skipped_task_ids, reviewed_tasks)
     if not scope.awaiting:
         live_active_tasks = list(
             (
@@ -704,6 +755,13 @@ async def approve_run_pending_generations(
                 est, _ = estimate_generation_cost_cny(eff_mod_none, pl.get("model_spec"), merged_p_none)
             else:
                 est = float(pl.get("estimated_cny") or 0.0)
+        if reviewed_tasks is not None:
+            verify_reviewed_quote(
+                reviewed_tasks[pt.id],
+                est,
+                merged_p if nd is not None else dict(pl.get("params") or {}),
+                str((nd.config or {}).get("prompt") or "") if nd is not None else None,
+            )
         recomputed_ests.append(est)
         est_approved += est
 
@@ -1164,13 +1222,17 @@ async def reject_run_pending_generations(
     db: AsyncSession,
     run: AgentRun,
     requester_user_id: str | None = None,
+    expected_task_ids: list[str] | None = None,
 ) -> list[str]:
     """Skip/reject `waiting_approval` generation batch, keep prompts intact on idle nodes, and wake Run."""
+    await begin_sqlite_canvas_write(db, run.canvas_id)
     stmt = select(AgentRun).where(AgentRun.id == run.id).execution_options(populate_existing=True)
     if db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql":
         stmt = stmt.with_for_update()
     locked_run = await db.scalar(stmt)
     if locked_run is None or locked_run.status != "waiting_approval":
+        if expected_task_ids is not None:
+            raise HTTPException(409, "审批状态已变化，请刷新后重新核对")
         return []
 
     pending_tasks = list(
@@ -1178,10 +1240,16 @@ async def reject_run_pending_generations(
             await db.scalars(
                 select(TaskItem)
                 .where(TaskItem.run_id == locked_run.id, TaskItem.status.in_(("pending", "ready")))
+                .order_by(TaskItem.created_at, TaskItem.id)
+                .with_for_update()
                 .execution_options(populate_existing=True)
             )
         ).all()
     )
+    if expected_task_ids is not None:
+        awaiting = {task.id for task in pending_tasks if (task.result_payload or {}).get("awaiting_approval")}
+        if not awaiting or awaiting != set(expected_task_ids):
+            raise HTTPException(409, "待跳过的任务清单已变化，请刷新后重新核对")
     scoped_tasks = select_approval_scoped_tasks(pending_tasks)
     scoped_target_nids = list(dict.fromkeys(str(pt.target_node_id) for pt in scoped_tasks if pt.target_node_id))
     scoped_nodes_by_id: dict[str, CanvasNode] = {}

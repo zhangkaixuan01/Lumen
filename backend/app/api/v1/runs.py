@@ -109,6 +109,7 @@ from app.schemas.execution import (
     ThreadCompactResponse,
 )
 from app.services import direct_jobs
+from app.services.canvas_lock import begin_sqlite_canvas_write
 from app.services.run_termination import sync_cancelled_run
 from app.services.task_cancellation import prune_task_journal
 from app.services.usage_audit import audit_scope
@@ -701,8 +702,6 @@ async def start_reception_run(
         annotations=payload.annotations,
         is_pg=is_pg,
     )
-    from app.services.canvas_lock import begin_sqlite_canvas_write
-
     await begin_sqlite_canvas_write(db, canvas_id)
     target_thread: Thread | None = None
     if payload.thread_id:
@@ -789,6 +788,20 @@ async def start_reception_run(
                 detail="当前对话有其他协作者的任务正在执行中，请等待其完成或新建独立对话标签页。",
             )
 
+    if payload.retry_of_run_id:
+        previous = await db.get(AgentRun, payload.retry_of_run_id)
+        if (
+            previous is None
+            or previous.canvas_id != canvas_id
+            or previous.thread_id != target_thread.id
+            or previous.status != "failed"
+            or active_run is not None
+        ):
+            raise HTTPException(status_code=409, detail="原任务状态或会话已变化，请核对当前结果后重新发送")
+        _require_run_requester(previous, current_user)
+        prior_state = previous.state or {}
+        if prior_state.get("changeset") or (prior_state.get("generation_outcomes") or {}).get("completed"):
+            raise HTTPException(status_code=409, detail="原任务已留下画布变更或生成结果，请核对画布并单独重试失败节点")
     msg_now = datetime.now(UTC)
     user_msg = Message(
         thread_id=target_thread.id,
@@ -797,6 +810,7 @@ async def start_reception_run(
         attachments=clean_attachments,
         created_at=msg_now,
         metadata_json={
+            **({"retry_of_run_id": payload.retry_of_run_id} if payload.retry_of_run_id else {}),
             "selected_node_ids": effective_selected_node_ids,
             "selected_node_titles": selected_node_titles,
             "selected_group_ids": selected_group_ids,
@@ -1507,6 +1521,7 @@ async def stop_reception_run(
 ) -> dict[str, Any]:
     canvas = await get_editable_canvas(db, canvas_id, current_user.id, not_found_detail="Canvas not found")
     effective_force = bool(force or (payload is not None and payload.force))
+    await begin_sqlite_canvas_write(db, canvas_id)
 
     is_pg = db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql"
     r_stmt = select(AgentRun).where(AgentRun.id == run_id).execution_options(populate_existing=True)
@@ -1663,12 +1678,17 @@ async def stop_reception_run(
 
     landing_count = 0
     landing_titles: list[str] = []
+    receipt: dict[str, Any] = {}
     for ev in cancel_events:
         if ev.type == "run.stopped" and isinstance(ev.data, dict):
             landing_count = int(ev.data.get("landing_count") or 0)
             landing_titles = list(ev.data.get("landing_titles") or [])
+            receipt = {
+                k: ev.data[k] for k in ("stop_content", "changeset_summary", "selected_node_ids") if k in ev.data
+            }
         await _safe_publish(ev.canvas_id, ev)
     return {
+        **receipt,
         "status": "cancelled",
         "run_id": run_id,
         "landing_count": landing_count,
@@ -1940,6 +1960,8 @@ async def approve_reception_run(
     )
     clean_task_params = sanitize_approval_task_params(payload.task_params if payload is not None else None)
     if run.status != "waiting_approval":
+        if payload and payload.reviewed_tasks is not None:
+            raise HTTPException(409, "审批状态已变化，请刷新后重新核对")
         return {"status": run.status, "run_id": run_id, "approved_task_ids": []}
     approved = payload.approved_task_ids if payload is not None else None
     skipped = payload.skipped_task_ids if payload is not None else None
@@ -2641,6 +2663,7 @@ async def approve_reception_run(
             approved_task_ids=approved,
             skipped_task_ids=skipped,
             prepared_scope=prepared,
+            reviewed_tasks=payload.reviewed_tasks if payload is not None else None,
             task_models=payload.task_models if payload is not None else None,
             task_params=payload.task_params if payload is not None else None,
             current_user=current_user,
@@ -2655,6 +2678,7 @@ async def approve_reception_run(
 async def reject_reception_run_approval(
     canvas_id: str,
     run_id: str,
+    expected_task_ids: list[str] | None = Body(default=None, embed=True, min_length=1, max_length=200),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
@@ -2665,7 +2689,9 @@ async def reject_reception_run_approval(
         raise HTTPException(status_code=404, detail="Run not found")
     _require_run_requester(run, current_user)
 
-    rejected_ids = await reject_run_pending_generations(db=db, run=run, requester_user_id=current_user.id)
+    rejected_ids = await reject_run_pending_generations(
+        db=db, run=run, requester_user_id=current_user.id, expected_task_ids=expected_task_ids
+    )
     return {"status": "running", "run_id": run_id, "rejected_task_ids": rejected_ids}
 
 

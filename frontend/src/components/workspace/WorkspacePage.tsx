@@ -1,3 +1,4 @@
+import { agentErrorText } from '@/lib/agentFeedback';
 import { useWorkspaceDelete } from './WorkspaceDeleteProgress';
 import { useFolderMove } from './useFolderMove';
 import { canTransferCanvas } from '@/lib/canvasTransfer';
@@ -177,6 +178,8 @@ export function WorkspacePage() {
     null;
   const effectiveTeamId = activeTeam?.id || activeTeamId || null;
   const activeTeamName = activeTeam?.name ?? t.workspace.team;
+  const moveTeamName = activeTeamName +
+    (activeTeam?.member_count != null ? (locale === 'en' ? ' · ' + activeTeam.member_count + ' members' : ' · ' + activeTeam.member_count + ' 人') : '');
   const isActiveTeamOwner = Boolean(
     activeTeam &&
       (activeTeam.role === 'owner' ||
@@ -255,7 +258,7 @@ export function WorkspacePage() {
         folderIds: string[];
         count: number;
       }
-    | { kind: 'move_space'; canvasIds: string[]; name?: string }
+    | { kind: 'move_space'; canvasIds: string[]; titles: Record<string, string>; team: string | null; space: string }
     | null
   >(null);
 
@@ -998,15 +1001,37 @@ export function WorkspacePage() {
     return ids.every((id) => transferable.has(id));
   };
 
+  const requestSpaceMove = (canvasIds: string[]) => {
+    const wanted = new Set(canvasIds);
+    const titles = Object.fromEntries(canvases.filter((c) => wanted.has(c.id)).map((c) => [c.id, c.title]));
+    setDeleteConfirm({ kind: 'move_space', canvasIds, titles, team: effectiveTeamId, space: workspaceSpace });
+  };
+  const move = deleteConfirm?.kind === 'move_space' ? deleteConfirm : null;
+  const moveValid = Boolean(move && move.team && move.team === activeTeam?.id && move.space === workspaceSpace &&
+    move.canvasIds.length && canTransferIds(move.canvasIds) &&
+    canvases.every((c) => !(c.id in move.titles) || move.titles[c.id] === c.title) &&
+    move.canvasIds.every((id) => move.titles[id]?.trim()));
+  const moveNames = move?.canvasIds.map((id) => move.titles[id]).join('、') ?? '';
+  const moveDescription = !move || !moveValid
+    ? (locale === 'en' ? 'Selection changed. Refresh and select again.' : '画布或团队信息已变化，请刷新后重新选择。')
+    : move.canvasIds.length > 1
+      ? (workspaceSpace === 'personal'
+        ? t.workspace.moveBatchToTeamDesc(move.canvasIds.length, moveTeamName)
+        : t.workspace.moveBatchToPersonalDesc(move.canvasIds.length)) + '\n' + moveNames
+      : workspaceSpace === 'personal' ? t.workspace.moveSingleToTeamDesc(moveNames, moveTeamName)
+      : t.workspace.moveSingleToPersonalDesc(moveNames);
+
   const handleMoveToOtherSpace = async (canvasIds: string[]) => {
     setOpenMenu(null);
-    if (canvasIds.length === 0 || !canTransferIds(canvasIds)) return;
+    if (!move || !moveValid || !canTransferIds(canvasIds)) return;
     const targetSpace = workspaceSpace === 'personal' ? 'team' : 'personal';
     if (targetSpace === 'team' && !effectiveTeamId) return;
     try {
       await batchCanvasesApi({
         canvas_ids: canvasIds,
         action: 'move_to_space',
+        expected_titles: move.titles,
+        source_team_id: workspaceSpace === 'team' ? move.team : null,
         target_space_type: targetSpace,
         target_team_id: targetSpace === 'team' ? effectiveTeamId : null,
       });
@@ -1782,11 +1807,7 @@ export function WorkspacePage() {
                     type="button"
                     onClick={() => {
                       setOpenMenu(null);
-                      setDeleteConfirm({
-                        kind: 'move_space',
-                        canvasIds: [canvas.id],
-                        name: canvas.title,
-                      });
+                      requestSpaceMove([canvas.id]);
                     }}
                     className={menuItemCls}
                   >
@@ -1894,7 +1915,7 @@ export function WorkspacePage() {
             {/* Error Banner */}
             {composerBanner?.kind === 'error' && (
               <div className="mb-4 flex items-center justify-between gap-3 rounded-[10px] border border-danger/25 bg-danger/12 px-3.5 py-2 text-[12px] font-medium text-danger">
-                <span className="truncate">{composerBanner.text}</span>
+                <span className="truncate">{agentErrorText(composerBanner.text, composerBanner.errorCode)}</span>
                 <IconButton
                   size="xs"
                   tone="danger"
@@ -2325,10 +2346,7 @@ export function WorkspacePage() {
                       }
                       icon={<Users className="h-3.5 w-3.5" />}
                       onClick={() =>
-                        setDeleteConfirm({
-                          kind: 'move_space',
-                          canvasIds: scopedSelectedIds,
-                        })
+                        requestSpaceMove(scopedSelectedIds)
                       }
                     >
                       {moveSpaceLabel}
@@ -3377,6 +3395,7 @@ export function WorkspacePage() {
       <ConfirmDialogModal
         open={Boolean(deleteConfirm)}
         danger={deleteConfirm?.kind !== 'move_space'}
+        confirmDisabled={Boolean(move && !moveValid)}
         confirmLabel={
           deleteConfirm?.kind === 'move_space'
             ? t.workspace.confirmMoveSpace
@@ -3406,13 +3425,7 @@ export function WorkspacePage() {
         }
         description={
           deleteConfirm?.kind === 'move_space'
-            ? workspaceSpace === 'personal'
-              ? deleteConfirm.canvasIds.length > 1
-                ? t.workspace.moveBatchToTeamDesc(deleteConfirm.canvasIds.length, activeTeamName)
-                : t.workspace.moveSingleToTeamDesc(deleteConfirm.name ?? '', activeTeamName)
-              : deleteConfirm.canvasIds.length > 1
-                ? t.workspace.moveBatchToPersonalDesc(deleteConfirm.canvasIds.length)
-                : t.workspace.moveSingleToPersonalDesc(deleteConfirm.name ?? '')
+            ? moveDescription
             : deleteConfirm?.kind === 'folder'
               ? deleteConfirm.count > 0
                 ? t.workspace.deleteFolderWithItemsDesc(deleteConfirm.name, deleteConfirm.count)

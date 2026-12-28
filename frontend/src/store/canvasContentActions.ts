@@ -61,7 +61,7 @@ type Actions = Pick<CanvasStoreState,
 export function createCanvasContentActions(context: CanvasActionContext): Actions {
   const { set, get, runWithoutTemporalHistory } = context;
   return {
-    updateCanvasSettings: async (patchOrUpdater) => {
+    updateCanvasSettings: async (patchOrUpdater, specs) => {
       if (!get().canEditActiveCanvas) return false;
       const gen = getSessionGeneration();
       const canvasId = get().activeCanvasId;
@@ -91,13 +91,20 @@ export function createCanvasContentActions(context: CanvasActionContext): Action
       const runTask = async (): Promise<void> => {
         try {
           if (gen !== getSessionGeneration()) return;
-          const updated = await updateCanvasApi(canvasId, { settings: patch });
+          const updated = await updateCanvasApi(canvasId, {
+            settings: patch,
+            ...(specs ? { specs_guard: { expected: specs.expected, keys: specs.keys } } : {}),
+          });
           if (gen !== getSessionGeneration()) return;
           succeeded = true;
           if (updated?.settings) {
             const hasCommentsPatch = Object.prototype.hasOwnProperty.call(patch, 'comments');
             const hasBiblePatch = Object.prototype.hasOwnProperty.call(patch, 'production_bible');
             const normalizedUpdated = normalizeCanvasSettings(updated.settings);
+            if (updated.previous_production_bible && normalizedUpdated.production_bible &&
+                get().activeCanvasId === canvasId) {
+              specs?.onApplied?.(updated.previous_production_bible, normalizedUpdated.production_bible);
+            }
             if (seq > (canvasSettingsBaselineSeq[canvasId] ?? 0)) {
               const curBaseline = canvasSettingsBaseline[canvasId];
               canvasSettingsBaseline[canvasId] = curBaseline

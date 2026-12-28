@@ -253,3 +253,8 @@ export function stripAnnotationBreakdown(msg: ReceptionMessage): {
   }
   return { cleanText: msg.content, inferredMarks: msg.annotationCount ?? 0 };
 }
+
+// A recorded tool step describes the request. Only the live approval card is actionable.
+export function historicalStepSummary(summary: string) {
+  return summary.replace(/等待确认\s*(\d+)\s*项生成/g, '曾请求确认 $1 项生成');
+}

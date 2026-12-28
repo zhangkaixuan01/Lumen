@@ -20,7 +20,7 @@ interface LiveStreamSectionProps {
   approvingRunId: string | null;
   rejectingRunId: string | null;
   onApproveRun: (runId: string, opts?: SelectiveApproveOptions) => void;
-  onRejectRun: (runId: string) => void;
+  onRejectRun: (runId: string, taskIds: string[]) => void;
   nodesById: Map<string, LumenNode>;
   nodesByTitle: Map<string, LumenNode>;
   onFocusNode: (nodeId: string) => void;

@@ -1,3 +1,6 @@
+import { recordFailedReply } from '@/store/runtimeMessageActions';
+import { hasAcceptedRetry } from '@/store/runtimeSubmissions';
+import { clearTabDrafts } from '@/store/tabDrafts';
 import { clearGenerationTimings, markGeneration } from '@/lib/generationTiming';
 import { hasOtherLiveTask, liveProgress, taskStart } from '@/lib/taskProgress';
 import { useNavigationStore } from '@/store/useNavigationStore';
@@ -977,7 +980,8 @@ export function useCanvasStream(canvasId: string) {
             }
           }
 
-          const matchedStream = flushMatchingStream(threadId, explicitRunId);
+          const retried = hasAcceptedRetry(runtime, threadId, explicitRunId);
+          const matchedStream = retried ? undefined : flushMatchingStream(threadId, explicitRunId);
           const reply = String(evt.data.reply ?? evt.data.content ?? '');
           const fallbackRunId = !explicitRunId
             ? resolveEventRunId(evt, threadId, runtime)
@@ -989,7 +993,7 @@ export function useCanvasStream(canvasId: string) {
               : '') ||
             (fallbackRunId && fallbackRunId !== 'pending' ? fallbackRunId : '') ||
             undefined;
-          const otherRunActive = threadHasDifferentActiveRun(
+          const otherRunActive = retried || threadHasDifferentActiveRun(
             useRuntimeStore.getState(),
             threadId,
             explicitRunId,
@@ -1576,10 +1580,6 @@ export function useCanvasStream(canvasId: string) {
             typeof evt.data.error_code === 'string' && evt.data.error_code
               ? evt.data.error_code
               : undefined;
-          const serverMsgId =
-            typeof evt.data.message_id === 'string' && evt.data.message_id
-              ? evt.data.message_id
-              : '';
           const evtRunId = extractExplicitRunId(evt);
           const threadId = resolveEventThreadId(
             evt.thread_id,
@@ -1587,36 +1587,11 @@ export function useCanvasStream(canvasId: string) {
             evtRunId || evt.run_id,
             runtime,
           );
-          const streamMatchesRun = Boolean(flushMatchingStream(threadId, evtRunId));
-          const otherRunActive = threadHasDifferentActiveRun(runtime, threadId, evtRunId);
+          const retried = hasAcceptedRetry(runtime, threadId, evtRunId);
+          const otherRunActive = retried || threadHasDifferentActiveRun(runtime, threadId, evtRunId);
           if (threadId) {
-            const existingMsgs = useRuntimeStore.getState().messagesByThread[threadId] ?? [];
-            const existingErr = existingMsgs.find(
-              (m) =>
-                (serverMsgId && m.id === serverMsgId) ||
-                (evtRunId && m.role === 'assistant' && m.runId === evtRunId && m.isError),
-            );
-            if (existingErr) {
-              if (streamMatchesRun) {
-                runtime.clearThreadStreaming(threadId, evtRunId || undefined);
-              }
-              runtime.patchThreadMessage(threadId, existingErr.id, {
-                isError: true,
-                ...(errorCode ? { errorCode } : {}),
-              });
-            } else if (evt.data.error) {
-              runtime.finalizeThreadStreamMessage(threadId, {
-                id: serverMsgId || `msg_run_err_${evtRunId || Date.now()}`,
-                role: 'assistant',
-                isError: true,
-                content: String(evt.data.error),
-                errorCode,
-                runId: evtRunId || undefined,
-                createdAt: evt.timestamp || new Date().toISOString(),
-              });
-            } else if (streamMatchesRun) {
-              runtime.clearThreadStreaming(threadId, evtRunId || undefined);
-            }
+            const matches = !retried && Boolean(flushMatchingStream(threadId, evtRunId));
+            recordFailedReply(useRuntimeStore.getState(), threadId, evtRunId, evt, matches, errorCode);
           }
           if (evtRunId) {
             markRunTerminated(evtRunId);
@@ -1681,7 +1656,9 @@ export function useCanvasStream(canvasId: string) {
             runtime.appendThreadMessage(threadId, {
               id: `msg_stop_${stopRunId}`,
               role: 'system_stopped',
-              content:
+              changesetSummary: parseChangesetSummary(evt.data.changeset_summary),
+              selectedNodeIds: Array.isArray(evt.data.selected_node_ids) ? evt.data.selected_node_ids.map(String) : undefined,
+              content: typeof evt.data.stop_content === 'string' ? evt.data.stop_content :
                 landingCount > 0
                   ? `你已停止本次回复（${landingCount} 项已发起的生成将收尾落盘，不再执行后续步骤）`
                   : '你已停止本次回复',
@@ -1891,6 +1868,7 @@ export function useCanvasStream(canvasId: string) {
             runtime.setPointAnchor(null);
             runtime.setComposerBanner({ kind: 'error', text: msg });
             runtime.showToast(msg, 'warning');
+            clearTabDrafts(originCanvasId);
             void useNotificationStore.getState().refreshNotifications();
             void useTeamStore.getState().loadTeams().catch(() => {});
             const latestCanvas = useCanvasStore.getState();
@@ -1952,6 +1930,8 @@ export function useCanvasStream(canvasId: string) {
                 playAgentChime('done');
               } else if (prevCanEdit && !nextCanEdit) {
                 const revokeMsg = '作者已将你的权限调整为只读浏览模式';
+                // A read-only member still has access. Never discard their unsent text here.
+                latestRuntime.clearComposerMentionLinkedNodes();
                 latestRuntime.setCanvasToolMode('select');
                 latestRuntime.cancelRefPickSession();
                 latestRuntime.openImageStudio(null);

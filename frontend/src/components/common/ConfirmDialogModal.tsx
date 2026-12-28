@@ -9,6 +9,7 @@ export interface ConfirmDialogModalProps {
   cancelLabel?: string;
   danger?: boolean;
   loading?: boolean;
+  confirmDisabled?: boolean;
   onCancel: () => void;
   onConfirm: () => void;
 }
@@ -21,6 +22,7 @@ export function ConfirmDialogModal({
   cancelLabel = '取消',
   danger = true,
   loading = false,
+  confirmDisabled = false,
   onCancel,
   onConfirm,
 }: ConfirmDialogModalProps) {
@@ -41,6 +43,7 @@ export function ConfirmDialogModal({
           <Button
             variant={danger ? 'danger' : 'primary'}
             loading={loading}
+            disabled={confirmDisabled || loading}
             onClick={onConfirm}
           >
             {confirmLabel}
@@ -48,7 +51,7 @@ export function ConfirmDialogModal({
         </>
       }
     >
-      <p className="text-[13px] leading-relaxed text-fg-muted">{description}</p>
+      <p className="max-h-[50vh] overflow-y-auto whitespace-pre-line break-words text-[13px] leading-relaxed text-fg-muted">{description}</p>
     </Dialog>
   );
 }

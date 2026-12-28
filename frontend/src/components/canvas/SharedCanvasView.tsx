@@ -42,6 +42,7 @@ import { LAYERS } from '@/lib/layers';
 import { isPlayableCanvasVideoNode } from '@/lib/mediaTools';
 import { normalizeCanvasShiftWheel } from '@/lib/viewportGeometry';
 import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
+import { getNavigationSeq, getSessionGeneration } from '@/store/useNavigationStore';
 import { useAuthStore } from '@/store/useAuthStore';
 import {
   mapApiEdges,
@@ -163,6 +164,11 @@ const SharedZoomBar = memo(function SharedZoomBar() {
 
 export function SharedCanvasView() {
   const sharedCanvasId = useCanvasStore((s) => s.sharedCanvasId);
+  return <SharedCanvasPage key={sharedCanvasId} sharedCanvasId={sharedCanvasId} />;
+}
+
+function SharedCanvasPage({ sharedCanvasId }: { sharedCanvasId: string | null }) {
+  const [attempt, setAttempt] = useState(0);
   const storeNodes = useCanvasStore((s) => s.nodes);
   const storeEdges = useCanvasStore((s) => s.edges);
   const onNodesChange = useCanvasStore((s) => s.onNodesChange);
@@ -190,6 +196,7 @@ export function SharedCanvasView() {
 
   const stageWrapRef = useRef<HTMLDivElement | null>(null);
   const prevStoreSnapRef = useRef<{
+    generation: number;
     activeCanvasId: string;
     canvases: CanvasSummary[];
     canEdit: boolean;
@@ -206,6 +213,7 @@ export function SharedCanvasView() {
     const snap = useCanvasStore.getState();
     if (!prevStoreSnapRef.current) {
       prevStoreSnapRef.current = {
+        generation: getSessionGeneration(),
         activeCanvasId: snap.activeCanvasId,
         canvases: snap.canvases,
         canEdit: snap.canEditActiveCanvas,
@@ -230,7 +238,7 @@ export function SharedCanvasView() {
     return () => {
       cancelled = true;
     };
-  }, [sharedCanvasId]);
+  }, [sharedCanvasId, attempt]);
 
   const roNodes = useMemo(
     () => (detail ? mapApiNodes(detail.nodes).map((n) => ({ ...n, draggable: false })) : []),
@@ -246,16 +254,8 @@ export function SharedCanvasView() {
   // Sync read-only nodes/edges, activeCanvasId & summary entry into useCanvasStore so FullscreenMediaModal & StoryboardPlayerModal display detail.title and never target a stale canvas
   useEffect(() => {
     if (!detail) return;
-    const snap = useCanvasStore.getState();
-    if (!prevStoreSnapRef.current) {
-      prevStoreSnapRef.current = {
-        activeCanvasId: snap.activeCanvasId,
-        canvases: snap.canvases,
-        canEdit: snap.canEditActiveCanvas,
-        accessRole: snap.activeCanvasAccessRole,
-        canvasSettings: snap.canvasSettings,
-      };
-    }
+    const prev = prevStoreSnapRef.current;
+    if (!prev || prev.generation !== getSessionGeneration()) return;
     hydratedSharedIdRef.current = detail.id;
 
     const sharedSummary: CanvasSummary = {
@@ -266,7 +266,7 @@ export function SharedCanvasView() {
       folder_id: detail.folder_id ?? null,
       threads: detail.threads ?? [],
     };
-    const baseCanvases = prevStoreSnapRef.current.canvases;
+    const baseCanvases = prev.canvases;
     const nextCanvases = baseCanvases.some((c) => c.id === detail.id)
       ? baseCanvases.map((c) => (c.id === detail.id ? { ...c, title: detail.title } : c))
       : [sharedSummary, ...baseCanvases];
@@ -300,7 +300,7 @@ export function SharedCanvasView() {
       const cs = useCanvasStore.getState();
       const sharedId = hydratedSharedIdRef.current;
       const prev = prevStoreSnapRef.current;
-      if (cs.currentView !== 'canvas') {
+      if (cs.currentView !== 'canvas' && prev?.generation === getSessionGeneration()) {
         const restoredActiveId =
           cs.currentView === 'home' || cs.currentView === 'auth'
             ? ''
@@ -336,14 +336,31 @@ export function SharedCanvasView() {
       enterAuth('login');
       return;
     }
+    const generation = getSessionGeneration();
+    const sourceNav = getNavigationSeq();
+    const sameSession = () => getSessionGeneration() === generation && useAuthStore.getState().user?.id === user?.id;
+    const atSource = () => {
+      const current = useCanvasStore.getState();
+      return sameSession() && getNavigationSeq() === sourceNav &&
+        current.currentView === 'shared' && current.sharedCanvasId === sharedCanvasId;
+    };
     setCloning(true);
     try {
       const cloned = await cloneCanvasApi(sharedCanvasId);
+      if (!atSource()) return;
       await openCanvasInWorkspace(cloned.id);
+      const destNav = getNavigationSeq();
+      const atCopy = () => {
+        const current = useCanvasStore.getState();
+        return sameSession() && getNavigationSeq() === destNav &&
+          current.currentView === 'canvas' && current.activeCanvasId === cloned.id;
+      };
+      if (!atCopy()) return;
       if (explainWorkflow) {
         let pStatus = useRuntimeStore.getState().providerStatus;
         if (!pStatus.loaded) {
           const fetched = await fetchProviderSettingsApi().catch(() => null);
+          if (!atCopy()) return;
           if (fetched) {
             pStatus = mapProviderSettingsToRuntimeStatus(fetched);
             useRuntimeStore.getState().setProviderStatus(pStatus);
@@ -370,6 +387,7 @@ export function SharedCanvasView() {
             '请帮我解读这张共享画布的创作思路、节点分工与上下游连线逻辑，并告诉我接下来可以怎样继续拓展修改。',
             { model: resolvedBrain },
           ).catch(() => null);
+          if (!atCopy()) return;
           if (res) {
             setReceptionOpen(true, { persist: false });
             if (res.status !== 'queued') {
@@ -393,11 +411,17 @@ export function SharedCanvasView() {
         });
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : '克隆画布失败');
+      if (!atSource()) return;
+      useRuntimeStore.getState().showToast(err instanceof Error ? err.message : '克隆画布失败', 'warning');
     } finally {
       setCloning(false);
     }
   };
+
+  const hydrated = detail && hydratedSharedIdRef.current === detail.id;
+  const effectiveNodes = hydrated && storeNodes.length > 0 ? storeNodes : roNodes;
+  const displayNodes = useMemo(() => flowNodes(effectiveNodes), [effectiveNodes]);
+  const effectiveEdges = hydrated && storeEdges.length > 0 ? storeEdges : roEdges;
 
   if (error) {
     return (
@@ -405,6 +429,7 @@ export function SharedCanvasView() {
         <div className="rounded-[12px] border border-danger/30 bg-danger/10 px-4 py-2.5 text-[13px] text-danger">
           {error}
         </div>
+        <Button onClick={() => setAttempt((n) => n + 1)}>重新加载</Button>
         <Button variant="secondary" onClick={goHome}>
           返回首页
         </Button>
@@ -421,9 +446,6 @@ export function SharedCanvasView() {
     );
   }
 
-  const effectiveNodes = storeNodes.length > 0 ? storeNodes : roNodes;
-  const displayNodes = useMemo(() => flowNodes(effectiveNodes), [effectiveNodes]);
-  const effectiveEdges = storeEdges.length > 0 ? storeEdges : roEdges;
 
   return (
     <div className="relative flex h-screen w-screen flex-col overflow-hidden bg-canvas text-fg">

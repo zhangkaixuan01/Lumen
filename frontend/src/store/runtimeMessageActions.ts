@@ -1,3 +1,5 @@
+import { parseChangesetSummary, parseGenerationOutcomes } from './runtimePayloads';
+import type { CanvasEventPayload } from '@/types/canvas';
 import { registerKnownStyleMeta } from './styleReferences';
 import { pruneApprovalSelections } from './runtimeApprovalActions';
 import { markRunTerminated, useChatStreamStore } from '@/store/useChatStreamStore';
@@ -13,6 +15,41 @@ import {
   assignTaskBoardBatchIds,
 } from './runtimeSelectors';
 import { clearPendingLaunchCancelled, scheduleCursorFadeOut } from './runtimeSession';
+
+// run.failed can arrive before the full reply, or on its own after a reconnect.
+export function recordFailedReply(
+  runtime: RuntimeStoreState,
+  threadId: string,
+  runId: string | undefined | null,
+  evt: Pick<CanvasEventPayload, 'data' | 'timestamp'>,
+  streamMatchesRun: boolean,
+  errorCode?: string,
+) {
+  const serverId = typeof evt.data.message_id === 'string' ? evt.data.message_id : '';
+  const existing = runtime.messagesByThread[threadId]?.find((m) =>
+    (serverId && m.id === serverId) || (runId && m.role === 'assistant' && m.runId === runId && m.isError));
+  const changesetSummary = parseChangesetSummary(evt.data.changeset_summary);
+  const generationOutcomes = parseGenerationOutcomes(evt.data.generation_outcomes);
+  const fields = {
+    isError: true,
+    ...(errorCode ? { errorCode } : {}),
+    ...(changesetSummary ? { changesetSummary } : {}),
+    ...(generationOutcomes ? { generationOutcomes } : {}),
+  };
+  if (existing || !evt.data.error) {
+    if (streamMatchesRun) runtime.clearThreadStreaming(threadId, runId || undefined);
+    if (existing) runtime.patchThreadMessage(threadId, existing.id, fields);
+    return;
+  }
+  runtime.finalizeThreadStreamMessage(threadId, {
+    ...fields,
+    id: serverId || 'msg_run_err_' + (runId || Date.now()),
+    role: 'assistant',
+    content: String(evt.data.error),
+    runId: runId || undefined,
+    createdAt: evt.timestamp || new Date().toISOString(),
+  });
+}
 
 type Actions = Pick<RuntimeStoreState,
   | 'setNodeRuntime'
@@ -91,7 +128,7 @@ export function createRuntimeMessageActions(context: RuntimeActionContext): Acti
             !(existingMsg.content !== genericStopCopy && msg.content === genericStopCopy)
           ) {
             const nextList = existing.map((m, i) =>
-              i === existingIdx ? { ...m, content: msg.content } : m,
+              i === existingIdx ? { ...m, ...msg, createdAt: m.createdAt } : m,
             );
             return {
               messagesByThread: {

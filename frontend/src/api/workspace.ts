@@ -6,6 +6,7 @@ import type {
   CharacterCardItem,
   CollaboratorPresence,
   FolderItem,
+  ProductionBibleData,
   SpaceType,
   TeamItem,
 } from '@/types/canvas';
@@ -348,8 +349,9 @@ export async function updateCanvasApi(
     folder_id?: string | null;
     viewport?: Record<string, unknown>;
     settings?: Partial<CanvasSettingsData>;
+    specs_guard?: { expected: ProductionBibleData | null; keys?: string[] };
   },
-): Promise<CanvasSummary> {
+): Promise<CanvasSummary & { previous_production_bible?: ProductionBibleData }> {
   const res = await fetch(`${API_BASE}/canvases/${canvasId}`, {
     method: 'PATCH',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
@@ -376,6 +378,8 @@ export class PartialCanvasMoveError extends Error {
 export async function batchCanvasesApi(payload: {
   canvas_ids: string[];
   action: 'move_to_folder' | 'move_to_space' | 'delete';
+  expected_titles?: Record<string, string>;
+  source_team_id?: string | null;
   target_folder_id?: string | null;
   target_space_type?: SpaceType;
   target_team_id?: string | null;

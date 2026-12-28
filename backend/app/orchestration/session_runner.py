@@ -51,6 +51,7 @@ from app.agents.model_hints import append_user_turn_text
 from app.agents.perception import (
     DEFAULT_GENERIC_TITLES,
     perceive_media_nodes_for_agent,
+    perception_progress,
     select_referenced_media_nodes,
 )
 from app.agents.tools.common import reset_loop_breaker
@@ -1434,7 +1435,7 @@ async def run_canvas_agent_session(
                         await _emit_step(
                             deps,
                             tool="perceive",
-                            summary=f"已读取 {len(ref_nodes)} 个参考媒体内容",
+                            summary=perception_progress(perception, ref_nodes),
                             node_ids=[rn.id for rn in ref_nodes],
                             status="done",
                             step_id=perc_step_id,
@@ -1984,7 +1985,7 @@ async def run_canvas_agent_session(
                     await _emit_step(
                         deps,
                         tool="perceive",
-                        summary=f"已读取 {len(ref_nodes)} 个参考媒体内容",
+                        summary=perception_progress(perception, ref_nodes),
                         node_ids=[rn.id for rn in ref_nodes],
                         status="done",
                         step_id=perc_step_id,

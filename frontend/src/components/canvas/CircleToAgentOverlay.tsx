@@ -32,6 +32,7 @@ import { resolveEffectiveGenerationMode } from '@/lib/generationModeSync';
 import { LAYERS } from '@/lib/layers';
 import { exportRegionBinaryMaskFile } from '@/lib/mediaTools';
 import { resolveViewportFlowRect } from '@/lib/viewportGeometry';
+import { draftKey, dropDraft, readDraft, saveDraft } from '@/store/tabDrafts';
 import { useAuthStore } from '@/store/useAuthStore';
 import {
   flushPendingNodeMutations,
@@ -151,7 +152,8 @@ interface MatchedTargetItem {
   title: string;
   isGroup?: boolean;
   modality?: NodeModality;
-  imageUrl?: string;
+  version?: number;
+  versionId?: string;
   bounds: { x: number; y: number; w: number; h: number };
 }
 
@@ -177,10 +179,13 @@ interface AnnotationMark {
   strokeWidth: number;
   note: string;
   targetNodes: MatchedTargetItem[];
+  binding?: string;
   targetNodeId?: string;
   targetNodeTitle?: string;
   sourceNodeId?: string;
   sourceNodeTitle?: string;
+  sourceVersion?: number;
+  sourceVersionId?: string;
   sourceBounds?: { x: number; y: number; w: number; h: number };
   regionNorm?: RegionNorm;
   pointNorm?: PointNorm;
@@ -356,7 +361,8 @@ function toTargetItem(n: LumenNode): MatchedTargetItem {
     id: n.id,
     title: n.data.title || n.data.modality,
     modality: n.data.modality,
-    imageUrl: n.data.output?.url || n.data.output?.thumbnail_url,
+    version: n.data.output?.active_version,
+    versionId: n.data.output?.active_version_id ?? undefined,
     bounds: { x: n.position.x, y: n.position.y, w, h },
   };
 }
@@ -669,12 +675,116 @@ function renderStrokeSvgElement(
   );
 }
 
-export function CircleToAgentOverlay({
-  getViewportCenter: _getViewportCenter,
-}: {
-  getViewportCenter?: () => { x: number; y: number };
-}) {
-  void _getViewportCenter;
+// Persist the exact objects the user drew on, never a signed URL or a generated mask.
+type MarkNode = ReturnType<typeof useCanvasStore.getState>['nodes'][number];
+
+function markBinding(mark: AnnotationMark, byId?: Map<string, MarkNode>) {
+  return JSON.stringify([mark.sourceNodeId, ...mark.targetNodes.map((n) => n.id)].map((id) => {
+    if (!id) return null;
+    const n = byId ? byId.get(id) : useCanvasStore.getState().nodes.find((node) => node.id === id);
+    if (!n || n.hidden) return 'missing';
+    const out = n.type === 'mediaNode' ? n.data.output : undefined;
+    return [id, n.position.x, n.position.y, n.data.title, out?.asset_id, out?.active_version_id, out?.active_version];
+  }));
+}
+
+function changedBindings(marks: AnnotationMark[], nodes = useCanvasStore.getState().nodes) {
+  if (!marks.length) return false;
+  const byId = new Map(nodes.map((node) => [node.id, node]));
+  return marks.some((mark) => mark.binding !== markBinding(mark, byId));
+}
+
+const validPoint = (p: FlowPoint) => Number.isFinite(p?.x) && Number.isFinite(p?.y);
+const validBounds = (bounds: RegionNorm) =>
+  validPoint(bounds) && Number.isFinite(bounds.w) && Number.isFinite(bounds.h);
+
+function validMark(mark: AnnotationMark) {
+  return typeof mark?.id === 'string' && !!mark.id && ['point', 'loop', 'arrow'].includes(mark.kind) &&
+    typeof mark.note === 'string' && typeof mark.color === 'string' && Number.isFinite(mark.strokeWidth) &&
+    Array.isArray(mark.points) && mark.points.length > 0 && mark.points.every(validPoint) &&
+    validPoint(mark.centerAnchor) && (!mark.sourceBounds || validBounds(mark.sourceBounds)) &&
+    Array.isArray(mark.targetNodes) && mark.targetNodes.every((target) =>
+      typeof target?.id === 'string' && typeof target.title === 'string' && validBounds(target.bounds));
+}
+
+interface MarkupDraft {
+  marks: AnnotationMark[];
+  summaryText: string;
+  inherited: string | null;
+}
+
+function MarkVersionComparison({ mark }: { mark: AnnotationMark }) {
+  const nodes = useCanvasStore((s) => s.nodes);
+  const targets = useMemo(() => {
+    const byId = new Map<string, { id: string; version?: number; versionId?: string }>(
+      mark.targetNodes.map((target) => [target.id, target]),
+    );
+    if (mark.sourceNodeId) byId.set(mark.sourceNodeId, {
+      id: mark.sourceNodeId, version: mark.sourceVersion, versionId: mark.sourceVersionId,
+    });
+    return [...byId.values()];
+  }, [mark]);
+  useEffect(() => {
+    const store = useCanvasStore.getState();
+    for (const { id, version } of targets) {
+      const node = store.nodes.find((n) => n.id === id && !n.hidden);
+      if (!version || node?.type !== 'mediaNode') continue;
+      const output = node.data.output;
+      if (version !== output?.active_version && (output?.versions_trimmed ||
+          (output?.versions_count ?? 0) > (output?.versions?.length ?? 0))) {
+        void store.loadNodeVersions(id).catch(() => {});
+      }
+    }
+  }, [targets]);
+  return <>{targets.map(({ id, version, versionId }) => {
+    const node = nodes.find((n) => n.id === id && !n.hidden);
+    if (node?.type !== 'mediaNode') return null;
+    const output = node.data.output;
+    if (!version || version === output?.active_version) return null;
+    const prior = output?.versions?.find((v) => v.version === version && (!versionId || v.id === versionId));
+    const oldUrl = prior?.thumbnail_url || (node.data.modality === 'image' ? prior?.url : undefined);
+    const liveUrl = output?.thumbnail_url || (node.data.modality === 'image' ? output?.url : undefined);
+    return (
+      <div key={id} className="my-1 flex flex-wrap items-center gap-2 text-fg">
+        <span className="max-w-32 truncate">{node.data.title}</span>
+        {oldUrl && <img alt="标注时" src={oldUrl} className="h-12 w-16 rounded object-contain" />}
+        标注时 v{version} → 当前 {output?.active_version ? 'v' + output.active_version : '版本'}
+        {liveUrl && <img alt="当前画面" src={liveUrl} className="h-12 w-16 rounded object-contain" />}
+        {prior ? (
+          <button type="button" className="underline" disabled={Boolean(node.data.locked)}
+            onClick={async () => {
+              const store = useCanvasStore.getState();
+              const current = store.nodes.find((n) => n.id === id);
+              if (current?.type !== 'mediaNode' || current.data.output !== output ||
+                  !(await store.switchNodeActiveVersion(id, version))) {
+                useRuntimeStore.getState().showToast('无法切换，请在画布上核对版本。', 'warning');
+              }
+            }}>将画布节点切回 v{version}</button>
+        ) : <span>旧版本当前不可用</span>}
+      </div>
+    );
+  })}</>;
+}
+
+export function CircleToAgentOverlay(_props: { getViewportCenter?: () => { x: number; y: number } }) {
+  const active = useRuntimeStore((s) => s.canvasToolMode === 'annotate');
+  const canvasId = useCanvasStore((s) => s.activeCanvasId);
+  const editable = useCanvasStore((s) => s.canEditActiveCanvas);
+  const tid = useCanvasStore((s) => s.activeThreadId || s.threads.find((t) => t.role === 'reception_desk')?.id || s.threads[0]?.id);
+  const storageKey = draftKey('markup', canvasId, tid || '__default__');
+  if (!active || !editable) return null;
+  return <MarkupSession key={storageKey || canvasId + tid} storageKey={storageKey} />;
+}
+
+function MarkupSession({ storageKey }: { storageKey: string }) {
+  const [restored] = useState(() => {
+    const draft = readDraft<MarkupDraft>(storageKey);
+    if (!draft || typeof draft.summaryText !== 'string' || !Array.isArray(draft.marks) ||
+        !draft.marks.every(validMark)) return null;
+    return draft;
+  });
+  const initialText = useRuntimeStore.getState().composerDraft.trim();
+
   const canvasToolMode = useRuntimeStore((s) => s.canvasToolMode);
   const setCanvasToolMode = useRuntimeStore((s) => s.setCanvasToolMode);
   const spacePanning = useRuntimeStore((s) => s.spacePanning);
@@ -693,7 +803,9 @@ export function CircleToAgentOverlay({
   const { screenToFlowPosition } = useReactFlow();
   const [tx, ty, zoom] = useStore((s) => (isActive ? s.transform : IDLE_TRANSFORM));
 
-  const [marks, setMarks] = useState<AnnotationMark[]>([]);
+  const [marks, setMarks] = useState<AnnotationMark[]>(() => restored?.marks ?? []);
+  const nodes = useCanvasStore((s) => s.nodes);
+  const needsRebind = useMemo(() => changedBindings(marks, nodes), [marks, nodes]);
   const [draftPoints, setDraftPoints] = useState<FlowPoint[] | null>(null);
   const [liveDraftHighlights, setLiveDraftHighlights] = useState<ReturnType<
     typeof detectTargetNodes
@@ -710,7 +822,7 @@ export function CircleToAgentOverlay({
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [summaryHoverOpen, setSummaryHoverOpen] = useState(false);
 
-  const [summaryText, setSummaryText] = useState('');
+  const [summaryText, setSummaryText] = useState(() => restored?.summaryText ?? initialText);
   const [submitting, setSubmitting] = useState(false);
   const [dictatingTargetId, setDictatingTargetId] = useState<string | null>(null);
 
@@ -721,7 +833,7 @@ export function CircleToAgentOverlay({
   marksRef.current = marks;
   const summaryTextRef = useRef(summaryText);
   summaryTextRef.current = summaryText;
-  const inheritedDraftRef = useRef<string | null>(null);
+  const inheritedDraftRef = useRef<string | null>(restored ? restored.inherited : initialText || null);
   const summaryHoverTimerRef = useRef<number | null>(null);
   const isActiveRef = useRef(isActive);
   isActiveRef.current = isActive;
@@ -769,35 +881,20 @@ export function CircleToAgentOverlay({
     }
   }, [dictating]);
 
-  // Inherit shared composerDraft on entering annotate mode; reset cleanly when leaving
   useEffect(() => {
-    if (isActive) {
-      const sharedDraft = useRuntimeStore.getState().composerDraft.trim();
-      if (sharedDraft) {
-        setSummaryText((cur) => {
-          if (cur.trim()) return cur;
-          inheritedDraftRef.current = sharedDraft;
-          return sharedDraft;
-        });
-      } else {
-        inheritedDraftRef.current = null;
-      }
-      return;
-    }
-    submitTokenRef.current += 1;
-    setSubmitting(false);
-    setMarks([]);
-    setDraftPoints(null);
-    setActiveMarkId(null);
-    setNoteFocused(false);
-    setPaletteOpen(false);
-    setSummaryHoverOpen(false);
-    setSummaryText('');
-    inheritedDraftRef.current = null;
-    stopVoiceDictation({ discardPending: true });
-    dictatingTargetRef.current = null;
-    setDictatingTargetId(null);
-  }, [isActive, stopVoiceDictation]);
+    if (marks.length || (summaryText && summaryText !== inheritedDraftRef.current)) {
+      saveDraft(storageKey, { marks, summaryText, inherited: inheritedDraftRef.current });
+    } else dropDraft(storageKey);
+  }, [marks, summaryText, storageKey]);
+
+  useEffect(() => {
+    isActiveRef.current = true;
+    return () => {
+      isActiveRef.current = false;
+      submitTokenRef.current += 1;
+      stopVoiceDictation({ discardPending: true });
+    };
+  }, [stopVoiceDictation]);
 
   useEffect(() => {
     return () => {
@@ -863,7 +960,11 @@ export function CircleToAgentOverlay({
         setCanvasToolMode('select');
         return;
       }
-      if (marks.length === 0 || !activeCanvasId || submitting) return;
+      if (marks.length === 0 || !activeCanvasId || submitting || !isActiveRef.current) return;
+      if (changedBindings(marks)) {
+        useRuntimeStore.getState().showToast('标注的对象、位置或版本已变化，请核对后重新绑定或移除标注', 'warning');
+        return;
+      }
       const submissionSession = getSessionGeneration();
       const originCanvasId = activeCanvasId;
 
@@ -890,6 +991,14 @@ export function CircleToAgentOverlay({
     dictatingTargetRef.current = null;
     setDictatingTargetId(null);
     const submitToken = ++submitTokenRef.current;
+    const originThreadId = useCanvasStore.getState().activeThreadId;
+    const canSubmit = () => {
+      const canvas = useCanvasStore.getState();
+      return isActiveRef.current && submitTokenRef.current === submitToken &&
+        useRuntimeStore.getState().canvasToolMode === 'annotate' && canvas.canEditActiveCanvas &&
+        canvas.activeThreadId === originThreadId && canvas.activeCanvasId === originCanvasId &&
+        marksRef.current === marks && summaryTextRef.current === summaryText;
+    };
     setSubmitting(true);
 
     const rtPre = useRuntimeStore.getState();
@@ -928,9 +1037,11 @@ export function CircleToAgentOverlay({
     await Promise.all(
       marks.map(async (m) => {
         const primary = m.targetNodes[0];
-        if (m.regionNorm && primary?.imageUrl) {
+        const live = primary && useCanvasStore.getState().nodes.find((n) => n.id === primary.id);
+        const output = live?.type === 'mediaNode' ? live.data.output : undefined;
+        const imgUrl = output?.url || output?.thumbnail_url;
+        if (m.regionNorm && primary && imgUrl) {
           const regionNorm = m.regionNorm;
-          const imgUrl = primary.imageUrl;
           const b = primary.bounds;
           const normPolygon =
             m.kind === 'loop' && m.points.length >= 3 && b.w > 0 && b.h > 0
@@ -969,9 +1080,8 @@ export function CircleToAgentOverlay({
 
     if (
       submissionSession !== getSessionGeneration() ||
-      !isActiveRef.current ||
-      submitTokenRef.current !== submitToken ||
-      useCanvasStore.getState().activeCanvasId !== originCanvasId
+      !canSubmit() ||
+      changedBindings(marks)
     ) {
       if (submitTokenRef.current === submitToken) {
         setSubmitting(false);
@@ -1094,14 +1204,6 @@ export function CircleToAgentOverlay({
       threadId: targetThread?.id ?? null,
       items: ghostAnnotationsPayload,
     });
-    if (
-      inheritedDraftRef.current !== null &&
-      rtDispatch.composerDraft.trim() === inheritedDraftRef.current
-    ) {
-      rtDispatch.setComposerDraft('');
-    }
-    rtDispatch.clearComposerRefNodes();
-    rtDispatch.clearExcludedSelectedIds();
 
     placeAgentCursorForSend({
       pointAnchor: primaryAnchor,
@@ -1109,23 +1211,6 @@ export function CircleToAgentOverlay({
     });
 
     const focusedNodeIds = resolveRunFocus(mergedNodeIds);
-    rememberPrompt({
-      canvasId: originCanvasId, threadId: targetThread?.id || '', launchId,
-      text: composedPrompt,
-      focusedNodeIds,
-      selectedNodeIds: mergedNodeIds,
-      pointAnchor: primaryAnchor ? { x: primaryAnchor.x, y: primaryAnchor.y } : undefined,
-      ...(resolvedCharacterIds.length > 0 ? { characterIds: resolvedCharacterIds } : {}),
-      rawAnnotations: annotationsPayload,
-    });
-    dismissFloatingAgentCard();
-
-    setCanvasToolMode('select');
-    setComposerBanner({
-      kind: 'delivered',
-      agentText: `已将 ${marks.length} 处批注发送给 Agent 处理…`,
-    });
-
     try {
       await flushPendingNodeMutations();
       const canvasAfterFlush = useCanvasStore.getState();
@@ -1133,7 +1218,9 @@ export function CircleToAgentOverlay({
       if (submissionSession !== getSessionGeneration() || canvasAfterFlush.activeCanvasId !== originCanvasId) {
         return;
       }
-      if (rtAfterFlush.isPendingLaunchCancelled(launchKey, launchId)) {
+      const bindingChanged = changedBindings(marks);
+      if (!canSubmit() || bindingChanged || rtAfterFlush.isPendingLaunchCancelled(launchKey, launchId)) {
+        if (bindingChanged) rtAfterFlush.showToast('标注对象已变化，草稿已保留，请重新核对。', 'warning');
         if (targetThread?.id) {
           rtAfterFlush.removeThreadMessage(targetThread.id, tempMsgId);
           if (!hasLiveRunOnThread) {
@@ -1143,6 +1230,16 @@ export function CircleToAgentOverlay({
         rtAfterFlush.clearActiveRunAnnotations('pending', targetThread?.id ?? undefined);
         return;
       }
+      rememberPrompt({
+        canvasId: originCanvasId, threadId: targetThread?.id || '', launchId,
+        text: composedPrompt,
+        focusedNodeIds,
+        selectedNodeIds: mergedNodeIds,
+        pointAnchor: primaryAnchor ? { x: primaryAnchor.x, y: primaryAnchor.y } : undefined,
+        ...(resolvedCharacterIds.length > 0 ? { characterIds: resolvedCharacterIds } : {}),
+        rawAnnotations: annotationsPayload,
+      });
+      dismissFloatingAgentCard();
       const generationMode = resolveEffectiveGenerationMode(
         canvasAfterFlush.canvasSettings.generation_mode,
         useAuthStore.getState().user?.preferences?.generation_mode,
@@ -1159,6 +1256,9 @@ export function CircleToAgentOverlay({
         ...(resolvedCharacterIds.length > 0 ? { characterIds: resolvedCharacterIds } : {}),
       });
       if (submissionSession !== getSessionGeneration()) return;
+      const sent = readDraft<MarkupDraft>(storageKey);
+      if (sent && sent.summaryText === summaryText &&
+          JSON.stringify(sent.marks) === JSON.stringify(marks)) dropDraft(storageKey);
       const resolvedTid = res.thread_id || targetThread?.id;
       const rtNow = useRuntimeStore.getState();
       rtNow.bindPromptRun(launchId, res);
@@ -1181,6 +1281,13 @@ export function CircleToAgentOverlay({
         return;
       }
       if (canvasChanged) return;
+      if (rtNow.activeComposerThreadId === targetThread?.id && inheritedDraftRef.current &&
+          rtNow.composerDraft.trim() === inheritedDraftRef.current) rtNow.setComposerDraft('');
+      if (isActiveRef.current && marksRef.current === marks && summaryTextRef.current === summaryText) {
+        rtNow.clearComposerRefNodes();
+        rtNow.clearExcludedSelectedIds();
+        setCanvasToolMode('select');
+      }
       if (res.message_id && resolvedTid) {
         rtNow.reconcileUserMessageId(resolvedTid, tempMsgId, res.message_id);
       }
@@ -1231,6 +1338,7 @@ export function CircleToAgentOverlay({
           id: `msg_ann_err_${Date.now()}`,
           role: 'assistant',
           isError: true,
+          launchId,
           content: errMsg,
           createdAt: new Date().toISOString(),
         });
@@ -1253,6 +1361,7 @@ export function CircleToAgentOverlay({
     startThreadStreaming,
     stopVoiceDictation,
     submitting,
+    storageKey,
     summaryText,
   ]);
   handleSendAllRef.current = handleSendAll;
@@ -1452,6 +1561,8 @@ export function CircleToAgentOverlay({
           targetNodeTitle: primaryTarget?.title,
           sourceNodeId: analysis.sourceNode?.id,
           sourceNodeTitle: analysis.sourceNode?.title,
+          sourceVersion: analysis.sourceNode?.version,
+          sourceVersionId: analysis.sourceNode?.versionId,
           sourceBounds: analysis.sourceNode?.bounds,
           regionNorm: analysis.regionNorm,
           pointNorm: analysis.pointNorm,
@@ -1461,6 +1572,7 @@ export function CircleToAgentOverlay({
 
         setDraftPoints(null);
         setLiveDraftHighlights(null);
+        created.binding = markBinding(created);
         setMarks((prev) => [...prev, created]);
         setActiveMarkId(newId);
         setNoteFocused(false);
@@ -1989,11 +2101,41 @@ export function CircleToAgentOverlay({
               className="inline-flex h-7 items-center gap-1.5 rounded-[7px] px-2 text-[12px] font-medium text-fg-muted hover:bg-hover hover:text-fg cursor-pointer"
             >
               <X className="h-3.5 w-3.5" />
-              <span>退出</span>
+              <span>收起</span>
               <Kbd>Esc</Kbd>
             </button>
           </div>
 
+          {needsRebind && (
+            <div role="alert" className="max-h-40 overflow-y-auto text-xs text-warn">
+              {marks.map((m, idx) => m.binding === markBinding(m) ? null : (
+                <div key={m.id} className="my-1">
+                  第 {idx + 1} 处对象、位置或版本有变化。
+                  <button type="button" className="underline" onClick={() => handleDeleteMark(m.id)}>移除此处</button>
+                  <MarkVersionComparison mark={m} />
+                </div>
+              ))}
+              <button type="button" className="underline" onClick={() => {
+                const next = marks.map((m) => {
+                  if (m.binding === markBinding(m)) return m;
+                  const hit = detectTargetNodes(m.kind, m.points);
+                  if (hit.sourceNode?.id !== m.sourceNodeId ||
+                      JSON.stringify(hit.targetNodes.map((n) => n.id)) !== JSON.stringify(m.targetNodes.map((n) => n.id))) return m;
+                  const { sourceNode, ...geometry } = hit;
+                  const rebound = {
+                    ...m, ...geometry, targetNodeTitle: hit.targetNodes[0]?.title,
+                    sourceNodeTitle: sourceNode?.title, sourceBounds: sourceNode?.bounds,
+                    sourceVersion: sourceNode?.version, sourceVersionId: sourceNode?.versionId,
+                  };
+                  return { ...rebound, binding: markBinding(rebound) };
+                });
+                setMarks(next);
+                if (next.some((m) => m.binding !== markBinding(m))) {
+                  useRuntimeStore.getState().showToast('标注位置已不再指向原对象，请移除该处后重画', 'warning');
+                }
+              }}>核对后使用原位置的当前版本</button>
+            </div>
+          )}
           {/* Row 2: Helper Hint / Mark Count + Prompt Input + Voice ASR + Warm-Amber Send to Agent */}
           <div className="flex items-center gap-2 border-t border-line pt-2">
             {marks.length > 0 && (
@@ -2012,7 +2154,7 @@ export function CircleToAgentOverlay({
                 onClick={() => setSummaryHoverOpen((v) => !v)}
                 className="shrink-0 cursor-pointer"
               >
-                <Badge tone="accent">已标 {marks.length} 处</Badge>
+                <Badge tone="accent">{restored ? '已恢复' : '已标'} {marks.length} 处</Badge>
               </button>
             )}
 
@@ -2042,7 +2184,7 @@ export function CircleToAgentOverlay({
 
             <button
               type="button"
-              disabled={marks.length === 0 || submitting}
+              disabled={marks.length === 0 || submitting || needsRebind}
               title={marks.length > 0 ? `发送 (${marks.length})` : '发送给 Agent'}
               aria-label="发送给 Agent"
               onClick={() => void handleSendAll()}

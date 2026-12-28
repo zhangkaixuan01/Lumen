@@ -260,6 +260,7 @@ export async function fetchThreadMessagesApi(
 }
 
 export interface TriggerCanvasReceptionRunOptions {
+  retryOfRunId?: string;
   threadId?: string | null;
   selectedNodeIds?: string[];
   focusedNodeIds?: string[];
@@ -314,6 +315,7 @@ export async function triggerReceptionRun(
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({
       message,
+      ...(options?.retryOfRunId ? { retry_of_run_id: options.retryOfRunId } : {}),
       thread_id: options?.threadId ?? null,
       selected_node_ids: selectedIds,
       ...(focusedIds.length > 0 ? { focused_node_ids: focusedIds } : {}),
@@ -344,6 +346,9 @@ export async function stopReceptionRunApi(
   run_id?: string;
   landing_count?: number;
   landing_titles?: string[];
+  stop_content?: string;
+  selected_node_ids?: string[];
+  changeset_summary?: AgentChangesetSummary;
 }> {
   const res = await fetch(`${API_BASE}/canvases/${canvasId}/runs/${runId}/stop`, {
     method: 'POST',
@@ -364,7 +369,18 @@ export async function stopReceptionRunApi(
   }
 }
 
+export interface ReviewedApprovalTask {
+  depends_on?: string[];
+  target_node_id: string | null;
+  estimated_cny: number;
+  prompt?: string;
+  ratio?: string;
+  resolution?: string;
+  duration?: number;
+}
+
 export interface ApproveRunBatchOptions {
+  reviewedTasks?: Record<string, ReviewedApprovalTask>;
   approvedTaskIds?: string[];
   skippedTaskIds?: string[];
   taskModels?: Record<string, string>;
@@ -398,6 +414,7 @@ export async function approveRunGenerationsApi(
     ...(hasBody
       ? {
           body: JSON.stringify({
+            ...(options?.reviewedTasks ? { reviewed_tasks: options.reviewedTasks } : {}),
             ...(options?.approvedTaskIds ? { approved_task_ids: options.approvedTaskIds } : {}),
             ...(options?.skippedTaskIds ? { skipped_task_ids: options.skippedTaskIds } : {}),
             ...(hasTaskModels ? { task_models: options?.taskModels } : {}),
@@ -415,10 +432,12 @@ export const approveRunBatchApi = approveRunGenerationsApi;
 export async function rejectRunGenerationsApi(
   canvasId: string,
   runId: string,
+  expectedTaskIds: string[],
 ): Promise<{ status?: string; run_id?: string }> {
   const res = await fetch(`${API_BASE}/canvases/${canvasId}/runs/${runId}/reject-approval`, {
     method: 'POST',
-    headers: authHeaders(),
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ expected_task_ids: expectedTaskIds }),
   });
   if (!res.ok) throw new Error(await parseErrorMessage(res, '跳过生成失败'));
   const text = await res.text();

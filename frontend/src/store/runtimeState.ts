@@ -118,6 +118,7 @@ export interface MemorySavedBannerState {
 }
 
 export interface SubmittedPrompt {
+  retryOf?: string;
   canvasId: string;
   threadId: string;
   launchId: string;

@@ -595,6 +595,7 @@ export interface AgentStepItem {
   tool?: string;
   summary: string;
   nodeIds: string[];
+  nodeTitles?: Record<string, string>;
   status: 'running' | 'done' | 'error';
 }
 
@@ -758,6 +759,10 @@ export interface EntityLinkItem {
 }
 
 export interface ReceptionMessage {
+  retryOf?: string;
+  launchId?: string;
+  retryHistory?: string[];
+  supersededError?: boolean;
   id: string;
   role: 'user' | 'assistant' | 'system_stopped' | 'system_compacted';
   content: string;
@@ -799,6 +804,7 @@ export interface ReceptionMessage {
 }
 
 export interface TaskBoardItem {
+  restoredApproval?: boolean;
   id: string;
   runId?: string;
   title: string;

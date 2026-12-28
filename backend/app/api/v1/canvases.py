@@ -81,6 +81,7 @@ from app.schemas.canvas import (
     ThreadRead,
 )
 from app.services.canvas_edits import trim_output_versions
+from app.services.canvas_lock import begin_sqlite_canvas_write
 from app.services.rough_cut import RoughCutExportRequest, export_storyboard_rough_cut
 from app.services.run_cancellation import lock_active_runs
 from app.services.runtime_snapshot import build_canvas_runtime_snapshot
@@ -640,8 +641,27 @@ async def batch_canvas_action(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, int]:
-    raw_canvases = list((await db.scalars(select(Canvas).where(Canvas.id.in_(payload.canvas_ids)))).all())
+    stmt = select(Canvas).where(Canvas.id.in_(payload.canvas_ids))
+    guarded_move = payload.action == "move_to_space" and payload.expected_titles is not None
+    if guarded_move:
+        await begin_sqlite_canvas_write(db, payload.canvas_ids[0])
+        stmt = stmt.order_by(Canvas.id).with_for_update().execution_options(populate_existing=True)
+    raw_canvases = list((await db.scalars(stmt)).all())
     canvases = [c for c in raw_canvases if await has_canvas_access(db, c, current_user.id)]
+    if guarded_move:
+        titles = payload.expected_titles or {}
+        if (
+            set(titles) != set(payload.canvas_ids)
+            or len(canvases) != len(titles)
+            or any(
+                not titles[c.id].strip()
+                or titles[c.id] != c.title
+                or c.space_type == payload.target_space_type
+                or c.team_id != payload.source_team_id
+                for c in canvases
+            )
+        ):
+            raise HTTPException(status_code=409, detail="画布名称、空间或权限已变化，请刷新后重新确认")
     if not canvases:
         return {"affected": 0}
 
@@ -1512,6 +1532,10 @@ async def update_canvas(
 ) -> CanvasRead:
     # Metadata edits do not touch the graph. Avoid loading and serializing every media version.
     metadata_only = payload.model_fields_set <= {"title", "description", "cover_url", "viewport"}
+    specs_guard = payload.specs_guard
+    previous_bible: dict[str, Any] | None = None
+    if specs_guard is not None:
+        await begin_sqlite_canvas_write(db, canvas_id)
     canvas = await get_accessible_canvas(db, canvas_id, current_user.id, load_graph=not metadata_only, for_update=True)
 
     old_space_type = canvas.space_type
@@ -1519,7 +1543,7 @@ async def update_canvas(
     old_folder_id = canvas.folder_id
     is_manager = await can_manage_canvas(db, canvas, current_user.id)
 
-    updates = payload.model_dump(exclude_unset=True)
+    updates = payload.model_dump(exclude_unset=True, exclude={"specs_guard"})
     # Strip explicit `None` on non-nullable Canvas columns BEFORE relocation/setattr logic
     # so payloads like `{"space_type": null}` never migrate a personal canvas to team space
     # and `{"title": null}` / `{"settings": null}` never cause NotNullViolationError 500s.
@@ -1535,6 +1559,29 @@ async def update_canvas(
                 detail="仅画布创建者可更改画布归属空间或文件夹",
             )
     await require_canvas_edit(db, canvas, current_user.id)
+
+    if specs_guard is not None:
+        if set(updates) != {"settings"} or set(updates["settings"]) != {"production_bible"}:
+            raise HTTPException(422, "默认规格需单独保存")
+        incoming = updates["settings"]["production_bible"]
+        if not isinstance(incoming, dict):
+            raise HTTPException(422, "无效的画布默认规格")
+        folder = await db.get(CanvasFolder, canvas.folder_id, with_for_update=True) if canvas.folder_id else None
+        inherited = (folder.settings or {}).get("production_bible") if folder else None
+        previous_bible = dict((canvas.settings or {}).get("production_bible") or {})
+        if merge_production_bible(inherited, previous_bible) != specs_guard.expected:
+            raise HTTPException(409, "默认规格已有其他改动，请刷新后在画布记忆中核对")
+        # Only override the answers the user opted into. Copying the effective
+        # settings would permanently detach unrelated fields from the project.
+        if specs_guard.keys:
+            overrides = {**previous_bible, **{k: incoming.get(k) for k in specs_guard.keys}}
+            managed = overrides.get("preset_managed_keys") or []
+            if "default_ratio" in specs_guard.keys and "fallback_default_ratio" in managed:
+                overrides["preset_managed_keys"] = [
+                    k for k in managed if k not in ("default_ratio", "fallback_default_ratio")
+                ]
+            overrides["updated_at"] = incoming.get("updated_at")
+            updates["settings"]["production_bible"] = overrides
 
     if any(k in updates for k in ("space_type", "folder_id", "team_id")):
         if "folder_id" in updates and updates["folder_id"] is not None:
@@ -1766,6 +1813,8 @@ async def update_canvas(
         await db.scalars(select(Thread).where(Thread.canvas_id == canvas.id).order_by(Thread.created_at.asc()))
     ).all()
     out = _strip_canvas_timeline_snapshots(CanvasRead.model_validate(canvas))
+    if previous_bible is not None:
+        out.previous_production_bible = previous_bible
     if eff_bible is not None or "production_bible" in (out.settings or {}):
         out.settings = {**(out.settings or {}), "production_bible": eff_bible}
     out.threads = [ThreadRead.model_validate(t) for t in threads]

@@ -51,11 +51,14 @@ export function ShareCanvasModal() {
   const [copied, setCopied] = useState(false);
   const [togglingPublicShare, setTogglingPublicShare] = useState(false);
   const [movedToast, setMovedToast] = useState(false);
-  const [confirmMoveSpaceOpen, setConfirmMoveSpaceOpen] = useState(false);
+  const [move, setMove] = useState<{ id: string; title: string; team: string; space: SpaceType } | null>(null);
+  const team = teams.find((t) => t.id === effectiveTeamId);
+  const moveReady = Boolean(move?.title.trim() && team && canTransfer && move.team === team.id &&
+    move.id === activeCanvasId && move.title === activeCanvas?.title && move.space === activeSpaceType);
   const [movingSpace, setMovingSpace] = useState(false);
 
   useEffect(() => {
-    setConfirmMoveSpaceOpen(false);
+    setMove(null);
     setTogglingPublicShare(false);
     setMovingSpace(false);
     setMovedToast(false);
@@ -64,7 +67,7 @@ export function ShareCanvasModal() {
 
   useEffect(() => {
     if (!open) {
-      setConfirmMoveSpaceOpen(false);
+      setMove(null);
       return;
     }
     setCopied(false);
@@ -198,7 +201,7 @@ export function ShareCanvasModal() {
   };
 
   const handleToggleTeamSpace = async () => {
-    if (!activeCanvasId || movingSpace || !canTransfer) return;
+    if (!activeCanvasId || movingSpace || !moveReady || !move) return;
     const nextSpace: SpaceType = activeSpaceType === 'personal' ? 'team' : 'personal';
     if (nextSpace === 'team' && !effectiveTeamId) {
       useRuntimeStore
@@ -214,6 +217,8 @@ export function ShareCanvasModal() {
         action: 'move_to_space',
         target_space_type: nextSpace,
         target_team_id: nextSpace === 'team' ? effectiveTeamId : null,
+        expected_titles: { [activeCanvasId]: move.title },
+        source_team_id: activeSpaceType === 'team' ? move.team : null,
       });
       if (!isCurrent()) return;
       await openCanvasInWorkspace(activeCanvasId);
@@ -377,13 +382,15 @@ export function ShareCanvasModal() {
               <Button
                 variant="secondary"
                 size="sm"
-                disabled={(activeSpaceType === 'personal' && !effectiveTeamId) || movingSpace}
+                disabled={!team || !activeCanvas?.title.trim() || movingSpace}
                 title={
                   activeSpaceType === 'personal' && !effectiveTeamId
                     ? '加入或创建团队后可转移至团队空间'
                     : undefined
                 }
-                onClick={() => setConfirmMoveSpaceOpen(true)}
+                onClick={() => activeCanvasId && activeCanvas && setMove({
+                  id: activeCanvasId, title: activeCanvas.title, space: activeSpaceType, team: effectiveTeamId,
+                })}
               >
                 {movedToast
                   ? '已更新'
@@ -397,23 +404,24 @@ export function ShareCanvasModal() {
       </Dialog>
 
       <ConfirmDialogModal
-        open={confirmMoveSpaceOpen}
+        open={Boolean(move)}
+        confirmDisabled={!moveReady}
         danger={false}
         loading={movingSpace}
         confirmLabel="确认转移"
         title={activeSpaceType === 'personal' ? '转移至团队空间' : '转移至个人空间'}
         description={
-          activeSpaceType === 'personal'
-            ? '确定要将当前画布转移至团队空间吗？转移后画布将移出当前个人项目，并对团队成员共享可见。'
-            : '确定要将当前画布转移至个人空间吗？转移后其他团队成员将无法继续访问该画布。'
+          !moveReady ? '画布或团队信息已变化，请刷新后重新选择。' : activeSpaceType === 'personal'
+            ? `确定要将画布「${move?.title}」转移至团队空间「${team?.name}」吗？转移后画布将移出当前个人项目，团队成员可查看，未获编辑权限的成员需申请并获批准后才能编辑。`
+            : `确定要将画布「${move?.title}」转移至个人空间吗？转移后其他团队成员将无法继续访问该画布。`
         }
         onCancel={() => {
-          if (!movingSpace) setConfirmMoveSpaceOpen(false);
+          if (!movingSpace) setMove(null);
         }}
         onConfirm={() => {
           if (movingSpace) return;
           void handleToggleTeamSpace().finally(() => {
-            setConfirmMoveSpaceOpen(false);
+            setMove(null);
           });
         }}
       />

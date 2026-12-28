@@ -34,6 +34,7 @@ _STYLE_CARD_ID_PATTERN = re.compile(r"^(?:(?!stl_)[a-z0-9_]{3,48}|stl_[A-Za-z0-9
 
 
 class ReceptionPromptRequest(BaseModel):
+    retry_of_run_id: str | None = Field(default=None, min_length=1, max_length=64)
     message: str = Field(..., min_length=1, max_length=50000)
     thread_id: str | None = Field(default=None, max_length=64)
     selected_node_ids: list[str] = Field(default_factory=list, max_length=200)
@@ -150,7 +151,18 @@ class ReceptionPromptRequest(BaseModel):
         return v
 
 
+class ReviewedTask(BaseModel):
+    depends_on: list[str] | None = None
+    target_node_id: str | None = None
+    estimated_cny: float = Field(ge=0, allow_inf_nan=False)
+    prompt: str | None = None
+    ratio: str | None = None
+    resolution: str | None = None
+    duration: float | None = Field(default=None, allow_inf_nan=False)
+
+
 class RunBatchApproveRequest(BaseModel):
+    reviewed_tasks: dict[str, ReviewedTask] | None = Field(default=None, min_length=1, max_length=200)
     approved_task_ids: list[str] | None = Field(default=None, max_length=200)
     skipped_task_ids: list[str] | None = Field(default=None, max_length=200)
     task_models: dict[str, str] | None = Field(

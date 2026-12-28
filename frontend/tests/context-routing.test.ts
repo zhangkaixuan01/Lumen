@@ -42,6 +42,10 @@ beforeEach(() => {
   vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')));
   useCanvasStore.setState({
     activeCanvasId: 'c', activeThreadId: 'B', receptionOpen: true, canEditActiveCanvas: true,
+    nodes: ['node-a', 'node-b', 'node-f'].map((id) => ({
+      id, type: 'mediaNode', position: { x: 0, y: 0 },
+      data: { title: id, modality: 'image', prompt: '原图', executionMode: 'agent' },
+    })),
     threads: [{ id: 'A', role: 'reception_desk', title: 'A' }, { id: 'B', role: 'general', title: 'B' }],
   });
   trigger.mockReset();
@@ -102,6 +106,20 @@ it('returns to the failed thread before resending its original references and re
     pointAnchor: submission.pointAnchor, styleCardIds: ['cinema'],
   }));
   expect(useRuntimeStore.getState().submittedPrompts.at(-1)?.runId).toBe('retry-A');
+});
+
+it('prevents replay when an original selected target was removed', () => {
+  const rt = useRuntimeStore.getState();
+  rt.rememberPrompt(submission);
+  rt.bindPromptRun('launch-A', response);
+  rt.setComposerBanner(failure);
+  useCanvasStore.setState({ activeThreadId: 'A' });
+  renderComposer();
+  expect(button('重发')).toBeDefined();
+  act(() => useCanvasStore.setState((s) => ({ nodes: s.nodes.filter((n) => n.id !== 'node-a') })));
+  expect(button('重发')).toBeUndefined();
+  expect(host.textContent).toContain('原引用已变化');
+  expect(trigger).not.toHaveBeenCalled();
 });
 
 it('does not offer a blind replay on an unrelated error or after original thread deletion', () => {

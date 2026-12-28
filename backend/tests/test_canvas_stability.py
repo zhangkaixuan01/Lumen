@@ -2582,3 +2582,190 @@ async def test_upload_history_limit_then_delete(graph):
     fields["config"] = {"prompt": "", "pin_colors": []}
     fields["output"].update(url="/21", asset_id="asset-21", active_version=21, versions_count=20)
     (await client.post(base + "/nodes/batch-delete", json=deletion)).raise_for_status()
+
+
+async def test_space_transfer_checks_every_title_and_source_before_moving(graph):
+    c, base, factory, _, _ = graph
+    first = base.split("/")[-1]
+    second = (
+        (await c.post("canvases", json={"title": "第二张", "space_type": "personal"})).raise_for_status().json()["id"]
+    )
+    team = (await c.post("teams", json={"name": "创作组"})).raise_for_status().json()["id"]
+    payload = {
+        "canvas_ids": [first, second],
+        "action": "move_to_space",
+        "target_space_type": "team",
+        "target_team_id": team,
+        "expected_titles": {first: "old", second: "原名称"},
+    }
+    for stale_titles in ({first: "old"}, payload["expected_titles"]):
+        resp = await c.post("canvases/batch", json={**payload, "expected_titles": stale_titles})
+        assert resp.status_code == 409, resp.text
+    async with factory() as db:
+        for cid in (first, second):
+            assert (await db.get(Canvas, cid)).space_type == "personal"
+    username = "review" + uuid.uuid4().hex[:12]
+    member = (
+        (await c.post("auth/register", json={"username": username, "nickname": "访客", "password": "test-12345678"}))
+        .raise_for_status()
+        .json()
+    )
+    auth = {"Authorization": "Bearer " + member["access_token"]}
+    (await c.post(f"teams/{team}/members", json={"identifier": username})).raise_for_status()
+    payload["expected_titles"][second] = "第二张"
+    assert (await c.post("canvases/batch", json=payload)).raise_for_status().json()["affected"] == 2
+    (await c.get(base, headers=auth)).raise_for_status()
+    assert (await c.patch(base, headers=auth, json={"title": "rename"})).status_code == 403
+    payload.update(target_space_type="personal", target_team_id=None)
+    assert (await c.post("canvases/batch", json=payload)).status_code == 409
+    payload["source_team_id"] = team
+    assert (await c.post("canvases/batch", json=payload)).raise_for_status().json()["affected"] == 2
+    assert (await c.get(base, headers=auth)).status_code in (403, 404)
+
+
+async def test_stop_receipt_is_durable_idempotent_and_does_not_claim_generation(graph, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from app.api.v1 import runs
+    from app.core import redis
+    from app.models.thread import Message
+
+    monkeypatch.setattr(redis, "set_run_cancelled", AsyncMock())
+    publish = AsyncMock()
+    monkeypatch.setattr(runs, "_safe_publish", publish)
+    c, base, factory, _, user = graph
+    node = (await _node(c, base))["id"]
+    thread = (await c.post(base + "/threads", json={"title": "停止测试"})).raise_for_status().json()["id"]
+    async with factory() as db:
+        run = AgentRun(
+            canvas_id=base.split("/")[-1],
+            thread_id=thread,
+            goal="test",
+            status="running",
+            state={
+                "run_config": {"requester_user_id": user},
+                "changeset": [{"kind": "create_node", "node_id": node}, {"kind": "generate", "node_id": node}],
+            },
+        )
+        db.add(run)
+        await db.commit()
+        endpoint = f"{base}/runs/{run.id}/stop"
+    response = (await c.post(endpoint)).raise_for_status().json()
+    assert response["status"] == "cancelled"
+    assert response["selected_node_ids"] == [node]
+    assert response["changeset_summary"]["total"] == 1 and response["changeset_summary"]["generated"] == 0
+    assert "保留 1 项" in response["stop_content"]
+    assert any(
+        call.args[1].type == "run.stopped" and call.args[1].data["stop_content"] == response["stop_content"]
+        for call in publish.await_args_list
+    )
+    (await c.post(endpoint)).raise_for_status()
+    async with factory() as db:
+        messages = list(
+            (
+                await db.scalars(
+                    select(Message).where(Message.thread_id == thread, Message.sender_role == "system_stopped")
+                )
+            ).all()
+        )
+        assert len(messages) == 1 and messages[0].metadata_json["run_id"] == run.id
+        assert messages[0].content == response["stop_content"]
+        assert (await db.get(CanvasNode, node)) is not None
+    reverted = (await c.post(f"{base}/runs/{run.id}/revert")).raise_for_status().json()
+    assert reverted["reverted"] > 0
+    async with factory() as db:
+        stored = await db.get(Message, messages[0].id)
+        assert stored.metadata_json.get("reverted") is True
+
+
+async def test_creative_specs_preserve_project_inheritance_and_refuse_stale_undo(graph):
+    from app.agents.character_cards import merge_production_bible
+    from app.models.folder import CanvasFolder
+
+    c, base, factory, _, user = graph
+    project = {"default_ratio": "16:9", "visual_style": "海边", "updated_at": "2026-01-01"}
+    async with factory() as db:
+        folder = CanvasFolder(user_id=user, settings={"production_bible": project})
+        db.add(folder)
+        await db.flush()
+        canvas = await db.get(Canvas, base.split("/")[-1])
+        canvas.folder_id = folder.id
+        await db.commit()
+    expected = merge_production_bible(project, None)
+    payload = {
+        "settings": {"production_bible": {**expected, "default_ratio": "1:1", "updated_at": "2026-02-01"}},
+        "specs_guard": {"expected": expected, "keys": ["default_ratio"]},
+    }
+    saved = (await c.patch(base, json=payload)).raise_for_status().json()
+    effective = saved["settings"]["production_bible"]
+    assert effective["default_ratio"] == "1:1" and effective["visual_style"] == "海边"
+    local = (await c.get(base)).raise_for_status().json()["settings"]["production_bible"]
+    assert not local.get("visual_style")
+    assert saved["previous_production_bible"] == {}
+    assert (await c.patch(base, json=payload)).status_code == 409
+    undo = {
+        "settings": {"production_bible": saved["previous_production_bible"]},
+        "specs_guard": {"expected": effective},
+    }
+    restored = (await c.patch(base, json=undo)).raise_for_status().json()
+    assert restored["settings"]["production_bible"] == expected
+    assert not (await c.get(base)).json()["settings"]["production_bible"]
+    newer = {"production_bible": {"default_ratio": "9:16"}}
+    (await c.patch(base, json={"settings": newer})).raise_for_status()
+    assert (await c.patch(base, json=undo)).status_code == 409
+    assert (await c.get(base)).json()["settings"]["production_bible"]["default_ratio"] == "9:16"
+
+
+async def test_retry_is_bound_to_one_failed_run_in_the_same_conversation(graph, monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+
+    from app.api.v1 import runs
+    from app.models.thread import Message
+
+    c, base, factory, _, user = graph
+    queue = AsyncMock()
+    monkeypatch.setattr(runs, "get_arq_pool", AsyncMock(return_value=queue))
+    monkeypatch.setattr(runs, "clear_run_cancelled", AsyncMock())
+    monkeypatch.setattr(runs, "schedule_auto_title_generation", Mock())
+    monkeypatch.setattr(runs, "_safe_publish", AsyncMock())
+    (await c.put("settings/providers", json={"deepseek_api_key": "dummy-local-test-only"})).raise_for_status()
+    first, other = [
+        (await c.post(base + "/threads", json={"title": title})).raise_for_status().json()["id"]
+        for title in ("first", "other")
+    ]
+    async with factory() as db:
+        previous = AgentRun(
+            canvas_id=base.split("/")[-1],
+            thread_id=first,
+            status="failed",
+            goal="test",
+            state={"run_config": {"requester_user_id": user}},
+        )
+        db.add(previous)
+        await db.commit()
+    params = {"thread_id": first, "message": "测试意图", "retry_of_run_id": previous.id}
+    for change in ({"thread_id": other}, {"retry_of_run_id": "missing"}):
+        denied = await c.post(base + "/runs", json={**params, **change})
+        assert denied.status_code == 409, denied.text
+    # A stale client may have missed the final response with the partial results.
+    for retained in ({"generation_outcomes": {"completed": 1}}, {"changeset": [{"kind": "create_node"}]}):
+        async with factory() as db:
+            prior = await db.get(AgentRun, previous.id)
+            prior.state = {**previous.state, **retained}
+            await db.commit()
+        denied = await c.post(base + "/runs", json=params)
+        assert denied.status_code == 409, denied.text
+        assert "单独重试" in denied.json()["detail"]
+    async with factory() as db:
+        prior = await db.get(AgentRun, previous.id)
+        prior.state = {**previous.state, "generation_outcomes": {"failed": 1}}
+        await db.commit()
+    queue.enqueue_job.assert_not_awaited()
+    retry = await c.post(base + "/runs", json=params)
+    assert retry.status_code == 202, retry.text
+    queue.enqueue_job.assert_awaited_once()
+    async with factory() as db:
+        msg = await db.get(Message, retry.json()["message_id"])
+        assert msg.metadata_json["retry_of_run_id"] == previous.id
+        assert retry.json()["run_id"] != previous.id
+        assert (await db.get(AgentRun, previous.id)).status == "failed"

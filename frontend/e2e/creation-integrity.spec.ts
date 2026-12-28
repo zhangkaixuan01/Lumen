@@ -338,3 +338,170 @@ test('upload to an empty node survives undo, redo and reload without a phantom f
   await expect(target).toBeVisible();
   expect((await readNode()).output).toEqual({});
 });
+
+test('public share survives the loading transition, refresh, revoked access, retry and cloning', async ({ page, request, browser }) => {
+  const { headers, route, create } = await seed(page, request);
+  const id = route.split('/').at(-1)!;
+  const share = '/#share/' + id;
+  const guest = await browser.newPage();
+  const errors: string[] = [];
+  guest.on('pageerror', (error) => errors.push(error.message));
+  try {
+    await guest.goto(share);
+    await expect(guest.getByRole('button', { name: '重新加载' })).toBeVisible();
+    expect((await request.post(route + '/share', { headers })).ok()).toBeTruthy();
+    await guest.getByRole('button', { name: '重新加载' }).click();
+    await expect(guest.getByRole('button', { name: '登录并克隆到我的空间' })).toBeVisible();
+    const node = await create({ title: '共享文本', config: { prompt: '未修改' }, output: { text: '公开试读' } });
+    await guest.reload();
+    await expect(guest.locator('.react-flow__node[data-id="' + node.id + '"]')).toBeVisible();
+    await page.goto('/?view=shared#share/' + id);
+    const clone = page.waitForResponse((r) => r.url().endsWith(route + '/clone') && r.request().method() === 'POST');
+    await page.getByRole('button', { name: '克隆到我的空间', exact: true }).click();
+    const response = await clone;
+    expect(response.ok()).toBeTruthy();
+    const copy = await response.json();
+    expect(copy.id).not.toBe(id);
+    await expect(page).toHaveURL(new RegExp('#canvas/' + copy.id));
+    expect((await request.delete(route + '/share', { headers })).ok()).toBeTruthy();
+    await guest.reload();
+    await expect(guest.getByRole('button', { name: '重新加载' })).toBeVisible();
+    expect(errors).toEqual([]);
+  } finally {
+    await guest.close();
+  }
+});
+
+test('leaving a share while cloning does not navigate back on a late response', async ({ page, request }) => {
+  const { headers, route } = await seed(page, request);
+  const id = route.split('/').at(-1)!;
+  expect((await request.post(route + '/share', { headers })).ok()).toBeTruthy();
+  await page.goto('/?view=shared#share/' + id);
+  const clonePath = route + '/clone';
+  let release!: () => void;
+  const gate = new Promise<void>((done) => { release = done; });
+  await page.route('**' + clonePath, async (pending) => {
+    const response = await pending.fetch();
+    await gate;
+    await pending.fulfill({ response });
+  });
+  const started = page.waitForRequest((r) => r.url().endsWith(clonePath));
+  await page.getByRole('button', { name: '克隆到我的空间', exact: true }).click();
+  await started;
+  const requestedCanvases: string[] = [];
+  page.on('request', (r) => { if (r.method() === 'GET') requestedCanvases.push(r.url()); });
+  const done = page.waitForResponse((r) => r.url().endsWith(clonePath));
+  await page.getByTitle('返回首页').click();
+  await expect(page.locator('form textarea').first()).toBeVisible();
+  release();
+  const copy = await (await done).json();
+  // The home page keeps a stream open. Wait for the component to process the
+  // response, and check for an attempted copy load as well as a route change.
+  await page.evaluate(() => new Promise<void>((resolve) =>
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  expect(requestedCanvases.some((url) => url.includes('/canvases/' + copy.id))).toBe(false);
+  await expect(page).not.toHaveURL(new RegExp('#canvas/' + copy.id));
+  await expect(page.locator('form textarea').first()).toBeVisible();
+});
+
+test('guest request is still editable after login, cancelling provider setup and hard reload', async ({ page, request }) => {
+  const username = 'guest' + Date.now();
+  const password = 'LocalFixtureOnly2026';
+  expect((await request.post('/api/v1/auth/register', {
+    data: { username, nickname: '续作', password },
+  })).ok()).toBeTruthy();
+  let runs = 0;
+  page.on('request', (r) => { if (r.method() === 'POST' && r.url().endsWith('/runs')) runs++; });
+  await page.goto('/');
+  const draft = page.locator('form textarea').first();
+  await draft.fill('只调整左边的配色，保留原图');
+  await draft.press('Enter');
+  await page.getByPlaceholder('输入用户名').fill(username);
+  await page.getByPlaceholder('输入密码').fill(password);
+  await page.getByRole('button', { name: '登录并继续创作', exact: true }).click();
+  const settings = page.getByRole('dialog', { name: '设置' });
+  await expect(settings).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(settings).toBeHidden();
+  await expect(draft).toHaveValue('只调整左边的配色，保留原图');
+  await draft.fill('修订版，保留原图');
+  await page.reload();
+  await expect(draft).toHaveValue('修订版，保留原图');
+  expect(runs).toBe(0);
+});
+
+test('conversation and spatial drafts survive closing and refreshing independently', async ({ page, request }) => {
+  const { go, create, card, headers, route } = await seed(page, request);
+  const versions = [{ id: 'station1', version: 1, text: '报站词' }, { id: 'station2', version: 2, text: '修订稿' }];
+  const node = await create({
+    title: '空间草稿', config: { prompt: '原稿' },
+    output: { text: '报站词', active_version: 1, active_version_id: 'station1', versions },
+  });
+  await go();
+  const input = page.getByPlaceholder(/继续描述，输入/);
+  await input.fill('只优化一句');
+  await page.reload();
+  await expect(input).toHaveValue('只优化一句');
+  const annotate = page.getByRole('button', { name: '圈画给 Agent' });
+  await annotate.click();
+  await expect(page.getByPlaceholder(/框选画面局部/)).toBeVisible();
+  const bounds = await card(node.id).boundingBox();
+  if (!bounds) throw new Error('缺少测试节点');
+  await page.mouse.click(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+  const note = page.getByPlaceholder(/补充该处修改要求|输入修改说明/);
+  await note.fill('只改这处，不改背景');
+  const confirm = page.getByRole('button', { name: '确认', exact: true });
+  if (await confirm.isVisible()) await confirm.click();
+  else await note.press('Enter');
+  await page.getByPlaceholder(/补充整体修改说明/).fill('补充全局说明');
+  await page.keyboard.press('Escape');
+  await expect(page.getByPlaceholder(/补充整体修改说明/)).toBeHidden();
+  await annotate.click();
+  await expect(page.getByPlaceholder(/补充整体修改说明/)).toHaveValue('补充全局说明');
+  await page.reload();
+  await annotate.click();
+  await expect(page.getByPlaceholder(/补充整体修改说明/)).toHaveValue('补充全局说明');
+  const send = page.getByRole('button', { name: '发送给 Agent', exact: true });
+  await expect(send).toBeEnabled();
+  const renamed = await request.patch(route + '/nodes/' + node.id, {
+    headers, data: {
+      title: '新版空间草稿',
+      output: { text: '修订稿', active_version: 2, active_version_id: 'station2', versions },
+    },
+  });
+  expect(renamed.ok()).toBeTruthy();
+  await page.reload();
+  await expect(card(node.id)).toBeVisible();
+  await annotate.click();
+  await expect(send).toBeDisabled();
+  const restore = page.getByRole('button', { name: '将画布节点切回 v1' });
+  await expect(restore).toBeVisible();
+  await restore.click();
+  await expect(card(node.id)).toContainText('报站词');
+  await expect(send).toBeDisabled(); // The title has still changed.
+  await page.getByRole('button', { name: '核对后使用原位置的当前版本' }).click();
+  await expect(send).toBeEnabled();
+  await page.getByRole('button', { name: '清空全部标注' }).click();
+  await expect(page.getByPlaceholder(/框选画面局部/)).toBeVisible();
+});
+
+test('share dialog identifies the canvas, team, and actual edit permission before moving', async ({ page, request }) => {
+  const { go, headers, route } = await seed(page, request);
+  const teams = await (await request.get('/api/v1/teams', { headers })).json();
+  const team = teams.find((item: { is_default: boolean }) => item.is_default) ?? teams[0] ??
+    await (await request.post('/api/v1/teams', { headers, data: { name: '空间测试' } })).json();
+  await go();
+  await page.getByTitle('分享与协作', { exact: true }).click();
+  await page.getByRole('button', { name: '移至团队', exact: true }).click();
+  const confirm = page.getByRole('dialog', { name: '转移至团队空间' });
+  await expect(confirm).toContainText('「Review」');
+  await expect(confirm).toContainText('「' + team.name + '」');
+  await expect(confirm).toContainText('需申请并获批准');
+  const moved = page.waitForResponse((r) => r.url().endsWith('/canvases/batch') && r.request().method() === 'POST');
+  await confirm.getByRole('button', { name: '确认转移' }).click();
+  const response = await moved;
+  expect(response.ok()).toBeTruthy();
+  const id = route.split('/').at(-1)!;
+  expect(response.request().postDataJSON()).toMatchObject({ expected_titles: { [id]: 'Review' }, target_team_id: team.id });
+  expect(await (await request.get(route, { headers })).json()).toMatchObject({ space_type: 'team', team_id: team.id });
+});

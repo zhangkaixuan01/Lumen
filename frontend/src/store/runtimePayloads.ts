@@ -83,6 +83,9 @@ export function parseAgentStep(raw: unknown, fallbackStep = 1): AgentStepItem | 
     ...(rawTool ? { tool: rawTool } : {}),
     summary: String(r.summary ?? r.tool ?? '执行操作'),
     nodeIds: rawNodeIds.map(String),
+    ...(r.node_titles && typeof r.node_titles === 'object' ? {
+      nodeTitles: Object.fromEntries(Object.entries(r.node_titles).filter(([, title]) => typeof title === 'string')),
+    } : {}),
     status,
   };
 }
@@ -270,6 +273,9 @@ export function parseConfirmItem(
     kind,
     ...(requesterUserId !== null ? { requesterUserId } : {}),
     nodeIds: rawNodeIds.map(String),
+    ...(r.node_titles && typeof r.node_titles === 'object' ? {
+      nodeTitles: Object.fromEntries(Object.entries(r.node_titles).filter(([, title]) => typeof title === 'string')),
+    } : {}),
     ...(rawAssetIds ? { assetIds: rawAssetIds.map(String) } : {}),
     ...(rawCardIds ? { cardIds: rawCardIds.map(String) } : {}),
     ...(rawTemplateIds ? { templateIds: rawTemplateIds.map(String) } : {}),
@@ -738,6 +744,7 @@ export function parseServerThreadMessage(
             ? 'system_compacted'
             : 'assistant',
     content: m.content,
+    ...(m.sender_role === 'user' && typeof meta.retry_of_run_id === 'string' ? { retryOf: meta.retry_of_run_id } : {}),
     isOptimistic: false,
     ...(isStreaming ? { streaming: true } : meta.streaming ? { streaming: false } : {}),
     isError: isErr || undefined,

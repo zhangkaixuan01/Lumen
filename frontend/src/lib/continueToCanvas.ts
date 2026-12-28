@@ -1,3 +1,4 @@
+import { clearHomeDraft, draftKey } from '@/store/tabDrafts';
 import { resolveRunFocus } from '@/api/agentRuns';
 import { getSessionGeneration } from '@/store/useNavigationStore';
 import { buildUploadedNodeOutput } from '@/api/library';
@@ -344,6 +345,7 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
         ...(submittedStyleCardIds.length > 0 ? { styleCardIds: submittedStyleCardIds } : {}),
       });
       if (outsideSession()) return;
+      clearHomeDraft(draftKey('home'));
       useRuntimeStore.getState().bindPromptRun(tempMsgId, res);
       const targetTid = res.thread_id || receptionThreadId;
       if (res.thread_title && targetTid) {
@@ -380,6 +382,7 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
           id: `msg_init_err_${Date.now()}`,
           role: 'assistant',
           isError: true,
+          launchId: tempMsgId,
           content: errMsg,
           createdAt: new Date().toISOString(),
         });

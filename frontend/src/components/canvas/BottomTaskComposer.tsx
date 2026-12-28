@@ -1,3 +1,6 @@
+import { captureApprovalGuard } from '@/components/chat/useApprovalSelection';
+import { recordStopReceipt } from '@/store/stopReceipt';
+import { agentErrorText, hasRetainedWork } from '@/lib/agentFeedback';
 import { getSessionGeneration } from '@/store/useNavigationStore';
 import { promptForFailure } from '@/store/runtimeSubmissions';
 import type { SubmittedPrompt } from '@/store/runtimeState';
@@ -443,6 +446,10 @@ const StandaloneComposerBanner = memo(function StandaloneComposerBanner({
   const retryInfo = useRuntimeStore((s) => promptForFailure(s.submittedPrompts, s.composerBanner, canvasId));
   const openSettingsModal = useRuntimeStore((s) => s.openSettingsModal);
 
+  const partial = useRuntimeStore((s) => Boolean(retryInfo?.runId &&
+    s.messagesByThread[retryInfo.threadId]?.some((m) => m.runId === retryInfo.runId && hasRetainedWork(m))));
+  const missingTargets = useCanvasStore((s) => retryInfo?.selectedNodeIds?.some((id) =>
+    !s.nodes.some((n) => n.id === id)));
   const retryThread = retryInfo && threads.find((t) => t.id === retryInfo.threadId);
   const retryIsCurrent = retryThread && retryThread.id === (
     activeThreadId || threads.find((t) => t.role === 'reception_desk')?.id || threads[0]?.id
@@ -463,10 +470,8 @@ const StandaloneComposerBanner = memo(function StandaloneComposerBanner({
         code === 'volcengine_401' ||
         code === 'missing_ark_key' ||
         code === 'missing_speech_key' ||
-        msg.includes('API Key') ||
         msg.includes('模型服务配置') ||
-        msg.includes('火山') ||
-        msg.includes('DeepSeek'));
+        /未授权|鉴权失败|invalid_api_key|未配置.*(?:火山|DeepSeek|API Key)|status_code\D*40[13]/i.test(msg));
     return { isBudget, isKey };
   }, [composerBanner]);
 
@@ -520,7 +525,7 @@ const StandaloneComposerBanner = memo(function StandaloneComposerBanner({
         <>
           <AlertCircle className="h-3.5 w-3.5 shrink-0 text-danger" />
           <span className="max-w-[300px] truncate text-danger">
-            {composerBanner.text}
+            {agentErrorText(composerBanner.text, composerBanner.errorCode)}
           </span>
           {canEditActiveCanvas && errorBannerMeta?.isKey && (
             <Button
@@ -545,7 +550,16 @@ const StandaloneComposerBanner = memo(function StandaloneComposerBanner({
           {canEditActiveCanvas && composerBanner.retry && !retryThread && (
             <span className="text-fg-muted">无法恢复原请求，请在原会话核对后重新发送</span>
           )}
-          {canEditActiveCanvas && retryThread && retryInfo && (
+          {canEditActiveCanvas && retryIsCurrent && (partial || missingTargets) && (
+            <span className="text-fg-muted">{partial ? '已有部分结果，请单独重试失败节点' : '原引用已变化，请重新选择对象'}</span>
+          )}
+          {canEditActiveCanvas && retryThread && retryInfo && retryIsCurrent && !partial && !missingTargets && (
+            <span className="text-fg-muted">
+              {retryInfo.selectedNodeIds?.length ? '原选 ' + retryInfo.selectedNodeIds.length + ' 个对象，' : ''}
+              重发可能产生新费用
+            </span>
+          )}
+          {canEditActiveCanvas && retryThread && retryInfo && (!retryIsCurrent || (!partial && !missingTargets)) && (
             <button
               type="button"
               onClick={() => {
@@ -1658,24 +1672,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
       if (targetRid) {
         const stopRes = await stopReceptionRunApi(originCanvasId, targetRid).catch(() => null);
         if (submissionSession === getSessionGeneration() && useCanvasStore.getState().activeCanvasId === originCanvasId) {
-          const landingCount = Number(stopRes?.landing_count ?? 0);
-          if (landingCount > 0) {
-            const rtAfter = useRuntimeStore.getState();
-            if (stopTid && stopTid !== '__default__') {
-              rtAfter.appendThreadMessage(stopTid, {
-                id: `msg_stop_${targetRid}`,
-                role: 'system_stopped',
-                content: `你已停止本次回复（${landingCount} 项已发起的生成将收尾落盘，不再执行后续步骤）`,
-                runId: targetRid,
-                createdAt: new Date().toISOString(),
-              });
-            }
-            const notice = `已停止后续任务；已有 ${landingCount} 项已向模型发起的生成无法撤回，生成完成后将自动保留到对应节点`;
-            rtAfter.setComposerBanner({
-              kind: 'delivered',
-              agentText: notice,
-            });
-          }
+          recordStopReceipt(stopTid, targetRid, stopRes);
         }
       }
       return true;
@@ -2098,7 +2095,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
         appendThreadMessage(targetThreadId, {
           id: `msg_u_err_${Date.now()}`,
           role: 'assistant',
-          isError: true,
+          isError: true, launchId,
           content: errMsg,
           createdAt: new Date().toISOString(),
         });
@@ -2289,15 +2286,6 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     if (targetTid) {
       clearThreadStreaming(targetTid);
       rt.clearQueuedSteers(targetTid);
-      if (targetRid) {
-        appendThreadMessage(targetTid, {
-          id: `msg_stop_${targetRid}`,
-          role: 'system_stopped',
-          content: '你已停止本次回复',
-          runId: targetRid,
-          createdAt: new Date().toISOString(),
-        });
-      }
     } else {
       clearThreadStreaming();
       rt.clearQueuedSteers();
@@ -2320,24 +2308,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     try {
       const stopRes = await stopReceptionRunApi(originCanvasId, targetRid).catch(() => null);
       if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
-      const landingCount = Number(stopRes?.landing_count ?? 0);
-      if (landingCount > 0) {
-        const rtAfter = useRuntimeStore.getState();
-        if (targetTid && targetTid !== '__default__') {
-          rtAfter.appendThreadMessage(targetTid, {
-            id: `msg_stop_${targetRid}`,
-            role: 'system_stopped',
-            content: `你已停止本次回复（${landingCount} 项已发起的生成将收尾落盘，不再执行后续步骤）`,
-            runId: targetRid,
-            createdAt: new Date().toISOString(),
-          });
-        }
-        const notice = `已停止后续任务；已有 ${landingCount} 项已向模型发起的生成无法撤回，生成完成后将自动保留到对应节点`;
-        rtAfter.setComposerBanner({
-          kind: 'delivered',
-          agentText: notice,
-        });
-      }
+      recordStopReceipt(targetTid, targetRid, stopRes);
     } finally {
       setStoppingRun(false);
     }
@@ -2350,17 +2321,15 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     }
     const originCanvasId = useCanvasStore.getState().activeCanvasId || activeCanvasId;
     if (!originCanvasId || !runId || approvingRunId === runId || rejectingRunId === runId) return;
-    if (opts?.approvedTaskIds && opts.approvedTaskIds.length === 0) {
-      await handleRejectWaitingRun(runId);
-      return;
-    }
+    if (!opts?.approvedTaskIds?.length || !opts.reviewedTasks) return;
     const targetTid = resolveThreadIdForRun(runId, validActiveThreadId || receptionThread?.id);
+    const isCurrent = captureApprovalGuard(originCanvasId, runId, targetTid, [...opts.approvedTaskIds, ...(opts.skippedTaskIds ?? [])]);
     setApprovingRunId(runId);
     try {
       await flushPendingNodeMutations();
-      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+      if (!isCurrent()) return;
       const res = await approveRunGenerationsApi(originCanvasId, runId, opts);
-      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+      if (!isCurrent()) return;
       const rt = useRuntimeStore.getState();
       setWaitingApprovalMinimized(false);
       for (const tk of rt.taskBoard) {
@@ -2387,14 +2356,15 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
             : '已确认，正在启动全部生成…',
       });
     } catch (err) {
-      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+      if (!isCurrent()) return;
       showToast(err instanceof Error ? err.message : '确认继续生成失败', 'warning');
     } finally {
       setApprovingRunId((cur) => (cur === runId ? null : cur));
     }
   };
 
-  const handleRejectWaitingRun = async (runId: string) => {
+  const handleRejectWaitingRun = async (runId: string, taskIds: string[]) => {
+    if (!taskIds.length) return;
     if (!useCanvasStore.getState().canEditActiveCanvas) {
       showToast('当前画布为只读浏览模式', 'warning');
       return;
@@ -2402,12 +2372,13 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     const originCanvasId = useCanvasStore.getState().activeCanvasId || activeCanvasId;
     if (!originCanvasId || !runId || rejectingRunId === runId || approvingRunId === runId) return;
     const targetTid = resolveThreadIdForRun(runId, validActiveThreadId || receptionThread?.id);
+    const isCurrent = captureApprovalGuard(originCanvasId, runId, targetTid, taskIds);
     setRejectingRunId(runId);
     try {
       await flushPendingNodeMutations();
-      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
-      await rejectRunGenerationsApi(originCanvasId, runId);
-      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+      if (!isCurrent()) return;
+      await rejectRunGenerationsApi(originCanvasId, runId, taskIds);
+      if (!isCurrent()) return;
       const rt = useRuntimeStore.getState();
       setWaitingApprovalMinimized(false);
       for (const tk of rt.taskBoard) {
@@ -2431,7 +2402,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
       });
       showToast('已跳过本轮媒体生成，保留画布规划节点', 'info');
     } catch (err) {
-      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+      if (!isCurrent()) return;
       showToast(err instanceof Error ? err.message : '跳过生成失败', 'warning');
     } finally {
       setRejectingRunId((cur) => (cur === runId ? null : cur));
@@ -2682,7 +2653,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                 setReceptionOpen(true);
               }}
               onApprove={(rid, opts) => void handleApproveWaitingRun(rid, opts)}
-              onReject={(rid) => void handleRejectWaitingRun(rid)}
+              onReject={(rid, ids) => void handleRejectWaitingRun(rid, ids)}
             />
           )}
 
@@ -3846,7 +3817,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       const launchKey = targetThreadId || '__default__';
       pendingLaunchByThreadRef.current.set(launchKey, launchId);
       rt.clearPendingLaunchCancelled(launchKey);
-      rt.rememberPrompt({ ...info, launchId, runId: undefined });
+      rt.rememberPrompt({ ...info, launchId, runId: undefined, retryOf: info.runId || info.launchId });
 
       const tempMsgId = `msg_u_${Date.now()}`;
       if (targetThreadId) {
@@ -3854,6 +3825,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
         rt.appendThreadMessage(targetThreadId, {
           id: tempMsgId,
           role: 'user',
+          retryOf: info.runId || info.launchId,
           content: clean,
           isOptimistic: true,
           selectedNodeIds: selIds,
@@ -3909,6 +3881,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
           usePreferencesStore.getState().generationMode,
         );
         const res = await triggerReceptionRun(originCanvasId, clean, {
+          retryOfRunId: info.runId,
           threadId: targetThreadId || undefined,
           selectedNodeIds: selIds,
           focusedNodeIds: focusedIds,
@@ -3984,7 +3957,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
           rtErr.appendThreadMessage(targetThreadId, {
             id: `msg_u_err_${Date.now()}`,
             role: 'assistant',
-            isError: true,
+            isError: true, launchId,
             content: errMsg,
             createdAt: new Date().toISOString(),
           });

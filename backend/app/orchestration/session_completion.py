@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import sys
 from collections.abc import Callable
 from typing import Any
@@ -50,6 +51,30 @@ def _sanitize_focused_node_ids(raw: Any) -> list[str]:
             if len(cleaned) >= 24:
                 break
     return cleaned
+
+
+def _public_failure_message(text: str) -> str:
+    """Provider exceptions may contain request bodies. Do not persist or stream those."""
+    if not re.search(
+        r"status_code|model_name|body\s*[:=]|bearer\s|traceback|sk-[a-z0-9]{8}|https?://\S+\?"
+        r"|(?:api[_ -]?key|authorization|access[_ -]?token|secret[_ -]?key)[\x22']?\s*[:=]",
+        text,
+        re.I,
+    ):
+        return text
+    match = re.search(r"(?:status_code|http|status)\D{0,8}(\d{3})\b", text, re.I)
+    status = match.group(1) if match else ""
+    if status in {"401", "403"}:
+        return "模型服务未授权，请检查模型访问权限。"
+    if status == "402":
+        return "模型账户余额不足，请检查服务商余额或切换模型。"
+    if status == "429":
+        return "模型服务限流，请检查额度或稍后重试。"
+    if status in {"408", "504"}:
+        return "模型服务响应超时，请先检查画布和用量。"
+    if status in {"400", "422"}:
+        return "模型未接受这次请求，请检查输入内容、参考素材和模型参数。"
+    return "模型服务未完成请求，请检查服务配置或稍后再试。"
 
 
 async def _persist_run_state(
@@ -262,8 +287,10 @@ async def conclude_run(
 ) -> bool:
     """Atomically finalize an AgentRun (verifying `lease_epoch` BEFORE inserting Message or emitting SSE)."""
 
-    clean_reply, entity_links = _sanitize_reply_with_entity_links(reply_text.strip(), deps.aliases)
     is_err = (status == "failed") or bool(error_code)
+    if is_err:
+        reply_text = _public_failure_message(reply_text)
+    clean_reply, entity_links = _sanitize_reply_with_entity_links(reply_text.strip(), deps.aliases)
     target_run_id = str(deps.run_id or run.id)
 
     conclude_canvas_id = str(deps.canvas_id)
@@ -271,15 +298,17 @@ async def conclude_run(
     if not conclude_thread_id:
         conclude_thread_id = await db.scalar(select(AgentRun.thread_id).where(AgentRun.id == target_run_id))
     thread_alive = bool(conclude_thread_id and clean_reply) and await _thread_still_exists(db, conclude_thread_id)
-    cur_node_ids = list(
+    node_titles = dict(
         (
-            await db.scalars(
-                select(CanvasNode.id)
-                .where(CanvasNode.canvas_id == conclude_canvas_id)
-                .execution_options(populate_existing=True)
-            )
+            await db.execute(select(CanvasNode.id, CanvasNode.title).where(CanvasNode.canvas_id == conclude_canvas_id))
         ).all()
     )
+    cur_node_ids = list(node_titles)
+    # Keep the name on the historical step even if a later undo removes its node.
+    steps = []
+    for step in deps.steps:
+        names = {key: node_titles[key] for key in step.get("node_ids") or [] if node_titles.get(key)}
+        steps.append({**step, "node_titles": names} if names else step)
 
     msg: Message | None = None
 
@@ -309,7 +338,7 @@ async def conclude_run(
                 "thinking_seconds": thinking_seconds,
                 "reasoning": reasoning_text,
                 "search_sources": deps.search_sources,
-                "steps": deps.steps,
+                "steps": steps,
                 "changeset_summary": changeset_summary,
                 "generation_outcomes": (refreshed_run.state or {}).get("generation_outcomes"),
                 "folded_action_log": folded_log,
@@ -383,7 +412,7 @@ async def conclude_run(
                     "thinking_seconds": thinking_seconds,
                     "reasoning": reasoning_text,
                     "search_sources": deps.search_sources,
-                    "steps": deps.steps,
+                    "steps": steps,
                     "changeset_summary": changeset_summary,
                     "generation_outcomes": msg.metadata_json.get("generation_outcomes"),
                     "cost_basis": cost_dict.get("cost_basis"),
@@ -413,6 +442,8 @@ async def conclude_run(
                 "status": status,
                 "requester_user_id": deps.requester_user_id,
                 "completed_count": changeset_summary["total"],
+                "changeset_summary": changeset_summary,
+                "generation_outcomes": (refreshed_run.state or {}).get("generation_outcomes"),
                 "error": clean_reply if status == "failed" else None,
                 "error_code": error_code if status == "failed" else None,
                 "message_id": msg_id or None,

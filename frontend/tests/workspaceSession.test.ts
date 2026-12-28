@@ -5,6 +5,7 @@ import { updateUserProfileApi, type AuthUser } from '@/api/auth';
 import { fetchProviderSettingsApi, updateProviderSettingsApi } from '@/api/settings';
 import { continueAfterAuth } from '@/components/auth/postAuthRedirect';
 import { useAuthStore as auth, watchExternalSession } from '@/store/useAuthStore';
+import { clearTabDrafts, draftKey, readDraft, saveDraft } from '@/store/tabDrafts';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 
 const user = { id: 'a' } as AuthUser;
@@ -118,4 +119,25 @@ it('does not use an earlier session’s provider save or queued post-login promp
   expect(useRuntimeStore.getState().pendingByokAction).toBeNull();
   expect(useRuntimeStore.getState().settingsModalOpen).toBe(false);
   expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it.each(['logout', 'switch', 'rotate'])('isolates session drafts on external %s', (action) => {
+  auth.getState().setSession('a', user);
+  const key = draftKey('home');
+  saveDraft(key, { prompt: '未发送' });
+  const reload = vi.fn();
+  const stop = watchExternalSession(reload);
+  try {
+    if (action === 'logout') localStorage.removeItem(TOKEN_STORAGE_KEY);
+    else {
+      localStorage.setItem(TOKEN_STORAGE_KEY, 'new-token');
+      if (action === 'switch') localStorage.setItem('lumen_auth_user', JSON.stringify({ id: 'b' }));
+    }
+    window.dispatchEvent(new Event('focus'));
+    expect(reload).toHaveBeenCalledOnce();
+    expect(readDraft(key)).toEqual(action === 'rotate' ? { prompt: '未发送' } : null);
+  } finally {
+    stop();
+    clearTabDrafts();
+  }
 });

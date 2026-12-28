@@ -265,3 +265,80 @@ async def test_ark_summary_never_becomes_direct_fetch_evidence(monkeypatch, sour
     assert "type='web_fetch'" in out and "原文" in out
     assert target in [s["url"] for s in deps.search_sources]
     assert "读取网页" in step.await_args.kwargs["summary"]
+
+
+@pytest.mark.parametrize(
+    "meta,expected",
+    [
+        ({}, "仅有音频信息，未取得听写"),
+        ({"transcript": "天亮了"}, "使用已有台词，未重新听写"),
+        ({"media_caption": "鸟鸣", "media_caption_url": "/static/storage/audio.wav"}, "使用已有音频解析"),
+    ],
+)
+async def test_audio_reference_progress_matches_evidence(monkeypatch, meta, expected):
+    monkeypatch.setattr(perception, "load_node_media", AsyncMock(return_value=None))
+    node = CanvasNode(
+        id="voice",
+        node_type="audio",
+        title="录音",
+        summary="合成旁白",
+        config={"purpose": "voice"},
+        output={"url": "/static/storage/audio.wav", "duration": 3, **meta},
+        status="done",
+    )
+    statuses = {}
+    caption, _, _, _ = await perception._perceive_single_node(
+        node,
+        models=SimpleNamespace(settings=SimpleNamespace(volcengine_ark_api_key=None, dashscope_api_key=None)),
+        storage=SimpleNamespace(),
+        agent_supports_vision=False,
+        reference_status=statuses,
+    )
+    assert caption
+    if not meta:
+        assert "无法直接听写" in caption
+    statuses["image"] = "已附上画面"
+    summary = perception.perception_progress(
+        SimpleNamespace(reference_status=statuses), [node, _image("image", "参考图"), _image("none", "失效引用")]
+    )
+    assert "「录音」" + expected in summary
+    assert "「参考图」已附上画面" in summary and "「失效引用」未取得可用内容" in summary
+    assert "已读取" not in summary
+
+
+@pytest.mark.parametrize(
+    "code,hint", [(400, "未接受"), (401, "未授权"), (402, "余额不足"), (429, "限流"), (504, "超时"), (500, "未完成")]
+)
+def test_failure_messages_remove_provider_payloads_from_saved_messages_and_events(code, hint):
+    from app.orchestration.session_completion import _public_failure_message
+
+    message = _public_failure_message(f"status_code: {code}, model_name: private, body: request-details")
+    assert hint in message
+    assert all(fragment not in message for fragment in ["status_code", "private", "request-details"])
+    assert _public_failure_message("请先选择参考图") == "请先选择参考图"
+    assert "private" not in _public_failure_message("HTTP 400 https://media.example/path?signature=private")
+    assert "private" not in _public_failure_message('{"access_token":"private"}')
+
+
+@pytest.mark.parametrize("transcript", ["", "00:00–00:01 天亮了"])
+async def test_hearing_progress_is_conditional_on_real_transcript(monkeypatch, transcript):
+    monkeypatch.setattr(perception, "load_node_media", AsyncMock(return_value=None))
+    speech = AsyncMock(return_value=transcript)
+    monkeypatch.setattr(perception, "run_sauc_timestamped_asr_for_media", speech)
+    models = SimpleNamespace(settings=SimpleNamespace(volcengine_ark_api_key=None, volcengine_speech_api_key="dummy"))
+    voice = CanvasNode(
+        id="a", title="广播", node_type="audio", output={"duration": 1, "url": "/static/storage/audio.wav"}
+    )
+    statuses = {}
+    caption, *_ = await perception._perceive_single_node(
+        voice,
+        models=models,
+        storage=SimpleNamespace(),
+        question="听写",
+        include_sauc_asr=True,
+        agent_supports_vision=False,
+        reference_status=statuses,
+    )
+    speech.assert_awaited_once()
+    assert ("已取得听写文本" in statuses["a"]) == bool(transcript)
+    assert ("天亮了" in caption) == bool(transcript)

@@ -412,9 +412,9 @@ const MESSAGES: Record<LocaleCode, AppMessages> = {
       deleteBatchCanvasesTitle: '批量删除画布',
       deleteCanvasTitle: '删除画布',
       moveBatchToTeamDesc: (n, team) =>
-        `确定要将选中的 ${n} 个画布转移至团队「${team}」吗？转移后团队成员将可共同查看和编辑这些画布。`,
+        `确定要将选中的 ${n} 个画布转移至团队「${team}」吗？团队成员可查看，未获编辑权限的成员需申请并获批准后才能编辑。`,
       moveSingleToTeamDesc: (name, team) =>
-        `确定要将画布「${name}」转移至团队「${team}」吗？转移后团队成员将可共同查看和编辑该画布。`,
+        `确定要将画布「${name}」转移至团队「${team}」吗？团队成员可查看，未获编辑权限的成员需申请并获批准后才能编辑。`,
       moveBatchToPersonalDesc: (n) =>
         `确定要将选中的 ${n} 个画布转移至个人空间吗？转移后其他团队成员将无法继续访问这些画布。`,
       moveSingleToPersonalDesc: (name) =>
@@ -676,9 +676,9 @@ const MESSAGES: Record<LocaleCode, AppMessages> = {
       deleteBatchCanvasesTitle: '批次刪除畫布',
       deleteCanvasTitle: '刪除畫布',
       moveBatchToTeamDesc: (n, team) =>
-        `確定要將選中的 ${n} 個畫布轉移至團隊「${team}」嗎？轉移後團隊成員將可共同檢視和編輯這些畫布。`,
+        `確定要將選中的 ${n} 個畫布轉移至團隊「${team}」嗎？團隊成員可檢視，未獲編輯權限的成員需申請並獲批准後才能編輯。`,
       moveSingleToTeamDesc: (name, team) =>
-        `確定要將畫布「${name}」轉移至團隊「${team}」嗎？轉移後團隊成員將可共同檢視和編輯該畫布。`,
+        `確定要將畫布「${name}」轉移至團隊「${team}」嗎？團隊成員可檢視，未獲編輯權限的成員需申請並獲批准後才能編輯。`,
       moveBatchToPersonalDesc: (n) =>
         `確定要將選中的 ${n} 個畫布轉移至個人空間嗎？轉移後其他團隊成員將無法繼續存取這些畫布。`,
       moveSingleToPersonalDesc: (name) =>
@@ -940,9 +940,9 @@ const MESSAGES: Record<LocaleCode, AppMessages> = {
       deleteBatchCanvasesTitle: 'Delete Canvases',
       deleteCanvasTitle: 'Delete Canvas',
       moveBatchToTeamDesc: (n, team) =>
-        `Move ${n} selected canvases to team "${team}"? Team members will be able to view and collaborate on them.`,
+        `Move ${n} selected canvases to team "${team}"? Team members can view. Members without edit access must request approval to edit.`,
       moveSingleToTeamDesc: (name, team) =>
-        `Move canvas "${name}" to team "${team}"? Team members will be able to view and collaborate on it.`,
+        `Move canvas "${name}" to team "${team}"? Team members can view. Members without edit access must request approval to edit.`,
       moveBatchToPersonalDesc: (n) =>
         `Move ${n} selected canvases to Personal Space? Other team members will lose access to them.`,
       moveSingleToPersonalDesc: (name) =>

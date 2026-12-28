@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, CheckCircle2, Loader2, SlidersHorizontal, Sparkles } from 'lucide-react';
 import { Badge, Tooltip } from '@/components/ui';
+import { getSessionGeneration } from '@/store/useNavigationStore';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import type {
   AgentClientAction,
@@ -9,6 +10,13 @@ import type {
 } from '@/types/canvas';
 
 const SUPPORTED_BIBLE_RATIOS = ['16:9', '9:16', '1:1', '4:3', '3:4', '21:9'] as const;
+
+function sameDefaults(left?: ProductionBibleData | null, right?: ProductionBibleData | null) {
+  const a = left ?? {};
+  const b = right ?? {};
+  return Object.keys(a).length === Object.keys(b).length &&
+    Object.entries(a).every(([key, value]) => JSON.stringify(value) === JSON.stringify(b[key]));
+}
 
 function stripRecommendedSuffix(label: string): string {
   return label
@@ -178,6 +186,12 @@ export function CreativeSpecsCard({
   const [selectedByQ, setSelectedByQ] = useState<Record<string, string[]>>(() =>
     buildInitialSelections(questions),
   );
+  const [saveDefaults, setSaveDefaults] = useState(false);
+  const [savedDefaults, setSavedDefaults] = useState<{
+    canvasId: string; before: ProductionBibleData; after: ProductionBibleData;
+  } | null>(null);
+  const [saveNotice, setSaveNotice] = useState('');
+  const currentBible = useCanvasStore((s) => s.canvasSettings.production_bible);
   const [note, setNote] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [dismissed, setDismissed] = useState(false);
@@ -233,6 +247,11 @@ export function CreativeSpecsCard({
     });
   };
 
+  const previewDefaults = saveDefaults
+    ? extractProductionBibleFromSpecs(questions, selectedByQ, note.trim()) : {};
+  const defaultNames: Record<string, string> = {
+    default_ratio: '画幅', visual_style: '视觉风格', negative_constraints: '限制', audio_pacing: '声音要求',
+  };
   const hasAnySelection =
     questions.some((q) => (selectedByQ[q.id]?.length ?? 0) > 0) || Boolean(note.trim());
 
@@ -259,13 +278,14 @@ export function CreativeSpecsCard({
       .join('\n')}`;
 
     const originCanvasId = useCanvasStore.getState().activeCanvasId;
+    const generation = getSessionGeneration();
     setSubmitting(true);
     try {
       const result = await onSendPrompt(formatted, action.nodeIds);
       if (result === false) {
         return;
       }
-      if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) {
+      if (generation !== getSessionGeneration() || useCanvasStore.getState().activeCanvasId !== originCanvasId) {
         return;
       }
       setSubmittedRows(rows);
@@ -277,19 +297,31 @@ export function CreativeSpecsCard({
       );
       const canvasStore = useCanvasStore.getState();
       if (
+        saveDefaults &&
         canvasStore.canEditActiveCanvas &&
         canvasStore.activeCanvasId &&
-        (!originCanvasId || canvasStore.activeCanvasId === originCanvasId) &&
+        canvasStore.activeCanvasId === originCanvasId &&
         Object.keys(extractedBible).length > 0
       ) {
         const prevBible = canvasStore.canvasSettings.production_bible ?? {};
-        void canvasStore.updateCanvasSettings({
-          production_bible: {
-            ...prevBible,
-            ...extractedBible,
-            updated_at: new Date().toISOString(),
+        if (!sameDefaults(prevBible, currentBible)) {
+          setSaveNotice('画布默认规格已被修改。本次回答已发送，未覆盖新设置。');
+          return;
+        }
+        const after = { ...prevBible, ...extractedBible, updated_at: new Date().toISOString() };
+        if (await canvasStore.updateCanvasSettings({ production_bible: after }, {
+          expected: currentBible ?? null,
+          keys: Object.keys(extractedBible),
+          onApplied: (before, effective) => {
+            if (!sameDefaults(effective, currentBible)) {
+              setSavedDefaults({ canvasId: originCanvasId, before, after: effective });
+            }
           },
-        });
+        })) {
+          setSaveNotice('已更新本画布的默认规格');
+        } else {
+          setSaveNotice('本次回答已发送，默认规格未保存。');
+        }
       }
     } catch {
       // Send aborted/failed: keep card unlocked and do not mutate production_bible
@@ -333,6 +365,32 @@ export function CreativeSpecsCard({
           </span>
         </div>
 
+        {saveNotice && <div role="status" className="mt-2 text-xs text-fg-muted">
+          {saveNotice}
+          {savedDefaults && !readOnly && (
+            <button type="button" className="ml-2 text-accent" disabled={submitting} onClick={async () => {
+              const store = useCanvasStore.getState();
+              const current = store.canvasSettings.production_bible;
+              if (store.activeCanvasId !== savedDefaults.canvasId || !store.canEditActiveCanvas ||
+                  !sameDefaults(current, savedDefaults.after)) {
+                setSaveNotice('默认规格已有其他改动，请在画布记忆中核对。');
+                setSavedDefaults(null);
+                return;
+              }
+              setSubmitting(true);
+              try {
+                if (await store.updateCanvasSettings({ production_bible: {
+                  ...savedDefaults.before, updated_at: new Date().toISOString(),
+                } }, { expected: savedDefaults.after })) {
+                  setSaveNotice('已恢复此前的画布默认规格，本次回答不变。');
+                  setSavedDefaults(null);
+                }
+              } finally {
+                setSubmitting(false);
+              }
+            }}>撤销默认值更改</button>
+          )}
+        </div>}
         {summaryRows.length > 0 && (
           <div className="mt-2 flex flex-wrap gap-1.5">
             {summaryRows.map((row, idx) => (
@@ -491,6 +549,20 @@ export function CreativeSpecsCard({
           className="h-8 w-full rounded-[8px] border border-line bg-control px-3 text-[12px] text-fg placeholder:text-fg-faint focus:border-accent focus:bg-panel focus:ring-2 focus:ring-accent-ring focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
         />
 
+        {!readOnly && (
+          <label className="flex items-start gap-2 text-[12px] leading-5 text-fg-muted">
+            <input type="checkbox" className="mt-1" checked={saveDefaults} disabled={submitting}
+              onChange={(e) => setSaveDefaults(e.target.checked)} />
+            <span>同时更新本画布默认规格{currentBible?.default_ratio ? '（当前画幅 ' + currentBible.default_ratio + '）' : ''}
+              <small className="block">{saveDefaults
+                ? '后续创作将沿用以下默认值。快捷开始按推荐选项保存。'
+                : '未勾选时仅用于本轮，包括快捷采用推荐。'}</small>
+              {Object.entries(previewDefaults).map(([key, value]) => (
+                <small key={key} className="block break-words">{defaultNames[key]} · {String(currentBible?.[key] || '未设置')} → {String(value)}</small>
+              ))}
+            </span>
+          </label>
+        )}
         <div className="flex items-center justify-between gap-2">
           {!readOnly ? (
             <button

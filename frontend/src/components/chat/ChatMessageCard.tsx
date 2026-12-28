@@ -1,3 +1,5 @@
+import { agentErrorText, hasRetainedWork } from '@/lib/agentFeedback';
+import { historicalStepSummary } from './chatHelpers';
 import { memo, useEffect, useState } from 'react';
 import {
   AlertCircle,
@@ -63,6 +65,8 @@ import type {
 } from '@/types/canvas';
 
 export interface SendPromptOptions {
+  retryOf?: string;
+  retryOfRunId?: string;
   focusedNodeIds?: string[];
   attachments?: MessageAttachmentItem[];
   pointAnchor?: { x: number; y: number } | null;
@@ -178,6 +182,24 @@ export const ChatMessageCard = memo(function ChatMessageCard({
   const hm = formatHm(m.createdAt);
 
   if (m.role === 'system_stopped') {
+    if (m.changesetSummary?.total) {
+      const retained = (m.selectedNodeIds ?? []).filter((id) => nodesById.has(id));
+      return (
+        <section className="my-2 rounded-xl border border-line bg-panel p-3 text-xs leading-5 text-fg-muted">
+          <p>{m.content}</p>
+          <p>{buildChangesetSummaryParts(m.changesetSummary, false).join(' · ')}</p>
+          <div className="mt-1 flex flex-wrap items-center gap-2">
+            {retained.map((id) => <button key={id} type="button" className="text-accent"
+              onClick={() => onFocusNode(id)}>{nodesById.get(id)?.data.title || '查看节点'}</button>)}
+            {m.reverted ? <span>已撤销</span> : !readOnly && m.runId && (
+              <button type="button" className="text-accent disabled:opacity-50"
+                disabled={isReverting || isRunBusy || isThisRunActive}
+                onClick={() => onRevertRun(m.runId!)}>撤销本轮改动</button>
+            )}
+          </div>
+        </section>
+      );
+    }
     return (
       <div className="flex items-center gap-3 py-1 select-none">
         <div className="h-px flex-1 bg-line" />
@@ -258,6 +280,10 @@ export const ChatMessageCard = memo(function ChatMessageCard({
 
     return (
       <div className="lumen-anim-msg space-y-1.5">
+        {m.retryHistory?.length ? <details className="text-xs text-fg-muted">
+          <summary className="cursor-pointer">已重试 · {m.retryHistory.length} 次历史尝试</summary>
+          {m.retryHistory.map((reason, i) => <p key={i}>{reason}</p>)}
+        </details> : null}
         {showTimeSep && hm && (
           <div className="pb-1 text-center text-[12px] text-fg-faint select-none tabular-nums">
             {hm}
@@ -513,14 +539,17 @@ export const ChatMessageCard = memo(function ChatMessageCard({
         errCode === 'deepseek_401' ||
         m.content.includes('模型服务配置') ||
         m.content.includes('火山引擎配置') ||
-        m.content.includes('火山方舟') ||
-        m.content.includes('豆包语音') ||
-        m.content.includes('DeepSeek') ||
-        m.content.includes('API Key'));
+        /未授权|鉴权失败|invalid_api_key|未配置.*(?:火山方舟|豆包语音|DeepSeek|API Key)|status_code\D*40[13]/i.test(m.content));
     const prevUserMsg = prevMessage?.role === 'user' ? prevMessage : null;
-    const displayErrText =
-      m.content ||
-      (isBudgetErr ? '已达到单次任务预算上限，任务已暂停。' : '任务执行异常，请重试。');
+    const displayErrText = agentErrorText(m.content, errCode);
+    const partial = hasRetainedWork(m);
+    const missingTargets = prevUserMsg?.selectedNodeIds?.some((id) => !nodesById.has(id));
+    const replayable = prevUserMsg && !partial && !missingTargets;
+    if (m.supersededError) return (
+      <details className="text-xs text-fg-muted">
+        <summary className="cursor-pointer">本次尝试未完成，已重试</summary>{displayErrText}
+      </details>
+    );
 
     return (
       <div className={m.fromLiveStream ? undefined : 'lumen-anim-msg'}>
@@ -531,7 +560,17 @@ export const ChatMessageCard = memo(function ChatMessageCard({
               {displayErrText}
             </span>
           </div>
-          {!readOnly && (needsKeyConfig || isBalanceErr || isBudgetErr || prevUserMsg) && (
+          {partial && <p className="pl-6 text-xs text-fg-muted">
+            已有部分结果或画布改动，请在失败节点单独重试，或补充未完成的要求。
+          </p>}
+          {missingTargets && !partial && <p className="pl-6 text-xs text-fg-muted">原引用已变化，请重新选择对象后发送。</p>}
+          {replayable && <p className="pl-6 text-xs text-fg-muted">
+            原请求已保留。重试会重新提交{prevUserMsg.selectedNodeIds?.length ? '所选 ' + prevUserMsg.selectedNodeIds.length + ' 个对象' : '本条请求'}，可能产生新费用。
+          </p>}
+          {m.runId && <details className="pl-6 text-xs text-fg-muted">
+            <summary className="cursor-pointer">诊断信息</summary>运行编号 {m.runId}
+          </details>}
+          {!readOnly && (needsKeyConfig || isBalanceErr || isBudgetErr || replayable) && (
             <div className="flex flex-wrap items-center gap-2 pl-6">
               {isBalanceErr && (
                 <button
@@ -563,11 +602,13 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                   <span>去设置</span>
                 </button>
               )}
-              {prevUserMsg && (
+              {replayable && (
                 <button
                   type="button"
                   onClick={() =>
                     onSendPrompt(prevUserMsg.content, prevUserMsg.selectedNodeIds ?? [], {
+                      retryOf: m.runId || m.launchId,
+                      retryOfRunId: m.runId,
                       focusedNodeIds: prevUserMsg.focusedNodeIds ?? [],
                       attachments: prevUserMsg.attachments,
                       pointAnchor: prevUserMsg.pointAnchor,
@@ -610,6 +651,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
         deduped[deduped.length - 1] = {
           ...st,
           ...(mergedNodeIds.length > 0 ? { nodeIds: mergedNodeIds } : {}),
+          nodeTitles: { ...prev.nodeTitles, ...st.nodeTitles },
         };
       } else {
         deduped.push(st);
@@ -794,9 +836,10 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                         const uniqueStepNodeIds = Array.from(
                           new Set((st.nodeIds ?? []).filter(Boolean)),
                         );
+                        const firstAvailable = uniqueStepNodeIds.find((id) => nodesById.has(id));
                         const firstStepNodeTitle =
-                          uniqueStepNodeIds.length > 0
-                            ? nodesById.get(uniqueStepNodeIds[0])?.data.title?.trim() || ''
+                          firstAvailable
+                            ? nodesById.get(firstAvailable)?.data.title?.trim() || ''
                             : '';
                         const isMcpStep =
                           st.tool === 'mcp_call' ||
@@ -837,10 +880,10 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                                   </span>
                                 )}
                                 <span className="min-w-0 leading-relaxed text-fg-muted">
-                                  {st.summary}
+                                  {historicalStepSummary(st.summary)}
                                 </span>
                               </div>
-                              {uniqueStepNodeIds.length > 0 && (
+                              {firstAvailable && (
                                 <button
                                   type="button"
                                   title={
@@ -848,7 +891,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                                       ? `查看：${firstStepNodeTitle}`
                                       : '在画布中定位节点'
                                   }
-                                  onClick={() => onFocusNode(uniqueStepNodeIds[0])}
+                                  onClick={() => onFocusNode(firstAvailable)}
                                   className="shrink-0 rounded-[6px] border border-line bg-control px-1.5 py-0.5 text-[11px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:text-fg cursor-pointer"
                                 >
                                   查看
@@ -859,7 +902,13 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                               <div className="flex flex-wrap items-center gap-1 pl-5.5">
                                 {uniqueStepNodeIds.slice(0, 6).map((nid) => {
                                   const nd = nodesById.get(nid);
-                                  const chipTitle = nd?.data.title?.trim() || '定位节点';
+                                  if (!nd) return (
+                                    <span className="text-fg-faint" key={nid}>
+                                      {st.nodeTitles?.[nid] && <>{st.nodeTitles[nid]} · </>}
+                                      {m.reverted ? '已撤销' : '节点已移除'}
+                                    </span>
+                                  );
+                                  const chipTitle = nd.data.title?.trim() || '定位节点';
                                   const StepIcon =
                                     nd?.type === 'mediaNode'
                                       ? getModalityIcon(nd.data.modality)

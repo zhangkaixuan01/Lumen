@@ -1,0 +1,384 @@
+// @vitest-environment jsdom
+import { act, createElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { InlineWaitingApprovalBanner, FloatingWaitingApprovalCard } from '@/components/chat/ApprovalCards';
+import { ChatMessageCard, type ChatMessageCardProps } from '@/components/chat/ChatMessageCard';
+import { recordFailedReply } from '@/store/runtimeMessageActions';
+import { hasAcceptedRetry } from '@/store/runtimeSubmissions';
+import { recordStopReceipt } from '@/store/stopReceipt';
+import { parseAgentStep } from '@/store/runtimePayloads';
+import { CreativeSpecsCard } from '@/components/chat/CreativeSpecsCard';
+import { historicalStepSummary } from '@/components/chat/chatHelpers';
+import { agentErrorText, groupRetryHistory } from '@/lib/agentFeedback';
+import { captureApprovalGuard } from '@/components/chat/useApprovalSelection';
+import { persistComposer } from '@/store/composerDrafts';
+import { draftKey, saveDraft, readDraft, clearTabDrafts, getHomeFiles, remainingAttachmentNames, setHomeFiles } from '@/store/tabDrafts';
+import { useCanvasStore } from '@/store/useCanvasStore';
+import { useAuthStore } from '@/store/useAuthStore';
+import { useRuntimeStore } from '@/store/useRuntimeStore';
+import type { ReceptionMessage, TaskBoardItem } from '@/types/canvas';
+
+const cs = useCanvasStore.getState();
+const rt = useRuntimeStore.getState();
+const auth = useAuthStore.getState();
+const host = document.createElement('div');
+const model = 'volcengine:doubao-seedream-5-5-261028';
+const tasks: TaskBoardItem[] = ['blue','warm'].map((id) => ({
+  id, runId: 'r', targetNodeId: id, batchId: 1, title: id, estimatedCny: 0.35, status: 'pending',
+  awaitingApproval: true, modality: 'image', modelSpec: model, params: { size: '4K', resolution: '4K' }, progress: 0,
+}));
+const handlers = { onApprove: vi.fn(), onReject: vi.fn(), approvingRunId: null, rejectingRunId: null };
+let root: ReturnType<typeof createRoot>;
+const byText = (label: string) => Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes(label))!;
+const boxes = () => Array.from(host.querySelectorAll<HTMLButtonElement>('button[role="checkbox"]'));
+const checked = () => boxes().map((b) => b.getAttribute('aria-checked'));
+const render = (list = tasks) => act(() => root.render(createElement(InlineWaitingApprovalBanner, {
+  runId: 'r', tasks: list, ...handlers,
+})));
+const reload = (list = tasks) => {
+  act(() => root.render(null));
+  useRuntimeStore.setState({ approvalSelections: {}, taskBoard: list.map((t) => ({ ...t, restoredApproval: true })) });
+  act(() => root.render(createElement(FloatingWaitingApprovalCard, {
+    approvalRunId: 'r', approvalTitles: [], minimized: false, setMinimized: vi.fn(), onOpenDrawer: vi.fn(), ...handlers,
+  })));
+};
+
+beforeEach(() => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')));
+  vi.clearAllMocks();
+  root = createRoot(host);
+  useAuthStore.setState({ user: { id: 'u' } as NonNullable<typeof auth.user> });
+  useCanvasStore.setState({ activeCanvasId: 'c', canEditActiveCanvas: true, activeThreadId: 'a',
+    threads: [{ id: 'a', title: 'A', role: 'reception_desk' }, { id: 'b', title: 'B', role: 'general' }],
+    nodes: tasks.map((t) => ({ id: t.id, type: 'mediaNode', position: { x: 0, y: 0 },
+      data: { title: t.id, prompt: 'prompt', executionMode: 'agent', modality: 'image', model, params: t.params } })),
+    updateNodeData: (id, patch) => useCanvasStore.setState((s) => ({
+      graphMetaVersion: s.graphMetaVersion + 1,
+      nodes: s.nodes.map((n) => n.id !== id ? n : { ...n, data: { ...n.data, ...patch } }),
+    })),
+  });
+  useRuntimeStore.setState({ taskBoard: tasks, providerStatus: { ...rt.providerStatus, loaded: true, arkEnabled: true } });
+});
+afterEach(() => {
+  act(() => root.unmount());
+  clearTabDrafts();
+  useAuthStore.setState(auth, true);
+  useRuntimeStore.setState(rt, true);
+  useCanvasStore.setState(cs, true);
+  vi.unstubAllGlobals();
+});
+
+it.each([0, 1])('keeps positive approval choices across hard reload, excluded index %i', (excluded) => {
+  render();
+  act(() => boxes()[excluded].click());
+  reload();
+  expect(checked()).toEqual(excluded === 0 ? ['false', 'true'] : ['true', 'false']);
+  act(() => byText('批准可用').click());
+  const chosen = tasks[1 - excluded].id;
+  expect(handlers.onApprove).toHaveBeenCalledWith('r', expect.objectContaining({
+    approvedTaskIds: [chosen], skippedTaskIds: [tasks[excluded].id],
+    reviewedTasks: { [chosen]: expect.objectContaining({ target_node_id: chosen, estimated_cny: 0.35 }) },
+  }));
+});
+
+it('requires choices for missing records, new items, changed prices and new principals', () => {
+  reload();
+  expect(checked()).toEqual(['false', 'false']);
+  expect(byText('请选择任务').disabled).toBe(true);
+  act(() => byText('请选择任务').click());
+  expect(handlers.onReject).not.toHaveBeenCalled();
+  expect(handlers.onApprove).not.toHaveBeenCalled();
+  act(() => boxes()[1].click());
+  reload([...tasks, { ...tasks[0], id: 'extra' }]);
+  expect(checked()).toEqual(['false', 'true', 'false']);
+  reload(tasks.map((t) => ({ ...t, estimatedCny: 8 })));
+  expect(host.textContent).toMatch(/¥0\.35.*→.*¥8/);
+  expect(checked()).toEqual(['false', 'false']);
+  expect(byText('请选择任务').disabled).toBe(true);
+  act(() => byText('请选择任务').click());
+  expect(handlers.onReject).not.toHaveBeenCalled();
+  expect(handlers.onApprove).not.toHaveBeenCalled();
+  act(() => boxes()[1].click());
+  act(() => root.render(null));
+  useAuthStore.setState({ user: { id: 'other' } as NonNullable<typeof auth.user> });
+  reload();
+  expect(checked()).toEqual(['false', 'false']);
+  reload([]);
+  expect(byText('等待同步清单')?.disabled).toBe(true);
+  expect(byText('全部跳过')?.disabled).toBe(true);
+});
+
+it('previews the exact affected tier and restores original resolution without changing the other item', () => {
+  render();
+  act(() => boxes()[1].click());
+  act(() => byText('调整所选 1 项为 Flash').click());
+  expect(host.textContent).toMatch(/4K.*→.*2K/);
+  expect(useCanvasStore.getState().nodes[0].data.model).toBe(model);
+  act(() => byText('应用调整').click());
+  expect(checked()).toEqual(['false', 'false']);
+  const changed = useCanvasStore.getState().nodes;
+  expect(changed[0].data.params).toMatchObject({ resolution: '2K' });
+  expect(changed[1].data.model).toBe(model);
+  expect(changed[1].data.params).toMatchObject({ resolution: '4K' });
+  act(() => byText('撤销本次批量调整').click());
+  expect(useCanvasStore.getState().nodes[0].data.params).toMatchObject({ resolution: '4K' });
+  expect(useCanvasStore.getState().nodes[0].data.model).toBe(model);
+  act(() => boxes()[0].click());
+  act(() => byText('批准所选').click());
+  expect(handlers.onApprove).toHaveBeenCalledWith('r', expect.objectContaining({
+    approvedTaskIds: ['blue'], skippedTaskIds: ['warm'],
+    taskModels: { blue: model }, taskParams: { blue: expect.objectContaining({ resolution: '4K' }) },
+  }));
+});
+
+it.each([[false,true],[true,false],[true,true]])('only writes canvas defaults with optedIn=%s sent=%s', async (optedIn, sent) => {
+  const save = vi.fn();
+  useCanvasStore.setState({ updateCanvasSettings: save, canvasSettings: { production_bible: { default_ratio: '16:9' } } });
+  act(() => root.render(createElement(CreativeSpecsCard, {
+    action: { action: 'ask_specs', questions: [{ id: 'ratio', header: '画幅', options: [{ label: '1:1（推荐）' }] }] },
+    isLastMessage: true, isRunBusy: false, onSendPrompt: async () => sent,
+  })));
+  if (optedIn) act(() => host.querySelector<HTMLInputElement>('input[type=checkbox]')!.click());
+  await act(async () => byText('确认并继续').click());
+  expect(save).toHaveBeenCalledTimes(optedIn && sent ? 1 : 0);
+  if (optedIn && sent) expect(save.mock.calls[0][0].production_bible.default_ratio).toBe('1:1');
+});
+
+it('isolates composer drafts and rejects removed references and revoked canvases', () => {
+  const stop = useRuntimeStore.subscribe(persistComposer);
+  try {
+    rt.syncComposerActiveThread('a');
+    rt.setComposerDraft('first');
+    rt.setComposerRefNodes(['blue','removed']);
+    rt.syncComposerActiveThread('b');
+    expect(useRuntimeStore.getState().composerDraft).toBe('');
+    rt.setComposerDraft('second');
+    rt.resetRuntime();
+    rt.syncComposerActiveThread('a');
+    expect(useRuntimeStore.getState().composerDraft).toBe('first');
+    expect(useRuntimeStore.getState().composerRefNodeIds).toEqual(['blue']);
+    rt.clearComposerDraftForThread('a');
+    expect(readDraft(draftKey('composer','c','a'))).toBeNull();
+    clearTabDrafts('c');
+    expect(readDraft(draftKey('composer','c','b'))).toBeNull();
+  } finally { stop(); }
+});
+
+it('rechecks live references when switching back to a thread without a reload', () => {
+  rt.syncComposerActiveThread('a');
+  rt.setComposerDraft('keep text');
+  rt.setComposerRefNodes(['blue', 'warm']);
+  rt.syncComposerActiveThread('b');
+  useCanvasStore.setState((s) => ({ nodes: s.nodes.filter((n) => n.id !== 'blue') }));
+  rt.syncComposerActiveThread('a');
+  expect(useRuntimeStore.getState().composerDraft).toBe('keep text');
+  expect(useRuntimeStore.getState().composerRefNodeIds).toEqual(['warm']);
+});
+
+it('keeps every missing attachment when only part of a draft was reattached', () => {
+  const saved = ['blue.jpg', 'blue.jpg', 'warm.mp3'];
+  const restored = [new File(['one'], 'blue.jpg'), new File(['other'], 'unrelated.jpg')];
+  expect(remainingAttachmentNames(saved, restored)).toEqual(['blue.jpg', 'warm.mp3']);
+  expect(saved).toHaveLength(3);
+});
+
+it('expires tab drafts, handles corrupt storage, and keeps actual files out of the serialized draft', () => {
+  const key = draftKey('home');
+  setHomeFiles(key, [new File(['private'], 'test.jpg')]);
+  saveDraft(key, { prompt: 'try it' });
+  expect(sessionStorage.getItem(key)).not.toContain('private');
+  expect(getHomeFiles(key)).toHaveLength(1);
+  sessionStorage.setItem(key, JSON.stringify({ at: Date.now() - 13 * 3600000, value: 'old' }));
+  expect(readDraft(key)).toBeNull();
+  expect(getHomeFiles(key)).toHaveLength(0);
+  sessionStorage.setItem(key, '{');
+  expect(readDraft(key)).toBeNull();
+  clearTabDrafts();
+  expect(getHomeFiles(key)).toEqual([]);
+});
+
+it('preserves partial outcomes when only the terminal event arrives, including duplicate delivery', () => {
+  const data = { message_id: 'err1', error: 'timeout', generation_outcomes: { completed: 1, failed: 1 },
+    changeset_summary: { created: 1 } };
+  recordFailedReply(useRuntimeStore.getState(), 'a', 'failed', { data }, false);
+  recordFailedReply(useRuntimeStore.getState(), 'a', 'failed', { data: { error: 'timeout' } }, false);
+  const replies = useRuntimeStore.getState().messagesByThread.a.filter((m) => m.id === 'err1');
+  expect(replies).toHaveLength(1);
+  expect(replies[0].generationOutcomes?.completed).toBe(1);
+  expect(replies[0].changesetSummary?.total).toBe(1);
+});
+
+it('matches retries to the failed attempt, never to equal text or an unrelated banner', () => {
+  const user: ReceptionMessage = { id: 'q', role: 'user', content: '一张封面', createdAt: '' };
+  const error: ReceptionMessage = { id: 'e', role: 'assistant', isError: true, runId: 'one',
+    content: 'status_code: 400 body: private', createdAt: '' };
+  const repeat = { ...user, id: 'q2' };
+  expect(groupRetryHistory([user,error,repeat])).toHaveLength(3);
+  const grouped = groupRetryHistory([user,error,{ ...repeat, retryOf: 'one' }]);
+  expect(grouped).toHaveLength(1);
+  expect(grouped[0].retryHistory?.[0]).toContain('检查输入');
+  expect(JSON.stringify(grouped)).not.toContain('private');
+  rt.rememberPrompt({ canvasId: 'c', threadId: 'a', text: user.content, launchId: 'retry', retryOf: 'one' });
+  expect(hasAcceptedRetry(useRuntimeStore.getState(), 'a', 'one')).toBe(false);
+  for (const runId of ['other', 'one']) {
+    rt.setComposerBanner({ kind: 'error', text: 'failed', retry: { threadId: 'a', runId } });
+    rt.bindPromptRun('retry', { run_id: 'two', canvas_id: 'c', thread_id: 'a', status: 'running' });
+    expect(Boolean(useRuntimeStore.getState().composerBanner)).toBe(runId === 'other');
+    expect(hasAcceptedRetry(useRuntimeStore.getState(), 'a', 'one')).toBe(true);
+    expect(hasAcceptedRetry(useRuntimeStore.getState(), 'b', 'one')).toBe(false);
+  }
+});
+
+it('turns completed approval requests into history and avoids leaking provider diagnostics', () => {
+  expect(historicalStepSummary('生成前确认：等待确认 1 项生成')).toContain('曾请求确认 1 项生成');
+  expect(historicalStepSummary('等待确认外部写入')).toBe('等待确认外部写入');
+  for (const [code, label] of [['401','未授权'],['429','额度'],['504','超时'],['400','参数']]) {
+    const text = agentErrorText('model_name: test body: private',code);
+    expect(text).toContain(label);
+    expect(text).not.toContain('private');
+  }
+});
+
+it.each([true, false])('allows explicit settings undo only for the unchanged saved version (conflict=%s)', async (conflict) => {
+  const save = vi.fn(async (settings, options) => {
+    const effective = { visual_style: '', negative_constraints: '', audio_pacing: '', ...settings.production_bible };
+    useCanvasStore.setState({ canvasSettings: { production_bible: effective } });
+    options?.onApplied?.({ default_ratio: '16:9' }, effective);
+    return true;
+  });
+  useCanvasStore.setState({ updateCanvasSettings: save, canvasSettings: { production_bible: { default_ratio: '16:9' } } });
+  act(() => root.render(createElement(CreativeSpecsCard, {
+    action: { action: 'ask_specs', questions: [{ id: 'ratio', header: '画幅', options: [{ label: '1:1（推荐）' }] }] },
+    isLastMessage: true, isRunBusy: false, onSendPrompt: async () => true,
+  })));
+  act(() => host.querySelector<HTMLInputElement>('input[type=checkbox]')!.click());
+  await act(async () => byText('确认并继续').click());
+  expect(useCanvasStore.getState().canvasSettings.production_bible?.default_ratio).toBe('1:1');
+  if (conflict) act(() => {
+    useCanvasStore.setState({ canvasSettings: { production_bible: { default_ratio: '9:16' } } });
+  });
+  await act(async () => byText('撤销默认值更改').click());
+  expect(save).toHaveBeenCalledTimes(conflict ? 1 : 2);
+  expect(useCanvasStore.getState().canvasSettings.production_bible?.default_ratio).toBe(conflict ? '9:16' : '16:9');
+});
+
+it('sends a guarded defaults patch and restores local settings without copying inherited values', async () => {
+  const project = { default_ratio: '16:9', visual_style: '海边', updated_at: '2026-01-01' };
+  const saved = { ...project, default_ratio: '1:1', audio_pacing: '', updated_at: '2026-02-01' };
+  const fetchSettings = vi.fn()
+    .mockResolvedValueOnce({ ok: true, json: async () => ({
+      settings: { production_bible: saved }, previous_production_bible: {},
+    }) })
+    .mockResolvedValueOnce({ ok: true, json: async () => ({ settings: { production_bible: project } }) });
+  vi.stubGlobal('fetch', fetchSettings);
+  useCanvasStore.setState({ canvasSettings: { production_bible: project } });
+  act(() => root.render(createElement(CreativeSpecsCard, {
+    action: { action: 'ask_specs', questions: [{ id: 'ratio', header: '画幅', options: [{ label: '1:1（推荐）' }] }] },
+    isLastMessage: true, isRunBusy: false, onSendPrompt: async () => true,
+  })));
+  act(() => host.querySelector<HTMLInputElement>('input[type=checkbox]')!.click());
+  await act(async () => byText('确认并继续').click());
+  expect(JSON.parse(fetchSettings.mock.calls[0][1].body).specs_guard).toEqual({
+    expected: project, keys: ['default_ratio'],
+  });
+  await act(async () => byText('撤销默认值更改').click());
+  const undo = JSON.parse(fetchSettings.mock.calls[1][1].body);
+  expect(undo.specs_guard).toEqual({ expected: saved });
+  expect(Object.keys(undo.settings.production_bible)).toEqual(['updated_at']);
+  expect(useCanvasStore.getState().canvasSettings.production_bible).toEqual(project);
+});
+
+function messageCard(message: ReceptionMessage, nodesById = new Map(), prevMessage: ReceptionMessage | null = null) {
+  const onFocusNode = vi.fn();
+  const onRevertRun = vi.fn();
+  act(() => root.render(createElement(ChatMessageCard, {
+    message, nodesById, nodesByTitle: new Map(), reactions: [], isLastMessage: true, summaryOpen: true,
+    prevMessage, onFocusNode, onRevertRun,
+  } as unknown as ChatMessageCardProps)));
+  return { onFocusNode, onRevertRun };
+}
+
+it('renders past approval and removed nodes as historical text, not active actions', () => {
+  const step = parseAgentStep({ step: 1, summary: '等待确认 1 项生成', status: 'done', node_ids: ['blue'], node_titles: { blue: '蓝调封面' } })!;
+  messageCard({ id: 'e', role: 'assistant', content: '已跳过', runId: 'r', createdAt: '', reverted: true, steps: [step] });
+  expect(host.textContent).toContain('蓝调封面 · 已撤销');
+  expect(host.textContent).not.toContain('等待确认');
+  expect(host.textContent).toContain('曾请求确认');
+  expect(byText('定位节点')).toBeUndefined();
+  expect(byText('查看')).toBeUndefined();
+});
+
+it('renders exactly one confirmed stop receipt with only live targets and the guarded undo action', () => {
+  recordStopReceipt('a', 'r', null);
+  recordStopReceipt('a', 'r', { status: 'completed' });
+  expect(useRuntimeStore.getState().messagesByThread.a ?? []).toHaveLength(0);
+  const receipt = { status: 'cancelled', stop_content: '保留 2 项已写入的改动',
+    changeset_summary: { created: 2, updated: 0, deleted: 0, connected: 0, grouped: 0, layout: 0, generated: 0, total: 2 }, selected_node_ids: ['blue','deleted'] };
+  recordStopReceipt('a', 'r', receipt);
+  recordStopReceipt('a', 'r', receipt);
+  const messages = useRuntimeStore.getState().messagesByThread.a;
+  expect(messages).toHaveLength(1);
+  const { onFocusNode, onRevertRun } = messageCard(messages[0], new Map([['blue', useCanvasStore.getState().nodes[0]]]));
+  act(() => byText('blue').click());
+  act(() => byText('撤销本轮改动').click());
+  expect(onFocusNode).toHaveBeenCalledWith('blue');
+  expect(byText('deleted')).toBeUndefined();
+  expect(onRevertRun).toHaveBeenCalledWith('r');
+});
+
+it('dismissing the specification card and using the quick start both leave defaults untouched', async () => {
+  const save = vi.fn();
+  const send = vi.fn().mockResolvedValue(true);
+  useCanvasStore.setState({ updateCanvasSettings: save });
+  act(() => root.render(createElement(CreativeSpecsCard, {
+    action: { action: 'ask_specs', questions: [
+      { id: 'ratio', header: '画幅', options: [{ label: '1:1（推荐）' }] },
+      { id: 'style', header: '风格', options: [{ label: '水彩（推荐）' }] },
+    ] },
+    isLastMessage: true, isRunBusy: false, onSendPrompt: send,
+  })));
+  act(() => byText('暂不选').click());
+  expect(send).not.toHaveBeenCalled();
+  act(() => byText('重新展开').click());
+  await act(async () => byText('按推荐规格直接开始').click());
+  expect(send).toHaveBeenCalledOnce();
+  expect(save).not.toHaveBeenCalled();
+});
+
+it('does not offer a full replay after a partial success or the loss of an original target', () => {
+  const request: ReceptionMessage = { id: 'u', role: 'user', content: '修改两张图', createdAt: '' };
+  const failed: ReceptionMessage = { id: 'a', role: 'assistant', runId: 'r', content: '服务超时', isError: true, createdAt: '' };
+  messageCard(failed, new Map(), request);
+  expect(byText('重试')).toBeDefined();
+  messageCard({ ...failed, generationOutcomes: { completed: 1, failed: 1 } }, new Map(), request);
+  expect(host.textContent).toContain('失败节点单独重试');
+  expect(byText('重试')).toBeUndefined();
+  messageCard(failed, new Map(), { ...request, selectedNodeIds: ['missing'] });
+  expect(host.textContent).toContain('原引用已变化');
+  expect(byText('重试')).toBeUndefined();
+});
+
+it('ignores a late confirmation when a later batch or a new run is already active', () => {
+  useRuntimeStore.setState({ taskBoard: tasks, activeRunsByThread: {} });
+  const current = captureApprovalGuard('c', 'r', 'a', tasks.map((task) => task.id));
+  expect(current()).toBe(true);
+  useRuntimeStore.setState({ taskBoard: [{ ...tasks[0], id: 'next', batchId: 2 }] });
+  expect(current()).toBe(false);
+  useRuntimeStore.setState({ taskBoard: [], activeRunsByThread: { a: { runId: 'r2', status: 'running' } } });
+  expect(current()).toBe(false);
+});
+
+it('skips only the displayed batch in both approval views and disables an empty card', () => {
+  render();
+  act(() => byText('全部跳过').click());
+  expect(handlers.onReject).toHaveBeenLastCalledWith('r', ['blue', 'warm']);
+  reload([tasks[1]]);
+  act(() => byText('跳过生成').click());
+  expect(handlers.onReject).toHaveBeenLastCalledWith('r', ['warm']);
+  act(() => useRuntimeStore.setState({ taskBoard: [] }));
+  render([]);
+  expect(byText('等待同步清单')?.disabled).toBe(true);
+  expect(handlers.onReject).toHaveBeenCalledTimes(2);
+});

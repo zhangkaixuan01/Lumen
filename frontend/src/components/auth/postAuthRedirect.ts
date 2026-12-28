@@ -1,3 +1,4 @@
+import { draftKey, saveDraft, setHomeFiles } from '@/store/tabDrafts';
 import {
   isAgentProviderConfigured,
   isVolcengineAgentModel,
@@ -44,6 +45,10 @@ export async function continueAfterAuth(opts: ContinueAfterAuthOptions = {}): Pr
   try {
     const intent = consumePendingIntent();
     if (intent?.type === 'submit_prompt') {
+      const homeKey = draftKey('home');
+      const { uploadedFiles = [], ...draft } = intent;
+      setHomeFiles(homeKey, uploadedFiles);
+      saveDraft(homeKey, { ...draft, fileNames: uploadedFiles.map((file) => file.name) });
       const runPromptContinuation = async () => {
         const { continuePromptIntoCanvas } = await import('@/lib/continueToCanvas');
         if (!current()) return;

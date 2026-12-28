@@ -239,6 +239,17 @@ class PerceptionBundle:
     context_block: str = ""
     binary_images: list[BinaryContent | ImageUrl] = field(default_factory=list)
     mutated_nodes: list[CanvasNode] = field(default_factory=list)
+    reference_status: dict[str, str] = field(default_factory=dict)
+
+
+def perception_progress(bundle: PerceptionBundle, nodes: Sequence[CanvasNode]) -> str:
+    # Distinguish attached media from inferred meaning and existing transcripts.
+    statuses = getattr(bundle, "reference_status", {}) or {}
+    items = []
+    for node in nodes:
+        title = str(getattr(node, "title", "") or "未命名").strip()[:32]
+        items.append(f"「{title}」{statuses.get(node.id, '未取得可用内容')}")
+    return "参考资料 · " + "；".join(items) if items else "已检查参考资料"
 
 
 def _detect_mime_type(data: bytes | None, *, hint_mime: str = "", url: str = "") -> str:
@@ -2177,6 +2188,7 @@ async def _perceive_single_node(
     character_cards: Sequence[dict[str, Any]] | None = None,
     explicit_character_ids: Sequence[str] | None = None,
     include_sauc_asr: bool = True,
+    reference_status: dict[str, str] | None = None,
 ) -> tuple[str | None, BinaryContent | ImageUrl | None, bool, tuple[int, int]]:
     """Analyze a single media node if needed. Returns `(caption, image_part, mutated, dims)`."""
     out = dict(effective_meta if effective_meta is not None else (node.output or {}))
@@ -3015,6 +3027,8 @@ async def _perceive_single_node(
 
             spoken_text = str(out.get("transcript") or out.get("text") or "").strip()
             if cached_caption and not bypass_cache:
+                if reference_status is not None:
+                    reference_status[node.id] = "使用已有音频解析"
                 parts_c = [*meta_bits]
                 if not is_music_or_sfx and spoken_text and spoken_text[:40] not in cached_caption:
                     parts_c.append(f"台词:{spoken_text[:300]}")
@@ -3024,6 +3038,8 @@ async def _perceive_single_node(
             # For pure TTS `voice` nodes that already carry explicit spoken transcript (and no custom question),
             # include real duration + transcript without wasting acoustic VLM calls; NEVER short-circuit music/sfx!
             if not is_music_or_sfx and spoken_text and not bypass_cache and not _is_generic_upload_summary(node):
+                if reference_status is not None:
+                    reference_status[node.id] = "使用已有台词，未重新听写"
                 return (
                     " | ".join([*meta_bits, f"音频台词/文本：{spoken_text[:500]}"]),
                     None,
@@ -3303,6 +3319,15 @@ async def _perceive_single_node(
                 ac_txt = await _run_ark_aud_understand()
                 sauc_asr_aud = ""
 
+            if reference_status is not None:
+                if sauc_asr_aud and sauc_asr_aud.strip():
+                    reference_status[node.id] = "已取得听写文本"
+                elif ac_txt and ac_txt.strip():
+                    reference_status[node.id] = "已取得音频解析"
+                elif not is_music_or_sfx and spoken_text:
+                    reference_status[node.id] = "仅有原始文字，未取得听写"
+                else:
+                    reference_status[node.id] = "仅有音频信息，未取得听写，可补充台词"
             if ac_txt:
                 if can_persist_caption:
                     _save_caption_on_node(node, url, ac_txt)
@@ -4354,6 +4379,7 @@ async def perceive_media_nodes_for_agent(
     if db is not None:
         await release_readonly_tx(db)
 
+    reference_status: dict[str, str] = {}
     lines: list[str] = list(missing_version_lines)
     binary_images: list[BinaryContent | ImageUrl] = []
     mutated: list[CanvasNode] = []
@@ -4375,6 +4401,7 @@ async def perceive_media_nodes_for_agent(
             mutated.append(node)
         anchor_badge = " [角色定妆参考锚点]" if node.id in explicit_anchor_node_ids else ""
         if bin_img is not None and len(binary_images) < MAX_FLASH_INLINE_IMAGES:
+            reference_status[node.id] = "已附上画面"
             binary_images.append(bin_img)
             attached_urls.add(v_url)
             tw, th = dims
@@ -4388,6 +4415,10 @@ async def perceive_media_nodes_for_agent(
                 + (f"；补充解析：<media_caption>{caption}</media_caption>" if caption else "")
             )
         elif caption:
+            if caption == MEDIA_UNREADABLE_NOTICE:
+                reference_status[node.id] = "媒体不可读"
+            else:
+                reference_status.setdefault(node.id, "仅有音频信息" if node.node_type == "audio" else "已附参考说明")
             lines.append(
                 f"- {ref_tok}{ver_tag} ({kind_label}){anchor_badge}「{node.title or '未命名'}」"
                 f"内容解析：<media_caption>{caption}</media_caption>"
@@ -4484,6 +4515,7 @@ async def perceive_media_nodes_for_agent(
                 effective_meta=eff_meta,
                 is_historical_version=is_hist,
                 question=q_override,
+                reference_status=reference_status,
                 character_cards=eff_cards,
                 explicit_character_ids=eff_explicit_cids,
             )
@@ -4681,6 +4713,7 @@ async def perceive_media_nodes_for_agent(
             ov_tok = aliases.alias_of(ov_node.id) if aliases is not None else ov_node.id
             ov_kind = label_map.get(ov_node.node_type, ov_node.node_type)
             if ov_cap:
+                reference_status.setdefault(ov_node.id, "已附参考说明")
                 lines.append(
                     f"- {ov_tok} ({ov_kind})「{ov_node.title or '未命名'}」"
                     f"[超出视觉直传上限，文字审片摘要]：<media_caption>{ov_cap}</media_caption>"
@@ -4701,4 +4734,5 @@ async def perceive_media_nodes_for_agent(
         context_block=context_block,
         binary_images=binary_images,
         mutated_nodes=mutated,
+        reference_status=reference_status,
     )

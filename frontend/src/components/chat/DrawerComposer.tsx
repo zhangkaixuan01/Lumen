@@ -1431,6 +1431,7 @@ export const DrawerComposer = memo(function DrawerComposer({
           />
 
           <textarea
+            title="文字草稿在此标签页保留 12 小时，退出账号清除。刷新后附件需重新添加。"
             ref={textareaRef}
             data-reception-input="true"
             value={input}

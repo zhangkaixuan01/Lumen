@@ -1,3 +1,5 @@
+import { composerKey, restoreComposer } from './composerDrafts';
+import { dropDraft } from './tabDrafts';
 import { OFFICIAL_FORMAT_STYLE_IDS, registerKnownStyleMeta } from './styleReferences';
 import { type SelectedStyleRef } from '@/types/canvas';
 import { type RuntimeStoreState, type RuntimeActionContext } from './runtimeState';
@@ -40,8 +42,20 @@ export function createRuntimeComposerActions(context: RuntimeActionContext): Act
       if (!cleanNext) return;
       const curActive = get().activeComposerThreadId;
       if (curActive === cleanNext) return;
+      const inMemory = get().composerDraftByThread[cleanNext];
+      const saved = restoreComposer(cleanNext, inMemory);
+      if (saved && (!inMemory || saved.missing)) {
+        get().showToast(saved.missing ? '已恢复此标签页的草稿，部分引用已失效，请重新核对' :
+          '已恢复此标签页的草稿，附件需重新选择', saved.missing ? 'warning' : 'info');
+      }
       if (!curActive) {
-        set({ activeComposerThreadId: cleanNext });
+        const existing = get();
+        set({ activeComposerThreadId: cleanNext,
+          ...(saved && !existing.composerDraft && !existing.composerRefNodeIds.length &&
+            !existing.composerMentionLinkedNodeIds.length && !existing.composerStyleRefs.length ? {
+            composerDraft: saved.draft, composerRefNodeIds: saved.refNodeIds,
+            composerMentionLinkedNodeIds: saved.mentionLinkedNodeIds, composerStyleRefs: saved.styleRefs,
+          } : {}) });
         return;
       }
       clearCursorFadeTimer();
@@ -69,7 +83,7 @@ export function createRuntimeComposerActions(context: RuntimeActionContext): Act
         } else {
           delete nextMap[prevTid];
         }
-        const restored = nextMap[cleanNext];
+        const restored = saved;
         return {
           activeComposerThreadId: cleanNext,
           composerDraftByThread: nextMap,
@@ -85,6 +99,7 @@ export function createRuntimeComposerActions(context: RuntimeActionContext): Act
     clearComposerDraftForThread: (threadId) => {
       const cleanTid = (threadId || '').trim();
       if (!cleanTid) return;
+      dropDraft(composerKey(cleanTid));
       set((state) => {
         const nextMap = { ...state.composerDraftByThread };
         delete nextMap[cleanTid];

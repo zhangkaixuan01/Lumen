@@ -136,6 +136,11 @@ export interface CanvasStoreState {
     patchOrUpdater:
       | Partial<CanvasSettingsData>
       | ((prev: CanvasSettingsData) => Partial<CanvasSettingsData>),
+    specs?: {
+      expected: ProductionBibleData | null;
+      keys?: string[];
+      onApplied?: (before: ProductionBibleData, effective: ProductionBibleData) => void;
+    },
   ) => Promise<boolean>;
   updateCanvasMemories: (
     nextOrUpdater: MemoryListUpdater,

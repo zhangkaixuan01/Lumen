@@ -1234,7 +1234,7 @@ async def _commit_revert(db: AsyncSession, run: AgentRun, *, mark_reverted: bool
             select(Message)
             .where(
                 Message.thread_id == run.thread_id,
-                Message.sender_role == "assistant",
+                Message.sender_role.in_(("assistant", "system_stopped")),
                 Message.metadata_json["run_id"].as_string() == run.id,
             )
             .order_by(Message.id)

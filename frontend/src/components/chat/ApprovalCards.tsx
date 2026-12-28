@@ -1,3 +1,4 @@
+import type { ApproveRunBatchOptions } from '@/api/agentRuns';
 import { ApprovalContent, approvalPrompt, spokenScriptTooLong, videoEstimateHint } from './ApprovalContent';
 import { approvalReferences } from './approvalReferences';
 import { useApprovalSelection } from './useApprovalSelection';
@@ -98,13 +99,7 @@ import type {
   TaskBoardItem,
 } from '@/types/canvas';
 
-export interface SelectiveApproveOptions {
-  approvedTaskIds?: string[];
-  skippedTaskIds?: string[];
-  taskModels?: Record<string, string>;
-  taskParams?: Record<string, Record<string, unknown>>;
-  task_params?: Record<string, Record<string, unknown>>;
-}
+export type SelectiveApproveOptions = ApproveRunBatchOptions;
 
 function focusAndSelectApprovalNode(nid: string): void {
   const rt = useRuntimeStore.getState();
@@ -629,6 +624,7 @@ function applyTaskModelSwitch(
   mergedParams: Record<string, unknown>,
   options?: {
     imageRefCount?: number;
+    previewOnly?: boolean;
     onRecordParamOverride?: (
       taskId: string,
       updates: Record<string, unknown>,
@@ -854,6 +850,7 @@ function applyTaskModelSwitch(
     modality === 'text'
       ? (task.estimatedCny ?? 0)
       : estimateEditedTask(task, modality, canonicalNext, pricingParams);
+  if (options?.previewOnly) return { model: canonicalNext, params: nextMergedParams, estimatedCny: nextEst };
   const taskPatch: Partial<TaskBoardItem> & Record<string, unknown> = {
     modelSpec: canonicalNext,
     estimatedCny: nextEst,
@@ -1952,6 +1949,11 @@ interface ApprovalTaskPricingInfo {
   hasKnownEmptyPrompt: boolean;
 }
 
+function approvalSpecs(params: Record<string, unknown>) {
+  return [params.resolution ?? params.size, params.duration ? String(params.duration) + 's' : '',
+    params.ratio ?? params.aspect_ratio].filter(Boolean).join(' · ');
+}
+
 function useWaitingApprovalBatchState(options: {
   runId: string;
   tasks?: TaskBoardItem[];
@@ -2045,7 +2047,6 @@ function useWaitingApprovalBatchState(options: {
     return runTasks.filter((t) => t.status === 'pending');
   }, [runId, sourceTasks]);
 
-  const { uncheckedIds, setUncheckedIds } = useApprovalSelection(runId, pendingTasks);
   const [taskParamOverrides, setTaskParamOverrides] = useState<
     Record<string, Record<string, unknown>>
   >(() => ({}));
@@ -2089,51 +2090,6 @@ function useWaitingApprovalBatchState(options: {
   };
 
   const providerStatus = useHydrateApprovalProviderStatus(pendingTasks.length > 0);
-
-  const { lockedTaskIds, directSkipIds, cascadedSkipIds, approvedTasks, skippedTasks } =
-    useMemo(() => {
-      const locked = new Set<string>();
-      const direct = new Set<string>();
-      for (const t of pendingTasks) {
-        const isLocked = Boolean(
-          t.targetNodeId && nodeInfoById.get(t.targetNodeId)?.locked,
-        );
-        if (isLocked) {
-          locked.add(t.id);
-          direct.add(t.id);
-        } else if (uncheckedIds.has(t.id)) {
-          direct.add(t.id);
-        }
-      }
-
-      const cascaded = new Set<string>();
-      let changed = true;
-      while (changed) {
-        changed = false;
-        for (const t of pendingTasks) {
-          if (direct.has(t.id) || cascaded.has(t.id)) continue;
-          const deps = t.dependsOn ?? [];
-          if (deps.some((depId) => direct.has(depId) || cascaded.has(depId))) {
-            cascaded.add(t.id);
-            changed = true;
-          }
-        }
-      }
-
-      const approved = pendingTasks.filter(
-        (t) => !direct.has(t.id) && !cascaded.has(t.id),
-      );
-      const skipped = pendingTasks.filter(
-        (t) => direct.has(t.id) || cascaded.has(t.id),
-      );
-      return {
-        lockedTaskIds: locked,
-        directSkipIds: direct,
-        cascadedSkipIds: cascaded,
-        approvedTasks: approved,
-        skippedTasks: skipped,
-      };
-    }, [nodeInfoById, pendingTasks, uncheckedIds]);
 
   const taskPricingById = useMemo(() => {
     const map = new Map<string, ApprovalTaskPricingInfo>();
@@ -2231,6 +2187,54 @@ function useWaitingApprovalBatchState(options: {
     }
     return map;
   }, [nodeInfoById, pendingTasks, taskParamOverrides, upstreamImageMimeByTargetId, videoQuoteByTargetId]);
+
+  const { uncheckedIds, setUncheckedIds, needsReview } = useApprovalSelection(
+    runId, pendingTasks, taskPricingById, nodeInfoById,
+  );
+  const { lockedTaskIds, directSkipIds, cascadedSkipIds, approvedTasks, skippedTasks } =
+    useMemo(() => {
+      const locked = new Set<string>();
+      const direct = new Set<string>();
+      for (const t of pendingTasks) {
+        const isLocked = Boolean(
+          t.targetNodeId && nodeInfoById.get(t.targetNodeId)?.locked,
+        );
+        if (isLocked) {
+          locked.add(t.id);
+          direct.add(t.id);
+        } else if (uncheckedIds.has(t.id)) {
+          direct.add(t.id);
+        }
+      }
+
+      const cascaded = new Set<string>();
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (const t of pendingTasks) {
+          if (direct.has(t.id) || cascaded.has(t.id)) continue;
+          const deps = t.dependsOn ?? [];
+          if (deps.some((depId) => direct.has(depId) || cascaded.has(depId))) {
+            cascaded.add(t.id);
+            changed = true;
+          }
+        }
+      }
+
+      const approved = pendingTasks.filter(
+        (t) => !direct.has(t.id) && !cascaded.has(t.id),
+      );
+      const skipped = pendingTasks.filter(
+        (t) => direct.has(t.id) || cascaded.has(t.id),
+      );
+      return {
+        lockedTaskIds: locked,
+        directSkipIds: direct,
+        cascadedSkipIds: cascaded,
+        approvedTasks: approved,
+        skippedTasks: skipped,
+      };
+    }, [nodeInfoById, pendingTasks, uncheckedIds]);
 
   const unlockedSelectableTasks = pendingTasks.filter((t) => !lockedTaskIds.has(t.id));
   const allSelectableChecked =
@@ -2352,63 +2356,92 @@ function useWaitingApprovalBatchState(options: {
     qualityBlockedReasons.length > 0;
   const allBatchTierSwitchesBlocked =
     allEconomyDowngradesBlocked || allQualityUpgradesBlocked;
-  const batchTierDeltaCny = switchableApprovedTasks.reduce((acc, t) => {
-    const info = taskPricingById.get(t.id);
-    if (!info || (info.modality !== 'image' && info.modality !== 'video')) return acc;
-    const targetTier: 'economy' | 'quality' = anyApprovedNotFlash ? 'economy' : 'quality';
-    if (getTierSwitchBlockReasonForTask(t, targetTier)) {
-      return acc;
-    }
-    const targetModel = resolveTierTargetModel(info.modality, info.modelSpec, targetTier);
-    if (
-      targetModel === info.modelSpec ||
-      (targetTier === 'economy' && isFlashNodeModel(info.modality, info.modelSpec))
-    ) {
-      return acc;
-    }
-    const targetParams =
-      info.modality === 'image'
-        ? buildClampedCandidateImageParams(
-            info.mergedParams,
-            targetModel,
-            resolveImageTaskRefCount(
-              t.targetNodeId,
-              info.mergedParams,
-              upstreamRefCountsByTargetId,
-            ),
-          )
-        : info.mergedParams;
-    const quote = info.modality === 'video' && t.targetNodeId ? videoQuoteByTargetId.get(t.targetNodeId) : undefined;
-    const targetEst = estimateGenerationCostCny(
-      info.modality, targetModel, quote ? { ...targetParams, ...quote } : targetParams,
-    );
-    return acc + (targetEst - info.estimatedCny);
-  }, 0);
-
-  const handleBatchSwitchTier = (toTier: 'economy' | 'quality') => {
-    if (readOnly || isBusy) return;
-    for (const t of switchableApprovedTasks) {
-      const info = taskPricingById.get(t.id);
-      if (!info || (info.modality !== 'image' && info.modality !== 'video')) continue;
-      const targetModel = resolveTierTargetModel(info.modality, info.modelSpec, toTier);
-      if (targetModel === info.modelSpec) continue;
-      if (getTierSwitchBlockReasonForTask(t, toTier)) {
-        continue;
-      }
-      const refImgCount =
-        info.modality === 'image'
-          ? resolveImageTaskRefCount(
-              t.targetNodeId,
-              info.mergedParams,
-              upstreamRefCountsByTargetId,
-            )
-          : 0;
-      applyTaskModelSwitch(t, info.modality, targetModel, info.mergedParams, {
-        imageRefCount: refImgCount,
-        onRecordParamOverride: recordTaskParamOverride,
-      });
-    }
-  };
+  const tier = anyApprovedNotFlash ? 'economy' : 'quality';
+  const switches = switchableApprovedTasks.flatMap((task) => {
+    const info = taskPricingById.get(task.id);
+    if (!info || (info.modality !== 'image' && info.modality !== 'video') ||
+        getTierSwitchBlockReasonForTask(task, tier)) return [];
+    const target = resolveTierTargetModel(info.modality, info.modelSpec, tier);
+    if (target === info.modelSpec || (tier === 'economy' && isFlashNodeModel(info.modality, info.modelSpec))) return [];
+    const imageRefCount = info.modality === 'image'
+      ? resolveImageTaskRefCount(task.targetNodeId, info.mergedParams, upstreamRefCountsByTargetId) : 0;
+    const after = applyTaskModelSwitch(task, info.modality, target, info.mergedParams, { imageRefCount, previewOnly: true })!;
+    return [{ task, info, after, imageRefCount }];
+  });
+  const batchTierDeltaCny = switches.reduce((sum, s) => sum + s.after.estimatedCny - s.info.estimatedCny, 0);
+  const [preview, setPreview] = useState('');
+  const [undoTier, setUndoTier] = useState<typeof switches>([]);
+  const revision = JSON.stringify([runId, switches.map(({ task, info, after }) =>
+    [task.id, task.batchId, info.modelSpec, info.estimatedCny, info.mergedParams, after])]);
+  const handleBatchSwitchTier = () => setPreview(revision);
+  useEffect(() => { setPreview(''); }, [revision]);
+  const showPreview = preview === revision && switches.length > 0;
+  const canUndo = undoTier.length > 0 && undoTier.every(({ task, after }) => {
+    const now = taskPricingById.get(task.id);
+    const live = pendingTasks.find((t) => t.id === task.id);
+    return live?.runId === task.runId && live?.batchId === task.batchId && live?.targetNodeId === task.targetNodeId &&
+      now?.modelSpec === after.model && !lockedTaskIds.has(task.id) &&
+      approvalSpecs(now.mergedParams) === approvalSpecs(after.params);
+  });
+  const gate = (
+    <>
+      {needsReview.size > 0 && <div role="status" className="my-2 max-h-32 overflow-y-auto break-words text-xs text-warn">
+        以下项目未选中，请核对后勾选
+        {pendingTasks.filter((task) => needsReview.has(task.id)).map((task) => (
+          <p key={task.id}>{task.title} · {needsReview.get(task.id)}</p>
+        ))}
+      </div>}
+      {showPreview && !readOnly && <div className="my-2 rounded-lg border border-line bg-panel p-2 text-xs">
+        <b>仅调整所选中的 {switches.length} 项 · 模型能力可能不同</b>
+        <p>本批预估 ¥{formatCostCny(selectedTotalCny)} → ¥{formatCostCny(selectedTotalCny + batchTierDeltaCny)}。
+          应用后请重新勾选变更项，未批准前不会开始生成。</p>
+        <div className="max-h-40 overflow-y-auto break-words">{switches.map(({ task, info, after }) =>
+          <p key={task.id} className="my-1">
+            {task.title} · {info.modelSpec.split(':').pop()} {approvalSpecs(info.mergedParams)}
+            {' → '}{after.model.split(':').pop()} {approvalSpecs(after.params)}
+            {' · ¥'}{formatCostCny(info.estimatedCny)} → ¥{formatCostCny(after.estimatedCny)}
+          </p>)}</div>
+        <button type="button" disabled={isBusy} className="mr-4 font-medium text-accent" onClick={() => {
+          setPreview('');
+          setUndoTier(switches);
+          for (const { task, info, after, imageRefCount } of switches) {
+            if (info.modality === 'image' || info.modality === 'video') {
+              applyTaskModelSwitch(task, info.modality, after.model, info.mergedParams,
+                { imageRefCount, onRecordParamOverride: recordTaskParamOverride });
+            }
+          }
+        }}>应用调整</button>
+        <button type="button" onClick={() => setPreview('')}>取消</button>
+      </div>}
+      {!showPreview && canUndo && !readOnly && <button type="button" className="my-1 text-xs text-accent"
+        disabled={isBusy} onClick={() => {
+          for (const { task, info, imageRefCount } of undoTier) {
+            if (info.modality !== 'image' && info.modality !== 'video') continue;
+            const now = taskPricingById.get(task.id)!;
+            applyTaskModelSwitch(task, info.modality, info.modelSpec, now.mergedParams,
+              { imageRefCount, onRecordParamOverride: recordTaskParamOverride });
+            const restore = Object.fromEntries(['size', 'resolution', 'duration', 'ratio', 'aspect_ratio', 'kling_mode']
+              .filter((key) => key in info.mergedParams || key in now.mergedParams)
+              .map((key) => [key, info.mergedParams[key]]));
+            patchApprovalTaskParams(task, info.modality, info.modelSpec, now.mergedParams, restore);
+          }
+          setUndoTier([]);
+        }}>撤销本次批量调整</button>}
+    </>
+  );
+  const reviewedTasks = Object.fromEntries(approvedTasks.map((task) => {
+    const info = taskPricingById.get(task.id)!;
+    const p = info.mergedParams;
+    const node = task.targetNodeId ? nodeInfoById.get(task.targetNodeId) : undefined;
+    return [task.id, {
+      target_node_id: task.targetNodeId ?? null, estimated_cny: info.estimatedCny,
+      depends_on: task.dependsOn,
+      prompt: node?.prompt,
+      ratio: typeof (p.ratio ?? p.aspect_ratio) === 'string' ? String(p.ratio ?? p.aspect_ratio) : undefined,
+      resolution: typeof (p.resolution ?? p.size) === 'string' ? String(p.resolution ?? p.size) : undefined,
+      duration: typeof p.duration === 'number' ? p.duration : undefined,
+    }];
+  }));
 
   const toggleTask = (taskId: string) => {
     if (readOnly || isBusy || lockedTaskIds.has(taskId) || cascadedSkipIds.has(taskId)) {
@@ -2462,7 +2495,7 @@ function useWaitingApprovalBatchState(options: {
   };
 
   return {
-    visiblePlanNote,
+    visiblePlanNote, reviewedTasks, gate, showPreview, tierCount: switches.length,
     pendingTasks,
     approvedTasks,
     skippedTasks,
@@ -2518,7 +2551,7 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
   approvingRunId: string | null;
   rejectingRunId: string | null;
   onApprove: (runId: string, opts?: SelectiveApproveOptions) => void;
-  onReject: (runId: string) => void;
+  onReject: (runId: string, taskIds: string[]) => void;
   onFocusNode?: (nodeId: string) => void;
   tasks?: TaskBoardItem[];
   readOnly?: boolean;
@@ -2532,7 +2565,7 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
   }, [runId]);
 
   const {
-    visiblePlanNote,
+    visiblePlanNote, reviewedTasks, gate, showPreview, tierCount,
     pendingTasks,
     approvedTasks,
     skippedTasks,
@@ -2583,7 +2616,7 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
         data-approval-banner="true"
         className={`flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-warn/30 bg-warn/10 px-3 py-2 text-[12px] ${className}`}
       >
-        <span className="font-medium text-fg">智能模式暂停：确认继续生成后续节点？</span>
+        <span className="font-medium text-fg">等待同步任务清单与报价，请稍后核对。</span>
         {readOnly ? (
           <span className="shrink-0 text-[12px] font-medium text-warn">
             等待编辑者确认…
@@ -2592,22 +2625,13 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
           <div className="flex items-center gap-1.5">
             <button
               type="button"
-              disabled={isBusy}
-              onClick={() => onReject(runId)}
+              disabled
               className="inline-flex h-7 shrink-0 items-center gap-1 rounded-full border border-line-strong/80 bg-panel px-3 text-[12px] font-medium text-fg shadow-lm-sm transition hover:bg-control/75 disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
             >
               {rejectingRunId === runId && <Loader2 className="h-3 w-3 animate-spin" />}
-              <span>跳过生成</span>
+              <span>等待同步清单</span>
             </button>
-            <button
-              type="button"
-              disabled={isBusy}
-              onClick={() => onApprove(runId)}
-              className="lm-press inline-flex h-7 shrink-0 items-center gap-1 rounded-full bg-cta px-3 text-[12px] font-medium text-cta-fg shadow-lm-cta transition hover:bg-cta-hover disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
-            >
-              {approvingRunId === runId && <Loader2 className="h-3 w-3 animate-spin" />}
-              <span>{approvingRunId === runId ? '确认中...' : '全部生成'}</span>
-            </button>
+
           </div>
         )}
       </div>
@@ -2633,7 +2657,7 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
                 type="button"
                 disabled={isBusy || allBatchTierSwitchesBlocked}
                 onClick={() =>
-                  handleBatchSwitchTier(anyApprovedNotFlash ? 'economy' : 'quality')
+                  handleBatchSwitchTier()
                 }
                 title={
                   allEconomyDowngradesBlocked
@@ -2643,10 +2667,10 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
                       : anyApprovedNotFlash
                         ? economyBlockedReasons.length > 0
                           ? `将兼容任务切换为 Flash 低成本模型（部分任务将保留当前模型：${economyBlockedReasons.join('；')}）`
-                          : '将所有待跑图片/视频切换为 Flash 低成本模型'
+                          : '将所选兼容图片/视频切换为 Flash 低成本模型'
                         : qualityBlockedReasons.length > 0
                           ? `将兼容任务切换为旗舰最高画质模型（部分任务将保留当前模型：${qualityBlockedReasons.join('；')}）`
-                          : '将所有待跑图片/视频切换为旗舰最高画质模型'
+                          : '将所选兼容图片/视频切换为旗舰最高画质模型'
                 }
                 className={`inline-flex items-center gap-1 rounded-[6px] border px-2 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50 ${
                   allBatchTierSwitchesBlocked ? 'cursor-not-allowed' : 'cursor-pointer'
@@ -2663,12 +2687,12 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
                 )}
                 <span>
                   {allEconomyDowngradesBlocked
-                    ? '全切 Flash'
+                    ? '调整所选为 Flash'
                     : allQualityUpgradesBlocked
-                      ? '全切旗舰'
+                      ? '调整所选为旗舰'
                       : anyApprovedNotFlash
-                        ? `全切 Flash${batchTierDeltaCny < -0.005 ? ` (省 ¥${formatCostCny(Math.abs(batchTierDeltaCny))})` : ''}`
-                        : `全切旗舰${batchTierDeltaCny > 0.005 ? ` (+¥${formatCostCny(batchTierDeltaCny)})` : ''}`}
+                        ? `调整所选 ${tierCount} 项为 Flash${batchTierDeltaCny < -0.005 ? ` (省 ¥${formatCostCny(Math.abs(batchTierDeltaCny))})` : ''}`
+                        : `调整所选 ${tierCount} 项为旗舰${batchTierDeltaCny > 0.005 ? ` (+¥${formatCostCny(batchTierDeltaCny)})` : ''}`}
                 </span>
               </button>
             )}
@@ -2692,6 +2716,7 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
         )}
       </div>
 
+      {gate}
       {visiblePlanNote && (
         <p className="mb-2 text-[12px] leading-relaxed text-fg-muted">
           {visiblePlanNote}
@@ -2782,29 +2807,25 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
           </span>
         ) : (
           <div className="flex items-center gap-1.5">
-            {selectedCount > 0 && (
               <button
                 type="button"
                 disabled={isBusy}
-                onClick={() => onReject(runId)}
+                onClick={() => onReject(runId, pendingTasks.map((t) => t.id))}
                 className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[8px] border border-line bg-control px-2.5 text-[12px] font-medium text-fg transition hover:border-line-strong hover:bg-hover disabled:opacity-50 cursor-pointer disabled:cursor-not-allowed"
               >
                 {rejectingRunId === runId && <Loader2 className="h-3 w-3 animate-spin" />}
                 <span>全部跳过</span>
               </button>
-            )}
             <button
               type="button"
-              disabled={isBusy || invalidScript}
+              disabled={isBusy || invalidScript || showPreview || !selectedCount}
               title={invalidScript ? '请修改朗读内容或取消勾选该任务' : undefined}
               onClick={() => {
-                if (selectedCount === 0) {
-                  onReject(runId);
-                  return;
-                }
+                if (!selectedCount) return;
                 const taskModelsPayload = collectApprovedTaskModels();
                 const taskParamsPayload = collectApprovedTaskParams();
                 onApprove(runId, {
+                  reviewedTasks,
                   approvedTaskIds: approvedTasks.map((t) => t.id),
                   skippedTaskIds: skippedTasks.map((t) => t.id),
                   ...(Object.keys(taskModelsPayload).length > 0
@@ -2824,9 +2845,7 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
               {isBusy && <Loader2 className="h-3 w-3 animate-spin" />}
               <span>
                 {selectedCount === 0
-                  ? rejectingRunId === runId
-                    ? '跳过中...'
-                    : '全部跳过'
+                  ? '请选择任务'
                   : approvingRunId === runId
                     ? '确认中...'
                     : hasAnyPrice
@@ -3488,7 +3507,7 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
   rejectingRunId: string | null;
   onOpenDrawer: () => void;
   onApprove: (runId: string, opts?: SelectiveApproveOptions) => void;
-  onReject: (runId: string) => void;
+  onReject: (runId: string, taskIds: string[]) => void;
   readOnly?: boolean;
 }) {
   const floatingIsBusy = approvingRunId === approvalRunId || rejectingRunId === approvalRunId;
@@ -3499,7 +3518,7 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
   }, [approvalRunId]);
 
   const {
-    visiblePlanNote,
+    visiblePlanNote, reviewedTasks, gate, showPreview, tierCount,
     pendingTasks,
     approvedTasks,
     skippedTasks,
@@ -3541,7 +3560,7 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
 
   const itemCount =
     pendingTasks.length > 0 ? approvedTasks.length : Math.max(1, approvalTitles.length);
-  const allExcludedByLock = pendingTasks.length > 0 && approvedTasks.length === 0;
+  const noSelection = pendingTasks.length > 0 && approvedTasks.length === 0;
 
   if (minimized) {
     return (
@@ -3584,6 +3603,7 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
         </button>
       </div>
 
+      {gate}
       {visiblePlanNote && (
         <p className="mt-1.5 text-[12px] leading-relaxed text-fg-muted">
           {visiblePlanNote}
@@ -3692,7 +3712,7 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
               type="button"
               disabled={floatingIsBusy || floatingAllBatchBlocked}
               onClick={() =>
-                handleFloatingBatchSwitch(floatingAnyNotFlash ? 'economy' : 'quality')
+                handleFloatingBatchSwitch()
               }
               title={
                 floatingAllEconomyBlocked
@@ -3702,10 +3722,10 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
                     : floatingAnyNotFlash
                       ? floatingEconomyBlockedReasons.length > 0
                         ? `将兼容任务切换为 Flash 低成本模型（部分任务将保留当前模型：${floatingEconomyBlockedReasons.join('；')}）`
-                        : '将所有待跑图片/视频切换为 Flash 低成本模型'
+                        : '将所选兼容图片/视频切换为 Flash 低成本模型'
                       : floatingQualityBlockedReasons.length > 0
                         ? `将兼容任务切换为旗舰最高画质模型（部分任务将保留当前模型：${floatingQualityBlockedReasons.join('；')}）`
-                        : '将所有待跑图片/视频切换为旗舰最高画质模型'
+                        : '将所选兼容图片/视频切换为旗舰最高画质模型'
               }
               className={`inline-flex items-center gap-1 rounded-[6px] border px-2 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50 tabular-nums ${
                 floatingAllBatchBlocked ? 'cursor-not-allowed' : 'cursor-pointer'
@@ -3722,12 +3742,12 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
               )}
               <span>
                 {floatingAllEconomyBlocked
-                  ? '全切 Flash'
+                  ? '调整所选为 Flash'
                   : floatingAllQualityBlocked
-                    ? '全切旗舰'
+                    ? '调整所选为旗舰'
                     : floatingAnyNotFlash
-                      ? `全切 Flash${floatingDeltaCny < -0.005 ? ` (省 ¥${formatCostCny(Math.abs(floatingDeltaCny))})` : ''}`
-                      : `全切旗舰${floatingDeltaCny > 0.005 ? ` (+¥${formatCostCny(floatingDeltaCny)})` : ''}`}
+                      ? `调整所选 ${tierCount} 项为 Flash${floatingDeltaCny < -0.005 ? ` (省 ¥${formatCostCny(Math.abs(floatingDeltaCny))})` : ''}`
+                      : `调整所选 ${tierCount} 项为旗舰${floatingDeltaCny > 0.005 ? ` (+¥${formatCostCny(floatingDeltaCny)})` : ''}`}
               </span>
             </button>
           )}
@@ -3741,57 +3761,40 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
           <div className="flex items-center gap-2">
             <button
               type="button"
-              disabled={floatingIsBusy}
-              onClick={() => onReject(approvalRunId)}
+              disabled={floatingIsBusy || !pendingTasks.length}
+              onClick={() => onReject(approvalRunId, pendingTasks.map((t) => t.id))}
               className="inline-flex h-8 items-center gap-1 rounded-[8px] border border-line bg-control px-3 text-[12px] font-medium text-fg transition hover:border-line-strong hover:bg-hover disabled:opacity-50 cursor-pointer"
             >
               {rejectingRunId === approvalRunId && <Loader2 className="h-3 w-3 animate-spin" />}
-              <span>跳过生成</span>
+              <span>{approvedTasks.length ? '跳过生成' : '全部跳过'}</span>
             </button>
             <button
               type="button"
-              disabled={floatingIsBusy || invalidScript}
+              disabled={floatingIsBusy || invalidScript || showPreview || !approvedTasks.length}
               title={invalidScript ? '请修改朗读内容或取消勾选该任务' : undefined}
               onClick={() => {
-                if (allExcludedByLock) {
-                  onReject(approvalRunId);
-                  return;
-                }
                 const taskModelsPayload = collectApprovedTaskModels();
                 const taskParamsPayload = collectApprovedTaskParams();
                 const hasTaskModelsPayload = Object.keys(taskModelsPayload).length > 0;
                 const hasTaskParamsPayload = Object.keys(taskParamsPayload).length > 0;
-                const approveOpts: SelectiveApproveOptions | undefined =
-                  pendingTasks.length > 0
-                    ? {
-                        approvedTaskIds: approvedTasks.map((t) => t.id),
-                        skippedTaskIds: skippedTasks.map((t) => t.id),
-                        ...(hasTaskModelsPayload ? { taskModels: taskModelsPayload } : {}),
-                        ...(hasTaskParamsPayload
-                          ? { task_params: taskParamsPayload, taskParams: taskParamsPayload }
-                          : {}),
-                      }
-                    : hasTaskModelsPayload || hasTaskParamsPayload
-                      ? {
-                          ...(hasTaskModelsPayload ? { taskModels: taskModelsPayload } : {}),
-                          ...(hasTaskParamsPayload
-                            ? { task_params: taskParamsPayload, taskParams: taskParamsPayload }
-                            : {}),
-                        }
-                      : undefined;
+                if (!approvedTasks.length) return;
+                const approveOpts: SelectiveApproveOptions = {
+                  reviewedTasks,
+                  approvedTaskIds: approvedTasks.map((t) => t.id),
+                  skippedTaskIds: skippedTasks.map((t) => t.id),
+                  ...(hasTaskModelsPayload ? { taskModels: taskModelsPayload } : {}),
+                  ...(hasTaskParamsPayload ? { task_params: taskParamsPayload, taskParams: taskParamsPayload } : {}),
+                };
                 onApprove(approvalRunId, approveOpts);
               }}
               className="lm-press inline-flex h-8 items-center gap-1 rounded-full bg-cta px-4 text-[12px] font-medium text-cta-fg shadow-lm-cta transition hover:bg-cta-hover disabled:opacity-50 cursor-pointer tabular-nums"
             >
-              {(approvingRunId === approvalRunId ||
-                (allExcludedByLock && rejectingRunId === approvalRunId)) && (
+              {approvingRunId === approvalRunId && (
                 <Loader2 className="h-3 w-3 animate-spin" />
               )}
               <span>
-                {allExcludedByLock
-                  ? rejectingRunId === approvalRunId
-                    ? '跳过中...'
-                    : '全部跳过'
+                {!pendingTasks.length ? "等待同步清单" : noSelection
+                  ? '请选择任务'
                   : approvingRunId === approvalRunId
                     ? '启动中...'
                     : hasPrice

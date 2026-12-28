@@ -211,7 +211,15 @@ export function LeftSidebar({
     kind: 'delete_canvas' | 'move_canvas_space';
     id: string;
     title: string;
+    space?: string;
+    teamId?: string;
   } | null>(null);
+  const teams = useTeamStore((s) => s.teams);
+  const moveTeam = teams.find((t) => t.id === activeTeamId) ?? teams.find((t) => t.is_default) ?? teams[0];
+  const moveReady = Boolean(pendingConfirm?.title.trim() && moveTeam && moveTeam.id === pendingConfirm.teamId &&
+    pendingConfirm.space === activeSpaceType &&
+    canvases.some((c) => c.id === pendingConfirm.id && c.title === pendingConfirm.title &&
+      canTransferCanvas(activeSpaceType, c.owner_id, user?.id)));
 
   const activeCanvas = canvases.find((c) => c.id === activeCanvasId);
   const isProjectMode = Boolean(activeFolderId);
@@ -374,36 +382,16 @@ export function LeftSidebar({
     const current = canvases.find((c) => c.id === cid);
     if (!current || !canTransferCanvas(activeSpaceType, current.owner_id, user?.id)) return;
     const nextSpace = activeSpaceType === 'personal' ? 'team' : 'personal';
-    let targetTeamId: string | null = null;
-    if (nextSpace === 'team') {
-      let resolvedTeamId = useTeamStore.getState().activeTeamId;
-      if (!resolvedTeamId) {
-        try {
-          const loaded = await useTeamStore.getState().loadTeams();
-          resolvedTeamId =
-            useTeamStore.getState().activeTeamId ||
-            loaded.find((item) => item.is_default)?.id ||
-            loaded[0]?.id ||
-            '';
-        } catch (err) {
-          useRuntimeStore
-            .getState()
-            .showToast(err instanceof Error ? err.message : '加载团队空间失败', 'warning');
-          return;
-        }
-      }
-      if (!resolvedTeamId) {
-        useRuntimeStore.getState().showToast('当前暂无可用团队空间', 'warning');
-        return;
-      }
-      targetTeamId = resolvedTeamId;
-    }
+    if (!moveReady || !moveTeam || pendingConfirm?.id !== cid) return;
+    const targetTeamId = nextSpace === 'team' ? moveTeam.id : null;
     try {
       await batchCanvasesApi({
         canvas_ids: [cid],
         action: 'move_to_space',
         target_space_type: nextSpace,
         target_team_id: targetTeamId,
+        source_team_id: activeSpaceType === 'team' ? moveTeam.id : null,
+        expected_titles: { [cid]: pendingConfirm.title },
       });
     } catch (err) {
       useRuntimeStore
@@ -934,8 +922,16 @@ export function LeftSidebar({
                       onClick={() => {
                         const target = menuCanvas.canvas;
                         setMenuCanvas(null);
+                        if (!moveTeam) {
+                          void useTeamStore.getState().loadTeams().then((results) => {
+                            useRuntimeStore.getState().showToast(results.length ? '已加载团队，请重新选择转移' : '当前暂无可用团队空间', 'info');
+                          }).catch(() => useRuntimeStore.getState().showToast('加载团队空间失败', 'warning'));
+                          return;
+                        }
                         setPendingConfirm({
                           kind: 'move_canvas_space',
+                          space: activeSpaceType,
+                          teamId: moveTeam.id,
                           id: target.id,
                           title: target.title,
                         });
@@ -976,6 +972,7 @@ export function LeftSidebar({
 
       <ConfirmDialogModal
         open={Boolean(pendingConfirm)}
+        confirmDisabled={pendingConfirm?.kind === 'move_canvas_space' && !moveReady}
         danger={pendingConfirm?.kind !== 'move_canvas_space'}
         confirmLabel={pendingConfirm?.kind === 'move_canvas_space' ? '确认转移' : '确认删除'}
         title={
@@ -986,9 +983,11 @@ export function LeftSidebar({
             : '删除画布'
         }
         description={
-          pendingConfirm?.kind === 'move_canvas_space'
+          pendingConfirm?.kind === 'move_canvas_space' && !moveReady
+            ? '画布或团队信息已变化，请刷新后重新选择。'
+            : pendingConfirm?.kind === 'move_canvas_space'
             ? activeSpaceType === 'personal'
-              ? `确定要将画布「${pendingConfirm.title}」转移至团队空间吗？转移后画布将移出当前个人项目，并对团队成员共享可见。`
+              ? `确定要将画布「${pendingConfirm.title}」转移至团队空间「${moveTeam?.name}」吗？转移后画布将移出当前个人项目，团队成员可查看，未获编辑权限的成员需申请并获批准后才能编辑。`
               : `确定要将画布「${pendingConfirm.title}」转移至个人空间吗？转移后其他团队成员将无法继续访问该画布。`
             : `确定要删除画布「${pendingConfirm?.title ?? ''}」吗？画布内的所有节点、连线与对话都将被永久删除，无法恢复。`
         }

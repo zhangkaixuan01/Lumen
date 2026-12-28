@@ -187,6 +187,8 @@ export function createRuntimeSnapshot(context: RuntimeActionContext): Actions {
                 ? prevTask.progress : undefined)
               : t.progress,
             awaitingApproval: t.status === 'pending' && Boolean(t.awaiting_approval),
+            ...(t.status === 'pending' && t.awaiting_approval && (!prevTask || prevTask.restoredApproval)
+              ? { restoredApproval: true } : {}),
             ...(t.superseded_unapproved ? { supersededUnapproved: true } : {}),
             gracefulLanding: isTaskGracefulLanding,
             estimatedCny: typeof t.estimated_cny === 'number' ? t.estimated_cny : undefined,

@@ -12,6 +12,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from app.core.events import CanvasEvent
 from app.models.canvas import CanvasNode
 from app.models.task import AgentRun, TaskItem
+from app.models.thread import Message
 from app.orchestration.node_status_utils import (
     reset_cancelled_node_status as _reset_cancelled_node_status,
 )
@@ -330,6 +331,36 @@ async def cancel_agent_run_in_tx(
         "status": "cancelled",
         "run_id": run.id,
     }
+    if reason == "manual_stop" and run.thread_id:
+        from app.agents.ops.changeset import summarize_changeset
+
+        # A dispatched generation is not proof of a finished write. Its settlement is separate.
+        writes = [
+            item for item in st.get("changeset") or [] if isinstance(item, dict) and item.get("kind") != "generate"
+        ]
+        summary = summarize_changeset(writes)
+        targets = list(dict.fromkeys(str(item["node_id"]) for item in writes if item.get("node_id")))
+        parts = ["已停止后续步骤"]
+        if summary["total"]:
+            parts.append(f"保留 {summary['total']} 项已写入的改动")
+        else:
+            parts.append("没有记录到已写入的画布改动")
+        if landing_tasks:
+            parts.append(f"{len(landing_tasks)} 项已提交的生成仍在收尾，可能计费")
+        if cancelled_tasks:
+            parts.append(f"取消 {len(cancelled_tasks)} 项后续任务")
+        content = "。".join(parts) + "。"
+        receipt = {"changeset_summary": summary, "selected_node_ids": targets, "run_id": run.id}
+        stopped_data.update(receipt, stop_content=content)
+        db.add(
+            Message(
+                id=f"msg_stop_{run.id}"[:64],
+                thread_id=run.thread_id,
+                sender_role="system_stopped",
+                content=content,
+                metadata_json=receipt,
+            )
+        )
     if req_uid:
         stopped_data["requester_user_id"] = req_uid
     if reason and reason != "cancelled":

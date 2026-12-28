@@ -1,3 +1,4 @@
+import { historicalStepSummary } from './chatHelpers';
 import { useGenerationNow } from '@/hooks/useGenerationNow';
 import { elapsedSeconds, hasOtherLiveTask } from '@/lib/taskProgress';
 import { memo, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
@@ -356,7 +357,7 @@ export function LiveStreamProgressCard({
   approvingRunId: string | null;
   rejectingRunId: string | null;
   onApproveRun: (runId: string, opts?: SelectiveApproveOptions) => void;
-  onRejectRun: (runId: string) => void;
+  onRejectRun: (runId: string, taskIds: string[]) => void;
   nodesById?: Map<string, LumenNode>;
   nodesByTitle: Map<string, LumenNode>;
   onFocusNode: (nodeId: string) => void;
@@ -609,10 +610,10 @@ export function LiveStreamProgressCard({
                       isRunning ? 'font-medium text-fg' : 'text-fg-muted'
                     }`}
                   >
-                    {normalizeEllipsis(st.summary)}
+                    {normalizeEllipsis(isRunning ? st.summary : historicalStepSummary(st.summary))}
                   </span>
                 </div>
-                {st.nodeIds.length > 0 && (
+                {st.nodeIds.length > 0 && fallbackNodesById.has(st.nodeIds[0]) && (
                   <button
                     type="button"
                     onClick={() => onFocusNode(st.nodeIds[0])}
@@ -849,7 +850,7 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
   onSelectTask: (task: TaskBoardItem) => void;
   onSwitchEngineRetry?: (task: TaskBoardItem) => void;
   onApproveRun: (runId: string, opts?: SelectiveApproveOptions) => void;
-  onRejectRun: (runId: string) => void;
+  onRejectRun: (runId: string, taskIds: string[]) => void;
   readOnly?: boolean;
 }) {
   const nodeRuntime = useRuntimeStore((s) => s.nodeRuntime);
@@ -1781,7 +1782,7 @@ export const FloatingAgentReplyCard = memo(function FloatingAgentReplyCard({
           <span className="truncate text-[13px] font-semibold text-fg tabular-nums">
             {headerTitle}
           </span>
-          {card.lastNodeId && (
+          {card.lastNodeId && nodesById.has(card.lastNodeId) && (
             <button
               type="button"
               onClick={() => onFocusNode(card.lastNodeId!)}

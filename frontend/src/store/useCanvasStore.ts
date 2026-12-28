@@ -1605,6 +1605,7 @@ registerCanvasStoreAccessor(() => {
   const s = useCanvasStore.getState();
   return {
     activeCanvasId: s.activeCanvasId,
+    canEditActiveCanvas: s.canEditActiveCanvas,
     activeSpaceType: s.activeSpaceType,
     activeFolderId: s.activeFolderId,
     activeThreadId: s.activeThreadId,

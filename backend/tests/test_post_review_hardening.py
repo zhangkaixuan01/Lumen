@@ -981,20 +981,51 @@ async def test_smart_media_tier_routing_and_approval_task_model_override(
             transport=ASGITransport(app=app),
             base_url="http://testserver",
         ) as client:
-            resp = await client.post(
-                "/api/v1/canvases/cvs_tier/runs/run_tier/approve",
-                headers={"Authorization": f"Bearer {token}"},
-                json={
-                    "approved_task_ids": [t1_id, t2_id],
-                    "skipped_task_ids": [],
-                    "task_models": {
-                        t1_id: "volcengine:doubao-seedance-2-5-flash",
-                        t2_id: "volcengine:doubao-seedance-2-5-flash",
-                    },
+            url = "/api/v1/canvases/cvs_tier/runs/run_tier/approve"
+            headers = {"Authorization": f"Bearer {token}"}
+            reviewed = {
+                t1_id: {"target_node_id": v1_id, "estimated_cny": 4.0293, "prompt": "镜头 1 推镜"},
+                t2_id: {"target_node_id": v2_id, "estimated_cny": 4.0293, "prompt": "镜头 2 特写"},
+            }
+            payload = {
+                "reviewed_tasks": reviewed,
+                "approved_task_ids": [t1_id, t2_id],
+                "skipped_task_ids": [],
+                "task_models": {
+                    t1_id: "volcengine:doubao-seedance-2-5-flash",
+                    t2_id: "volcengine:doubao-seedance-2-5-flash",
                 },
+            }
+            for mismatch in (
+                {"estimated_cny": 0.01},
+                {"target_node_id": v1_id},
+                {"depends_on": ["stale-upstream"]},
+                {"prompt": "旧文案"},
+                {"duration": 87},
+                {"resolution": "invalid"},
+                {"ratio": "invalid"},
+            ):
+                stale = {**reviewed, t2_id: {**reviewed[t2_id], **mismatch}}
+                resp = await client.post(url, headers=headers, json={**payload, "reviewed_tasks": stale})
+                assert resp.status_code == 409, resp.text
+            resp = await client.post(
+                url,
+                headers=headers,
+                json={**payload, "approved_task_ids": [t1_id], "reviewed_tasks": {t1_id: reviewed[t1_id]}},
             )
+            assert resp.status_code == 409, resp.text
+            async with maker() as verify:
+                assert (await verify.get(CanvasNode, v2_id)).config["model"] == "volcengine:doubao-seedance-2-5-260628"
+                assert (await verify.get(AgentRun, "run_tier")).status == "waiting_approval"
+            reject_url = url.removesuffix("approve") + "reject-approval"
+            stale_reject = await client.post(reject_url, headers=headers, json={"expected_task_ids": [t1_id]})
+            assert stale_reject.status_code == 409, stale_reject.text
+            resp = await client.post(url, headers=headers, json=payload)
             assert resp.status_code == 200, resp.text
             assert resp.json()["status"] == "waiting_generation"
+            assert (await client.post(url, headers=headers, json=payload)).status_code == 409
+            late = await client.post(reject_url, headers=headers, json={"expected_task_ids": [t1_id, t2_id]})
+            assert late.status_code == 409, late.text
 
         async with maker() as db2:
             v2_after = await db2.get(CanvasNode, v2_id)

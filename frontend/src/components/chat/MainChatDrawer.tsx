@@ -1,3 +1,6 @@
+import { captureApprovalGuard } from '@/components/chat/useApprovalSelection';
+import { recordStopReceipt } from '@/store/stopReceipt';
+import { groupRetryHistory } from '@/lib/agentFeedback';
 import { getSessionGeneration } from '@/store/useNavigationStore';
 import {
   useCallback,
@@ -215,9 +218,10 @@ export function MainChatDrawer({
     }
   }, [currentThreadId]);
 
-  const messages = useRuntimeStore((s) =>
+  const rawMessages = useRuntimeStore((s) =>
     currentThreadId ? (s.messagesByThread[currentThreadId] ?? EMPTY_MESSAGES) : EMPTY_MESSAGES,
   );
+  const messages = useMemo(() => groupRetryHistory(rawMessages), [rawMessages]);
   const hasMoreOlderMessages = useRuntimeStore((s) =>
     currentThreadId ? Boolean(s.messagesHasMoreByThread[currentThreadId]) : false,
   );
@@ -1514,20 +1518,18 @@ export function MainChatDrawer({
     }
     const originCanvasId = useCanvasStore.getState().activeCanvasId || activeCanvasId;
     if (!originCanvasId || !runId || approvingRunId === runId || rejectingRunId === runId) return;
-    if (opts?.approvedTaskIds && opts.approvedTaskIds.length === 0) {
-      await handleRejectRun(runId);
-      return;
-    }
+    if (!opts?.approvedTaskIds?.length || !opts.reviewedTasks) return;
     const targetTid = resolveThreadIdForRun(
       runId,
       currentThread?.id ?? activeThreadId ?? receptionThread?.id,
     );
+    const isCurrent = captureApprovalGuard(originCanvasId, runId, targetTid, [...opts.approvedTaskIds, ...(opts.skippedTaskIds ?? [])]);
     setApprovingRunId(runId);
     try {
       await flushPendingNodeMutations();
-      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+      if (!isCurrent()) return;
       const res = await approveRunGenerationsApi(originCanvasId, runId, opts);
-      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+      if (!isCurrent()) return;
       const rt = useRuntimeStore.getState();
       rt.setWaitingApprovalMinimized(false);
       for (const tk of rt.taskBoard) {
@@ -1548,14 +1550,15 @@ export function MainChatDrawer({
             : '已确认，继续生成...',
       });
     } catch (err) {
-      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+      if (!isCurrent()) return;
       showToast(err instanceof Error ? err.message : '确认继续生成失败', 'warning');
     } finally {
       setApprovingRunId((cur) => (cur === runId ? null : cur));
     }
   };
 
-  const handleRejectRun = async (runId: string) => {
+  const handleRejectRun = async (runId: string, taskIds: string[]) => {
+    if (!taskIds.length) return;
     if (!useCanvasStore.getState().canEditActiveCanvas) {
       showToast('当前画布为只读浏览模式', 'warning');
       return;
@@ -1566,12 +1569,13 @@ export function MainChatDrawer({
       runId,
       currentThread?.id ?? activeThreadId ?? receptionThread?.id,
     );
+    const isCurrent = captureApprovalGuard(originCanvasId, runId, targetTid, taskIds);
     setRejectingRunId(runId);
     try {
       await flushPendingNodeMutations();
-      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
-      await rejectRunGenerationsApi(originCanvasId, runId);
-      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+      if (!isCurrent()) return;
+      await rejectRunGenerationsApi(originCanvasId, runId, taskIds);
+      if (!isCurrent()) return;
       const rt = useRuntimeStore.getState();
       rt.setWaitingApprovalMinimized(false);
       for (const tk of rt.taskBoard) {
@@ -1589,7 +1593,7 @@ export function MainChatDrawer({
       });
       showToast('已跳过本轮媒体生成，保留画布规划节点', 'info');
     } catch (err) {
-      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
+      if (!isCurrent()) return;
       showToast(err instanceof Error ? err.message : '跳过生成失败', 'warning');
     } finally {
       setRejectingRunId((cur) => (cur === runId ? null : cur));
@@ -2212,6 +2216,7 @@ export function MainChatDrawer({
 
     useRuntimeStore.getState().rememberPrompt({
       canvasId: originCanvasId, threadId: targetThreadId, launchId,
+      retryOf: retryOpts?.retryOf,
       text,
       selectedNodeIds: boundNodeIds,
       ...(ambientFocusedIds.length > 0 ? { focusedNodeIds: ambientFocusedIds } : {}),
@@ -2320,6 +2325,7 @@ export function MainChatDrawer({
       appendThreadMessage(targetThreadId, {
         id: tempMsgId,
         role: 'user',
+        retryOf: retryOpts?.retryOf,
         content: text,
         isOptimistic: true,
         selectedNodeIds: boundNodeIds,
@@ -2392,6 +2398,7 @@ export function MainChatDrawer({
         usePreferencesStore.getState().generationMode,
       );
       const res = await triggerReceptionRun(originCanvasId, text, {
+        retryOfRunId: retryOpts?.retryOfRunId,
         threadId: targetThreadId || undefined,
         selectedNodeIds: boundNodeIds,
         focusedNodeIds: ambientFocusedIds,
@@ -2480,6 +2487,7 @@ export function MainChatDrawer({
           id: `msg_err_${Date.now()}`,
           role: 'assistant',
           isError: true,
+          launchId,
           content: msg,
           createdAt: new Date().toISOString(),
         });
@@ -2514,15 +2522,6 @@ export function MainChatDrawer({
     if (targetTid) {
       rt.clearThreadStreaming(targetTid);
       rt.clearQueuedSteers(targetTid);
-      if (targetRid) {
-        rt.appendThreadMessage(targetTid, {
-          id: `msg_stop_${targetRid}`,
-          role: 'system_stopped',
-          content: '你已停止本次回复',
-          runId: targetRid,
-          createdAt: new Date().toISOString(),
-        });
-      }
     }
     rt.clearActiveRunAnnotations(
       targetRid || undefined,
@@ -2533,24 +2532,7 @@ export function MainChatDrawer({
     if (!originCanvasId || !targetRid) return;
     const stopRes = await stopReceptionRunApi(originCanvasId, targetRid).catch(() => null);
     if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
-    const landingCount = Number(stopRes?.landing_count ?? 0);
-    if (landingCount > 0) {
-      const rtAfter = useRuntimeStore.getState();
-      if (targetTid) {
-        rtAfter.appendThreadMessage(targetTid, {
-          id: `msg_stop_${targetRid}`,
-          role: 'system_stopped',
-          content: `你已停止本次回复（${landingCount} 项已发起的生成将收尾落盘，不再执行后续步骤）`,
-          runId: targetRid,
-          createdAt: new Date().toISOString(),
-        });
-      }
-      const notice = `已停止后续任务；已有 ${landingCount} 项已向模型发起的生成无法撤回，生成完成后将自动保留到对应节点`;
-      rtAfter.setComposerBanner({
-        kind: 'delivered',
-        agentText: notice,
-      });
-    }
+    recordStopReceipt(targetTid, targetRid, stopRes);
   };
 
   sendPromptRef.current = sendPrompt;
@@ -2609,8 +2591,8 @@ export function MainChatDrawer({
   const stableApproveRun = useCallback((rid: string, opts?: SelectiveApproveOptions) => {
     void handleApproveRunRef.current(rid, opts);
   }, []);
-  const stableRejectRun = useCallback((rid: string) => {
-    void handleRejectRunRef.current(rid);
+  const stableRejectRun = useCallback((rid: string, ids: string[]) => {
+    void handleRejectRunRef.current(rid, ids);
   }, []);
   const stableConfirmRequest = useCallback((runId: string, requestId: string, approve: boolean) => {
     void handleConfirmRequestRef.current(runId, requestId, approve);

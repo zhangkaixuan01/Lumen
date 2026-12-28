@@ -298,7 +298,16 @@ class CanvasCreate(BaseModel):
         return cleaned
 
 
+class CreativeSpecsGuard(BaseModel):
+    expected: dict[str, Any] | None
+    # Omit keys only when restoring the original canvas overrides.
+    keys: list[Literal["default_ratio", "visual_style", "negative_constraints", "audio_pacing"]] | None = Field(
+        default=None, min_length=1, max_length=4
+    )
+
+
 class CanvasUpdate(BaseModel):
+    specs_guard: CreativeSpecsGuard | None = None
     title: str | None = Field(default=None, min_length=1, max_length=200)
     description: str | None = None
     cover_url: str | None = None
@@ -333,6 +342,8 @@ class CanvasUpdate(BaseModel):
 class CanvasBatchActionRequest(BaseModel):
     canvas_ids: list[str] = Field(..., min_length=1, max_length=200)
     action: Literal["move_to_folder", "move_to_space", "delete"]
+    expected_titles: dict[str, str] | None = Field(default=None, max_length=200)
+    source_team_id: str | None = None
     target_folder_id: str | None = None
     target_space_type: SpaceType | None = None
     target_team_id: str | None = None
@@ -359,6 +370,7 @@ class PresencePayload(BaseModel):
 
 
 class CanvasRead(BaseModel):
+    previous_production_bible: dict[str, Any] | None = Field(default=None, exclude_if=lambda v: v is None)
     id: str
     title: str
     description: str

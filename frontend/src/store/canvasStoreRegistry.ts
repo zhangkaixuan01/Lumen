@@ -22,6 +22,7 @@ export interface ActiveCanvasPermissionsPatch {
 }
 
 export interface CanvasStoreAccessor {
+  canEditActiveCanvas?: boolean;
   activeCanvasId: string;
   activeSpaceType: SpaceType;
   activeFolderId: string | null;
