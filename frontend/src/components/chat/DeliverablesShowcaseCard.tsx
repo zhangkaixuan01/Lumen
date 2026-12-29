@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useState } from 'react';
 import {
   ChevronDown,
   ChevronUp,
@@ -12,7 +12,10 @@ import {
   Play,
   Sparkles,
 } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { downloadBatchZipApi, downloadMediaFile } from '@/api';
+import { deliveryFacts, deliveryProblem, downloadReceipts } from '@/lib/delivery';
+import { markGeneration } from '@/lib/generationTiming';
 import { getModalityIcon } from '@/components/chat/chatHelpers';
 import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
 import { useCanvasStore } from '@/store/useCanvasStore';
@@ -309,81 +312,52 @@ export const DeliverablesShowcaseCard = memo(function DeliverablesShowcaseCard({
   const [downloadingNodeId, setDownloadingNodeId] = useState<string | null>(null);
   const [expandedAll, setExpandedAll] = useState(false);
 
-  const deliverableNodes = useMemo(() => {
-    const list: LumenMediaNode[] = [];
-    const seen = new Set<string>();
-    const collectNode = (nid: string) => {
-      if (!nid || seen.has(nid)) return;
-      seen.add(nid);
-      const nd = nodesById.get(nid);
-      if (!nd) return;
-      if (nd.type === 'mediaNode') {
-        list.push(nd);
-      } else if (nd.type === 'groupNode') {
-        for (const memberId of nd.data.memberNodeIds ?? []) {
-          collectNode(memberId);
-        }
+  // The drawer's mention index intentionally skips hidden members and text-only
+  // edits. Validate the same live snapshot we render, including collapsed groups.
+  const candidates = useCanvasStore(useMemo(() => {
+    let version = -1;
+    let list: LumenMediaNode[] = [];
+    return (state: ReturnType<typeof useCanvasStore.getState>) => {
+      if (version === state.graphMetaVersion) return list;
+      version = state.graphMetaVersion;
+      const live = new Map(state.nodes.map(node => [node.id, node]));
+      const next: LumenMediaNode[] = [];
+      const seen = new Set<string>();
+      const collect = (id: string) => {
+        if (!id || seen.has(id)) return;
+        seen.add(id);
+        const node = live.get(id) ?? (action.receipts ? undefined : nodesById.get(id));
+        if (node?.type === 'mediaNode') next.push(node);
+        else if (node?.type === 'groupNode') node.data.memberNodeIds?.forEach(collect);
+      };
+      action.nodeIds?.forEach(collect);
+      if (next.length !== list.length || next.some((node, i) => node.data !== list[i].data || node.id !== list[i].id)) {
+        list = next;
       }
+      return list;
     };
-    for (const nid of action.nodeIds ?? []) {
-      collectNode(nid);
+  }, [action, nodesById]));
+  const statuses = useRuntimeStore(useShallow(s => candidates.map(node => s.nodeRuntime[node.id]?.status)));
+  const { deliverableNodes, unavailable } = useMemo(() => {
+    const unavailable = [...(action.unavailable ?? [])];
+    const deliverableNodes = candidates.filter((node, index) => {
+      const problem = deliveryProblem(node, action, statuses[index]);
+      if (problem) unavailable.push(node.data.title + ' · ' + problem);
+      return !problem;
+    });
+    if (action.receipts && candidates.length < (action.nodeIds?.length ?? 0)) {
+      unavailable.push('部分节点已移除或尚未加载');
     }
-    return list;
-  }, [action.nodeIds, nodesById]);
+    return { deliverableNodes, unavailable };
+  }, [action, candidates, statuses]);
 
-  const targetNodeIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const nd of deliverableNodes) ids.add(nd.id);
-    return ids;
-  }, [deliverableNodes]);
+  if (deliverableNodes.length === 0 && !unavailable.length) return null;
 
-  const lastSigCacheRef = useRef<{
-    ver: number;
-    ids: Set<string>;
-    sig: string;
-  }>({ ver: -1, ids: targetNodeIds, sig: '' });
-
-  const liveTextSig = useCanvasStore(
-    useCallback(
-      (s) => {
-        if (targetNodeIds.size === 0) return '';
-        const cache = lastSigCacheRef.current;
-        if (cache.ver === s.graphMetaVersion && cache.ids === targetNodeIds) {
-          return cache.sig;
-        }
-        let sig = '';
-        for (const n of s.nodes) {
-          if (n.type === 'mediaNode' && targetNodeIds.has(n.id)) {
-            sig += `${n.id}:${n.data.output?.text ?? ''}\0${n.data.prompt ?? ''}|`;
-          }
-        }
-        lastSigCacheRef.current = { ver: s.graphMetaVersion, ids: targetNodeIds, sig };
-        return sig;
-      },
-      [targetNodeIds],
-    ),
-  );
-
-  const liveTextById = useMemo(() => {
-    void liveTextSig;
-    const map = new Map<string, { text: string; prompt: string }>();
-    if (targetNodeIds.size === 0) return map;
-    for (const n of useCanvasStore.getState().nodes) {
-      if (n.type === 'mediaNode' && targetNodeIds.has(n.id)) {
-        map.set(n.id, {
-          text: String(n.data.output?.text ?? ''),
-          prompt: String(n.data.prompt ?? ''),
-        });
-      }
-    }
-    return map;
-  }, [liveTextSig, targetNodeIds]);
-
-  if (deliverableNodes.length === 0) return null;
-
-  const downloadableNodes = deliverableNodes.filter((nd) => Boolean(nd.data.output?.url));
+  const downloadableNodes = deliverableNodes;
   const downloadableNodeIds = downloadableNodes.map((nd) => nd.id);
   const isSingleDownloadable = downloadableNodes.length === 1;
+  const singleFile = isSingleDownloadable && downloadableNodes[0].data.modality !== 'text' &&
+    Boolean(downloadableNodes[0].data.output?.url);
 
   const playableDeliverableIds = deliverableNodes
     .filter(
@@ -394,7 +368,7 @@ export const DeliverablesShowcaseCard = memo(function DeliverablesShowcaseCard({
     .map((nd) => nd.id);
 
   const primaryTimelineNode =
-    deliverableNodes.find((nd) => hasDeliverableTimelineSpec(nd)) ?? null;
+    candidates.find((nd) => hasDeliverableTimelineSpec(nd)) ?? null;
 
   const visibleNodes = expandedAll ? deliverableNodes : deliverableNodes.slice(0, 8);
 
@@ -405,11 +379,12 @@ export const DeliverablesShowcaseCard = memo(function DeliverablesShowcaseCard({
     const showToast = useRuntimeStore.getState().showToast;
     try {
       await downloadMediaFile(url, buildDeliverableFilename(nd), {
-        assetId: nd.data.output?.asset_id,
+        assetId: nd.data.output?.asset_id, nodeId: nd.id, nodeReceipt: action.receipts?.[nd.id]?.content,
       });
+      markGeneration('download', action.runId, nd.id);
       showToast(`已开始下载「${nd.data.title}」`, 'success');
     } catch (err) {
-      showToast(err instanceof Error ? err.message : '下载成片失败', 'warning');
+      showToast(err instanceof Error ? err.message : '下载作品失败', 'warning');
     } finally {
       setDownloadingNodeId((cur) => (cur === nd.id ? null : cur));
     }
@@ -420,19 +395,22 @@ export const DeliverablesShowcaseCard = memo(function DeliverablesShowcaseCard({
     setDownloading(true);
     const showToast = useRuntimeStore.getState().showToast;
     try {
-      if (downloadableNodes.length === 1) {
+      if (singleFile) {
         const only = downloadableNodes[0];
         await downloadMediaFile(only.data.output!.url!, buildDeliverableFilename(only), {
-          assetId: only.data.output?.asset_id,
+          assetId: only.data.output?.asset_id, nodeId: only.id, nodeReceipt: action.receipts?.[only.id]?.content,
         });
         showToast(`已开始下载「${only.data.title}」`, 'success');
       } else {
-        await downloadBatchZipApi({ node_ids: downloadableNodeIds });
-        showToast('已开始打包下载成片素材', 'success');
+        await downloadBatchZipApi({
+          node_ids: downloadableNodeIds, node_receipts: downloadReceipts(action, downloadableNodeIds),
+        });
+        showToast('已打包交付文件', 'success');
       }
+      markGeneration('download', action.runId);
     } catch (err) {
       showToast(
-        err instanceof Error ? err.message : isSingleDownloadable ? '下载成片失败' : '打包下载失败',
+        err instanceof Error ? err.message : isSingleDownloadable ? '下载作品失败' : '打包下载失败',
         'warning',
       );
     } finally {
@@ -449,7 +427,7 @@ export const DeliverablesShowcaseCard = memo(function DeliverablesShowcaseCard({
             <Sparkles className="h-3.5 w-3.5" strokeWidth={1.75} />
           </span>
           <span className="truncate text-[13px] font-semibold text-fg">
-            {action.label && action.label !== '查看节点预览' ? action.label : '本轮成片交付'}
+            {action.label && action.label !== '查看节点预览' ? action.label : '作品交付'}
           </span>
           <span className="shrink-0 rounded-[6px] border border-line bg-control px-1.5 py-0.5 font-mono text-[11px] leading-none font-medium text-fg-muted tabular-nums">
             {deliverableNodes.length} 项
@@ -491,6 +469,7 @@ export const DeliverablesShowcaseCard = memo(function DeliverablesShowcaseCard({
               <button
                 type="button"
                 disabled={downloading}
+                title={`下载当前可用的 ${downloadableNodes.length} 项作品`}
                 onClick={() => void handleDownloadAll()}
                 className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[8px] border border-line bg-control px-2.5 text-[12px] font-medium text-fg transition-colors hover:border-line-strong hover:bg-hover disabled:opacity-50 cursor-pointer"
               >
@@ -499,7 +478,7 @@ export const DeliverablesShowcaseCard = memo(function DeliverablesShowcaseCard({
                 ) : (
                   <Download className="h-3.5 w-3.5 opacity-85" strokeWidth={1.75} />
                 )}
-                <span>{isSingleDownloadable ? '下载成片' : '一键打包下载'}</span>
+                <span>{singleFile ? '下载作品' : '一键打包下载'}</span>
               </button>
             )}
           </div>
@@ -517,16 +496,13 @@ export const DeliverablesShowcaseCard = memo(function DeliverablesShowcaseCard({
         {visibleNodes.map((nd) => {
           const modality = nd.data.modality;
           const ModIcon = getModalityIcon(modality);
-          const mediaUrl = nd.data.output?.url || '';
+          const mediaUrl = modality === 'text' ? '' : nd.data.output?.url || '';
           const rawThumb = nd.data.output?.thumbnail_url || '';
           const previewUrl =
             modality === 'video' ? mediaUrl || rawThumb : rawThumb || mediaUrl;
           const videoPoster =
             modality === 'video' && rawThumb && rawThumb !== mediaUrl ? rawThumb : undefined;
-          const liveInfo = liveTextById.get(nd.id);
-          const textExcerpt = (
-            liveInfo ? liveInfo.text || liveInfo.prompt : nd.data.output?.text || nd.data.prompt || ''
-          ).trim();
+          const textExcerpt = modality === 'text' ? (nd.data.output?.text || '').trim() : '';
           const isSingleDeliverable = deliverableNodes.length === 1;
           const isItemTimelineNode = hasDeliverableTimelineSpec(nd);
 
@@ -572,7 +548,7 @@ export const DeliverablesShowcaseCard = memo(function DeliverablesShowcaseCard({
                   ) : (
                     <div className="flex h-full w-full items-start overflow-hidden p-3 pt-8">
                       <p className="line-clamp-4 text-[12px] leading-relaxed text-fg-muted">
-                        {textExcerpt || '文本成片内容'}
+                        {textExcerpt || '文本内容'}
                       </p>
                     </div>
                   )}
@@ -585,6 +561,9 @@ export const DeliverablesShowcaseCard = memo(function DeliverablesShowcaseCard({
                 </div>
               )}
 
+              <p className="px-2.5 pt-2 text-[11px] leading-relaxed text-fg-muted">
+                {deliveryFacts(nd, action.receipts?.[nd.id])}
+              </p>
               {/* Footer Title + Actions */}
               <div className="flex items-center justify-between gap-1.5 px-2.5 py-2">
                 <span
@@ -637,7 +616,7 @@ export const DeliverablesShowcaseCard = memo(function DeliverablesShowcaseCard({
                   </button>
                   <button
                     type="button"
-                    title="全屏预览该成片"
+                    title="全屏预览作品"
                     onClick={() => onPreviewNode(nd.id)}
                     className="lm-press inline-flex items-center gap-1 rounded-full bg-cta px-2.5 py-1 text-[11px] font-medium text-cta-fg shadow-lm-cta transition-colors hover:bg-cta-hover cursor-pointer"
                   >
@@ -650,6 +629,13 @@ export const DeliverablesShowcaseCard = memo(function DeliverablesShowcaseCard({
           );
         })}
       </div>
+
+      {unavailable.length > 0 && (
+        <div className="mt-2 rounded-[8px] bg-control px-2.5 py-2 text-[12px] leading-relaxed text-fg-muted">
+          <p className="font-medium text-fg">未包含在交付中</p>
+          {unavailable.map((item, i) => <p key={i} className="break-words">{item}</p>)}
+        </div>
+      )}
 
       {deliverableNodes.length > 8 && (
         <button

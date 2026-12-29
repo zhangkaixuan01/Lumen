@@ -869,9 +869,15 @@ async def test_ui_action_compare_candidates_group_expansion_and_dedup(
             cvs = Canvas(title="比稿画布")
             db.add(cvs)
             await db.flush()
-            c1 = CanvasNode(canvas_id=cvs.id, node_type="image", title="暖调胶片版", status="done")
-            c2 = CanvasNode(canvas_id=cvs.id, node_type="image", title="极简冷调版", status="done")
-            c3 = CanvasNode(canvas_id=cvs.id, node_type="image", title="赛博霓虹版", status="done")
+            c1 = CanvasNode(
+                canvas_id=cvs.id, node_type="image", title="暖调胶片版", status="done", output={"url": "candidate1.png"}
+            )
+            c2 = CanvasNode(
+                canvas_id=cvs.id, node_type="image", title="极简冷调版", status="done", output={"url": "candidate2.png"}
+            )
+            c3 = CanvasNode(
+                canvas_id=cvs.id, node_type="image", title="赛博霓虹版", status="done", output={"url": "candidate3.png"}
+            )
             db.add_all([c1, c2, c3])
             await db.flush()
             grp = CanvasNode(

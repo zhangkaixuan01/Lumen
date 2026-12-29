@@ -90,7 +90,7 @@ export function composerFactsKey(node: LumenMediaNode) {
   const timeline = timelineSpec ?? params?.timeline_spec;
   const revision = timeline && typeof timeline === 'object' ? (timeline as { revision?: number }).revision : null;
   return JSON.stringify([output?.active_version, output?.active_version_id, activeMediaVersion(output)?.version,
-    output?.duration, !!(output?.transcript || output?.subtitle_srt || output?.text), !!prompt, revision]);
+    !!output?.error, output?.width, output?.height, output?.has_audio, output?.duration, !!(output?.transcript || output?.subtitle_srt || output?.text), !!prompt, revision]);
 }
 
 export function staleTimelineNotice(item: NodeVersionItem | undefined, draft: unknown) {

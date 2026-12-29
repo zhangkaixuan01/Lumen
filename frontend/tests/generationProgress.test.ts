@@ -4,7 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { TaskBoardPanel } from '@/components/chat/TaskProgressPanel';
 import { elapsedSeconds } from '@/lib/taskProgress';
-import { clearGenerationTimings, markGeneration, markImageInView } from '@/lib/generationTiming';
+import { clearGenerationTimings, markGeneration, markImageInView, markPreviewInView } from '@/lib/generationTiming';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import type { TaskBoardItem } from '@/types/canvas';
@@ -93,6 +93,12 @@ it('bounds local marks, checks the delivered version and clears on a canvas chan
   markImageInView('n', 2, image);
   frames.splice(0).forEach(f => f(10));
   expect(keys.filter(x => x === 'lumen:image-in-view')).toHaveLength(1);
+  for (const stage of ['poster-in-view', 'audio-controls-in-view'] as const) {
+    markGeneration('output', 'r', 'n', 2);
+    markPreviewInView('n', 2, image, stage);
+    frames.splice(0).forEach(f => f(20));
+    expect(keys.filter(x => x === 'lumen:' + stage)).toHaveLength(1);
+  }
   markGeneration('output', 'r', 'n', 3);
   markImageInView('n', 3, image);
   clearGenerationTimings();

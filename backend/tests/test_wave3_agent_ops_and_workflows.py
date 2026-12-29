@@ -981,7 +981,9 @@ async def test_video_audio_parallel_sauc_asr_and_ark_fallback(tmp_path: Path, mo
     assert "SAUC 403" in denied and "备用听写 · 方舟" in denied and "咕咕嘎嘎不上班" in denied
 
     models_ark_only.settings.volcengine_ark_api_key = ""
+    statuses = {}
     no_fallback = await _run_native_video_audio_review(
+        evidence=statuses,
         nd=nd,
         v_url=stored_v.public_url,
         question=None,
@@ -991,6 +993,7 @@ async def test_video_audio_parallel_sauc_asr_and_ark_fallback(tmp_path: Path, mo
         include_asr=True,
         has_audio_track=True,
     )
+    assert not statuses
     assert "SAUC 403" in no_fallback and "未取得听写" in no_fallback and "逐句台词时间戳" not in no_fallback
 
 
@@ -2788,8 +2791,12 @@ async def test_multimodal_batch_voice_dispatch_counting_pricing_and_refund_on_sk
             deps.turn_audio_voice_dispatches = int((run.state or {}).get("turn_audio_voice_dispatches") or 0)
             deps.waiting_approval_task_ids = []
             deps.active_generation_task_ids = []
+            blocked = await generate(_fake_ctx(deps, "tc_without_new_instruction"), items=[{"target": "vo1"}])
+            assert "跳过" in blocked and deps.turn_audio_voice_dispatches == 0
+            deps.latest_user_text = "请重新生成配音"
             g_rej = await generate(_fake_ctx(deps, "tc_vq_rej"), items=[{"target": "vo1"}])
             assert "等待用户审批" in g_rej
+            assert "再次生成" in g_rej and "可能新增费用" in deps.approval_plan_note
             assert deps.turn_audio_voice_dispatches == 1
             run.status = "waiting_approval"
             await db.commit()
@@ -2803,6 +2810,7 @@ async def test_multimodal_batch_voice_dispatch_counting_pricing_and_refund_on_sk
             deps.turn_audio_voice_dispatches = 0
             deps.waiting_approval_task_ids = []
             deps.active_generation_task_ids = []
+            deps.latest_user_text = "现在重新生成剩余配音与图片"
             await generate(_fake_ctx(deps, "tc_vq_a"), items=[{"target": "img2"}, {"target": "vo2"}])
             assert deps.turn_audio_voice_dispatches == 1
             await generate(_fake_ctx(deps, "tc_vq_b"), items=[{"target": "vo1"}])

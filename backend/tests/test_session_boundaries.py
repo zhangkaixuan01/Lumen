@@ -71,10 +71,10 @@ def test_turn_decisions_respect_explicit_approval_and_perceived_results():
     assert high_cost_scope(rows) == ({"a"}, {"a", "b", "c"})
     rows[0].status = "completed"
     rows[1].status = "failed"
-    steps = [{"tool": "inspect", "node_ids": ["c"]}]
-    assert needs_generation_review(rows[:2], [], steps, set())
-    assert not needs_generation_review(rows[:2], [], steps, {"b"})
-    assert needs_generation_review(rows[:3], [], steps, {"b"})
+    assert needs_generation_review(rows[:2], {"c"}, set())
+    assert needs_generation_review(rows[:2], set(), {"b"})
+    assert not needs_generation_review(rows[:2], {"c"}, {"b"})
+    assert needs_generation_review(rows[:3], {"c"}, {"b"})
     assert after_tools("cancelled", True) == "cancelled"
     assert after_tools("budget_exhausted", False) == "budget_exhausted"
     assert after_tools(None, False) == "continue"
@@ -387,8 +387,6 @@ async def test_final_cost_check_uses_the_locked_tasks(sessions, monkeypatch, exp
         await plan_wait(
             deps,
             resume_reason="user_steer",
-            perceived_node_ids_in_turn=set(),
-            turn_start_step_len=0,
             bg_terminal_at_start=set(),
         )
         # A generation worker can refresh its quote while the run is still running.
@@ -802,7 +800,8 @@ async def test_manual_edge_protects_created_node_during_revert(sessions, monkeyp
             assert await observer.get(CanvasEdge, edge.id)
 
 
-async def test_final_reply_preserves_attempts_for_undo_but_reports_actual_outcomes(sessions, monkeypatch):
+@pytest.mark.parametrize("reply", ["配音失败", "全部已完成。", "已生成 3 项生成任务。请核对。"])
+async def test_final_reply_preserves_attempts_for_undo_but_reports_actual_outcomes(sessions, monkeypatch, reply):
     from sqlalchemy import select
 
     from app.models.thread import Message
@@ -851,12 +850,20 @@ async def test_final_reply_preserves_attempts_for_undo_but_reports_actual_outcom
                 deps.changeset.append({"kind": "generate", "node_id": nd.id, "task_id": task.id})
         await db.commit()
         assert await conclude_run(
-            db=db, get_session_factory=lambda: sessions, run=run, deps=deps, reply_text="配音失败", lease_epoch=1
+            db=db, get_session_factory=lambda: sessions, run=run, deps=deps, reply_text=reply, lease_epoch=1
         )
         message = await db.scalar(select(Message).where(Message.thread_id == thread.id))
         meta = message.metadata_json
         event = next(e for e in events if e.type == "reception.message.done")
         assert meta["generation_outcomes"] == event.data["generation_outcomes"] == {"failed": 2, "cancelled": 1}
+        assert message.content == event.data["reply"]
+        if reply == "配音失败":
+            assert message.content == reply
+        else:
+            assert "生成失败 2" in message.content and "已取消 1" in message.content
+            assert ("请核对" in message.content) == ("请核对" in reply)
+            await db.refresh(run)
+            assert run.summary == message.content
         assert meta["changeset_summary"]["generated"] == 2
         assert "生成失败 2" in meta["folded_action_log"]
         assert "生成成功" not in meta["folded_action_log"]

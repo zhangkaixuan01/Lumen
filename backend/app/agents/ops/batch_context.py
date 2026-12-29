@@ -44,6 +44,7 @@ class BatchContext:
     stage_b_uploaded_keys: list[str]
     preflight_remote_urls: dict[str, bool]
     staged_media: dict[int, dict[str, Any]]
+    comment_tasks: dict[str, Any] = field(default_factory=dict)
     upserted_nodes: dict[str, CanvasNode] = field(default_factory=dict)
     upserted_edges: dict[str, CanvasEdge] = field(default_factory=dict)
     removed_node_ids: set[str] = field(default_factory=set)

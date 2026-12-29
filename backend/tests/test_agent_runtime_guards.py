@@ -339,8 +339,6 @@ async def test_replacing_a_different_approval_respects_review_promises(sessions,
         await session_progress.plan_wait(
             deps,
             resume_reason="approval_replaced",
-            perceived_node_ids_in_turn=set(),
-            turn_start_step_len=0,
             bg_terminal_at_start=set(),
         )
         assert deps.suspend_reason == ("waiting_generation" if promised else None)

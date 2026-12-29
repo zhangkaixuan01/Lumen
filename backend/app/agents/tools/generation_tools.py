@@ -948,8 +948,11 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
             return "无法派发生成：" + "；".join(errors or ["参数列表为空"]) + overflow_notice
 
         from app.agents.execution_scope import current_scope
+        from app.agents.rework import instruction_key
 
         scope = current_scope(deps)
+        if deps.failed_edit_instruction and deps.failed_edit_instruction == instruction_key(scope.text):
+            return "上一步未能完成，已按用户要求停止，不再启动生成。"
         if scope.read_only or scope.frame_only:
             return "无法派发生成：本次仅允许读取或取帧，不得改写参数或生成。"
         if scope.clarify:
@@ -966,6 +969,13 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
             (resolve_visual_overrides(scope.text, raw, visual=True) if n.node_type in ("image", "video") else raw, n)
             for raw, n in resolved_items
         ]
+        from app.core.media_receipt import content_key
+
+        original_targets = {n.id: content_key(n) for _, n in resolved_items} if deps.assigned_comment_ids else {}
+        for cid in deps.assigned_comment_ids:
+            base = deps.comment_baselines.get(cid, {})
+            if base.get("source_id") in original_targets and base.get("source") != original_targets[base["source_id"]]:
+                return "批注原件已变更，请重新确认委派后再生成。"
         validated_targets = {nd.id: generation_snapshot(nd) for _, nd in resolved_items}
         try:
             graph = await generation_graph(deps, scope, resolved_items, nodes_by_id)
@@ -1706,8 +1716,19 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                 (ep or {}).get("edit_source", {}).get("mode") in ("point", "reference") for ep in ephemeral_inpaint_list
             )
             voice_note = voice_continuity_notice(scope.text, [merged_params_list[i] for i in voice_audio_task_indices])
+            from app.agents.rework import check_rework
+
+            rework, stop = await check_rework(
+                deps,
+                [(node, prompt) for (_, node), prompt in zip(resolved_items, item_prompts_list, strict=True)],
+                scope.text,
+            )
+            if stop:
+                await cleanup_orphan_storage_keys(deps.storage, inherited_mask_keys)
+                return "无法派发生成：" + stop
             needs_approval = (
-                bool(voice_note)
+                rework
+                or bool(voice_note)
                 or (eff_gen_mode != "auto")
                 or scope.approval_required
                 or has_high_cost_guard
@@ -2427,9 +2448,13 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                     "requester_user_id": deps.requester_user_id,
                     "allow_sandbox": deps.allow_sandbox,
                     "awaiting_approval": needs_approval,
+                    "instruction_key": instruction_key(scope.text),
                     "counted_unapproved": False,
                     "created_edge_ids": [],
                 }
+                if deps.assigned_comment_ids:
+                    task_payload["assigned_comment_ids"] = list(deps.assigned_comment_ids)
+                    task_payload["comment_source_key"] = original_targets[nd.id]
                 if nd.id in pending_reroll_increments:
                     task_payload["is_aesthetic_reroll"] = True
                 if item_idx in high_cost_indices:
@@ -2821,7 +2846,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
         )
         err_note = f"；跳过：{'; '.join(errors)}" if errors else ""
         smart_out = (
-            f"当前为「生成前确认」模式，已挂起等待用户审批这 {len(created_tasks)} 项生成"
+            f"本批需要生成前确认，已挂起等待用户审批这 {len(created_tasks)} 项生成"
             f"（预估约 ¥{batch_est:.2f}）{err_note}。"
             "用户可在审批卡中自由勾选全部、部分或单个节点生成，或修改模型与提示词后再确认，也可跳过生成仅保留工作流；"
             "请简明说明已准备好的节点并等待用户确认。" + overflow_notice
@@ -2851,6 +2876,8 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
             "如需等出图/出视频完成后看片再决定下一步，请调用 await_generations()。" + overflow_notice
         )
         edit_note = voice_note + edit_notice(ephemeral_inpaint_list, graph.nodes)
+        if rework:
+            edit_note = "本批包含再次生成，可能新增费用，确认前不会启动。" + edit_note
         approval_out = edit_note + approval_out
         base_dispatched_out = edit_note + base_dispatched_out
         if needs_approval:
@@ -3212,7 +3239,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
 
 async def await_generations(ctx: RunContext[AgentDeps]) -> Any:
     """挂起当前 Run 等待本轮已派发的异步生成任务全部完成后自动唤醒继续审片/推进下游。
-    注意：简单单步出图/配音无需调用此工具，直接向用户交付即可。
+    注意：简单单步出图/配音无需调用此工具，先告知已提交，成功回执返回后再说完成。
     """
     deps = ctx.deps
     tc_id = getattr(ctx, "tool_call_id", None)
@@ -3231,102 +3258,53 @@ async def await_generations(ctx: RunContext[AgentDeps]) -> Any:
             msg = "当前没有进行中的生成任务，无需挂起。"
             return f"{msg}\n\n{reminder}" if reminder else msg
         reset_loop_breaker(deps)
-        rows = list(
-            (
-                await deps.db.scalars(
-                    select(TaskItem)
-                    .where(TaskItem.id.in_(deps.active_generation_task_ids))
-                    .execution_options(populate_existing=True)
-                )
-            ).all()
+        from app.agents.perception import PerceptionBundle
+        from app.agents.result_review import active_rows, batch_summary, cost_note, record_evidence
+        from app.orchestration.generation_outcomes import skipped_in_batch
+        from app.orchestration.generation_review import (
+            _build_generation_critique_question,
+            _summarize_completed_generations,
         )
+
+        rows = await active_rows(deps)
         pending = [r for r in rows if r.status in ("pending", "ready", "running")]
         if not pending:
-            done_nodes: list[CanvasNode] = []
-            lines: list[str] = []
-            for r in rows:
-                al = deps.aliases.alias_of(r.target_node_id or "")
-                if r.status == "failed" and r.target_node_id:
-                    deps.node_retry_counts[r.target_node_id] = deps.node_retry_counts.get(r.target_node_id, 0) + 1
-                nd = (
-                    await deps.db.scalar(
-                        select(CanvasNode)
-                        .where(CanvasNode.id == r.target_node_id)
-                        .execution_options(populate_existing=True)
-                    )
-                    if r.target_node_id
-                    else None
-                )
-                if r.status == "completed" and nd is not None:
-                    done_nodes.append(nd)
-                    nd_out = dict(nd.output or {})
-                    extra_bits: list[str] = [nd.node_type]
-                    if nd.node_type == "video":
-                        if nd_out.get("duration") is not None:
-                            dur_vf = _safe_float(nd_out.get("duration"), -1.0)
-                            if dur_vf >= 0.0:
-                                extra_bits.append(f"时长 {dur_vf:.1f}s")
-                        if bool(nd_out.get("is_draft")):
-                            v_tid = str(nd_out.get("vendor_task_id") or "").strip()
-                            if v_tid:
-                                extra_bits.append(
-                                    f"is_draft=True, draft_task_id={v_tid}"
-                                    "（内部参数仅用于 generate 升清，勿向用户展示原始 ID）"
-                                )
-                            else:
-                                extra_bits.append("is_draft=True")
-                    elif nd.node_type == "audio":
-                        if nd_out.get("duration") is not None:
-                            dur_f = _safe_float(nd_out.get("duration"), -1.0)
-                            if dur_f >= 0.0:
-                                extra_bits.append(f"实测时长 {dur_f:.2f}s")
-                        sub_nid = str(nd_out.get("spawned_subtitle_node_id") or "").strip()
-                        if sub_nid:
-                            sub_nd = await deps.db.get(CanvasNode, sub_nid)
-                            if sub_nd is not None:
-                                deps.aliases.register_node(sub_nd)
-                                sub_al = deps.aliases.alias_of(sub_nd.id)
-                                extra_bits.append(f"自动字幕节点 {sub_al}「{sub_nd.title}」")
-                        if nd_out.get("spawned_audio_derived_node_ids"):
-                            derived_labels: list[str] = []
-                            for raw_dnid in list(nd_out.get("spawned_audio_derived_node_ids") or []):
-                                dnid_s = str(raw_dnid or "").strip()
-                                if not dnid_s:
-                                    continue
-                                d_nd = await deps.db.get(CanvasNode, dnid_s)
-                                if d_nd is not None:
-                                    d_al = deps.aliases.register_node(d_nd)
-                                    derived_labels.append(f"{d_al}「{d_nd.title}」")
-                                    if all(d.id != d_nd.id for d in done_nodes):
-                                        done_nodes.append(d_nd)
-                            if derived_labels:
-                                extra_bits.append(f"已派生分轨/视频节点: {'、'.join(derived_labels)}")
-                        if nd_out.get("dubbed_video_error"):
-                            extra_bits.append(f"配音视频警告: {str(nd_out['dubbed_video_error'])[:80]}")
-                        if nd_out.get("partial_stem_errors"):
-                            extra_bits.append(f"部分分轨失败: {len(list(nd_out['partial_stem_errors']))}项")
-                    lines.append(f"- [已完成 v{nd.version}] {al}「{nd.title}」({' · '.join(extra_bits)})")
-                else:
-                    err_suffix = f": {r.error_message}" if r.error_message else ""
-                    lines.append(f"- [{r.status}] {al}「{r.title}」{err_suffix}")
+            done_nodes, lines = await _summarize_completed_generations(deps, rows)
+            summary = batch_summary(deps, rows)
+            skip_note = await skipped_in_batch(deps.db, deps.run_id, [r.id for r in rows])
+            if skip_note:
+                lines.append(skip_note)
             deps.active_generation_task_ids = []
-            perception = await perceive_media_nodes_for_agent(
-                db=deps.db,
-                nodes=done_nodes,
-                models=deps.models,
-                storage=deps.storage,
-                agent_model_spec=deps.agent_model,
-                requester_user_id=deps.requester_user_id,
-                aliases=deps.aliases,
-                spatial_annotations=deps.spatial_annotations,
-                character_cards=getattr(deps, "character_cards", None),
-                explicit_character_ids=getattr(deps, "explicit_character_ids", None),
-                deps=deps,
+            perception = (
+                await perceive_media_nodes_for_agent(
+                    db=deps.db,
+                    nodes=done_nodes,
+                    models=deps.models,
+                    storage=deps.storage,
+                    agent_model_spec=deps.agent_model,
+                    requester_user_id=deps.requester_user_id,
+                    aliases=deps.aliases,
+                    spatial_annotations=deps.spatial_annotations,
+                    character_cards=getattr(deps, "character_cards", None),
+                    explicit_character_ids=getattr(deps, "explicit_character_ids", None),
+                    question=_build_generation_critique_question(
+                        goal=deps.latest_user_text or deps.goal,
+                        done_nodes=done_nodes,
+                        aliases=deps.aliases,
+                        character_cards=deps.character_cards,
+                        explicit_character_ids=deps.explicit_character_ids,
+                    ),
+                    deps=deps,
+                )
+                if done_nodes
+                else PerceptionBundle()
             )
+            received, notes = record_evidence(deps, done_nodes, perception)
+            lines.extend(notes)
             await emit_step(
                 deps,
                 tool="await_generations",
-                summary=f"生成已完成（{len(done_nodes)}/{len(rows)} 项成功）",
+                summary=summary + (f" · 已取得 {len(received)}/{len(done_nodes)} 项审看依据" if done_nodes else ""),
                 node_ids=[r.target_node_id for r in rows if r.target_node_id],
                 tool_call_id=tc_id,
             )
@@ -3335,7 +3313,7 @@ async def await_generations(ctx: RunContext[AgentDeps]) -> Any:
 
                 await _persist_run_state(deps.run_id, deps, lease_epoch=_coerce_lease_epoch(deps))
             steer = await _drain_steers_suffix(deps)
-            txt = "所有生成任务已结束，结果如下：\n" + "\n".join(lines)
+            txt = f"{summary} · {cost_note(deps)}。按任务统计，派生文件另列。\n" + "\n".join(lines)
             if perception.context_block:
                 txt += "\n\n" + perception.context_block
             if steer:

@@ -214,6 +214,7 @@ export const useNotificationStore: UseBoundStore<StoreApi<NotificationStoreState
           void get().refreshNotifications();
 
           notifBag.activeStreamUnsub = listenForNotifications({
+            userId,
             current: () => notifBag.activeStreamGeneration === streamGen,
             state: get,
             refreshList: () => get().refreshNotifications(),

@@ -54,6 +54,7 @@ from app.agents.perception import (
     perception_progress,
     select_referenced_media_nodes,
 )
+from app.agents.result_review import active_rows, record_evidence, review_state, reviewed_targets
 from app.agents.tools.common import reset_loop_breaker
 from app.agents.tools.search_tools import web_search_guidance
 from app.agents.turn_intent import (
@@ -558,6 +559,7 @@ async def run_canvas_agent_session(
                     active_generation_task_ids=list(state.get("active_generation_task_ids") or []),
                     waiting_approval_task_ids=list(state.get("waiting_approval_task_ids") or []),
                     approval_plan_note=str(state.get("approval_plan_note") or ""),
+                    **review_state(state),
                     node_retry_counts=dict(state.get("node_retry_counts") or {}),
                     node_aesthetic_reroll_counts=dict(state.get("node_aesthetic_reroll_counts") or {}),
                     pending_spec_confirmation=bool(state.get("pending_spec_confirmation", False)),
@@ -836,6 +838,7 @@ async def run_canvas_agent_session(
                 if resume_reason in ("approval_replaced", "approval_rejected")
                 else str(state.get("approval_plan_note") or "")
             ),
+            **review_state(state),
             node_retry_counts=dict(state.get("node_retry_counts") or {}),
             node_aesthetic_reroll_counts=dict(state.get("node_aesthetic_reroll_counts") or {}),
             pending_spec_confirmation=bool(state.get("pending_spec_confirmation", False)),
@@ -1142,9 +1145,12 @@ async def run_canvas_agent_session(
             style_wake_mode=bb_style_wake_mode,
         )
         deps.aliases = aliases
+        if deps.assigned_comment_ids:
+            from app.agents.comment_review import capture_assignments
+
+            capture_assignments(deps, canvas_settings.get("comments") or [], existing_nodes)
 
         turn_start_step_len = len(deps.steps)
-        perceived_node_ids_in_turn: set[str] = set()
         bg_terminal_at_start: set[str] = set()
 
         clean_effort_pref = (thinking_effort or "auto").strip().lower()
@@ -1222,7 +1228,6 @@ async def run_canvas_agent_session(
                     steer_anns_now=steer_anns_now,
                     steer_comment_ids_now=steer_comment_ids_now,
                     steer_txts=steer_txts,
-                    perceived_node_ids_in_turn=perceived_node_ids_in_turn,
                     perceive=_call_perceive_media_nodes,
                 )
                 user_prompt_input = review.user_prompt_input
@@ -1669,9 +1674,7 @@ async def run_canvas_agent_session(
                         explicit_character_ids=deps.explicit_character_ids,
                         deps=deps,
                     )
-                    for srn in steer_ref_nodes:
-                        if srn.id:
-                            perceived_node_ids_in_turn.add(srn.id)
+                    record_evidence(deps, steer_ref_nodes, steer_perception)
                     if steer_perception.context_block:
                         wake_parts.append(steer_perception.context_block)
                     steer_perc_imgs = list(steer_perception.binary_images or [])
@@ -2719,23 +2722,11 @@ async def run_canvas_agent_session(
                     if should_resume_review(
                         resume_reason, deps.active_generation_task_ids, deps.promised_review_task_ids
                     ):
-                        bg_probe_rows = list(
-                            (
-                                await db.scalars(
-                                    select(TaskItem)
-                                    .where(TaskItem.id.in_(deps.active_generation_task_ids))
-                                    .execution_options(populate_existing=True)
-                                )
-                            ).all()
-                        )
-                        has_active_bg_tasks = any(
-                            r.status in ("pending", "ready", "running")
-                            or (
-                                r.status == "completed"
-                                and (not r.target_node_id or r.target_node_id not in perceived_node_ids_in_turn)
-                            )
-                            or (r.status == "failed" and r.id not in bg_terminal_at_start)
-                            for r in bg_probe_rows
+                        from app.orchestration.session_policy import needs_generation_review
+
+                        bg_probe_rows = await active_rows(deps)
+                        has_active_bg_tasks = needs_generation_review(
+                            bg_probe_rows, await reviewed_targets(deps, bg_probe_rows), bg_terminal_at_start
                         )
                     if has_active_bg_tasks:
                         eval_trace_override_msgs = probe_trace_msgs
@@ -3193,8 +3184,6 @@ async def run_canvas_agent_session(
         await plan_wait(
             deps,
             resume_reason=resume_reason,
-            perceived_node_ids_in_turn=perceived_node_ids_in_turn,
-            turn_start_step_len=turn_start_step_len,
             bg_terminal_at_start=bg_terminal_at_start,
         )
         reason = deps.suspend_reason

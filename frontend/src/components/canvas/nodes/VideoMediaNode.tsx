@@ -1,3 +1,4 @@
+import { markPreviewInView } from '@/lib/generationTiming';
 import { needsMediaInsets } from '@/lib/flowGeometry';
 import { FrameFormat } from '../FrameCandidates';
 import { pixelSize, mediaSeconds, staleTimelineNotice } from '@/lib/mediaFacts';
@@ -2487,6 +2488,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                   decoding="async"
                   draggable={false}
                   onLoad={(e) => {
+                    markPreviewInView(id, data.output?.active_version, e.currentTarget, 'poster-in-view');
                     const nw = e.currentTarget.naturalWidth;
                     const nh = e.currentTarget.naturalHeight;
                     if (nw > 0 && nh > 0) {

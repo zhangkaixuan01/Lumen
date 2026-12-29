@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 from collections import defaultdict
 from collections.abc import Sequence
 from typing import Any
@@ -11,18 +9,13 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.media_receipt import content_key
+from app.core.media_receipt import receipt_digest as _digest
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
 from app.models.folder import CanvasFolder
 from app.models.task import AgentRun, TaskItem
 from app.orchestration.input_references import _is_derived_provenance_edge
 from app.orchestration.upstream_text import context_line
-
-
-def _digest(data: Any) -> str:
-    return hashlib.sha256(
-        json.dumps(data, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
-    ).hexdigest()
-
 
 _MEDIA_PARAMS = (
     "first_frame_url",
@@ -44,27 +37,6 @@ _MEDIA_PARAMS = (
 
 def media_parameters(params: dict[str, Any]) -> dict[str, Any]:
     return {key: params[key] for key in _MEDIA_PARAMS if params.get(key)}
-
-
-def content_key(n: CanvasNode) -> str:
-    out = n.output or {}
-    return _digest(
-        [
-            n.id,
-            n.node_type,
-            out.get("active_version") or n.version,
-            out.get("active_version_id"),
-            out.get("object_key"),
-            out.get("url"),
-            out.get("asset_id"),
-            out.get("first_frame_url"),
-            out.get("text"),
-            out.get("transcript"),
-            out.get("duration"),
-            out.get("last_frame_url"),
-            (n.config or {}).get("timeline_spec"),
-        ]
-    )
 
 
 def dispatch_key(task: TaskItem, node: CanvasNode) -> str:

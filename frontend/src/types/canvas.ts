@@ -720,7 +720,21 @@ export interface CreativeSpecQuestion {
   options: CreativeSpecOption[];
 }
 
+export interface DeliveryReceipt {
+  preview_checksum?: number;
+  version: number;
+  version_id: string | null;
+  content: string;
+  origin: 'existing' | 'generated' | 'edited';
+  evidence: string;
+  draft: number | null;
+  rendered: number | null;
+}
+
 export interface AgentClientAction {
+  runId?: string;
+  receipts?: Record<string, DeliveryReceipt>;
+  unavailable?: string[];
   action:
     | 'download_zip'
     | 'open_preview'

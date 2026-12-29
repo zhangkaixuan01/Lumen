@@ -16,7 +16,7 @@ import uuid
 import zipfile
 from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import quote, urljoin
 from weakref import WeakValueDictionary
 
@@ -31,6 +31,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from app.api.deps import get_accessible_node, has_canvas_access
 from app.core.config import get_settings
 from app.core.database import get_db, release_readonly_tx
+from app.core.media_receipt import content_key, output_problem
 from app.core.media_versions import video_resolution_label
 from app.core.redis import get_redis
 from app.core.security import create_scoped_token, decode_scoped_token, get_current_user
@@ -808,6 +809,7 @@ class BatchZipItem(BaseModel):
 
 
 class BatchZipRequest(BaseModel):
+    node_receipts: dict[str, str] | None = Field(default=None, max_length=50)
     node_ids: list[str] = Field(default_factory=list, max_length=50)
     asset_ids: list[str] = Field(default_factory=list, max_length=50)
     items: list[BatchZipItem] = Field(default_factory=list, max_length=50)
@@ -2018,12 +2020,24 @@ async def download_asset_proxy(
     node_id: str | None = Query(default=None, max_length=128),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    node_receipt: Annotated[str | None, Query(max_length=64)] = None,
 ) -> Response:
     """Authorized same-origin attachment proxy streaming internal storage or SSRF-safe media bytes."""
     clean_asset_id = (asset_id or "").strip() or None
     clean_url = (url or "").strip() or None
     clean_canvas_id = (canvas_id or "").strip() or None
     clean_node_id = (node_id or "").strip() or None
+    if node_receipt is not None:
+        if not clean_node_id or clean_asset_id or clean_url:
+            raise HTTPException(status_code=400, detail="请按交付记录选择节点")
+        node = await db.get(CanvasNode, clean_node_id, populate_existing=True)
+        canvas = await db.get(Canvas, node.canvas_id) if node else None
+        if not node or not canvas or not await has_canvas_access(db, canvas, current_user.id):
+            raise HTTPException(status_code=409, detail="交付内容已不可用，请重新核对")
+        if content_key(node) != node_receipt or output_problem(node):
+            raise HTTPException(status_code=409, detail="交付版本已变更，请重新核对后下载")
+        clean_canvas_id = node.canvas_id
+        clean_url = str((node.output or {}).get("url") or "").strip()
     if not clean_asset_id and not clean_url:
         raise HTTPException(status_code=400, detail="请提供 url 或 asset_id")
 
@@ -2376,18 +2390,38 @@ async def batch_download_zip(
     canvas_cache: dict[str, Canvas | None] = {}
     accessible_tids = await get_user_team_ids(db, current_user.id)
 
+    receipts = payload.node_receipts
+    if receipts is not None and (
+        not receipts or set(receipts) != set(payload.node_ids) or payload.asset_ids or payload.items
+    ):
+        raise HTTPException(status_code=400, detail="交付清单与所选文件不一致")
     if payload.node_ids:
-        nodes = (await db.scalars(select(CanvasNode).where(CanvasNode.id.in_(payload.node_ids)))).all()
+        nodes = (
+            await db.scalars(
+                select(CanvasNode).where(CanvasNode.id.in_(payload.node_ids)).execution_options(populate_existing=True)
+            )
+        ).all()
+        if receipts is not None:
+            if len(nodes) != len(receipts):
+                raise HTTPException(status_code=409, detail="交付内容有变动，请重新核对")
         for nd in nodes:
             if nd.canvas_id not in canvas_cache:
                 canvas_cache[nd.canvas_id] = await db.get(Canvas, nd.canvas_id)
             cvs = canvas_cache[nd.canvas_id]
             if not await has_canvas_access(db, cvs, current_user.id):
+                if receipts is not None:
+                    raise HTTPException(status_code=409, detail="交付内容已不可用，请重新核对")
                 continue
+            if receipts is not None:
+                if content_key(nd) != receipts[nd.id] or output_problem(nd):
+                    raise HTTPException(status_code=409, detail="交付版本已变更，请重新核对后下载")
             out = nd.output or {}
             url = str(out.get("url") or "") or None
             obj_key = str(out.get("object_key") or "") or None
             txt = str(out.get("text") or "") or None
+            if receipts is not None and nd.node_type == "text":
+                # A text edit can retain the original attachment. Deliver the selected body.
+                url = obj_key = None
             if url or obj_key or txt:
                 raw_targets.append((url, nd.title or nd.id, txt, nd.canvas_id, obj_key))
 
@@ -2459,6 +2493,8 @@ async def batch_download_zip(
                             allow_unauthenticated_same_canvas=False,
                         )
                     target_preauth = preauth_by_target[auth_key]
+                if receipts is not None and not target_preauth:
+                    raise HTTPException(status_code=409, detail="交付文件已不可用，请重新核对")
         targets_with_auth.append((url, name, txt, src_canvas_id, obj_key, target_preauth))
 
     await release_readonly_tx(db)
@@ -2475,7 +2511,7 @@ async def batch_download_zip(
                 dedup_token = (
                     extract_storage_object_key(url or "", object_key=obj_key, storage=storage) or url or obj_key or ""
                 )
-                if dedup_token and dedup_token in seen_urls:
+                if receipts is None and dedup_token and dedup_token in seen_urls:
                     continue
                 if dedup_token:
                     seen_urls.add(dedup_token)
@@ -2496,6 +2532,8 @@ async def batch_download_zip(
                     zf.writestr(arcname, file_bytes)
                     written += 1
                     continue
+                if receipts is not None:
+                    raise HTTPException(status_code=409, detail="部分交付文件无法读取，未打包，请重新核对")
             if txt:
                 txt_bytes = txt.encode("utf-8")
                 total_uncompressed_bytes += len(txt_bytes)
@@ -2505,6 +2543,8 @@ async def batch_download_zip(
                 zf.writestr(arcname, txt_bytes)
                 written += 1
 
+    if receipts is not None and written != len(receipts):
+        raise HTTPException(status_code=409, detail="交付清单不完整，请重新核对后下载")
     if written == 0:
         raise HTTPException(status_code=400, detail="未找到可打包下载的源文件")
 

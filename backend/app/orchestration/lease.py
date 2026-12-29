@@ -24,7 +24,7 @@ from app.core.database import release_readonly_tx
 from app.core.events import CanvasEvent
 from app.core.redis import delete_run_messages_checkpoint, save_run_messages_checkpoint
 from app.models.task import AgentRun
-from app.orchestration.generation_outcomes import generation_outcomes, outcome_labels
+from app.orchestration.generation_outcomes import generation_summary, outcome_labels
 from app.services.run_costs import refresh_run_cost
 
 if TYPE_CHECKING:
@@ -580,7 +580,7 @@ async def _persist_run_state(
     lease_lost: asyncio.Event | None = None,
     approval_gate: ApprovalGate | None = None,
     meter: PendingMeter | None = None,
-    make_reply: Callable[[AgentRun], Message | None] | None = None,
+    make_reply: Callable[[AgentRun, dict[str, int]], Message | None] | None = None,
     stage_followup: Callable[[AsyncSession, AgentRun], Awaitable[None]] | None = None,
     new_status: str | None = None,
     new_summary: str | None = None,
@@ -846,6 +846,9 @@ async def _persist_run_state(
                 tid for tid in getattr(deps, "promised_review_task_ids", ()) if tid in deps.active_generation_task_ids
             ]
             state["waiting_approval_task_ids"] = deps.waiting_approval_task_ids
+            state["failed_edit_instruction"] = deps.failed_edit_instruction
+            state["result_evidence"] = dict(deps.result_evidence)
+            state["comment_baselines"] = dict(deps.comment_baselines)
             state["node_retry_counts"] = deps.node_retry_counts
             state["node_aesthetic_reroll_counts"] = dict(getattr(deps, "node_aesthetic_reroll_counts", {}) or {})
             state["turn_audio_voice_dispatches"] = int(getattr(deps, "turn_audio_voice_dispatches", 0) or 0)
@@ -898,7 +901,7 @@ async def _persist_run_state(
                 state["turn_intent"] = {**prev_ti_dict, **mid_guard_ti}
             state["heartbeat_at"] = datetime.now(UTC).isoformat()
             if make_reply is not None:
-                state["generation_outcomes"] = await generation_outcomes(sdb, run_id)
+                state["generation_outcomes"], completed = await generation_summary(sdb, run_id)
 
             fresh.state = state
             if new_status is not None:
@@ -909,7 +912,7 @@ async def _persist_run_state(
             # Only construct a reply from merged confirmations, changeset and cost.
             # Its FK and the state change must succeed in a single commit.
             if make_reply is not None:
-                reply = make_reply(fresh)
+                reply = make_reply(fresh, completed)
                 if reply is not None:
                     if meter is not None:
                         await meter.stage(sdb, fresh.canvas_id, reply.thread_id)

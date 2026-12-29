@@ -41,16 +41,10 @@ def should_lower_effort(returns: Iterable[Any]) -> bool:
 def needs_generation_review(
     bg_rows: Sequence[TaskView],
     perceived: Iterable[str],
-    steps: Sequence[dict[str, Any]],
     bg_terminal_at_start: set[str],
 ) -> bool:
     has_in_flight = any(r.status in ("pending", "ready", "running") for r in bg_rows)
     inspected_in_turn = set(perceived)
-    for st_item in steps:
-        if st_item.get("tool") in ("inspect", "perceive"):
-            for nid_s in list(st_item.get("node_ids") or []):
-                if nid_s:
-                    inspected_in_turn.add(str(nid_s))
     has_unperceived_completed = any(
         r.status == "completed" and (not r.target_node_id or r.target_node_id not in inspected_in_turn) for r in bg_rows
     )

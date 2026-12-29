@@ -515,6 +515,7 @@ async def test_generation_done_wake_notice_state_persistence_and_new_turn_reset(
                 target_node_id=aud_done.id,
                 status="completed",
                 result_payload={
+                    "output": aud_done.output,
                     "model_spec": "dashscope:cosyvoice-v3-flash",
                     "user_overrode_model": "dashscope:cosyvoice-v3-flash",
                     "previous_model_spec": "volcengine:doubao-seed-audio-1-5-261128",
@@ -910,6 +911,8 @@ async def test_browser_pre_mutated_node_and_task_models_none_override_lock_prici
                 "model_id": "deepseek:deepseek-tts",
             }
             t_card.status = "completed"
+            t_browser.result_payload = {**t_browser.result_payload, "output": nd_browser.output}
+            t_card.result_payload = {**t_card.result_payload, "output": nd_card_edit.output}
             run.status = "running"
             await db.commit()
 
@@ -1592,6 +1595,7 @@ async def test_generation_done_wake_message_anti_redundant_inspect_guidance(
         if attach_perception:
             return SimpleNamespace(
                 context_block="[多模态审片报告：画面关键帧清晰、原生音画同步、台词逐句匹配]",
+                reference_status={"nod_vid_dedup": "已取得音画解析"},
                 binary_images=[],
             )
         return SimpleNamespace(context_block="", binary_images=[])
@@ -1610,9 +1614,7 @@ async def test_generation_done_wake_message_anti_redundant_inspect_guidance(
     models = get_registry_for_credentials(deepseek_api_key="sk-test", ark_api_key="ark-test")
 
     expected_anti_inspect_notice = (
-        "【本轮生成任务已完成，仅根据实际提供的画面、音频或识别结果反馈，缺失的信息注明未知；"
-        "已有信息足以核对时请直接推进下一步，"
-        "不要对同一证据重复调用 inspect(keyframes/video_audio)】"
+        "已有信息足以核对时请直接推进下一步，不要对同一证据重复调用 inspect(keyframes/video_audio)。"
     )
 
     try:
@@ -1638,7 +1640,7 @@ async def test_generation_done_wake_message_anti_redundant_inspect_guidance(
                 assigned_agent="video_agent",
                 target_node_id=vid_done.id,
                 status="completed",
-                result_payload={"model_spec": "volcengine:doubao-seedance-2-5-260128"},
+                result_payload={"model_spec": "volcengine:doubao-seedance-2-5-260128", "output": vid_done.output},
             )
             prior_msgs = ModelMessagesTypeAdapter.dump_json(
                 [
@@ -1693,6 +1695,7 @@ async def test_generation_done_wake_message_anti_redundant_inspect_guidance(
             )
             assert res2["status"] == "completed"
             assert expected_anti_inspect_notice not in seen_wake_prompts[-1]
-            assert "【本轮生成任务已完成（当前花费约" in seen_wake_prompts[-1]
+            assert "尚未取得可核实的媒体内容" in seen_wake_prompts[-1]
+            assert "生成任务 1/1 项成功" in seen_wake_prompts[-1]
     finally:
         await engine.dispose()

@@ -70,6 +70,8 @@ import { LAYERS } from '@/lib/layers';
 import {
   resolveEffectiveGenerationMode
 } from '@/lib/generationModeSync';
+import { downloadReceipts } from '@/lib/delivery';
+import { markGeneration } from '@/lib/generationTiming';
 import { composerFactsKey } from '@/lib/mediaFacts';
 import {
   findNonOverlappingPosition,
@@ -1923,7 +1925,9 @@ export function MainChatDrawer({
       if (downloadingActionKey) return;
       setDownloadingActionKey(key);
       try {
-        await downloadBatchZipApi({ node_ids: act.nodeIds ?? [] });
+        const ids = act.nodeIds ?? [];
+        await downloadBatchZipApi({ node_ids: ids, node_receipts: downloadReceipts(act, ids) });
+        markGeneration('download', act.runId);
         showToast('已开始打包下载素材', 'success');
       } catch (err) {
         showToast(err instanceof Error ? err.message : '打包下载失败', 'warning');

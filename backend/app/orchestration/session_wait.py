@@ -59,7 +59,7 @@ class SessionWait:
         gate = ApprovalGate(self.run.id) if self.deps.active_generation_task_ids else None
         self.deps.suspend_reason = status
 
-        def make_interim(locked: AgentRun) -> Message | None:
+        def make_interim(locked: AgentRun, _completed: dict[str, int]) -> Message | None:
             if locked.status != "waiting_generation" or reply is None or locked.thread_id != reply.thread_id:
                 return None
             # Only consume the partial reply if the final quote allows the generation wait.

@@ -106,6 +106,23 @@ def _can_replay_generation(
     return False
 
 
+def _submission_uncertain(attempt: GenerationAttempt, exc: Exception, *, resume_id: str | None, terminal: bool) -> bool:
+    if terminal:
+        return False
+    if (
+        resume_id
+        or attempt.received
+        or isinstance(exc, VendorPollingTimeoutError)
+        or isinstance(exc.__cause__, VendorPollingTimeoutError)
+    ):
+        return True
+    return (
+        attempt.started
+        and _is_transient_generation_error(exc)
+        and not _can_replay_generation(attempt, exc, resume_id=None, terminal=False)
+    )
+
+
 def _is_transient_generation_error(exc: Exception) -> bool:
     """Detect transient cloud/network/storage failures safe for ARQ in-place retry."""
     if isinstance(exc, VideoQuoteChangedError):
@@ -1893,10 +1910,17 @@ async def execute_generation_task(
             fresh_node_done = await db.scalar(
                 select(CanvasNode).where(CanvasNode.id == node_id_str).execution_options(populate_existing=True)
             )
-            from app.orchestration.generation_contract import content_key
+            from app.core.media_receipt import content_key, derived_ids
 
             if fresh_node_done is not None:
                 task_pl_after["completed_content_key"] = content_key(fresh_node_done)
+            if children := derived_ids(output):
+                derived = await db.scalars(
+                    select(CanvasNode)
+                    .where(CanvasNode.canvas_id == task.canvas_id, CanvasNode.id.in_(children))
+                    .execution_options(populate_existing=True)
+                )
+                task_pl_after["derived_content_keys"] = {n.id: content_key(n) for n in derived}
             task.status = "completed"
             task.progress = 100
             task.result_payload = {
@@ -2381,6 +2405,9 @@ async def execute_generation_task(
             is_graceful_land = bool((task.result_payload or {}).get("stop_after_land"))
             task.status = "failed"
             task.error_message = str(exc)
+            if _submission_uncertain(attempt, exc, resume_id=saved_ptid, terminal=is_vendor_task_terminal):
+                payload["submission_uncertain"] = True
+                task.result_payload = {**db_pl, "submission_uncertain": True}
             with db.no_autoflush:
                 node_fresh = await db.scalar(
                     select(CanvasNode).where(CanvasNode.id == node_id_str).execution_options(populate_existing=True)

@@ -6,7 +6,6 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.aliases import AliasRegistry
@@ -19,10 +18,22 @@ from app.agents.context import (
     _format_pending_assigned_comments_reminder,
 )
 from app.agents.deps import AgentDeps
+from app.agents.execution_scope import current_scope
+from app.agents.perception import PerceptionBundle
+from app.agents.result_review import (
+    active_rows,
+    batch_summary,
+    cost_note,
+    matches_receipt,
+    record_evidence,
+    review_nodes,
+)
 from app.agents.turn_intent import (
     TurnIntent,
     build_turn_intent_hint,
 )
+from app.core.media_receipt import content_key, derived_ids, output_problem
+from app.core.media_versions import effective_version
 from app.models.canvas import CanvasNode
 from app.models.task import AgentRun, TaskItem
 from app.orchestration.generation_outcomes import skipped_in_batch
@@ -110,28 +121,11 @@ def _build_generation_critique_question(
 
 
 async def _summarize_completed_generations(
-    db: AsyncSession,
     deps: AgentDeps,
-    existing_nodes: list[CanvasNode],
     t_rows: list[TaskItem],
 ) -> tuple[list[CanvasNode], list[str]]:
     """Build the wake-up report from fresh task results, including nodes absent from the initial graph."""
-    wake_nodes_by_id: dict[str, CanvasNode] = {n.id: n for n in existing_nodes}
-    missing_wake_nids = list(
-        dict.fromkeys(
-            str(tr.target_node_id)
-            for tr in t_rows
-            if tr.target_node_id and str(tr.target_node_id) not in wake_nodes_by_id
-        )
-    )
-    if missing_wake_nids:
-        missing_wake_rows = (
-            await db.scalars(
-                select(CanvasNode).where(CanvasNode.id.in_(missing_wake_nids)).execution_options(populate_existing=True)
-            )
-        ).all()
-        for m_nd in missing_wake_rows:
-            wake_nodes_by_id[m_nd.id] = m_nd
+    wake_nodes_by_id = await review_nodes(deps, t_rows)
     done_nodes: list[CanvasNode] = []
     rep_lines: list[str] = []
     for tr in t_rows:
@@ -271,12 +265,38 @@ async def _summarize_completed_generations(
                 )
             else:
                 policy_note = ""
+            from app.agents.rework import stop_on_failure
+
+            if tr_pl.get("submission_uncertain"):
+                policy_note = "供应商受理或结算待核实，请先核查原任务，禁止重发。"
+            elif cnt >= 2 or stop_on_failure(deps.latest_user_text or deps.goal):
+                policy_note = "请停止返工，说明原因和保留版本。"
             rep_lines.append(
                 f"- [失败] {al}「{tr.title}」: {tr.error_message or '未知错误'}{ov_notice}{cap_note}{policy_note}"
             )
-        elif tr.status == "completed" and nd is not None:
-            done_nodes.append(nd)
+        elif tr.status == "completed":
+            if nd is None or not matches_receipt(nd, tr) or output_problem(nd):
+                rep_lines.append(
+                    f"- [任务已返回] {al}「{tr.title}」当前内容已变更、不可用或缺少回执，不计本次成果。{ov_notice}"
+                )
+                continue
+            if all(d.id != nd.id for d in done_nodes):
+                done_nodes.append(nd)
+            version = effective_version(nd.output or {}, nd.version)
             nd_out = dict(nd.output or {})
+            landed = tr_pl.get("output") or {}
+            keys = tr_pl.get("derived_content_keys") or {}
+            valid_derived = {
+                nid: child
+                for nid in derived_ids(landed)
+                if (child := wake_nodes_by_id.get(nid)) is not None
+                and keys.get(nid) == content_key(child)
+                and not output_problem(child)
+            }
+            if missing := len(derived_ids(landed)) - len(valid_derived):
+                rep_lines.append(f"- {al} 有 {missing} 项派生结果不可用或版本待核对，不计本次成果。")
+            for field in ("spawned_subtitle_node_id", "spawned_audio_derived_node_ids", "spawned_layer_node_ids"):
+                nd_out[field] = landed.get(field) if isinstance(landed, dict) else None
             edit = nd_out.get("image_revision")
             if isinstance(edit, dict) and nd.node_type == "image":
                 diff = edit.get("difference") or {}
@@ -300,12 +320,10 @@ async def _summarize_completed_generations(
             if nd_model_used:
                 meta_bits_gd.append(f"模型 {nd_model_used}")
             if nd.node_type == "audio":
-                if nd_out.get("duration") is not None:
-                    meta_bits_gd.append(f"实测时长 {float(nd_out['duration']):.2f}s")
+                if isinstance(nd_out.get("duration"), (int, float)):
+                    meta_bits_gd.append(f"实测时长 {nd_out['duration']:.2f}s")
                 sub_nid = str(nd_out.get("spawned_subtitle_node_id") or "").strip()
-                sub_nd = next((en for en in existing_nodes if en.id == sub_nid), None) if sub_nid else None
-                if sub_nd is None and sub_nid:
-                    sub_nd = await db.get(CanvasNode, sub_nid)
+                sub_nd = valid_derived.get(sub_nid)
                 if sub_nd is not None:
                     sub_al = deps.aliases.register_node(sub_nd)
                     meta_bits_gd.append(f"自动字幕节点 {sub_al}「{sub_nd.title}」")
@@ -315,9 +333,7 @@ async def _summarize_completed_generations(
                         dnid_s = str(raw_dnid or "").strip()
                         if not dnid_s:
                             continue
-                        d_nd = next((en for en in existing_nodes if en.id == dnid_s), None)
-                        if d_nd is None:
-                            d_nd = await db.get(CanvasNode, dnid_s)
+                        d_nd = valid_derived.get(dnid_s)
                         if d_nd is not None:
                             d_al = deps.aliases.register_node(d_nd)
                             derived_labels.append(f"{d_al}「{d_nd.title}」")
@@ -334,6 +350,8 @@ async def _summarize_completed_generations(
                     meta_bits_gd.append(f"{nd_out['duration']}s")
                 if nd_out.get("is_draft"):
                     meta_bits_gd.append("draft")
+                    if draft_id := str(nd_out.get("vendor_task_id") or "").strip():
+                        meta_bits_gd.append(f"draft_task_id={draft_id}（仅供内部升清，勿展示）")
                 elif nd_out.get("resolution"):
                     meta_bits_gd.append(str(nd_out["resolution"]))
                 if nd_out.get("seed") is not None:
@@ -344,9 +362,7 @@ async def _summarize_completed_generations(
                     lnid_s = str(raw_lnid or "").strip()
                     if not lnid_s:
                         continue
-                    l_nd = next((en for en in existing_nodes if en.id == lnid_s), None)
-                    if l_nd is None:
-                        l_nd = await db.get(CanvasNode, lnid_s)
+                    l_nd = valid_derived.get(lnid_s)
                     if l_nd is not None:
                         l_al = deps.aliases.register_node(l_nd)
                         spawned_labels.append(f"{l_al}「{l_nd.title}」")
@@ -354,8 +370,11 @@ async def _summarize_completed_generations(
                             done_nodes.append(l_nd)
                 if spawned_labels:
                     meta_bits_gd.append(f"已派生子节点: {'、'.join(spawned_labels)}")
-            rep_lines.append(f"- [已完成 v{nd.version}] {al}「{nd.title}」({' · '.join(meta_bits_gd)}){ov_notice}")
+            rep_lines.append(f"- [已完成 v{version}] {al}「{nd.title}」({' · '.join(meta_bits_gd)}){ov_notice}")
         else:
+            if tr.status == "cancelled" and tr_pl.get("approval_skipped"):
+                rep_lines.append(f"- [已跳过] {al}「{tr.title}」未执行，不可自动重发。")
+                continue
             err_bit = f": {tr.error_message}" if tr.error_message else ""
             rep_lines.append(f"- [{tr.status}] {al}「{tr.title}」{err_bit}")
     return done_nodes, rep_lines
@@ -392,26 +411,22 @@ async def review_completed_generations(
     steer_anns_now: list[dict[str, Any]],
     steer_comment_ids_now: list[str],
     steer_txts: list[str],
-    perceived_node_ids_in_turn: set[str],
     perceive: Callable[..., Awaitable[Any]],
 ) -> GenerationReview:
     wake_parts: list[str] = []
     turn_intent: TurnIntent | None = None
-    t_rows = list(
-        (
-            await db.scalars(
-                select(TaskItem)
-                .where(TaskItem.id.in_(deps.active_generation_task_ids or ["__none__"]))
-                .order_by(TaskItem.created_at.asc())
-                .execution_options(populate_existing=True)
-            )
-        ).all()
+    t_rows = await active_rows(deps)
+    done_nodes, rep_lines = await _summarize_completed_generations(deps, t_rows)
+    task_summary = batch_summary(deps, t_rows)
+    all_gen_succeeded = (
+        bool(t_rows)
+        and len(t_rows) == len(set(deps.active_generation_task_ids))
+        and all(tr.status == "completed" and any(d.id == tr.target_node_id for d in done_nodes) for tr in t_rows)
     )
-    done_nodes, rep_lines = await _summarize_completed_generations(db, deps, existing_nodes, t_rows)
-    all_gen_succeeded = bool(t_rows) and all(tr.status == "completed" for tr in t_rows)
     skip_note = await skipped_in_batch(db, run.id, [t.id for t in t_rows])
     if skip_note:
         rep_lines.append(skip_note)
+        all_gen_succeeded = False
     turn_has_spatial_annotations = bool(deps.spatial_annotations or steer_anns_now)
     deps.active_generation_task_ids = []
     steer_note_lines, _, steer_trans_gd = _format_queued_steers_notes(
@@ -433,9 +448,10 @@ async def review_completed_generations(
                 effective_gd_char_ids.append(mc_id)
             if mc_id and mc_id not in deps.explicit_character_ids:
                 deps.explicit_character_ids.append(mc_id)
+    excluded = current_scope(deps).excluded
     perceive_gd = [
         *done_nodes,
-        *[tn for tn in steer_trans_gd if all(d.id != tn.id for d in done_nodes)],
+        *[tn for tn in steer_trans_gd if tn.id not in excluded and all(d.id != tn.id for d in done_nodes)],
     ]
     critique_question = (
         _build_generation_critique_question(
@@ -472,49 +488,46 @@ async def review_completed_generations(
             step_id=perc_step_id,
         )
 
-    perception = await perceive(
-        db=db,
-        nodes=perceive_gd,
-        models=models,
-        storage=storage,
-        agent_model_spec=agent_model,
-        requester_user_id=req_uid,
-        aliases=deps.aliases,
-        spatial_annotations=deps.spatial_annotations,
-        character_cards=merged_char_cards,
-        explicit_character_ids=effective_gd_char_ids,
-        question=critique_question,
-        deps=deps,
-        on_item_done=_on_gd_perc_item_done if perc_step_id is not None else None,
+    perception = (
+        await perceive(
+            db=db,
+            nodes=perceive_gd,
+            models=models,
+            storage=storage,
+            agent_model_spec=agent_model,
+            requester_user_id=req_uid,
+            aliases=deps.aliases,
+            spatial_annotations=deps.spatial_annotations,
+            character_cards=merged_char_cards,
+            explicit_character_ids=effective_gd_char_ids,
+            question=critique_question,
+            deps=deps,
+            on_item_done=_on_gd_perc_item_done if perc_step_id is not None else None,
+        )
+        if perceive_gd
+        else PerceptionBundle()
     )
+    received, notes = record_evidence(deps, perceive_gd, perception)
+    rep_lines.extend(notes)
+    covered = sum(d.id in received for d in done_nodes)
     if perc_step_id is not None:
         await _emit_step(
             deps,
             tool="perceive",
-            summary=f"已审看 {len(done_nodes)} 项生成结果",
+            summary=f"{task_summary} · 已取得 {covered}/{len(done_nodes)} 项审看依据",
             node_ids=[dn.id for dn in done_nodes],
             status="done",
             step_id=perc_step_id,
         )
-    has_media_context = bool(perception.binary_images or perception.context_block)
-    if has_media_context:
-        for _pgn in perceive_gd:
-            if _pgn.id:
-                perceived_node_ids_in_turn.add(_pgn.id)
+    has_media_context = bool(received)
     wake_parts.append(blackboard_str)
-    gd_wake_header = (
-        "【本轮生成任务已完成，仅根据实际提供的画面、音频或识别结果反馈，缺失的信息注明未知；"
-        "已有信息足以核对时请直接推进下一步，"
-        "不要对同一证据重复调用 inspect(keyframes/video_audio)】"
-        f"（当前花费约 ¥{deps.cost.displayed_spend}，含本轮其他调用）"
-        if has_media_context
-        else f"【本轮生成任务已完成（当前花费约 ¥{deps.cost.displayed_spend}，含本轮其他调用），请审片或推进后续步骤】"
-    )
+    gd_wake_header = f"【{task_summary} · {cost_note(deps)}】只按任务数统计成功，派生文件另列。"
     if not all_gen_succeeded:
-        gd_wake_header = (
-            "【本批任务已返回，含未成功项】仅按下列逐项状态总结，失败与取消不计作成果。"
-            "没有新产出时明确告知，勿将旧版本当作本次结果。"
-        )
+        gd_wake_header += "含未成功或待核对项，失败、跳过、取消和旧版不计作本次成果。"
+    if covered:
+        gd_wake_header += "已有信息足以核对时请直接推进下一步，不要对同一证据重复调用 inspect(keyframes/video_audio)。"
+    elif done_nodes:
+        gd_wake_header += "尚未取得可核实的媒体内容，不能称为已审看。"
     wake_parts.append(f"{gd_wake_header}\n" + "\n".join(rep_lines))
     if perception.context_block:
         wake_parts.append(perception.context_block)

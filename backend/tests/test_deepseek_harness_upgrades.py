@@ -728,8 +728,12 @@ async def test_rich_ui_action_multi_query_search_steer_wakeup_and_recall(tmp_pat
             cvs = Canvas(title="未命名画布")
             db.add(cvs)
             await db.flush()
-            hero1 = CanvasNode(canvas_id=cvs.id, node_type="image", title="主视觉海报", status="done")
-            hero2 = CanvasNode(canvas_id=cvs.id, node_type="video", title="成片预告", status="done")
+            hero1 = CanvasNode(
+                canvas_id=cvs.id, node_type="image", title="主视觉海报", status="done", output={"url": "cover.png"}
+            )
+            hero2 = CanvasNode(
+                canvas_id=cvs.id, node_type="video", title="成片预告", status="done", output={"url": "film.mp4"}
+            )
             db.add_all([hero1, hero2])
             await db.commit()
 
@@ -775,7 +779,7 @@ async def test_rich_ui_action_multi_query_search_steer_wakeup_and_recall(tmp_pat
                 kind="present_deliverables",
                 targets=[aliases.alias_of(hero1.id), aliases.alias_of(hero2.id)],
             )
-            assert "最终成片交付卡片" in deliv_out
+            assert "作品交付卡片" in deliv_out
             assert any(
                 a["action"] == "present_deliverables" and a["node_ids"] == [hero1.id, hero2.id]
                 for a in deps.client_actions

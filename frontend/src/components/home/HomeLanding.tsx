@@ -222,6 +222,22 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
   const [phase, setPhase] = useState<'typing' | 'holding' | 'deleting' | 'pausing'>('typing');
 
   const promptInputRef = useRef<HTMLTextAreaElement | null>(null);
+  // Position the caret with the committed text. Waiting for the next animation
+  // frame can erase a user's subsequent selection or move focus out of setup.
+  const pendingCaret = useRef<{ text: string; offset: number } | null>(null);
+  const insertPrompt = useCallback((text: string, offset = text.length) => {
+    pendingCaret.current = { text, offset };
+    setPrompt(text);
+  }, []);
+  useLayoutEffect(() => {
+    const caret = pendingCaret.current;
+    pendingCaret.current = null;
+    const el = promptInputRef.current;
+    if (!caret || !el || el.value !== caret.text) return;
+    el.focus();
+    el.setSelectionRange(caret.offset, caret.offset);
+  }, [prompt]);
+
   const styleMenuRef = useRef<StyleMentionMenuHandle | null>(null);
   const styleMenuWrapRef = useRef<HTMLDivElement | null>(null);
   const homeUploadInputRef = useRef<HTMLInputElement | null>(null);
@@ -591,15 +607,8 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
       });
       if (hashMatch) {
         const spliced = spliceHashStyleQuery(prompt, hashMatch);
-        setPrompt(spliced.nextText);
+        insertPrompt(spliced.nextText, spliced.nextCaret);
         setHashMatch(null);
-        requestAnimationFrame(() => {
-          const el = promptInputRef.current;
-          if (el) {
-            el.focus();
-            el.setSelectionRange(spliced.nextCaret, spliced.nextCaret);
-          }
-        });
       } else {
         setHashMatch(null);
         requestAnimationFrame(() => {
@@ -607,7 +616,7 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
         });
       }
     },
-    [hashMatch, locale, prompt],
+    [hashMatch, locale, prompt, insertPrompt],
   );
 
   const handleOpenHomeHashMenu = useCallback(() => {
@@ -620,30 +629,18 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
     const insertStr = `${needsSpace ? ' ' : ''}#`;
     const nextPrompt = `${before}${insertStr}${after}`;
     const nextCaret = before.length + insertStr.length;
-    setPrompt(nextPrompt);
+    insertPrompt(nextPrompt, nextCaret);
     setHashMatch(detectHashStyleAtCursor(nextPrompt, nextCaret));
-    requestAnimationFrame(() => {
-      el.focus();
-      el.setSelectionRange(nextCaret, nextCaret);
-    });
-  }, [prompt]);
+  }, [prompt, insertPrompt]);
 
   const adoptCurrentRotatingPrompt = useCallback(() => {
     if (rotatingPrompts.length === 0) return;
     const rawPhrase = rotatingPrompts[phraseIdx % rotatingPrompts.length] || '';
     const cleanPhrase = rawPhrase.replace(/(?:…|\.{2,})\s*$/, '').trim();
     if (!cleanPhrase) return;
-    setPrompt(cleanPhrase);
+    insertPrompt(cleanPhrase);
     setHashMatch(null);
-    requestAnimationFrame(() => {
-      const el = promptInputRef.current;
-      if (el) {
-        el.focus();
-        const len = cleanPhrase.length;
-        el.setSelectionRange(len, len);
-      }
-    });
-  }, [phraseIdx, rotatingPrompts]);
+  }, [phraseIdx, rotatingPrompts, insertPrompt]);
 
   const appendValidFiles = (incoming: File[], restoring = false) => {
     const valid: { file: File; modality: 'image' | 'video' | 'audio' }[] = [];
@@ -852,23 +849,12 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
   const handleSelectPreset = (presetPrompt: string) => {
     setHashMatch(null);
     if (prompt.trim() === presetPrompt.trim()) {
-      setPrompt('');
-      requestAnimationFrame(() => {
-        promptInputRef.current?.focus();
-      });
+      insertPrompt('');
       return;
     }
     const isExample = [...starters, ...t.home.presets].some(p => p.prompt === prompt.trim());
     const next = prompt.trim() && !isExample ? prompt.trimEnd() + '\n' + presetPrompt : presetPrompt;
-    setPrompt(next);
-    requestAnimationFrame(() => {
-      const el = promptInputRef.current;
-      if (el) {
-        el.focus();
-        const len = next.length;
-        el.setSelectionRange(len, len);
-      }
-    });
+    insertPrompt(next);
   };
 
   const renderPresetIcon = (presetId: string, active: boolean) => {

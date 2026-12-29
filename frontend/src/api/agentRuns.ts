@@ -1,3 +1,4 @@
+import { markGeneration } from '@/lib/generationTiming';
 import { getSessionGeneration } from '@/store/useNavigationStore';
 import {
   type AgentModelSpec,
@@ -309,6 +310,7 @@ export async function triggerReceptionRun(
   message_id?: string | null;
   status: string;
 }> {
+  const submitted = globalThis.performance?.now?.();
   const submissionSession = getSessionGeneration();
   await awaitPendingMcpToggles();
   if (submissionSession !== getSessionGeneration()) throw new Error('登录状态已变更，请刷新后重试');
@@ -344,7 +346,9 @@ export async function triggerReceptionRun(
     }),
   });
   if (!res.ok) throw new Error(await parseErrorMessage(res, '发送对话任务失败'));
-  return res.json();
+  const result = await res.json();
+  markGeneration('submit', result.run_id, undefined, undefined, submitted);
+  return result;
 }
 
 export async function stopReceptionRunApi(
@@ -439,6 +443,7 @@ export async function approveRunGenerationsApi(
       : {}),
   });
   if (!res.ok) throw new Error(await parseErrorMessage(res, '确认继续生成失败'));
+  markGeneration('approval-left', runId);
   return res.json();
 }
 
@@ -455,6 +460,7 @@ export async function rejectRunGenerationsApi(
     body: JSON.stringify({ expected_task_ids: expectedTaskIds }),
   });
   if (!res.ok) throw new Error(await parseErrorMessage(res, '跳过生成失败'));
+  markGeneration('approval-left', runId);
   const text = await res.text();
   if (!text) return { status: 'running', run_id: runId };
   try {

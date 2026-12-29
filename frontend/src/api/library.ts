@@ -473,13 +473,21 @@ function triggerBlobDownload(blob: Blob, filename: string): void {
 export async function downloadMediaFile(
   url: string,
   filename: string,
-  opts?: { assetId?: string; canvasId?: string; nodeId?: string },
+  opts?: { assetId?: string; canvasId?: string; nodeId?: string; nodeReceipt?: string },
 ): Promise<void> {
   const cleanUrl = (url || '').trim();
   if (!cleanUrl) {
     throw new Error('缺少可下载的文件地址');
   }
   const safeName = (filename || '').trim() || `lumen_download_${Date.now()}`;
+
+  if (opts?.nodeReceipt && opts.nodeId) {
+    const qs = new URLSearchParams({ node_id: opts.nodeId, node_receipt: opts.nodeReceipt, filename: safeName });
+    const response = await fetch(`${API_BASE}/assets/download-proxy?${qs}`, { headers: authHeaders() });
+    if (!response.ok) throw new Error(await parseErrorMessage(response, '下载文件失败'));
+    triggerBlobDownload(await response.blob(), safeName);
+    return;
+  }
 
   if (cleanUrl.startsWith('blob:') || cleanUrl.startsWith('data:')) {
     const a = document.createElement('a');
@@ -716,6 +724,7 @@ export async function batchDeleteAssetsApi(
 }
 
 export async function downloadBatchZipApi(payload: {
+  node_receipts?: Record<string, string>;
   node_ids?: string[];
   asset_ids?: string[];
   items?: { url?: string; filename: string; text?: string }[];
@@ -726,6 +735,7 @@ export async function downloadBatchZipApi(payload: {
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({
       node_ids: payload.node_ids ?? [],
+      node_receipts: payload.node_receipts,
       asset_ids: payload.asset_ids ?? [],
       items: payload.items ?? [],
     }),

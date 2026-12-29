@@ -117,6 +117,8 @@ import {
 } from '@/config/models';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
+import { downloadReceipts } from '@/lib/delivery';
+import { markGeneration } from '@/lib/generationTiming';
 import { composerFactsKey } from '@/lib/mediaFacts';
 import { resolveEffectiveGenerationMode } from '@/lib/generationModeSync';
 import { LAYERS } from '@/lib/layers';
@@ -2556,7 +2558,9 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
       if (downloadingActionKey) return;
       setDownloadingActionKey(key);
       try {
-        await downloadBatchZipApi({ node_ids: act.nodeIds ?? [] });
+        const ids = act.nodeIds ?? [];
+        await downloadBatchZipApi({ node_ids: ids, node_receipts: downloadReceipts(act, ids) });
+        markGeneration('download', act.runId);
         showToast('已开始打包下载素材', 'success');
       } catch (err) {
         showToast(err instanceof Error ? err.message : '打包下载失败', 'warning');

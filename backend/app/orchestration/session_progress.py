@@ -133,8 +133,6 @@ async def plan_wait(
     deps: AgentDeps,
     *,
     resume_reason: str | None,
-    perceived_node_ids_in_turn: set[str],
-    turn_start_step_len: int,
     bg_terminal_at_start: set[str],
 ) -> None:
     db, run_id = deps.db, deps.run_id
@@ -144,19 +142,10 @@ async def plan_wait(
     if deps.suspend_reason is None and should_resume_review(
         resume_reason, deps.active_generation_task_ids, deps.promised_review_task_ids
     ):
-        bg_rows = list(
-            (
-                await db.scalars(
-                    select(TaskItem)
-                    .where(TaskItem.run_id == run_id, TaskItem.id.in_(deps.active_generation_task_ids))
-                    .execution_options(populate_existing=True)
-                )
-            ).all()
-        )
+        from app.agents.result_review import active_rows, reviewed_targets
 
-        if needs_generation_review(
-            bg_rows, perceived_node_ids_in_turn, deps.steps[turn_start_step_len:], bg_terminal_at_start
-        ):
+        bg_rows = await active_rows(deps)
+        if needs_generation_review(bg_rows, await reviewed_targets(deps, bg_rows), bg_terminal_at_start):
             deps.suspend_reason = "waiting_generation"
         else:
             deps.active_generation_task_ids = []

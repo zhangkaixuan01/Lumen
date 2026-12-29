@@ -78,7 +78,6 @@ _CLOSING_EXT_TAG_RE = re.compile(
     re.IGNORECASE,
 )
 _SRT_CUE_RE = re.compile(r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})")
-_IN_FLIGHT_CARD_STATUSES = frozenset({"queued", "generating", "planning", "needs_review"})
 _UI_ACTION_STEP_PREFIX = "正在准备界面快捷操作"
 _VIDEO_ASR_TIMEOUT_SEC = 15.0
 _VIDEO_ASR_MAX_SEC = 90
@@ -510,6 +509,17 @@ image_studio_prompt|rename_canvas(详参load_skill)"""
     deps.canvas_ops_idle_event.clear()
     try:
         async with deps.op_lock:
+            from app.agents.execution_scope import current_scope
+            from app.agents.rework import instruction_key, stop_after_local_failure
+
+            if (
+                deps.failed_edit_instruction
+                and deps.failed_edit_instruction == instruction_key(current_scope(deps).text)
+                and not all(
+                    isinstance(op, dict) and op.get("op") == "reply_comment" and not op.get("resolve") for op in ops
+                )
+            ):
+                return "已按用户要求停止。请说明失败原因和保留版本，不要继续修改。"
             breaker = _check_loop_breaker(deps, "canvas_ops", ops)
             if deps.loop_breaker_triggered and breaker:
                 return breaker
@@ -519,6 +529,7 @@ image_studio_prompt|rename_canvas(详参load_skill)"""
                 ops=ops,
                 tool_call_id=tc_id,
             )
+            stop_after_local_failure(deps, ops, res)
             if not res.get("ok"):
                 err_preview = str(res.get("error") or res.get("results_text") or "")[:36]
                 await emit_step(
@@ -854,6 +865,7 @@ async def _run_native_video_audio_review(
     shared_media: LoadedMedia | None = None,
     include_asr: bool = True,
     has_audio_track: bool | None = None,
+    evidence: dict[str, str] | None = None,
 ) -> str:
     """Native video+audio VLM review + parallel SAUC 2.0 / Ark-lite ASR without sharing `db` across tasks."""
     settings = getattr(deps.models, "settings", None)
@@ -949,6 +961,7 @@ async def _run_native_video_audio_review(
             signal = await asyncio.to_thread(probe_audio_signal, eff_media.local_path, eff_media.data)
             if signal.stop:
                 want_asr = False
+                has_audio_track = False
                 va_prompt += " 已实测 " + signal.notice + " 仅分析画面。"
             signal_note = signal.notice + "\n"
         if want_asr:
@@ -964,6 +977,11 @@ async def _run_native_video_audio_review(
     if asr_clip == ASR_PERMISSION_NOTICE:
         signal_note += ASR_PERMISSION_NOTICE + "未取得听写结果。\n"
         asr_clip = ""
+    if evidence is not None:
+        if vlm_clip:
+            evidence[nd.id] = "已取得画面解析" if has_audio_track is False else "已取得音画解析"
+        elif asr_clip:
+            evidence[nd.id] = "已取得听写文本"
     signal_note += transcript_caution(vlm_clip, asr_clip)
     if vlm_clip and asr_clip:
         return signal_note + f"[音画审片]\n{vlm_clip}\n\n[ASR 逐句台词时间戳]\n{asr_clip}"
@@ -1057,9 +1075,7 @@ async def inspect(
                 ).all()
             )
             resolved_by_id = {n.id: n for n in fetched_nodes}
-        resolved_nodes: list[CanvasNode] = [
-            resolved_by_id[nid] for nid in resolved_nids_ordered if nid in resolved_by_id
-        ]
+        resolved_nodes: list[CanvasNode] = [resolved_by_id[nid] for nid in unique_nids if nid in resolved_by_id]
 
         if detail == "comments":
             canvas = await db.scalar(
@@ -1213,14 +1229,18 @@ async def inspect(
                 skip_card_hydration=cards_prehydrated,
                 on_item_done=_on_img_inspect_item_done,
             )
-            if resolved_nodes and all(n.node_type == "audio" for n in resolved_nodes):
-                img_step_summary = f"审听 {len(resolved_nodes)} 个音频节点" + (
-                    f" (v{version})" if version is not None else ""
-                )
-            else:
-                img_step_summary = f"查看 {len(resolved_nodes)} 个媒体节点画面" + (
-                    f" (v{version})" if version is not None else ""
-                )
+            from app.agents.result_review import record_evidence
+            from app.core.media_versions import effective_version
+
+            live_nodes = [
+                n for n in resolved_nodes if version is None or version == effective_version(n.output or {}, n.version)
+            ]
+            received, _ = record_evidence(deps, live_nodes, bundle)
+            img_step_summary = (
+                f"已取得 {len(received)}/{len(resolved_nodes)} 项当前版本审看依据"
+                if version is None
+                else f"已查询 v{version} · 以逐项结果为准"
+            )
             await emit_step(
                 deps,
                 tool="inspect",
@@ -1243,6 +1263,12 @@ async def inspect(
                 )
             return text_out
 
+        from app.agents.perception import PerceptionBundle
+        from app.agents.perception_cache import PerceptionCache
+        from app.agents.result_review import record_evidence
+        from app.core.media_versions import effective_version
+
+        inspections = PerceptionCache(db)
         check_motion = bool(
             re.search(
                 r"运动|横移|匀速|机位|镜头|位移|速度|窗影|光带|motion|speed|camera",
@@ -1254,10 +1280,12 @@ async def inspect(
             llm_prov, model_id = deps.models.resolve_agent_llm(deps.agent_model)
             supports_vis = is_vision_capable_agent_model(llm_prov.provider_name, model_id)
 
+            kf_statuses: dict[str, str] = {}
             kf_specs: list[tuple[CanvasNode, str, str, str, dict[str, Any], bool, bool]] = []
             auth_items: list[tuple[CanvasNode | None, str, dict[str, Any], bool]] = []
             vis_slot_count = 0
-            for nd in resolved_nodes:
+            for current in resolved_nodes:
+                nd = inspections.snapshot(current)
                 al = deps.aliases.alias_of(nd.id)
                 c_meta = _format_node_color_meta(dict(nd.config or {}), nd.node_type)
                 if nd.node_type == "video":
@@ -1323,6 +1351,7 @@ async def inspect(
                             is_historical=is_hist,
                             preauthorized_keys=node_preauth,
                             include_asr=False,
+                            evidence=kf_statuses,
                         ),
                     )
                 if not sheet_png:
@@ -1362,6 +1391,8 @@ async def inspect(
                         requester_user_id=deps.requester_user_id,
                         preauthorized_keys=node_preauth,
                     )
+                if ans:
+                    kf_statuses.setdefault(nd.id, "已取得画面解析")
                 return (
                     f"- {al}{ver_tag}「{nd.title}」{c_meta} 关键帧审片报告：\n"
                     f"  {ans or '（未配置可用多模态模型，暂无法解析关键帧细节）'}{va_sfx}",
@@ -1398,17 +1429,27 @@ async def inspect(
                 return res_kf
 
             kf_results = await asyncio.gather(*[_inspect_single_keyframes_tracked(sp) for sp in kf_specs])
+            stale = await inspections.finish()
             kf_lines: list[str] = []
             kf_binaries: list[BinaryContent] = []
-            for line_txt, bin_img in kf_results:
+            for (line_txt, bin_img), spec in zip(kf_results, kf_specs, strict=True):
+                if spec[0].id in stale:
+                    kf_statuses[spec[0].id] = "检查期间版本已变更，请重新核对"
+                    kf_lines.append(f"- {spec[1]} 检查期间版本已变更，请重新核对")
+                    continue
                 kf_lines.append(line_txt)
                 if bin_img is not None and len(kf_binaries) < MAX_FLASH_INLINE_IMAGES:
                     kf_binaries.append(bin_img)
+                    kf_statuses.setdefault(spec[0].id, "已附上画面")
+            active_media = [
+                n for n in resolved_nodes if version is None or version == effective_version(n.output or {}, n.version)
+            ]
+            kf_received, _ = record_evidence(deps, active_media, PerceptionBundle(reference_status=kf_statuses))
 
             await emit_step(
                 deps,
                 tool="inspect",
-                summary=f"提取 {len(resolved_nodes)} 个视频关键帧胶片",
+                summary=f"关键帧检查 · 当前版本取得依据 {len(kf_received)}/{len(resolved_nodes)}",
                 node_ids=touched,
                 status="done",
                 step_id=kf_step_id,
@@ -1434,7 +1475,8 @@ async def inspect(
             va_specs: list[tuple[CanvasNode, str, str, str, dict[str, Any], bool, bool]] = []
             auth_items_va: list[tuple[CanvasNode | None, str, dict[str, Any], bool]] = []
             vis_slot_count = 0
-            for nd in resolved_nodes:
+            for current in resolved_nodes:
+                nd = inspections.snapshot(current)
                 al = deps.aliases.alias_of(nd.id)
                 c_meta = _format_node_color_meta(dict(nd.config or {}), nd.node_type)
                 if nd.node_type in ("video", "audio"):
@@ -1462,6 +1504,7 @@ async def inspect(
                 await release_readonly_tx(db)
 
             va_sem = asyncio.Semaphore(6)
+            va_statuses: dict[str, str] = {}
             pause_results: dict[str, tuple[str, list[tuple[float, float]]]] = {}
             check_pauses = bool(re.search(r"停顿|间隙|间隔|气口|停连|句间|pause", (question or "") + scope.text, re.I))
 
@@ -1548,6 +1591,7 @@ async def inspect(
                                     explicit_character_ids=eff_explicit_cids,
                                     include_sauc_asr=False,
                                     checked_audio=shared_aud_media,
+                                    reference_status=va_statuses,
                                 ),
                                 _run_video_audio_asr_extract(
                                     deps=deps,
@@ -1564,6 +1608,12 @@ async def inspect(
                     denied = aud_asr_s == ASR_PERMISSION_NOTICE
                     if denied:
                         aud_asr_s = ""
+                    if aud_asr_s:
+                        va_statuses[nd.id] = (
+                            "已取得音频解析与听写文本"
+                            if va_statuses.get(nd.id) == "已取得音频解析"
+                            else "已取得听写文本"
+                        )
                     aud_cap_raw = (aud_cap or "").strip()
                     if aud_asr_s and ("未配置火山方舟" in aud_cap_raw or "未配置火山方舟或百炼" in aud_cap_raw):
                         kept_aud_segs = [
@@ -1673,6 +1723,7 @@ async def inspect(
                                     preauthorized_keys=node_preauth,
                                     shared_media=shared_va_media,
                                     include_asr=True,
+                                    evidence=va_statuses,
                                     has_audio_track=has_aud_track,
                                 ),
                                 build_video_keyframes_sheet(
@@ -1699,6 +1750,7 @@ async def inspect(
                                 preauthorized_keys=node_preauth,
                                 shared_media=shared_va_media,
                                 include_asr=True,
+                                evidence=va_statuses,
                                 has_audio_track=has_aud_track,
                             )
                             if not supports_vis and not native_va:
@@ -1750,6 +1802,8 @@ async def inspect(
                             ).strip()
 
                 attached_visual = attached_bin is not None
+                if vlm_fallback_ans:
+                    va_statuses.setdefault(nd.id, "已取得画面解析")
                 if native_va:
                     return (
                         f"- {al}{ver_tag}「{nd.title}」{c_meta}（{track_meta}）原生音画审片：\n  {native_va}",
@@ -1824,13 +1878,25 @@ async def inspect(
                 return res_va
 
             va_results = await asyncio.gather(*[_inspect_single_video_audio_tracked(sp) for sp in va_specs])
+            stale = await inspections.finish()
             va_lines: list[str] = []
             va_binaries: list[BinaryContent] = []
-            for line_txt, bin_img in va_results:
+            for (line_txt, bin_img), spec in zip(va_results, va_specs, strict=True):
+                if spec[0].id in stale:
+                    va_statuses[spec[0].id] = "检查期间版本已变更，请重新核对"
+                    va_lines.append(f"- {spec[1]} 检查期间版本已变更，请重新核对")
+                    continue
                 va_lines.append(line_txt)
                 if bin_img is not None and len(va_binaries) < MAX_FLASH_INLINE_IMAGES:
                     va_binaries.append(bin_img)
+                    va_statuses.setdefault(spec[0].id, "已附上画面")
+            active_media = [
+                n for n in resolved_nodes if version is None or version == effective_version(n.output or {}, n.version)
+            ]
+            va_received, _ = record_evidence(deps, active_media, PerceptionBundle(reference_status=va_statuses))
 
+            for nid in stale:
+                pause_results.pop(nid, None)
             if pause_results:
                 from app.agents.audio_evidence import describe_pauses
 
@@ -1841,6 +1907,8 @@ async def inspect(
                 va_step_summary = f"原生音画审片 {len(resolved_nodes)} 个视频节点"
             else:
                 va_step_summary = f"审片与审听 {len(resolved_nodes)} 个音视频节点"
+            if len(va_received) < len(resolved_nodes):
+                va_step_summary += f" · 当前版本取得依据 {len(va_received)}/{len(resolved_nodes)}"
             await emit_step(
                 deps,
                 tool="inspect",
@@ -2506,81 +2574,6 @@ def _normalize_spec_questions(
     return normalized
 
 
-async def _expand_and_gate_card_targets(
-    deps: AgentDeps,
-    resolved_ids: list[str],
-    *,
-    max_items: int = 6,
-) -> tuple[list[str], list[str]]:
-    """Expand `group` nodes into `member_node_ids` and verify every target has completed deliverable content."""
-    if not resolved_ids:
-        return [], []
-    if deps.db is None:
-        return list(dict.fromkeys(resolved_ids))[:max_items], []
-
-    rows = list(
-        (
-            await deps.db.scalars(
-                select(CanvasNode)
-                .where(
-                    CanvasNode.canvas_id == deps.canvas_id,
-                    CanvasNode.id.in_(resolved_ids),
-                )
-                .execution_options(populate_existing=True)
-            )
-        ).all()
-    )
-    by_nid: dict[str, CanvasNode] = {n.id: n for n in rows}
-    expanded: list[str] = []
-    extra_member_ids: list[str] = []
-
-    for nid in resolved_ids:
-        nd = by_nid.get(nid)
-        if nd is None:
-            continue
-        if is_group_node(nd):
-            for mid in list((nd.config or {}).get("member_node_ids") or []):
-                ms = str(mid or "").strip()
-                if ms and ms not in expanded:
-                    expanded.append(ms)
-                    if ms not in by_nid:
-                        extra_member_ids.append(ms)
-        elif nid not in expanded:
-            expanded.append(nid)
-
-    if extra_member_ids:
-        member_rows = list(
-            (
-                await deps.db.scalars(
-                    select(CanvasNode)
-                    .where(
-                        CanvasNode.canvas_id == deps.canvas_id,
-                        CanvasNode.id.in_(extra_member_ids),
-                    )
-                    .execution_options(populate_existing=True)
-                )
-            ).all()
-        )
-        for m_nd in member_rows:
-            by_nid[m_nd.id] = m_nd
-            deps.aliases.register_node(m_nd)
-
-    final_ids: list[str] = []
-    unready_labels: list[str] = []
-    for cid in expanded[:max_items]:
-        c_nd = by_nid.get(cid)
-        if c_nd is None:
-            continue
-        final_ids.append(cid)
-        c_out = dict(c_nd.output or {})
-        has_deliverable = bool(str(c_out.get("url") or "").strip() or str(c_out.get("text") or "").strip())
-        if c_nd.status in _IN_FLIGHT_CARD_STATUSES or (c_nd.status != "done" and not has_deliverable):
-            c_al = deps.aliases.alias_of(c_nd.id)
-            unready_labels.append(f"{c_al}「{c_nd.title}」({c_nd.status})")
-
-    return final_ids, unready_labels
-
-
 async def _dedupe_ui_action_step_locked(deps: AgentDeps, tc_id: str | None) -> None:
     """Locked core for finalizing & collapsing consecutive duplicate `正在准备界面快捷操作` steps."""
     steps = getattr(deps, "steps", None)
@@ -2853,14 +2846,18 @@ async def _execute_ui_action_locked(
             return f"已展示结构化规格确认卡片（共 {len(normalized_questions)} 项待确认规格）。"
 
         if kind == "compare_candidates":
-            cand_ids, unready = await _expand_and_gate_card_targets(deps, resolved_ids, max_items=6)
-            if len(cand_ids) < 1:
-                return "未指定有效的候选方案节点，已忽略。"
+            from app.agents.delivery import candidate_targets
+
+            cand_ids, unready = await candidate_targets(deps, resolved_ids, max_items=6)
+            if len(resolved_ids) < len(_as_str_list(targets)):
+                unready.append("候选节点不存在")
             if unready:
                 return (
-                    f"比稿卡片拦截：候选节点尚未生成完成（{'、'.join(unready)}）。"
-                    "请先调用 generate / await_generations() 等待全部候选出图/出片完成后，再调用 compare_candidates。"
+                    f"比稿卡片拦截：以下候选未完成或不可用（{'、'.join(unready)}）。"
+                    "在途任务用 await_generations() 等待，其他项请核对版本和用户选择，勿自动重做。"
                 )
+            if not cand_ids:
+                return "未指定有效的候选方案节点，已忽略。"
 
             eff_label = label or "多方案比稿选片"
             # Keep empty positions. A note for B must never slide into the slot for A.
@@ -2918,28 +2915,34 @@ async def _execute_ui_action_locked(
             )
             return f"已展示多方案比稿选片卡片（共 {len(cand_ids)} 项候选方案）。"
 
-        if kind == "present_deliverables":
-            deliv_ids, unready = await _expand_and_gate_card_targets(deps, resolved_ids, max_items=6)
-            if not deliv_ids:
-                return "未指定有效的最终成片交付节点，已忽略。"
-            if unready:
-                return (
-                    f"交付卡片拦截：目标节点尚未生成完成（{'、'.join(unready)}）。"
-                    "请先调用 generate / await_generations() 等待生成完毕后，再调用 present_deliverables。"
-                )
+        if kind in ("present_deliverables", "download_zip"):
+            from app.agents.delivery import delivery_items, delivery_note
 
-            eff_label = label or "最终成片交付"
+            receipts, unavailable = await delivery_items(deps, resolved_ids)
+            if len(resolved_ids) < len(_as_str_list(targets)):
+                unavailable.append("未找到指定节点")
+            note = delivery_note(receipts, unavailable, deps)
+            if not receipts:
+                return "没有可交付的结果。" + note
+            if kind == "download_zip" and unavailable:
+                return "未创建打包下载。请先核对范围。" + note
+            resolved_ids = list(receipts)
+        if kind == "present_deliverables":
+            deliv_ids = resolved_ids
             deliv_payload: dict[str, Any] = {
                 "run_id": deps.run_id,
                 "action": "present_deliverables",
                 "node_ids": deliv_ids,
-                "label": eff_label,
+                "label": label or "作品交付",
+                "receipts": receipts,
+                "unavailable": unavailable,
             }
             deps.client_actions = [
                 a
                 for a in deps.client_actions
                 if not (
                     a.get("action") == "present_deliverables"
+                    and a.get("label") == deliv_payload["label"]
                     and bool(a.get("node_ids"))
                     and set(a.get("node_ids") or []).issubset(set(deliv_ids))
                 )
@@ -2955,7 +2958,7 @@ async def _execute_ui_action_locked(
                     data=deliv_payload,
                 ),
             )
-            return f"已展示最终成片交付卡片（共 {len(deliv_ids)} 项成果）。"
+            return f"已展示作品交付卡片（{len(deliv_ids)} 项）。文件、审看与用户认可分开说明。\n{note}"
 
         act_payload = {
             "run_id": deps.run_id,
@@ -2968,6 +2971,13 @@ async def _execute_ui_action_locked(
                 "open_settings": "打开个人设置",
             }.get(kind, kind),
         }
+        if kind == "download_zip":
+            act_payload["receipts"] = receipts
+            deps.client_actions = [
+                a
+                for a in deps.client_actions
+                if not (a.get("action") == kind and a.get("node_ids") == resolved_ids and a.get("receipts") != receipts)
+            ]
         if not any(
             a.get("action") == kind and list(a.get("node_ids") or []) == resolved_ids for a in deps.client_actions
         ):

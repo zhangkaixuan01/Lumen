@@ -628,6 +628,7 @@ export function useCanvasStream(canvasId: string) {
           const newSegment = Boolean(evt.data.new_segment);
           const runId = resolveEventRunId(evt, threadId, runtime);
           if (isRunTerminated(runId)) return;
+          if (delta.trim()) markGeneration('first-feedback', runId);
           queueStreamingDelta(threadId, runId, {
             textDelta: delta,
             newSegment,
@@ -666,6 +667,7 @@ export function useCanvasStream(canvasId: string) {
             prevStepCount + 1,
           );
           if (threadId && stepItem) {
+            if (stepItem.summary?.trim()) markGeneration('first-feedback', runId);
             if (stepItem.tool === 'perceive' && stepItem.status === 'done') {
               markGeneration('perceive', runId, stepItem.nodeIds[0]);
             }
@@ -947,6 +949,9 @@ export function useCanvasStream(canvasId: string) {
             .map((t) => mapRawTaskBoardItem(t, evt.run_id, evt.thread_id, false))
             .filter((t) => Boolean(t.id));
           if (mappedTasks.length > 0) {
+            for (const t of mappedTasks) {
+              if (t.status === 'ready' && !t.awaitingApproval) markGeneration('queued', planRunId, t.targetNodeId);
+            }
             runtime.upsertTaskBoardItems(mappedTasks);
             if (
               !mappedTasks.some((t) => t.awaitingApproval) &&
@@ -1011,6 +1016,7 @@ export function useCanvasStream(canvasId: string) {
               : Boolean(evt.data.error || (errorCode && !isNonFatalStopCode));
 
           if (threadId && (reply || evt.data.changeset_summary || evt.data.client_actions || isError)) {
+            if (reply) markGeneration('first-feedback', runId);
             if (!isInterim && reply) markGeneration('reply', runId);
             const rawSec = evt.data.thinking_seconds;
             const thinkingSeconds =
@@ -1222,6 +1228,11 @@ export function useCanvasStream(canvasId: string) {
               typeof evt.data.status_message === 'string' && evt.data.status_message.trim()
                 ? evt.data.status_message.trim()
                 : rawStage;
+            if (status && status !== existingTask?.status) {
+              const stage = status === 'running' ? 'worker-start' : status === 'ready' ? 'queued' :
+                isTerminal ? 'task-returned' : null;
+              if (stage) markGeneration(stage, evt.run_id, targetNodeId);
+            }
             const effectiveStartedAt = taskStart(evt.data.started_at, existingTask?.startedAt);
             const nextProgress = isLive
               ? liveProgress(evt.data.progress, existingTask?.progress)
@@ -1402,6 +1413,8 @@ export function useCanvasStream(canvasId: string) {
           }
         } else if (evt.type === 'run.waiting_approval' && evt.run_id) {
           if (isRunTerminated(evt.run_id)) return;
+          markGeneration('first-feedback', evt.run_id);
+          markGeneration('approval-shown', evt.run_id);
           const threadId = resolveEventThreadId(evt.thread_id, canvasStore, evt.run_id, runtime);
           if (threadId) {
             flushBufferedDeltas(threadId, evt.run_id);

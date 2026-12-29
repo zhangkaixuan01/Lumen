@@ -1,3 +1,4 @@
+import { deliveryMetadata } from '@/lib/delivery';
 import { normalizePairedStyleIdsAndTitles } from './styleReferences';
 import type { RuntimeSnapshotResponse } from '@/lib/api';
 import {
@@ -427,13 +428,15 @@ export function parseClientAction(raw: unknown): AgentClientAction | null {
         : action === 'ask_specs'
           ? '确认创作规格'
           : action === 'present_deliverables'
-            ? '本轮成片交付'
+            ? '作品交付'
             : action === 'compare_candidates'
               ? '方案比稿选片'
               : '查看节点预览';
   return {
     action,
     nodeIds: rawNodeIds ? rawNodeIds.map(String) : undefined,
+    ...(action === 'present_deliverables' || action === 'download_zip'
+      ? deliveryMetadata(r, (rawNodeIds ?? []).map(String)) : {}),
     label: typeof r.label === 'string' && r.label.trim() ? r.label.trim() : fallbackLabel,
     ...(questions ? { questions } : {}),
     ...(options ? { options } : {}),
@@ -450,6 +453,7 @@ export function clientActionDedupeKey(
   if (isSingletonClientAction(act.action)) {
     return act.action;
   }
+  if (act.action === 'download_zip') return JSON.stringify([act.action, act.nodeIds ?? []]);
   const cleanLabel = (act.label || '').trim();
   if (act.action === 'compare_candidates' || act.action === 'present_deliverables') {
     return `${act.action}::${cleanLabel}::${(act.nodeIds || []).join(',')}`;
@@ -470,23 +474,16 @@ export function upsertClientActionList(
   incoming: AgentClientAction,
 ): AgentClientAction[] {
   const incomingKey = clientActionDedupeKey(incoming);
-  let dupIdx = existing.findIndex((c) => clientActionDedupeKey(c) === incomingKey);
-  if (
-    dupIdx < 0 &&
-    (incoming.action === 'compare_candidates' || incoming.action === 'present_deliverables')
-  ) {
-    const incomingLabel = (incoming.label || '').trim();
-    dupIdx = existing.findIndex(
-      (c) =>
-        c.action === incoming.action &&
-        (c.label || '').trim() === incomingLabel &&
-        isNodeIdSubset(c.nodeIds, incoming.nodeIds),
-    );
-  }
-  if (dupIdx >= 0) {
-    return existing.map((c, i) => (i === dupIdx ? incoming : c));
-  }
-  return [...existing, incoming];
+  const replaces = (entry: AgentClientAction) => {
+    if (entry.action !== incoming.action) return false;
+    if (clientActionDedupeKey(entry) === incomingKey) return true;
+    const sameSeries = incoming.action === 'compare_candidates' ||
+      (incoming.action === 'present_deliverables' && entry.label.trim() === incoming.label.trim());
+    return sameSeries && isNodeIdSubset(entry.nodeIds, incoming.nodeIds);
+  };
+  const first = existing.findIndex(replaces);
+  if (first < 0) return [...existing, incoming];
+  return [...existing.slice(0, first), incoming, ...existing.slice(first + 1).filter(entry => !replaces(entry))];
 }
 
 export function dedupeClientActions(actions: AgentClientAction[]): AgentClientAction[] {

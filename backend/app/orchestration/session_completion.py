@@ -312,10 +312,19 @@ async def conclude_run(
 
     msg: Message | None = None
 
-    def make_reply(refreshed_run: AgentRun) -> Message | None:
-        nonlocal msg
+    def make_reply(refreshed_run: AgentRun, completed: dict[str, int]) -> Message | None:
+        nonlocal msg, clean_reply, entity_links
         if not thread_alive or not conclude_thread_id or refreshed_run.thread_id != conclude_thread_id:
             return None
+        if not is_err:
+            from app.orchestration.generation_outcomes import grounded_status
+
+            corrected = grounded_status(
+                reply_text.strip(), (refreshed_run.state or {}).get("generation_outcomes") or {}, completed
+            )
+            if corrected != reply_text.strip():
+                clean_reply, entity_links = _sanitize_reply_with_entity_links(corrected, deps.aliases)
+                refreshed_run.summary = clean_reply[:400]
         changeset_summary = summarize_changeset(deps.changeset)
         cost_dict = deps.cost.to_dict()
         latest_confirmations = list(

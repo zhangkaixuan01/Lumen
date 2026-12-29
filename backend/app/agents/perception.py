@@ -13,7 +13,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import hashlib
 import io
+import json
 import logging
 import math
 import mimetypes
@@ -2177,6 +2179,31 @@ def _append_sauc_asr_to_caption(caption: str | None, asr_text: str) -> str | Non
     return asr_line.lstrip("\n")
 
 
+def caption_key(node: CanvasNode, requester: str | None, vision: bool, models: Any, context: str = "") -> str:
+    from app.core.media_receipt import content_key
+
+    settings = getattr(models, "settings", None)
+    values = [
+        "whole-file-v2",
+        node.canvas_id,
+        requester,
+        content_key(node),
+        vision if node.node_type == "image" else None,
+        context,
+        (node.config or {}).get("params"),
+        (node.config or {}).get("purpose"),
+        [
+            getattr(settings, k, None)
+            for k in ("default_vlm_model", "default_audio_understanding_model", "volcengine_speech_resource_id")
+        ],
+        [
+            bool(getattr(settings, k, None))
+            for k in ("volcengine_ark_api_key", "dashscope_api_key", "volcengine_speech_api_key")
+        ],
+    ]
+    return hashlib.sha256(json.dumps(values, sort_keys=True, default=str).encode()).hexdigest()
+
+
 async def _perceive_single_node(
     node: CanvasNode,
     *,
@@ -2194,6 +2221,7 @@ async def _perceive_single_node(
     explicit_character_ids: Sequence[str] | None = None,
     include_sauc_asr: bool = True,
     checked_audio: LoadedMedia | None = None,
+    cache_context: str = "",
     reference_status: dict[str, str] | None = None,
 ) -> tuple[str | None, BinaryContent | ImageUrl | None, bool, tuple[int, int]]:
     """Analyze a single media node if needed. Returns `(caption, image_part, mutated, dims)`."""
@@ -2217,9 +2245,21 @@ async def _perceive_single_node(
     )
 
     raw_orig_out = dict(node.output or {})
+    cached_key = raw_orig_out.get("media_caption_key")
+    same_scope = (
+        cached_key == caption_key(node, requester_user_id, agent_supports_vision, models, cache_context)
+        if cached_key
+        else requester_user_id is None
+    )
     cached_caption = (
         str(raw_orig_out.get("media_caption") or "").strip()
-        if (not bypass_cache and raw_orig_out.get("media_caption_url") == url and raw_orig_out.get("media_caption"))
+        if (
+            same_scope
+            and not is_historical_version
+            and not bypass_cache
+            and raw_orig_out.get("media_caption_url") == url
+            and raw_orig_out.get("media_caption")
+        )
         else ""
     )
 
@@ -2239,6 +2279,8 @@ async def _perceive_single_node(
                 preauthorized_keys=preauthorized_keys,
             )
             if vlm_ans:
+                if reference_status is not None:
+                    reference_status[node.id] = "已取得画面解析"
                 return f"针对「{clean_question[:80]}」的画面核查：{vlm_ans}", None, False, (0, 0)
 
         if not agent_supports_vision and cached_caption and not bypass_cache:
@@ -2312,6 +2354,8 @@ async def _perceive_single_node(
                                 cap_h = res.text.strip()
                                 if can_persist_caption:
                                     _save_caption_on_node(node, url, cap_h)
+                                if reference_status is not None:
+                                    reference_status[node.id] = "已取得画面解析"
                                 return cap_h, None, can_persist_caption, (0, 0)
                         except Exception as exc:
                             logger.warning("Ark VLM fallback for image node %s failed: %s", node.id, exc)
@@ -2334,6 +2378,8 @@ async def _perceive_single_node(
                                 cap_ds = res.text.strip()
                                 if can_persist_caption:
                                     _save_caption_on_node(node, url, cap_ds)
+                                if reference_status is not None:
+                                    reference_status[node.id] = "已取得画面解析"
                                 return cap_ds, None, can_persist_caption, (0, 0)
                         except Exception as exc:
                             logger.warning(
@@ -2389,6 +2435,8 @@ async def _perceive_single_node(
                 if res.text.strip():
                     if can_persist_caption:
                         _save_caption_on_node(node, url, res.text)
+                    if reference_status is not None:
+                        reference_status[node.id] = "已取得画面解析"
                     return res.text.strip(), None, can_persist_caption, (0, 0)
             except Exception as exc:
                 logger.warning("DeepSeek VLM caption for image node %s failed: %s", node.id, exc)
@@ -2412,6 +2460,8 @@ async def _perceive_single_node(
                 if res.text.strip():
                     if can_persist_caption:
                         _save_caption_on_node(node, url, res.text)
+                    if reference_status is not None:
+                        reference_status[node.id] = "已取得画面解析"
                     return res.text.strip(), None, can_persist_caption, (0, 0)
             except Exception as exc:
                 logger.warning("Ark VLM perception for image node %s failed: %s", node.id, exc)
@@ -2440,6 +2490,8 @@ async def _perceive_single_node(
                 if res.text.strip():
                     if can_persist_caption:
                         _save_caption_on_node(node, url, res.text)
+                    if reference_status is not None:
+                        reference_status[node.id] = "已取得画面解析"
                     return res.text.strip(), None, can_persist_caption, (0, 0)
             except Exception as exc:
                 logger.warning("DashScope Qwen Omni perception for image node %s failed: %s", node.id, exc)
@@ -2594,6 +2646,11 @@ async def _perceive_single_node(
                 else:
                     vis_sheet_bytes = await _extract_vis_sheet()
 
+                if reference_status is not None:
+                    if ark_av_caption:
+                        reference_status[node.id] = "已取得音画解析" if has_audio_track else "已取得画面解析"
+                    elif sauc_asr_vis and sauc_asr_vis != ASR_PERMISSION_NOTICE:
+                        reference_status[node.id] = "已取得听写文本"
                 mutated_av = False
                 if ark_av_caption and can_persist_caption:
                     _save_caption_on_node(node, url, ark_av_caption, source="ark_av")
@@ -2704,6 +2761,10 @@ async def _perceive_single_node(
                         ),
                     )
                     if ark_qa_ans:
+                        if reference_status is not None:
+                            reference_status[node.id] = (
+                                "已取得画面解析" if out.get("has_audio") is False else "已取得音画解析"
+                            )
                         return (
                             _append_sauc_asr_to_caption(
                                 f"针对「{clean_question[:80]}」的视频审阅：{ark_qa_ans}",
@@ -2753,6 +2814,11 @@ async def _perceive_single_node(
                     preauthorized_keys=preauthorized_keys,
                 )
                 if vlm_ans or sauc_asr_nv:
+                    if reference_status is not None:
+                        if vlm_ans:
+                            reference_status[node.id] = "已取得画面解析"
+                        elif sauc_asr_nv != ASR_PERMISSION_NOTICE:
+                            reference_status[node.id] = "已取得听写文本"
                     base_nv = f"针对「{clean_question[:80]}」的视频审阅：{vlm_ans}" if vlm_ans else None
                     return (
                         _append_sauc_asr_to_caption(base_nv, sauc_asr_nv),
@@ -2850,6 +2916,8 @@ async def _perceive_single_node(
                                     )
                                     if can_persist_caption:
                                         _save_caption_on_node(node, url, cap_txt)
+                                    if reference_status is not None:
+                                        reference_status[node.id] = "已取得画面解析"
                                     return cap_txt, None, can_persist_caption, (0, 0)
                             except Exception:
                                 pass
@@ -2886,6 +2954,8 @@ async def _perceive_single_node(
                     _save_caption_on_node(node, url, ark_nonvis_cap, source="ark_av")
                     out["media_caption"] = ark_nonvis_cap
                     out["media_caption_source"] = "ark_av"
+                if reference_status is not None:
+                    reference_status[node.id] = "已取得画面解析" if out.get("has_audio") is False else "已取得音画解析"
                 return ark_nonvis_cap, None, can_persist_caption, (0, 0)
 
         thumb_url = str(out.get("thumbnail_url") or "").strip()
@@ -2943,6 +3013,8 @@ async def _perceive_single_node(
                             cap_txt = f"（视频封面帧解析）{res.text.strip()}"
                             if can_persist_caption:
                                 _save_caption_on_node(node, url, cap_txt)
+                            if reference_status is not None:
+                                reference_status[node.id] = "已取得画面解析"
                             return cap_txt, None, can_persist_caption, (0, 0)
                     except Exception:
                         pass
@@ -3353,7 +3425,9 @@ async def _perceive_single_node(
                 sauc_asr_aud = ""
 
             if reference_status is not None:
-                if sauc_asr_aud == ASR_PERMISSION_NOTICE:
+                if ac_txt and ac_txt.strip() and sauc_asr_aud and sauc_asr_aud != ASR_PERMISSION_NOTICE:
+                    reference_status[node.id] = "已取得音频解析与听写文本"
+                elif sauc_asr_aud == ASR_PERMISSION_NOTICE:
                     reference_status[node.id] = "专用听写无权限，未取得听写"
                 elif sauc_asr_aud and sauc_asr_aud.strip():
                     reference_status[node.id] = "已取得听写文本"
@@ -4444,11 +4518,15 @@ async def perceive_media_nodes_for_agent(
         kind_label = label_map.get(node.node_type, node.node_type)
         ref_tok = aliases.alias_of(node.id) if aliases is not None else node.id
         ver_tag = f" [v{version}]" if version is not None else ""
+        if node.id in stale:
+            lines.append(f"- {ref_tok}{ver_tag}：{reference_status[node.id]}")
+            return
         if changed:
             mutated.append(node)
         anchor_badge = " [角色定妆参考锚点]" if node.id in explicit_anchor_node_ids else ""
         if bin_img is not None and len(binary_images) < MAX_FLASH_INLINE_IMAGES:
-            reference_status[node.id] = "已附上画面"
+            if reference_status.get(node.id) != "已取得音画解析":
+                reference_status[node.id] = "已附上画面"
             binary_images.append(bin_img)
             attached_urls.add(v_url)
             tw, th = dims
@@ -4462,7 +4540,7 @@ async def perceive_media_nodes_for_agent(
                 + (f"；补充解析：<media_caption>{caption}</media_caption>" if caption else "")
             )
         elif caption:
-            if caption == MEDIA_UNREADABLE_NOTICE:
+            if caption.startswith(MEDIA_UNREADABLE_NOTICE):
                 reference_status[node.id] = "媒体不可读"
             else:
                 reference_status.setdefault(node.id, "仅有音频信息" if node.node_type == "audio" else "已附参考说明")
@@ -4542,6 +4620,20 @@ async def perceive_media_nodes_for_agent(
             return full_media.data, full_media.url
         return None, ""
 
+    from app.agents.execution_scope import current_scope
+    from app.agents.perception_cache import PerceptionCache
+
+    cache = PerceptionCache(db)
+    cache_context = json.dumps(
+        [
+            sorted(current_scope(deps).excluded) if deps else [],
+            eff_explicit_cids,
+            eff_anns,
+        ],
+        sort_keys=True,
+        default=str,
+    )
+
     async def _run_p1_or_p3_node(
         entry: tuple[CanvasNode, str, dict[str, Any], bool],
         *,
@@ -4549,9 +4641,11 @@ async def perceive_media_nodes_for_agent(
         q_override: str | None,
     ) -> tuple[str | None, BinaryContent | ImageUrl | None, bool, tuple[int, int]]:
         n, v_url, eff_meta, is_hist = entry
+        n = cache.snapshot(n)
         async with perc_sem:
-            return await _perceive_single_node(
+            result = await _perceive_single_node(
                 n,
+                cache_context=cache_context,
                 models=models,
                 storage=storage,
                 agent_supports_vision=vis_flag,
@@ -4566,6 +4660,13 @@ async def perceive_media_nodes_for_agent(
                 character_cards=eff_cards,
                 explicit_character_ids=eff_explicit_cids,
             )
+
+            if result[2] and (n.output or {}).get("media_caption"):
+                n.output = {
+                    **n.output,
+                    "media_caption_key": caption_key(n, requester_user_id, vis_flag, models, cache_context),
+                }
+            return result
 
     async def _run_crop_spec(
         spec_item: tuple[dict[str, Any], str, CanvasNode | None, str, str, str],
@@ -4713,13 +4814,24 @@ async def perceive_media_nodes_for_agent(
     off += len(p3_coros)
     ov_outcomes = all_results[off : off + len(ov_coros)]
 
+    stale = await cache.finish()
+    for entries, outcomes in ((auth_p1, p1_outcomes), (primary_p3, p3_outcomes), (ov_batch, ov_outcomes)):
+        for i, (node, *_) in enumerate(entries):
+            if node.id in stale:
+                reference_status[node.id] = "检查期间版本已变更，请重新核对"
+                outcomes[i] = (None, None, False, (0, 0))
+
     # Assemble outputs in strict deterministic P1A -> P1B -> P2 -> P3 priority order
     for (node, v_url, _eff_meta, _is_hist), (caption, bin_img, changed, dims) in zip(
         auth_p1, p1_outcomes, strict=False
     ):
         _record_node_outcome(node, v_url, caption, bin_img, changed, dims)
 
-    for ref_lbl, note_sfx, crop_bin, (ctw, cth), vlm_crop_ans in p1b_outcomes:
+    for spec, (ref_lbl, note_sfx, crop_bin, (ctw, cth), vlm_crop_ans) in zip(
+        valid_crop_specs, p1b_outcomes, strict=True
+    ):
+        if spec[3] in stale:
+            continue
         if crop_bin is not None:
             if len(binary_images) < MAX_FLASH_INLINE_IMAGES:
                 binary_images.append(crop_bin)
@@ -4760,7 +4872,9 @@ async def perceive_media_nodes_for_agent(
             ov_tok = aliases.alias_of(ov_node.id) if aliases is not None else ov_node.id
             ov_kind = label_map.get(ov_node.node_type, ov_node.node_type)
             if ov_cap:
-                reference_status.setdefault(ov_node.id, "已附参考说明")
+                reference_status.setdefault(
+                    ov_node.id, "媒体不可读" if ov_cap.startswith(MEDIA_UNREADABLE_NOTICE) else "已附参考说明"
+                )
                 lines.append(
                     f"- {ov_tok} ({ov_kind})「{ov_node.title or '未命名'}」"
                     f"[超出视觉直传上限，文字审片摘要]：<media_caption>{ov_cap}</media_caption>"
@@ -4773,13 +4887,10 @@ async def perceive_media_nodes_for_agent(
             "切勿凭空猜测未附带画面的细节。"
         )
 
-    if mutated and db is not None:
-        await db.commit()
-
     context_block = "被引用媒体节点的多模态内容解析:\n" + "\n".join(lines) if lines else ""
     return PerceptionBundle(
         context_block=context_block,
         binary_images=binary_images,
-        mutated_nodes=mutated,
+        mutated_nodes=[n for n in mutated if n.id not in cache.pending or n.id in cache.saved],
         reference_status=reference_status,
     )

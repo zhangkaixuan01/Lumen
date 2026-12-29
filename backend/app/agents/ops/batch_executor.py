@@ -8,6 +8,7 @@ from typing import Any
 
 from sqlalchemy import select
 
+from app.agents.comment_review import comment_tasks, remember_edits, verify_assignment_input
 from app.agents.deps import AgentDeps
 from app.agents.execution_scope import current_scope, verify_text_edit
 from app.agents.ops.audio_edits import dispatch_audio_clip
@@ -203,8 +204,7 @@ async def execute_canvas_ops_batch(
         await lock_turn(deps)
         canvas_stmt = select(Canvas).where(Canvas.id == deps.canvas_id).execution_options(populate_existing=True)
         await begin_sqlite_canvas_write(db, deps.canvas_id)
-        canvas_stmt = canvas_stmt.with_for_update()
-        canvas = await db.scalar(canvas_stmt)
+        canvas = await db.scalar(canvas_stmt.with_for_update())
         if canvas is None:
             await db.rollback()
             await _cleanup_uploaded_keys(deps, stage_b_uploaded_keys)
@@ -267,6 +267,8 @@ async def execute_canvas_ops_batch(
             preflight_remote_urls=preflight_remote_urls,
             staged_media=staged_media,
         )
+        if deps.assigned_comment_ids:
+            batch.comment_tasks = await comment_tasks(deps)
         batch.plan_references(executable_ops)
         for item in executable_ops:
             if not isinstance(item, dict):
@@ -276,6 +278,7 @@ async def execute_canvas_ops_batch(
                     target = batch.resolve_node(token)
                     if target is not None:
                         scope.verify_current(target)
+                        verify_assignment_input(batch, target)
                         if key == "target" and str(item.get("op") or item.get("type")).strip().lower() == "update_node":
                             verify_text_edit(scope, target, item)
         for idx, raw_op in enumerate(executable_ops):
@@ -283,7 +286,13 @@ async def execute_canvas_ops_batch(
                 batch.results_lines.append(f"#{idx + 1} 失败: 操作必须是对象")
                 continue
             op_name = str(raw_op.get("op") or raw_op.get("type") or "").strip().lower()
-
+            if (
+                op_name in ("reply_comment", "resolve_comment", "reopen_comment")
+                and deps.assigned_comment_ids
+                and str(raw_op.get("comment_id") or "").strip() not in deps.assigned_comment_ids
+            ):
+                batch.results_lines.append(f"#{idx + 1} 拒绝: 该批注不在本次委派范围，未处理")
+                continue
             if op_name == "create_node":
                 raw_op = resolve_visual_overrides(
                     scope.text, raw_op, visual=raw_op.get("node_type") in ("video", "image")
@@ -531,6 +540,7 @@ async def execute_canvas_ops_batch(
                     pos["after_version"] = int(nd.version or 1)
         if tool_call_id:
             entry["tool_call_id"] = tool_call_id
+    remember_edits(batch)
     deps.changeset.extend(batch.new_changeset_entries)
 
     if batch.new_confirmations:
@@ -613,7 +623,7 @@ async def execute_canvas_ops_batch(
             cursor_pos = {"x": float(first_nd.position_x), "y": float(first_nd.position_y)}
 
     succeeded_count = 0
-    failed_count = 0
+    failed_indices = []
     first_error = ""
     for op_i in range(len(executable_ops)):
         prefix = f"#{op_i + 1} "
@@ -623,16 +633,16 @@ async def execute_canvas_ops_batch(
         if has_ok_line:
             succeeded_count += 1
         elif err_lines:
-            failed_count += 1
+            failed_indices.append(op_i)
             if not first_error:
                 first_error = err_lines[0]
-
-    all_failed = succeeded_count == 0 and failed_count > 0
+    all_failed = succeeded_count == 0 and bool(failed_indices)
     return {
         "ok": not all_failed,
         **({"error": first_error} if all_failed else {}),
         "succeeded_count": succeeded_count,
-        "failed_count": failed_count,
+        "failed_count": len(failed_indices),
+        "failed_op_indices": failed_indices,
         "summary": compact_summary,
         "node_ids": batch.touched_node_ids,
         "cursor_pos": cursor_pos,

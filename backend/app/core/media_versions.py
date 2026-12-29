@@ -84,7 +84,7 @@ def _version_source(chosen: dict[str, Any]) -> str | None:
 
 def _project_version(output: dict[str, Any], chosen: dict[str, Any], number: int | None) -> str | None:
     """The selected version owns file metadata. Keep node-wide associations intact."""
-    old_url = output.get("url")
+    before = tuple(output.get(k) for k in ("active_version", "active_version_id", "url", "object_key"))
     for key in VERSIONED_MEDIA_OUTPUT_KEYS:
         if key in chosen:
             output[key] = chosen[key]
@@ -98,8 +98,8 @@ def _project_version(output: dict[str, Any], chosen: dict[str, Any], number: int
     else:
         output.pop("active_version_id", None)
     output.pop("error", None)
-    if old_url != output.get("url"):
-        for key in ("media_caption", "media_caption_url", "media_caption_source"):
+    if before != tuple(output.get(k) for k in ("active_version", "active_version_id", "url", "object_key")):
+        for key in ("media_caption", "media_caption_url", "media_caption_key", "media_caption_source"):
             output.pop(key, None)
     source = _version_source(chosen)
     if source:
@@ -176,8 +176,14 @@ def video_resolution_label(width: int | None, height: int | None) -> str | None:
 
 def effective_version(output: dict[str, Any], row_number: int | None) -> int | None:
     """Resolve historical selection by stable id, then number. Never guess through conflicting pointers."""
-    rows = [entry for entry in (output.get("versions") or ()) if isinstance(entry, dict)]
-    active = _safe_int(output.get("active_version"), 0)
+    history = output.get("versions") or []
+    if not isinstance(history, list) or not all(isinstance(entry, dict) for entry in history):
+        return None
+    rows = history
+    raw = output.get("active_version")
+    active = _safe_int(raw, 0)
+    if raw is not None and (isinstance(raw, bool) or active < 1 or str(active) != str(raw)):
+        return None
     version_id = output.get("active_version_id")
     if not rows:
         return active or row_number or 1

@@ -530,8 +530,10 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
 
     drained_cmt_blk = ""
     if all_steer_comment_ids and canvas_settings is not None:
+        from app.agents.comment_review import capture_assignments
         from app.agents.context import _format_assigned_comments_block
 
+        capture_assignments(deps, canvas_comments, list(fetched_nodes_by_id.values()))
         drained_cmt_blk, drained_cmt_nids, drained_cmt_pa = _format_assigned_comments_block(
             all_steer_comment_ids,
             canvas_comments,

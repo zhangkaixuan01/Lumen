@@ -1,4 +1,4 @@
-import { subscribeNotificationStream } from '@/lib/api';
+import { shareNotifications } from './sharedNotifications';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import { useTeamStore } from '@/store/useTeamStore';
 
@@ -9,6 +9,7 @@ const permissionReasons = new Set([
 
 /** Keep frame counts authoritative, batching expensive reads across bursts. */
 export function listenForNotifications(opts: {
+  userId: string;
   current: () => boolean;
   state: () => { unreadCount: number; bellOpen: boolean };
   setCount: (count: number) => void;
@@ -37,7 +38,7 @@ export function listenForNotifications(opts: {
     else if (needsCount) void opts.refreshCount();
     permissionsChanged = membershipChanged = needsList = needsCount = notify = false;
   };
-  const stop = subscribeNotificationStream((evt) => {
+  const stop = shareNotifications(opts.userId, (evt) => {
     if (!opts.current()) return;
     const sync = evt.type === 'notification.sync';
     const reconnect = sync && connected;

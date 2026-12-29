@@ -2482,7 +2482,8 @@ def _format_assigned_comments_block(
         '{op: "reply_comment", comment_id: ..., text: "...", resolve: true}'
         '（即 reply_comment(comment_id=..., text="...", resolve=True)）汇报修改并关闭；'
         "若涉及异步生图/视频/音频，切勿在派发前提前关闭，须调用 await_generations() "
-        "审片确认合格后再通过 canvas_ops 调用 reply_comment(..., resolve=True)；"
+        "审片确认合格后再通过 canvas_ops 调用 reply_comment(..., resolve=True)，"
+        "同时传 result_target 结果别名、verified=true、verification 写明实际核对结果和保留项；"
         "若失败、被跳过或仅给建议未改动，仅通过 canvas_ops 调用 "
         "reply_comment(..., resolve=False) 说明进展，不关闭批注。）"
     )

@@ -173,6 +173,9 @@ class AgentDeps:
     promised_review_task_ids: list[str] = field(default_factory=list)
     waiting_approval_task_ids: list[str] = field(default_factory=list)
     approval_plan_note: str = ""
+    failed_edit_instruction: str = ""
+    result_evidence: dict[str, dict[str, str]] = field(default_factory=dict)
+    comment_baselines: dict[str, dict[str, Any]] = field(default_factory=dict)
     node_retry_counts: dict[str, int] = field(default_factory=dict)
     node_aesthetic_reroll_counts: dict[str, int] = field(default_factory=dict)
     turn_audio_voice_dispatches: int = 0

@@ -1,3 +1,4 @@
+import { markPreviewInView } from '@/lib/generationTiming';
 import { mediaSoundRole, resultSource, soundNames } from '@/lib/mediaFacts';
 import { switchAudioDraft } from './audioDrafts';
 import { planAudioEdges } from './audioEdgeRules';
@@ -2044,7 +2045,10 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           {isWaitingApproval && <NodeCardWaitingOverlay hasContent={hasAudio} />}
 
           {hasAudio ? (
-            <div className="flex h-full w-full flex-col justify-between p-3.5">
+            <div
+              ref={el => markPreviewInView(id, data.output?.active_version, el, 'audio-controls-in-view')}
+              className="flex h-full w-full flex-col justify-between p-3.5"
+            >
               {/* Top Header & Subtitle Transcript Preview */}
               <div className="min-w-0 space-y-1">
                 <div className="flex items-center justify-between gap-2">

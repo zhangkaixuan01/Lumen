@@ -928,6 +928,28 @@ test.describe('phase C', () => {
     page.setDefaultTimeout(6000);
   });
 
+  test('choosing an example never moves the cursor after the user selects its text', async ({ page, request }) => {
+    await seed(page, request);
+    await page.goto('/?home');
+    const chip = page.getByRole('button', { name: '视频', exact: true }).first();
+    await expect(chip).toBeVisible();
+    // Enter select-all in the same frame as React commits the example. A delayed
+    // caret reset would silently append the user's next prompt to the example.
+    const selection = await chip.evaluate(async button => {
+      (button as HTMLButtonElement).click();
+      await Promise.resolve();
+      const input = document.querySelector('form textarea') as HTMLTextAreaElement;
+      input.focus();
+      input.select();
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      return { text: input.value, start: input.selectionStart, end: input.selectionEnd };
+    });
+    expect(selection.text).toContain('车站');
+    expect([selection.start, selection.end]).toEqual([0, selection.text.length]);
+    await page.keyboard.insertText('纯文本草稿');
+    await expect(page.locator('form textarea').first()).toHaveValue('纯文本草稿');
+  });
+
   test('home preserves a draft across setup and imports without a model', async ({ page, request }) => {
     await seed(page, request);
     const submissions: string[] = [];
@@ -1413,4 +1435,97 @@ test('phase C · on phone entry a single note fits beside the canvas tools', asy
     const box = await card(id).boundingBox();
     return !!tools && !!box && box.x >= tools.x + tools.width && box.x + box.width <= 390;
   }).toBe(true);
+});
+
+test('versioned delivery shows existing work, stale revisions and missing files after reload', async ({ page, request }) => {
+  const { go, create, route } = await seed(page, request);
+  const note = await create({ title: '广播台词', output: { text: '欢迎到站', active_version: 1 } });
+  const edited = await create({ title: '已改正文', output: { text: '欢迎出站', active_version: 1 } });
+  const old = await create({ title: '已换版旁白', output: { text: '新台词', active_version: 2 } });
+  execFileSync('.venv/bin/python', ['-c', `
+import asyncio, sys
+from sqlalchemy import select
+from app.core.database import get_session_factory
+from app.models.thread import Thread, Message
+from app.models.canvas import CanvasNode
+from app.orchestration.generation_contract import content_key
+async def seed_delivery():
+    async with get_session_factory()() as db:
+        thread = await db.scalar(select(Thread).where(Thread.canvas_id==sys.argv[1]))
+        from app.agents.delivery import preview_checksum
+        note,old,edited=sys.argv[2:]
+        node=await db.get(CanvasNode,note)
+        item=dict(version=1,content=content_key(node),preview_checksum=preview_checksum(node),origin="existing",evidence="已有正文")
+        action=dict(action="present_deliverables",label="广播交付包",node_ids=[note,old,edited],
+            receipts={note:item,old:item,edited:item},unavailable=["背景音未完成"])
+        db.add(Message(thread_id=thread.id,sender_role="assistant",content="广播台词可用",
+            metadata_json={"client_actions":[action]}))
+        await db.commit()
+asyncio.run(seed_delivery())`, route.split('/').at(-1)!, note.id, old.id, edited.id], { cwd: '../backend' });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await go();
+  for (const round of [1, 2]) {
+    if (round === 2) await page.reload();
+    const panel = page.getByRole('button', { name: 'Agent 面板', exact: true });
+    await expect(panel).toBeVisible();
+    if (await panel.getAttribute('aria-pressed') === 'false') await panel.click();
+    await expect(page.getByText('广播交付包', { exact: true }).first()).toBeVisible();
+    await expect(page.getByText('已有素材 · v1 · 已有正文').first()).toBeVisible();
+    await expect(page.getByText('背景音未完成').first()).toBeVisible();
+    await expect(page.getByText(/已换版旁白 · 已切换版本/).first()).toBeVisible();
+    await expect(page.getByText(/已改正文 · 内容已变更/).first()).toBeVisible();
+  }
+  const download = page.waitForEvent('download');
+  await page.getByRole('button', { name: '一键打包下载' }).first().click();
+  const file = await download;
+  expect(file.suggestedFilename()).toMatch(/\.zip$/);
+  expect(await file.failure()).toBeNull();
+});
+
+test('four tabs share notifications, keep separate canvases responsive and hand off when the owner closes', async ({ page, context, request }) => {
+  test.skip(process.env.LUMEN_BENCH !== '1', 'Uses four real editor tabs');
+  test.setTimeout(90_000);
+  const { go } = await seed(page, request);
+  const owners: Page[] = [];
+  const events = new Set<Page>();
+  context.on('response', response => {
+    if (response.ok() && response.url().endsWith('/notifications/stream')) owners.push(response.frame().page());
+    if (response.ok() && response.url().endsWith('/events')) events.add(response.frame().page());
+  });
+  await go();
+  await expect.poll(() => owners.at(-1) === page).toBe(true);
+  const first = page.locator('textarea[data-reception-input]');
+  await first.fill('第一个标签的本地草稿');
+  const editors = [page];
+  for (const size of [1, 2, 4]) {
+    while (editors.length < size) {
+      const tab = await context.newPage();
+      editors.push(tab);
+      await tab.goto(page.url());
+      await expect(tab.getByRole('main').getByRole('button', { name: 'Review', exact: true })).toBeVisible();
+      await expect(tab.locator('textarea[data-reception-input]')).toHaveValue('');
+    }
+    await expect.poll(() => events.size).toBe(size);
+    const sample = await page.evaluate(async n => {
+      const path = '/api/v1/health?tabs=' + n;
+      const res = await fetch(path, { cache: 'no-store', signal: AbortSignal.timeout(8000) });
+      await res.text();
+      const perf = performance.getEntriesByName(new URL(path, location.href).href).at(-1) as PerformanceResourceTiming;
+      return { n, status: res.status, protocol: perf?.nextHopProtocol,
+        queueMs: perf ? Math.round(perf.requestStart - perf.fetchStart) : null,
+        totalMs: perf ? Math.round(perf.duration) : null };
+    }, size);
+    console.log('Tab timing', JSON.stringify(sample));
+    expect(sample.status).toBe(200);
+    expect(new Set(owners).size).toBe(1);
+  }
+  await expect(first).toHaveValue('第一个标签的本地草稿');
+  const next = editors[1];
+  const otherDraft = next.locator('textarea[data-reception-input]');
+  await otherDraft.fill('第二个标签的本地草稿');
+  await page.close();
+  await expect.poll(() => owners.some(tab => tab !== page && !tab.isClosed())).toBe(true);
+  await expect(otherDraft).toHaveValue('第二个标签的本地草稿');
+  await next.reload();
+  await expect(otherDraft).toHaveValue('第二个标签的本地草稿');
 });
