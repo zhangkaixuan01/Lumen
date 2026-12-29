@@ -86,7 +86,8 @@ export function deliveryFacts(node: LumenMediaNode, receipt?: DeliveryReceipt) {
   const source = { existing: '已有素材', generated: '本轮生成', edited: '本轮编辑' }[receipt.origin];
   const spec = [
     output?.width && output.height ? output.width + '×' + output.height : '',
-    (modality === 'audio' || modality === 'video') && output?.duration ? mediaSeconds(output.duration) : '',
+    (modality === 'audio' || modality === 'video') && output?.duration
+      ? (modality === 'video' && output.source === 'generated' ? '标称 ' : '') + mediaSeconds(output.duration) : '',
     modality === 'video' && output?.has_audio === false ? '无音轨' : '',
     output?.is_draft ? '草稿预览' : '',
     receipt.draft != null ? (receipt.rendered == null ? '预览修订未知' :

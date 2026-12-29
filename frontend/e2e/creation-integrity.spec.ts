@@ -1482,8 +1482,8 @@ asyncio.run(seed_delivery())`, route.split('/').at(-1)!, note.id, old.id, edited
   expect(await file.failure()).toBeNull();
 });
 
-test('four tabs share notifications, keep separate canvases responsive and hand off when the owner closes', async ({ page, context, request }) => {
-  test.skip(process.env.LUMEN_BENCH !== '1', 'Uses four real editor tabs');
+test('six tabs share notifications, keep separate canvases responsive and hand off when the owner closes', async ({ page, context, request }) => {
+  test.skip(process.env.LUMEN_BENCH !== '1', 'Uses six real editor tabs');
   test.setTimeout(90_000);
   const { go } = await seed(page, request);
   const owners: Page[] = [];
@@ -1497,7 +1497,7 @@ test('four tabs share notifications, keep separate canvases responsive and hand 
   const first = page.locator('textarea[data-reception-input]');
   await first.fill('第一个标签的本地草稿');
   const editors = [page];
-  for (const size of [1, 2, 4]) {
+  for (const size of [1, 2, 4, 5, 6]) {
     while (editors.length < size) {
       const tab = await context.newPage();
       editors.push(tab);

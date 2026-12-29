@@ -183,6 +183,11 @@ def test_move_one_cut_no_ripple(fps):
         )
 
     res = move(-2)
+    playback = instruction_scope("切点再提早两帧，旁白别动。请在原工程内调整，给我能继续改的工程和播放文件。")
+    assert playback.playback_file
+    verify_timeline_scope(playback, "project", before, res.spec)
+    with pytest.raises(ValueError, match="工程"):
+        verify_timeline_scope(playback, "project", before, move(-1).spec)
     verify_timeline_scope(scope, "project", before, res.spec)
     layout = compute_timeline_layout(res.spec)
     assert round(layout.clips[1].start_sec * fps) == 3 * fps - 2

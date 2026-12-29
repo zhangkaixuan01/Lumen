@@ -219,6 +219,8 @@ async def render_media_jobs(
                                         )
                             else:
                                 st, ed = clip_window(job["start_sec"], job["end_sec"], eff_total)
+                                if mode == "trim" and total_dur > 0 and st == 0 and ed >= round(total_dur, 3):
+                                    raise ValueError("裁剪范围覆盖整段视频，未生成副本。请核对实测时长和保留范围。")
                                 suffix = "字幕版" if mode == "burn_subtitles" else "裁剪"
                                 clip_specs_run.append((st, ed, f"{tspec['title']} · {suffix}"))
 

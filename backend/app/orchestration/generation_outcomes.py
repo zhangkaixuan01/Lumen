@@ -118,3 +118,29 @@ def grounded_status(reply: str, outcomes: dict[str, int], completed: dict[str, i
         rest = reply[lead.end() :].lstrip()
         return reply[: lead.start()] + status + ("\n" + rest if rest else "")
     return reply
+
+
+# Limit corrections to standalone overall claims. A skipped task may legitimately be free.
+_ZERO_CLAIM = re.compile(
+    r"(?P<boundary>^|[，,。！；])(?P<space>[ \t]*(?:- )?)"
+    r"(?:本轮没有调用任何模型[，,])?(?:因此|也|所以)?(?:本轮|本次|全程)?"
+    r"(?:(?:花费|费用)(?:为|约)?\s*(?:[￥¥]\s*0(?:\.0+)?(?:\s*元)?|0(?:\.0+)?\s*元)"
+    r"|(?:未|没有)(?:产生)?(?:任何|新|新增|模型)?费用|无新增花费|没花钱|费用没有增加)"
+    r"(?=[ \t]*(?:[。，,！；]|$))"
+)
+
+
+def grounded_usage(reply: str) -> str:
+    """A positive or unsettled usage ledger precludes claiming a zero run total."""
+    if any(token in reply for token in ("\x60\x60\x60", "~~~")):
+        return reply
+    lines = reply.split("\n")
+    quoted = False
+    for i, line in enumerate(lines):
+        if quoted or re.search(r"""[“”「」『』"\x60|]|^\s*(?:>|#{1,6}\s| {4})""", line):
+            quoted = quoted != bool(line.count('"') % 2) if '"' in line else quoted
+            if re.search("“|「|『|”|」|』", line):
+                quoted = bool(re.search("[“「『][^”」』]*$", line))
+            continue
+        lines[i] = _ZERO_CLAIM.sub(r"\g<boundary>\g<space>本轮用量请以费用栏为准", line)
+    return "\n".join(lines)

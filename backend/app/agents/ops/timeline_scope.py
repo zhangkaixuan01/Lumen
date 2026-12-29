@@ -10,7 +10,7 @@ from app.services.timeline_spec import TimelineSpec
 _CUE = re.compile(
     r"第([一二三四五六七八九十\d]+)(?:句|条|行)(?:的)?字幕|字幕(?:的)?第?([一二三四五六七八九十\d]+)(?:句|条|行)?"
 )
-_SHIFT = re.compile(r"(?:整体)?(提前|前移|推迟|后移|延后)\s*(\d+(?:\.\d+)?)\s*(秒|帧|s\b)")
+_SHIFT = re.compile(r"(?:整体)?(提前|提早|前移|推迟|后移|延后)\s*(\d+(?:\.\d+)?)\s*(秒|帧|s\b)")
 
 
 def _verify_companion_tracks(text: str, before: TimelineSpec, after: TimelineSpec) -> None:
@@ -58,14 +58,14 @@ def verify_timeline_scope(
         raise ValueError("用户要求保留旁白轨道，请勿移动或改写。")
     cut = re.search(
         r"(?:第\s*([一二三四五六七八九十两\d]+)\s*个?)?(?:剪辑点|切点|切换点|转场点)(?:再|往前|整体|\s|，|,)*"
-        r"(提前|前移|推迟|后移|延后)\s*([一二三四五六七八九十两\d]+)\s*帧",
+        r"(提前|提早|前移|推迟|后移|延后)\s*([一二三四五六七八九十两\d]+)\s*帧",
         text,
     )
     if render_only and before == after:
         # A render-only follow-up has no cut or cue edits to validate.
         return
     if re.search(
-        r"(?:不(?:要|用)?|禁止|别)(?:再)?(?:动|调(?:整)?|改(?:动)?|移动|提前|推迟).{0,6}切点|切点(?:别动|不动|不变)",
+        r"(?:不(?:要|用)?|禁止|别)(?:再)?(?:动|调(?:整)?|改(?:动)?|移动|提前|提早|推迟).{0,6}切点|切点(?:别动|不动|不变)",
         text,
     ):
         from app.services.timeline_spec import compute_timeline_layout
@@ -82,7 +82,7 @@ def verify_timeline_scope(
         if not count:
             raise ValueError("请明确要移动的帧数。")
         verify_cut_shift(
-            before, after, -count if cut[2] in ("提前", "前移") else count, number(cut[1]) if cut[1] else None
+            before, after, -count if cut[2] in ("提前", "提早", "前移") else count, number(cut[1]) if cut[1] else None
         )
     if not re.search(r"只(?:调|改|动|把|将|更新|编辑)|其[他余].{0,5}不变|只留草稿", text):
         return
@@ -101,14 +101,16 @@ def verify_timeline_scope(
         raise ValueError("指定字幕序号不存在。")
     for i, (a, b) in enumerate(zip(old, new, strict=True)):
         if i not in selected and a != b:
-            raise ValueError(f"第{i + 1}句字幕不在修改范围。请完整保留其 id、文字、时间和锚点，必要时用 anchor=false。")
+            raise ValueError(
+                f"第{i + 1}句字幕不在修改范围。请用 shift_subtitle(cue_id,delta_sec) 仅移动指定句，提前用负数。"
+            )
         if i in selected and a.id != b.id:
             raise ValueError("请保留原字幕标识。")
         if i in selected and len(cue_hits) == 1:
             tail = text[cue_hits[0].end() :]
             clause = re.split(r"[,，。；\n]", tail, maxsplit=1)[0]
             if continuation := re.match(
-                r"[,，]\s*(?:整体)?(?:提前|前移|推迟|后移|延后)[^，,。；\n]*", tail[len(clause) :]
+                r"[,，]\s*(?:整体)?(?:提前|提早|前移|推迟|后移|延后)[^，,。；\n]*", tail[len(clause) :]
             ):
                 clause += continuation[0]
             shift = _SHIFT.search(clause)
@@ -126,7 +128,7 @@ def verify_timeline_scope(
                 raise ValueError("仅允许调整字幕终点，请保留开始时间和正文。")
             if shift and not re.search(r"延长|缩短|持续", clause):
                 delta = float(shift[2]) / (before.fps if shift[3] == "帧" else 1)
-                if shift[1] in {"提前", "前移"}:
+                if shift[1] in {"提前", "提早", "前移"}:
                     delta = -delta
                 if start_only and not end_only:
                     if abs((b.start_sec - a.start_sec) - delta) > 0.001:

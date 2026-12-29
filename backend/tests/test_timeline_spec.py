@@ -668,6 +668,7 @@ def test_all_contract_op_types_registered():
         "snap_to_anchors",
         "set_bgm",
         "clear_bgm",
+        "shift_subtitle",
         "set_subtitle",
         "set_canvas_format",
         "split_video",

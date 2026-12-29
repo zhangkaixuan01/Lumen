@@ -245,102 +245,6 @@ async def _extract_node_media_anchors(
     return None
 
 
-def _format_timeline_mapped_anchors_for_agent(
-    spec: Any,
-    mapped: list[dict[str, Any]],
-    anchors_by_key: dict[str, dict[str, Any]],
-    *,
-    max_chars: int = 520,
-) -> str:
-    from app.services.timeline_spec import XFADE_TRANSITIONS, compute_timeline_layout
-
-    layout = compute_timeline_layout(spec)
-    cut_items: list[str] = []
-    for cl in layout.clips[1:]:
-        cut_t = cl.start_sec + (cl.transition_sec / 2.0 if cl.transition_type in XFADE_TRANSITIONS else 0.0)
-        cut_items.append(f"{cut_t:.2f}s@{cl.clip_id}")
-
-    bgm_bpm: float | None = None
-    if spec.bgm is not None:
-        bgm_k = spec.bgm.sfx_id if spec.bgm.source_type == "builtin_sfx" else spec.bgm.node_id
-        bgm_anc = anchors_by_key.get(bgm_k or "")
-        if isinstance(bgm_anc, dict) and isinstance(bgm_anc.get("estimated_bpm"), (int, float)):
-            bgm_bpm = float(bgm_anc["estimated_bpm"])
-
-    def _pick_top(items: list[dict[str, Any]], n: int) -> list[dict[str, Any]]:
-        if len(items) <= n:
-            return sorted(items, key=lambda x: float(x.get("t") or 0.0))
-        by_str = sorted(
-            items,
-            key=lambda x: (
-                -float(x["strength"]) if isinstance(x.get("strength"), (int, float)) else 0.0,
-                float(x.get("t") or 0.0),
-            ),
-        )[:n]
-        return sorted(by_str, key=lambda x: float(x.get("t") or 0.0))
-
-    vid_anchors = [m for m in mapped if m.get("role") == "video"]
-    vo_anchors = [m for m in mapped if m.get("role") == "voice"]
-    bgm_beats = [m for m in mapped if m.get("role") == "bgm" and m.get("kind") == "beat"]
-    bgm_onsets = [m for m in mapped if m.get("role") == "bgm" and m.get("kind") == "onset"]
-    sfx_anchors = [m for m in mapped if m.get("role") == "sfx"]
-
-    kind_cn = {
-        "scene_cut": "切镜",
-        "motion": "动作",
-        "onset": "重音",
-        "beat": "节拍",
-        "silence_start": "气口起",
-        "silence_end": "气口止",
-    }
-
-    def _build(n: int) -> str:
-        lines = [
-            f"成片时间轴坐标（r{spec.revision} · 总长 {layout.total_duration_sec:.2f}s，"
-            "已按入出点/倍速/定格/循环换算）："
-        ]
-        if cut_items:
-            lines.append("  - 镜头切点: " + ", ".join(cut_items[: max(2, n)]))
-        if vid_anchors and n > 0:
-            picked = _pick_top(vid_anchors, n)
-            lines.append(
-                "  - 画面锚点: "
-                + ", ".join(
-                    f"{float(x['t']):.2f}s@{x.get('clip_id') or '?'}({kind_cn.get(str(x.get('kind')), x.get('kind'))})"
-                    for x in picked
-                )
-            )
-        if vo_anchors and n > 0:
-            picked = _pick_top(vo_anchors, n)
-            lines.append(
-                "  - 配音锚点: "
-                + ", ".join(
-                    f"{float(x['t']):.2f}s@{x.get('clip_id') or '?'}({kind_cn.get(str(x.get('kind')), x.get('kind'))})"
-                    for x in picked
-                )
-            )
-        if (bgm_beats or bgm_onsets) and n > 0:
-            bpm_lbl = f"(BPM≈{bgm_bpm:.0f}估计)" if bgm_bpm else ""
-            src_bgm = bgm_beats if bgm_beats else bgm_onsets
-            picked = _pick_top(src_bgm, max(2, n + 2))
-            lines.append(f"  - 配乐节拍{bpm_lbl}: " + ", ".join(f"{float(x['t']):.2f}s@bgm" for x in picked))
-        if sfx_anchors and n > 0:
-            picked = _pick_top(sfx_anchors, max(1, n // 2))
-            lines.append(
-                "  - 音效峰值: " + ", ".join(f"{float(x['t']):.2f}s@{x.get('clip_id') or 'sfx'}" for x in picked)
-            )
-        if len(lines) == 1 or (len(lines) == 2 and cut_items and not mapped):
-            lines.append("  - 源素材锚点: 无明显瞬态/切镜峰值")
-        return "\n".join(lines)
-
-    for cap_n in (10, 8, 6, 4, 3, 2, 1):
-        txt = _build(cap_n)
-        if len(txt) <= max_chars:
-            return txt
-    txt = _build(1)
-    return txt[: max(0, max_chars - 1)] + "…" if len(txt) > max_chars else txt
-
-
 def _format_node_color_meta(cfg: dict[str, Any], node_type: str = "") -> str:
     from app.core.model_catalog import get_default_node_model_spec, normalize_node_model_spec
 
@@ -497,7 +401,7 @@ upsert_production_bible({...})
 subtitle_srt?,subtitles?:[{start,end,text}],auto_align_subtitles?:bool,subtitle_style?,sfx_items?:[],\
 clip_audio_mode?,ratio?,transition?,resolution?,title?}(支持**重点词**)
 - edit_timeline:{target,expected_revision?,render?:false,quality?,timeline_ops:[{type:...}]}\
-(含set_subtitle cues:[{start_sec,end_sec,text}]与视频scale)
+(shift_subtitle:cue_id,delta_sec)
 - 工坊:video_breakdown|video_clip|extract_video_frame|extend_video|audio_clip|image_process|\
 image_studio_prompt|rename_canvas(详参load_skill)"""
     deps = ctx.deps
@@ -2388,6 +2292,10 @@ async def inspect(
                     tl_spec_obj, tl_rep_obj = timeline_spec_by_nid[nd.id]
                     tl_table_str = summarize_timeline_for_agent(tl_spec_obj, report=tl_rep_obj)
                     tl_bullets.extend(f"  {ln}" for ln in tl_table_str.splitlines())
+                    from app.agents.ops.timeline_inspection import subtitle_delivery
+
+                    if subtitle_text := subtitle_delivery(scope, tl_spec_obj):
+                        tl_bullets.append(subtitle_text)
                     if tl_rep_obj and tl_rep_obj.warnings:
                         tl_bullets.append("  - ⚠️ 素材状态提示: " + "；".join(tl_rep_obj.warnings[:5]))
                     eff_dur = compute_timeline_layout(tl_spec_obj).total_duration_sec
@@ -2497,7 +2405,9 @@ async def inspect(
                     for sfx_k, sfx_anc in anchor_sfx_results.items():
                         anchors_by_key.setdefault(sfx_k, sfx_anc)
                     mapped_anc = map_source_anchors_to_timeline(tl_s, anchors_by_key)
-                    formatted_tl_anc = _format_timeline_mapped_anchors_for_agent(tl_s, mapped_anc, anchors_by_key)
+                    from app.agents.ops.timeline_inspection import format_timeline_anchors
+
+                    formatted_tl_anc = format_timeline_anchors(tl_s, mapped_anc, anchors_by_key)
                     lines_out.append(f"### {al}「{nd.title}」{c_meta} 时间锚点（时间轴坐标）：\n  {formatted_tl_anc}")
                 elif nd.node_type in ("video", "audio") and not is_group_node(nd):
                     from app.services.media_anchors import compact_anchors_for_agent

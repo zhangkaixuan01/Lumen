@@ -26,14 +26,15 @@ _READ_ONLY = re.compile(
 )
 _NO_GENERATION = re.compile(
     r"(?:只|仅)(?:写|留|给|更新|改|调整|设置)(?:入)?(?:画面|提示词和|生成)?参数|费用先别花|先别花钱|参数就停|别重生成|不要重新配音|只写提示词|只改提示词"
-    r"|" + _NEG + r"(?:再|重新|直接|自动)?(?:执行)?生成(?:任何媒体|新东西|媒体)?(?=[。!！,，、；\s]|$)"
+    r"|" + _NEG + r"(?:再|重|重新|直接|自动)?(?:执行)?生成(?:任何媒体|新东西|媒体)?(?=[。!！,，、；\s]|$)"
     r"|\b(?:do not|don['’]t) (?:re)?generate\b|\bparameters only\b",
     re.I,
 )
 _STOP = re.compile(r"^(?:请|先)?(?:停|停止|停下|取消生成|stop|cancel)(?:[。，,！!、\s]|$)", re.I)
 _FRAME = re.compile(
-    r"(?:提取|截取|截|抽取|取|抽|导出)(?:一张|一|一幅|1|关键|首|尾|个)?帧|抽帧|(?:取|截|提取|导出)[^，。]{0,12}前一帧"
+    r"(?:提取|截取|截|抽取|取|抽|导出)(?:一张|一|一幅|1|关键|首|尾|第一|最后一|个)?帧|抽帧|(?:取|截|提取|导出)[^，。]{0,12}前一帧"
     r"|(?:截取?|提取|取|抽取?)\s*第?\s*\d+(?:\.\d+)?\s*(?:秒|s)[^，。]{0,10}(?:画面|封面|一帧)"
+    r"|(?:把|将)?(?:这条|选中|短版|视频|原片)?的?(?:最后一|第一)帧(?:精确)?(?:取出|提取|截取|抽出)"
     r"|(?:\d\s*秒|门前|门后).{0,5}取一张[^，。]{0,10}封面|extract (?:a )?frame",
     re.I,
 )
@@ -42,6 +43,7 @@ _PRESERVE = re.compile(
     r"|保留(?:原[图片稿件声]|母本|母带)"
     r"|原(?:节点|件|图|片)[^，。]{0,10}(?:别动|不要动|不动|不改)|另存.{0,5}原(?:件|图|片)"
 )
+_COPY_EDIT = re.compile(r"(?:只|仅)(?:改|重写|修改|调整)(?:第([一二三四五六七八九十\d]+)|最后一)(?:句|行)")
 _NO_DELETE = re.compile(_NEG + r"(?:再)?(?:删|清理|移除)|\bdo not delete\b", re.I)
 _LIMIT = re.compile(
     r"(?:只(?:需要|要)?|仅|准备|生成|做|画|制作|出|要|给我|创建|绘制|提供|产出|和|以及|另加|再加)\s*"
@@ -154,6 +156,18 @@ class ExecutionScope:
         if current != before:
             raise ValueError(f"「{node.title}」内容已变更（v{before[0]} → v{current[0]}），请重新核对版本及工程修订。")
 
+    @property
+    def playback_file(self) -> bool:
+        return bool(
+            not self.draft_only
+            and not self.read_only
+            and re.search(r"播放文件|可(?:以)?(?:直接)?下载的(?:成片|视频|MP4)|导出(?:一份)?成片", self.text, re.I)
+            and not re.search(
+                r"预览|代理|暂不|先不|不用|不要(?:再)?(?:导出|渲染|播放文件|成片)|不需要|别导出|只读|怎么|如何",
+                self.text,
+            )
+        )
+
     def hint(self) -> str:
         rules = []
         if self.clarify:
@@ -169,7 +183,36 @@ class ExecutionScope:
         if self.temporary:
             rules.append("本次例外优先，不得修改默认设置或长期记忆。")
         if self.frame_only:
-            rules.append("直接按指定源和时间取帧，不裁剪、不覆盖。取不到就说明。")
+            rules.append(
+                '本地取帧只用 extract_video_frame(target,which="timestamp",timestamp_sec=秒数,exact=true)。'
+                '事件前画面用 which="before"、timestamp_sec=事件时刻。首尾帧用 first/last 和 exact=true，不传时间。'
+                "时间键仅 timestamp_sec，禁用 time_sec、at_sec、timestamp。不得裁剪、覆盖或换版。"
+            )
+        if _COPY_EDIT.search(self.text) and "字幕" not in self.text:
+            rules.append(
+                "只替换指定正文，编号按正文条目计，逐字保留标题、标签、换行和附注（包括旧字数），不要联动修改其他卡。"
+            )
+        if re.search("字幕", self.text):
+            rules.append(
+                "移动单句先 inspect(detail=timeline)，用 shift_subtitle(cue_id,delta_sec) 提前为负"
+                "，勿重建字幕。移动已有音效用 update_sfx(clip_id,start_sec,anchor=false) 设绝对起点。"
+            )
+        if re.search("srt|独立字幕|字幕文件", self.text, re.I):
+            rules.append(
+                "取字幕文件先 inspect(detail=timeline)，仅在有完整 SRT 原文时将其逐字放进 srt 代码块"
+                "，用户可点「下载 SRT」。否则指明分镜剪辑台「导出 SRT 字幕」。勿编造时间、建替代卡或重渲染。"
+            )
+        if re.search(r"对齐|卡点|踩点", self.text):
+            rules.append("按可见动作对齐时核实画面切镜、动作峰与对应帧。重音和节拍是声音证据。无视觉依据须声明估计。")
+        if self.playback_file:
+            rules.append(
+                "用户要播放文件。编辑工程请用 edit_timeline(render=true,quality=final)，临时 proxy 预览不能代替交付。"
+            )
+        if self.preserve_source and re.search("片|视频", self.text):
+            rules.append(
+                '裁剪用 video_clip(target,mode="trim",start_sec=起点,end_sec=终点,save_as_new=true)'
+                "，先看实测时长。直接另存，不预先复制原片。"
+            )
         if self.limits:
             rules.append(
                 "本次生成数量上限 " + ", ".join(f"{k}={v}" for k, v in self.limits.items()) + "，不要展开额外候选。"
@@ -179,11 +222,13 @@ class ExecutionScope:
         if self.excluded:
             rules.append("已从本轮上下文排除用户指定的对象，不要重新找回。")
         if self.references:
-            rules.append("用户限定的参考只读，不要把它当作修改目标。")
+            rules.append("用户限定的参考只读，不要把它当作修改目标。若只提取配色，写清是色彩描述还是实际连接了参考图。")
         if self.draft_only:
             rules.append("只保存工程草稿，不渲染或导出。")
         if self.local_edit:
-            rules.append("锁定用户要改的那一版作为编辑底图，若无法保留其余内容，先说明限制。")
+            rules.append(
+                "锁定用户要改的那一版作为编辑底图，参考图编辑只能近似保留。说明可见的变化和未能核实之处，勿保证其他像素、文字或细节完全不变。"
+            )
         return " ".join(rules)
 
     def mutation_error(self, ops: Sequence[dict[str, Any]]) -> str | None:
@@ -474,28 +519,19 @@ def verify_text_edit(scope: ExecutionScope, node: Any, operation: dict[str, Any]
     """Protect unrequested lines in a multiline copy edit, including whole-body replacements."""
     if node.node_type != "text":
         return
-    match = re.search(r"只(?:改|重写|修改|调整)(?:第([一二三四五六七八九十\d]+)|最后一)(?:句|行)", scope.text)
+    match = _COPY_EDIT.search(scope.text)
     if not match:
         return
     data = operation.get("text")
     if data is None:
         data = operation.get("content")
 
-    def segments(value: str) -> list[str]:
-        if match[0].endswith("行"):
-            return value.splitlines()
-        return [part for line in value.splitlines() for part in re.split(r"(?<=[。！？!?])(?![。！？!?]|$)", line)]
+    if data is not None:
+        from app.agents.copy_scope import verify_body_change
 
-    old = segments(str((node.output or {}).get("text") or ""))
-    if len(old) < 2 or data is None:
-        return
-    new = segments(str(data))
-    lines = [index for index, line in enumerate(old) if line.strip()]
-    selected = number(match[1]) - 1 if match[1] else len(lines) - 1
-    if (
-        selected < 0
-        or selected >= len(lines)
-        or len(old) != len(new)
-        or any(a != b and index != lines[selected] for index, (a, b) in enumerate(zip(old, new, strict=True)))
-    ):
-        raise ValueError("本次仅修改指定句子，请逐字保留其余各行。")
+        verify_body_change(
+            str((node.output or {}).get("text") or ""),
+            str(data),
+            number(match[1]) - 1 if match[1] else None,
+            by_line=match[0].endswith("行"),
+        )

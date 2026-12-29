@@ -1,8 +1,13 @@
-"""Frame-accurate roll edits and validation of resolved companion tracks."""
+"""Frame-accurate roll edits, individual subtitle shifts and validation of resolved companion tracks."""
+
+from collections.abc import Mapping
+from typing import Any
 
 from app.services.timeline_spec import (
     NodeResolver,
     TimelineSpec,
+    _op_num,
+    _op_str,
     _r3,
     compute_timeline_layout,
     normalize_timeline_spec,
@@ -83,3 +88,25 @@ def verify_cut_shift(before: TimelineSpec, after: TimelineSpec, frames: int, ind
             n != i - 1 and abs(old.clips[n].end_sec - new.clips[n].end_sec) > 0.0011
         ):
             raise ValueError("只能调整相邻片段的入出点，不得更换素材或连带移动其他镜头。")
+
+
+def shift_subtitle(spec: TimelineSpec, op: Mapping[str, Any]) -> str:
+    """Move exactly one cue, preserving its text, duration and anchoring policy."""
+    if ("op" in op and "type" in op and op["op"] != op["type"]) or set(op) - {"op", "type", "cue_id", "delta_sec"}:
+        raise ValueError("shift_subtitle 仅接受 cue_id 和 delta_sec")
+    cue_id = _op_str(op, "cue_id")
+    sub = spec.subtitle
+    items = [c for c in sub.cues if c.id == cue_id] if sub else []
+    if not cue_id or len(items) != 1:
+        raise ValueError("请先查看时间轴并提供唯一的字幕 cue_id")
+    delta = _op_num(op, "delta_sec")
+    if delta is None or isinstance(op.get("delta_sec"), bool) or not _r3(delta):
+        raise ValueError("delta_sec 应为非零秒数，提前为负")
+    cue = items[0]
+    start, end = _r3(cue.start_sec + delta), _r3(cue.end_sec + delta)
+    if start < 0 or end > _r3(compute_timeline_layout(spec).total_duration_sec):
+        raise ValueError("移动后字幕超出时间轴，请检查秒数")
+    if cue.anchor_clip_id:
+        cue.anchor_offset_sec = _r3(cue.anchor_offset_sec + delta)
+    cue.start_sec, cue.end_sec = start, end
+    return f"移动字幕 {cue_id} 到 {start:.3f}–{end:.3f}s"

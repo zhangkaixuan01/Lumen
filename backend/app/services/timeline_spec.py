@@ -2359,6 +2359,12 @@ def _op_clear_bgm(ctx: _OpCtx, op: Mapping[str, Any]) -> None:
     ctx.summary.append("移除配乐")
 
 
+def _op_shift_subtitle(ctx: _OpCtx, op: Mapping[str, Any]) -> None:
+    from app.services.timeline_cuts import shift_subtitle
+
+    ctx.summary.append(shift_subtitle(ctx.spec, op))
+
+
 def _op_set_subtitle(ctx: _OpCtx, op: Mapping[str, Any]) -> None:
     sub = ctx.spec.subtitle.model_copy(deep=True) if ctx.spec.subtitle is not None else TimelineSubtitleSpec()
     parts: list[str] = []
@@ -2500,6 +2506,7 @@ _OP_HANDLERS: dict[str, Callable[[_OpCtx, Mapping[str, Any]], None]] = {
     "set_bgm": _op_set_bgm,
     "clear_bgm": _op_clear_bgm,
     "set_subtitle": _op_set_subtitle,
+    "shift_subtitle": _op_shift_subtitle,
     "set_canvas_format": _op_set_canvas_format,
     "split_video": _op_split_video,
 }
@@ -3318,17 +3325,22 @@ def summarize_timeline_for_agent(
         )
     else:
         lines.append("配乐：无")
-    if spec.subtitle is not None and spec.subtitle.cues:
-        sub = spec.subtitle
-        preview = "；".join(f"{c.start_sec:.1f}s {_short(c.text, 12)}" for c in sub.cues[:3])
-        lines.append(
-            f"字幕：{len(sub.cues)} 条 · {sub.style_preset}（{subtitle_preset_display_color(sub.style_preset)}） · "
-            f"{'启用' if sub.enabled else '关闭'} · {preview}"
-        )
-    else:
-        lines.append("字幕：无")
     if report is not None and (report.offline or report.updated):
         lines.append(f"素材状态：离线 {len(report.offline)} 处，已更新 {len(report.updated)} 处")
+    if spec.subtitle is not None and spec.subtitle.cues:
+        sub = spec.subtitle
+        lines.append(
+            f"字幕：{len(sub.cues)} 条 · {sub.style_preset}（{subtitle_preset_display_color(sub.style_preset)}） · "
+            f"{'启用' if sub.enabled else '关闭'} · 单句平移用 shift_subtitle(cue_id,delta_sec)，提前用负数，勿替换整轨"
+        )
+        for index, cue in enumerate(sub.cues, 1):
+            anchor = f"{cue.anchor_clip_id}{cue.anchor_offset_sec:+.3f}" if cue.anchor_clip_id else "绝对"
+            lines.append(
+                f"  第{index}句 cue_id={cue.id} | {cue.start_sec:.3f}-{cue.end_sec:.3f}s"
+                f" | {anchor} | {_short(cue.text, 32)}"
+            )
+    else:
+        lines.append("字幕：无")
     text = "\n".join(lines)
     if len(text) <= max_chars:
         return text

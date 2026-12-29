@@ -389,18 +389,4 @@ export function captureOffscreenVideoPosterDataUrl(videoUrl: string): Promise<st
   });
 }
 
-export function downloadTextFile(filename: string, text: string, mime = 'text/plain;charset=utf-8'): void {
-  const blob = new Blob([text], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1500);
-}
-
-export function sanitizeFileBase(raw: string, fallback = '成片'): string {
-  return raw.replace(/[\\/:*?"<>|]/g, '_').trim() || fallback;
-}
+export { downloadTextFile, sanitizeFileBase } from '@/lib/textDownload';

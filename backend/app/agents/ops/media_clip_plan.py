@@ -22,6 +22,46 @@ from app.core.media_versions import effective_version
 from app.core.model_catalog import normalize_node_model_spec
 
 
+def trim_bounds(op: dict[str, Any]) -> tuple[float, float | None]:
+    """Trim takes a real interval. Unknown spellings must not result in a full-length copy."""
+
+    def seconds(key: str, default: float | None) -> float | None:
+        value = op.get(key)
+        if value is None:
+            return default
+        num = _safe_float(value, -1.0)
+        if isinstance(value, bool) or not math.isfinite(num) or num < 0:
+            raise ValueError(f"{key} 必须为非负秒数")
+        return num
+
+    if any(
+        k in op
+        for k in (
+            "start",
+            "end",
+            "from",
+            "to",
+            "from_sec",
+            "to_sec",
+            "duration_sec",
+            "in_sec",
+            "out_sec",
+            "duration",
+            "end_time",
+            "start_time",
+            "trim_start",
+            "trim_end",
+            "segments",
+        )
+    ):
+        raise ValueError("裁剪仅接受 start_sec 和 end_sec，表示保留的起止时间")
+    start = seconds("start_sec", 0.0) or 0.0
+    end = seconds("end_sec", None)
+    if (not start and end is None) or (end is not None and end <= start):
+        raise ValueError("裁剪需用 start_sec 和 end_sec 指明保留范围，终点须晚于起点")
+    return start, end
+
+
 def frame_position(
     op: dict[str, Any],
 ) -> tuple[Literal["timestamp", "first", "last", "before"], float | None, bool, bool]:
@@ -69,7 +109,10 @@ async def plan_video(plan: MediaPlan, idx: int, raw_op: dict[str, Any], op_name:
         if mode not in ("trim", "split", "burn_subtitles", "extract_audio"):
             plan.results[idx] = {"ok": False, "error": f"不支持的 video_clip 模式: {mode}"}
             return
-        save_as_new = True if mode in ("split", "extract_audio") else bool(raw_op.get("save_as_new", False))
+        scope = current_scope(deps)
+        save_as_new = (
+            mode in ("split", "extract_audio") or scope.preserve_source or bool(raw_op.get("save_as_new", False))
+        )
         if not save_as_new and tspec["orm_node"] is not None:
             w_err = await _check_node_writable(tspec["orm_node"], deps)
             if w_err:
@@ -108,6 +151,12 @@ async def plan_video(plan: MediaPlan, idx: int, raw_op: dict[str, Any], op_name:
             vc_start_sec, vc_end_sec, vc_range_err = _parse_extract_audio_time_range(raw_op)
             if vc_range_err:
                 plan.results[idx] = {"ok": False, "error": vc_range_err}
+                return
+        elif mode == "trim":
+            try:
+                vc_start_sec, vc_end_sec = trim_bounds(raw_op)
+            except ValueError as exc:
+                plan.results[idx] = {"ok": False, "error": str(exc)}
                 return
         else:
             vc_start_sec = max(0.0, _safe_float(raw_op.get("start_sec"), 0.0))
@@ -210,8 +259,10 @@ async def plan_video(plan: MediaPlan, idx: int, raw_op: dict[str, Any], op_name:
                     r"(?:在|第|于|取|截|抽|^|[，。 ])\s*(\d+(?:\.\d+)?)\s*(?:秒|s\b)(?!钟?的?(?:视频|短片|原片|素材))",
                     scope.text,
                 )
-                if not match and ("首帧" in scope.text) != ("尾帧" in scope.text):
-                    required = "first" if "首帧" in scope.text else "last"
+                first = bool(re.search(r"首帧|第一帧", scope.text))
+                last = bool(re.search(r"尾帧|最后一帧", scope.text))
+                if not match and first != last:
+                    required = "first" if first else "last"
                     if which != required:
                         raise ValueError("取帧参数与指定的首帧或尾帧不符。")
                 if match and (ts_sec is None or abs(ts_sec - float(match[1])) > 0.0005):
@@ -222,9 +273,7 @@ async def plan_video(plan: MediaPlan, idx: int, raw_op: dict[str, Any], op_name:
                     raise ValueError("事件前一帧请用 which=before 和事件的 timestamp_sec，不要按标称帧率换算。")
                 if which == "last" and re.search(r"之前|前一帧|前取|前的|关门前|开门", scope.text):
                     raise ValueError("用户要的是事件前画面，请核对事件时间后按 timestamp_sec 取帧。")
-                if which == "timestamp" or (
-                    re.search("首帧|尾帧", scope.text) and not re.search("附近|清晰", scope.text)
-                ):
+                if which == "timestamp" or ((first or last) and not re.search("附近|清晰", scope.text)):
                     exact, smart_sharp = True, False
                 requested_version = re.search(r"(?<![a-z0-9])v(\d+)(?![a-z0-9.])|第\s*(\d+)\s*版", scope.text, re.I)
                 if requested_version and int(requested_version[1] or requested_version[2]) != active:

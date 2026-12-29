@@ -1,3 +1,4 @@
+import { downloadDocument } from '@/lib/textDownload';
 import { readNodeDocument } from '@/lib/mediaFileRules';
 import {
   type DragEvent,
@@ -19,6 +20,7 @@ import {
   ChevronRight,
   Clapperboard,
   Copy,
+  Download,
   Gauge,
   Sparkles,
   Timer,
@@ -1070,6 +1072,21 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
             ) : (
               <Copy className="h-3.5 w-3.5" strokeWidth={1.75} />
             )}
+          </TopBarIconBtn>
+
+          <TopBarIconBtn
+            label="下载文本"
+            onClick={() => {
+              const content = data.output?.text || localPrompt || '';
+              if (!content.trim()) return showToast('当前文本节点暂无内容可下载', 'warning');
+              try {
+                downloadDocument(data.title, content);
+              } catch {
+                showToast('下载失败，请检查浏览器下载权限', 'warning');
+              }
+            }}
+          >
+            <Download className="h-3.5 w-3.5" strokeWidth={1.75} />
           </TopBarIconBtn>
 
           {/* 4 & 5. Save to Asset Library + Fullscreen View */}

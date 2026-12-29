@@ -13,10 +13,10 @@ from app.agents.deps import AgentDeps
 from app.models.canvas import CanvasNode
 from app.models.task import TaskItem
 
-_STOP_ON_FAILURE = re.compile(
-    r"(?:取不到|做不到|没取到|失败|无法(?:完成|提取)|不能保证).{0,12}(?:说明|说一声|告诉我|直接说|停止|停下|别再|不要再)"
-    r"|(?:不要|不用|禁止|请勿|别)(?:再|自动)?(?:重试|重抽|补做|重做|重新生成|再生成)"
-    r"|\b(?:no retries|(?:do not|don['’]t) (?:retry|regenerate))\b",
+_STOP_LOCAL_FAILURE = re.compile(
+    r"(?:取不到|做不到|没取到|失败|无法(?:完成|提取)|不能保证).{0,12}(?:说明|明说|说一声|告诉我|直接说|停止|停下|即停|就停|别再|不要再)"
+    r"|(?:不要|不用|禁止|请勿|别)(?:再|自动)?(?:重试|重抽|补做|重做)"
+    r"|\b(?:no retries|(?:do not|don['’]t)\s+retry)\b",
     re.I,
 )
 
@@ -26,7 +26,14 @@ def instruction_key(text: str) -> str:
 
 
 def stop_on_failure(text: str) -> bool:
-    return bool(_STOP_ON_FAILURE.search(text))
+    return bool(
+        _STOP_LOCAL_FAILURE.search(text)
+        or re.search(
+            r"(?:不要|不用|禁止|请勿|别)(?:再|自动)?(?:重新生成|重生成|再生成)|\b(?:do not|don['’]t)\s+regenerate\b",
+            text,
+            re.I,
+        )
+    )
 
 
 def rework_decision(
@@ -107,7 +114,7 @@ def stop_after_local_failure(deps: AgentDeps, ops: list[dict[str, Any]], respons
     from app.agents.execution_scope import current_scope
 
     text = current_scope(deps).text
-    if not stop_on_failure(text):
+    if not _STOP_LOCAL_FAILURE.search(text):
         return
     failed = response.get("failed_op_indices")
     for index, op in enumerate(ops):

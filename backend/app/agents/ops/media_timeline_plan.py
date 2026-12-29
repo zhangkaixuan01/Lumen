@@ -685,10 +685,16 @@ async def plan_timeline(plan: MediaPlan, idx: int, raw_op: dict[str, Any], op_na
     from app.agents.execution_scope import current_scope
     from app.agents.ops.timeline_scope import verify_timeline_scope
 
+    scope = current_scope(deps)
+    if scope.playback_file and render_tl and quality_tl == "proxy":
+        plan.results[idx] = {
+            "ok": False,
+            "refused": True,
+            "error": "用户要播放文件，请用 render=true, quality=final 在原工程导出。临时预览没有持久成片。",
+        }
+        return
     try:
-        verify_timeline_scope(
-            current_scope(deps), tspec_tl["id"], base_tl_spec, stage_a_tl_res.spec, render_only=not tl_ops_list
-        )
+        verify_timeline_scope(scope, tspec_tl["id"], base_tl_spec, stage_a_tl_res.spec, render_only=not tl_ops_list)
     except ValueError as exc:
         plan.results[idx] = {"ok": False, "refused": True, "error": str(exc)}
         return

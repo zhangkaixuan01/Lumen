@@ -317,11 +317,13 @@ async def conclude_run(
         if not thread_alive or not conclude_thread_id or refreshed_run.thread_id != conclude_thread_id:
             return None
         if not is_err:
-            from app.orchestration.generation_outcomes import grounded_status
+            from app.orchestration.generation_outcomes import grounded_status, grounded_usage
 
             corrected = grounded_status(
                 reply_text.strip(), (refreshed_run.state or {}).get("generation_outcomes") or {}, completed
             )
+            if deps.cost.spent_cny or deps.cost.reserved_cny or deps.cost.has_unpriced:
+                corrected = grounded_usage(corrected)
             if corrected != reply_text.strip():
                 clean_reply, entity_links = _sanitize_reply_with_entity_links(corrected, deps.aliases)
                 refreshed_run.summary = clean_reply[:400]

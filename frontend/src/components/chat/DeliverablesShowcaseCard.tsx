@@ -374,13 +374,18 @@ export const DeliverablesShowcaseCard = memo(function DeliverablesShowcaseCard({
 
   const handleDownloadSingle = async (nd: LumenMediaNode) => {
     const url = nd.data.output?.url || '';
-    if (!url || downloadingNodeId === nd.id) return;
+    const isText = nd.data.modality === 'text';
+    if ((!isText && !url) || downloadingNodeId === nd.id) return;
     setDownloadingNodeId(nd.id);
     const showToast = useRuntimeStore.getState().showToast;
     try {
-      await downloadMediaFile(url, buildDeliverableFilename(nd), {
-        assetId: nd.data.output?.asset_id, nodeId: nd.id, nodeReceipt: action.receipts?.[nd.id]?.content,
-      });
+      if (isText) {
+        await downloadBatchZipApi({ node_ids: [nd.id], node_receipts: downloadReceipts(action, [nd.id]) });
+      } else {
+        await downloadMediaFile(url, buildDeliverableFilename(nd), {
+          assetId: nd.data.output?.asset_id, nodeId: nd.id, nodeReceipt: action.receipts?.[nd.id]?.content,
+        });
+      }
       markGeneration('download', action.runId, nd.id);
       showToast(`已开始下载「${nd.data.title}」`, 'success');
     } catch (err) {
@@ -589,10 +594,10 @@ export const DeliverablesShowcaseCard = memo(function DeliverablesShowcaseCard({
                       <Clapperboard className="h-3 w-3" strokeWidth={1.75} />
                     </button>
                   )}
-                  {mediaUrl && (
+                  {(mediaUrl || (textExcerpt && !isSingleDeliverable)) && (
                     <button
                       type="button"
-                      title={`下载：${nd.data.title}`}
+                      title={modality === 'text' ? '下载文本压缩包' : `下载：${nd.data.title}`}
                       aria-label={`下载 ${nd.data.title}`}
                       disabled={downloadingNodeId === nd.id}
                       onClick={() => void handleDownloadSingle(nd)}

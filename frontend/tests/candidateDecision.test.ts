@@ -38,13 +38,14 @@ it('chooses locally, keeps unsent notes, and requires a new selection after a ve
     act(() => option().click());
     expect(focus).toHaveBeenCalledWith('b');
     expect(send).not.toHaveBeenCalled();
-    expect(el.textContent).toContain('自动生成并计费');
+    expect(el.textContent).toContain('仅确认方向');
     expect(el.textContent).not.toContain('换方向重抽');
     const input = el.querySelector('input')!;
     act(() => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, '只调整光线');
       input.dispatchEvent(new Event('input', { bubbles: true }));
     });
+    expect(el.textContent).toContain('自动生成并计费');
     expect(composerFactsKey(node('b', 1))).not.toBe(composerFactsKey(node('b', 2)));
     render(2);
     expect(submit().disabled).toBe(true);
@@ -101,7 +102,7 @@ it('does not submit a deleted live candidate while its chat summary is still mou
     })));
     act(() => el.querySelector<HTMLButtonElement>('[aria-label="选择方案 B"]')!.click());
     act(() => useCanvasStore.setState({ nodes: [node('a')], graphMetaVersion: 11 }));
-    const submit = Array.from(el.querySelectorAll('button')).find(b => b.textContent === '发送并继续')!;
+    const submit = Array.from(el.querySelectorAll('button')).find(b => b.textContent === '确认选稿')!;
     expect(submit.disabled).toBe(true);
     expect(el.querySelector<HTMLButtonElement>('[aria-label="选择方案 B"]')!.disabled).toBe(true);
     act(() => submit.click());
@@ -109,6 +110,28 @@ it('does not submit a deleted live candidate while its chat summary is still mou
   } finally {
     act(() => root.unmount());
     useCanvasStore.setState(original, true);
+    vi.unstubAllGlobals();
+  }
+});
+
+it('confirms a candidate without implying permission for another media task', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const el = document.createElement('div');
+  const root = createRoot(el);
+  const send = vi.fn();
+  try {
+    act(() => root.render(createElement(CandidateComparisonCard, {
+      action: { action: 'compare_candidates', label: '选片', nodeIds: ['a', 'b'] },
+      nodesById: new Map([['a', node('a')], ['b', node('b')]]),
+      onSendPrompt: send, onFocusNode: vi.fn(), onPreviewNode: vi.fn(), isRunBusy: false,
+    })));
+    act(() => el.querySelector<HTMLButtonElement>('[aria-label="选择方案 B"]')!.click());
+    const submit = Array.from(el.querySelectorAll('button')).find(b => b.textContent === '确认选稿')!;
+    await act(async () => submit.click());
+    expect(send).toHaveBeenCalledWith(expect.stringContaining('方案 B [返航]，仅确认'), ['b']);
+    expect(send.mock.calls[0][0]).toContain('不要改动画布或启动生成');
+  } finally {
+    act(() => root.unmount());
     vi.unstubAllGlobals();
   }
 });

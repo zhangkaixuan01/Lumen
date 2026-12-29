@@ -25,7 +25,9 @@ import { mergeActiveCharacterCards, useCanvasStore } from '@/store/useCanvasStor
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import type { CharacterCardItem, EntityLinkItem, LumenNode, NodeModality } from '@/types/canvas';
 
-const REMARK_PLUGINS = [remarkGfm];
+const REMARK_PLUGINS: React.ComponentProps<typeof ReactMarkdown>['remarkPlugins'] = [
+  [remarkGfm, { singleTilde: false }],
+];
 
 const STREAMING_CURSOR_STYLE_ID = 'lumen-inline-streaming-cursor-css';
 const STREAMING_CURSOR_CSS = `
@@ -288,6 +290,7 @@ const SKIP_PILL_RECURSION_TAGS = new Set([
 ]);
 
 interface AssistantReplyMdContextValue {
+  streaming: boolean;
   compact: boolean;
   compiledNodeRegex: RegExp | null;
   bracketOffsetsByTitle: Map<string, number[]>;
@@ -308,6 +311,7 @@ const EMPTY_CHAR_LIST: CharacterCardItem[] = [];
 const NOOP_FOCUS = () => {};
 
 const AssistantReplyMdContext = createContext<AssistantReplyMdContextValue>({
+  streaming: false,
   compact: false,
   compiledNodeRegex: null,
   bracketOffsetsByTitle: EMPTY_OFFSETS_MAP,
@@ -625,8 +629,8 @@ const AssistantImg: NonNullable<Components['img']> = ({ src, alt }) => (
 );
 
 const AssistantPre: NonNullable<Components['pre']> = ({ children }) => {
-  const { compact } = useContext(AssistantReplyMdContext);
-  return <MarkdownCodeBlock compact={compact}>{children}</MarkdownCodeBlock>;
+  const { compact, streaming } = useContext(AssistantReplyMdContext);
+  return <MarkdownCodeBlock compact={compact} streaming={streaming}>{children}</MarkdownCodeBlock>;
 };
 
 const AssistantCode: NonNullable<Components['code']> = ({ className, children }) => (
@@ -1025,6 +1029,7 @@ export const AssistantReplyBody = memo(function AssistantReplyBody({
   const mdContextValue = useMemo<AssistantReplyMdContextValue>(
     () => ({
       compact,
+      streaming: streamingCursor,
       compiledNodeRegex,
       bracketOffsetsByTitle,
       linksByTitle,
@@ -1037,6 +1042,7 @@ export const AssistantReplyBody = memo(function AssistantReplyBody({
     }),
     [
       compact,
+      streamingCursor,
       compiledNodeRegex,
       bracketOffsetsByTitle,
       linksByTitle,

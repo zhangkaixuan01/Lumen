@@ -8,7 +8,8 @@ import {
   useState,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { Check, Copy, Maximize2, Table2, X } from 'lucide-react';
+import { downloadTextFile, isSrtDocument } from '@/lib/textDownload';
+import { Check, Copy, Download, Maximize2, Table2, X } from 'lucide-react';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { LAYERS } from '@/lib/layers';
 
@@ -252,12 +253,14 @@ export function SafeMarkdownImage({
 
 export function MarkdownCodeBlock({
   children,
+  streaming = false,
   compact = false,
   inCanvasNode = false,
 }: {
   children?: ReactNode;
   compact?: boolean;
   inCanvasNode?: boolean;
+  streaming?: boolean;
 }) {
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<number | null>(null);
@@ -305,6 +308,16 @@ export function MarkdownCodeBlock({
         <span className="font-mono font-medium lowercase tracking-tight text-fg-muted">
           {lang || 'code'}
         </span>
+        {!streaming && lang.toLowerCase() === 'srt' && isSrtDocument(rawCode) && (
+          <button
+            type="button"
+            onClick={() => downloadTextFile('字幕.srt', rawCode + '\n')}
+            className="ml-auto inline-flex h-5 items-center gap-1 rounded-[5px] px-1.5 font-medium text-fg-muted hover:bg-hover hover:text-fg cursor-pointer"
+          >
+            <Download className="h-3 w-3" strokeWidth={1.75} />
+            下载 SRT
+          </button>
+        )}
         <button
           type="button"
           onClick={handleCopy}

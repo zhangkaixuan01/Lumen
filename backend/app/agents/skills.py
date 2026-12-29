@@ -356,7 +356,8 @@ SKILL_CARDS: dict[str, str] = {
         '取帧用 extract_video_frame(target,which="timestamp",timestamp_sec=1.5,exact=true)，单位为秒。'
         "首帧用 first，尾帧用 last，精确位置加 exact=true。\n"
         "事件前一帧用 which=before 和核对后的事件时间 timestamp_sec，按实际展示时间选取。"
-        "不得裁切或换版母本代替取帧。核对回执与画面再交付。\n"
+        "裁尾用 video_clip(target,mode=trim,start_sec=0,end_sec=实测保留终点,save_as_new=true)"
+        "，勿复制占位或修改母本。不得裁切或换版母本代替取帧。核对回执与画面再交付。\n"
         '跨场景切镜用 `extract_video_frame(which="last")` 或 `extend_video(mode="last_frame")` 接戏。\n'
         "- **成片工程工具铁律分工 (`export_rough_cut` vs `edit_timeline`)**：\n"
         "  - 用户要求完整保留原片或原分辨率时，先核对源文件规格与工程取段。"
@@ -394,6 +395,7 @@ SKILL_CARDS: dict[str, str] = {
         "（对应多段时报错列候选，改用 `clip_id`）；\n"
         '  - **卡点贴音效标准流程**：① 先对成片节点调用 `inspect(targets=[成片别名], detail="anchors")` '
         "获取**已换算为成片时间轴秒数**的切镜点、动作峰、重音与配乐节拍（含 `@clip_id`）；"
+        "画面对齐须核对事件附近画面和切镜，不得用节拍、重音或静音边界推断视觉动作。"
         '② 调用 `search_workspace(scope="sfx", query=..., category=...)` '
         "检索真实白名单 `sfx://<id>`（严禁臆造不存在的 `sfx_id`）；③ 调用 `edit_timeline` 锚定上轨；\n"
         "  - `timeline_ops` 算子速查：\n"
@@ -402,7 +404,9 @@ SKILL_CARDS: dict[str, str] = {
         "与 `duration_sec`: `0.5~30s`) / `remove_video` / `reorder_videos`(`order:[...]`) / "
         "硬切移动用 shift_cut_frames(clip_id=右侧片段,frames=-2) 提前两帧，先核 expected_revision。"
         "检查音轨及总长。仅有整句时码须注明估点和试听区间，不能声称字级同步。"
-        "草稿、预览修订、导出成片与 SRT 区分交付，独立字幕可在分镜剪辑台下载。\n"
+        "草稿、预览修订、导出成片与 SRT 区分交付。需可下载播放件时显式 render=true,quality=final。"
+        "独立字幕可在分镜剪辑台下载。"
+        "请指导用户打开目标工程的剪辑台，点击「导出 SRT 字幕」，勿重渲染或新建替代文字卡。\n"
         "    - `trim_video`(`in_sec`,`out_sec`,`hold_sec` 0~10s尾帧定格，"
         "视频支持 `scale` 1.0~2.5 梗片跳切放大，图片支持调 `duration_sec` 0.5~30s 与 `motion`) / "
         "`set_video_speed`(`speed` 0.5~2.0) / "
@@ -411,13 +415,15 @@ SKILL_CARDS: dict[str, str] = {
         "`split_video`(`clip_id`,`at_sec`)\n"
         "    - 音频：`add_voice` / `update_voice` / `remove_voice` / "
         "`add_sfx`(`sfx_id` 或画布音频 `node_id`，支持 `anchor_clip_id`+`anchor_offset_sec` 或 `start_sec`) / "
-        "`update_sfx`(`start_sec`,`shift_sec`,`volume_db`,`muted`) / `remove_sfx`\n"
+        "`update_sfx`(`clip_id`,`start_sec`,`shift_sec`,`volume_db`,`muted`)"
+        "，绝对定位可设 anchor=false / `remove_sfx`\n"
         "    - 高阶确定性指令：`add_transition_sfx`(`sfx_id?`,`cuts?`,`offset_sec?:-0.15`，"
         "自动跳过±0.3s内已有音效切点) / "
         '`fit_video_to_voice`(`mode:"hold"|"speed"`) / '
         "`snap_to_anchors`(`clip_id`|`clip_ids`,`max_shift_sec?:0.5`,`kinds?`)\n"
         "    - 全局：`set_bgm`(`node_id`|`sfx_id`,`volume_db`,`in_sec`,`ducking`,`loop`) / "
-        "`clear_bgm` / `set_subtitle`(`style_preset`,"
+        "`clear_bgm` / 单句平移用 `shift_subtitle`(`cue_id`,`delta_sec`，提前为负)"
+        "，保留原时长与锚点 / 整轨更新 `set_subtitle`(`style_preset`,"
         "`srt`|`cues:[{start_sec,end_sec,text}]` 支持 `**重点词**`|`enabled`) / "
         "`set_canvas_format`(`ratio`,`resolution`,`fps`,`clip_audio_mode`,`loudness_normalize`)\n"
         "- **导演声音三轨分工与审美克制五铁律**：\n"

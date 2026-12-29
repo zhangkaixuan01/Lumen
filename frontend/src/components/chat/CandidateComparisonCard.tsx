@@ -212,7 +212,7 @@ export const CandidateComparisonCard = memo(function CandidateComparisonCard({
     const letter = String.fromCharCode(65 + originalIndex);
     const instruction = tweakNote.trim();
     const prompt = `我选定方案 ${letter} [${node.data.title}]，` +
-      (instruction ? `仅按以下要求处理此版，保留其他方案。\n${instruction}` : '请以此版为准继续推进下一步');
+      (instruction ? `仅按以下要求处理此版，保留其他方案。\n${instruction}` : '仅确认此版为后续参考。只回答已选方向，不要改动画布或启动生成，等待我的具体要求。');
     setSubmitting(true);
     try {
       if (await onSendPrompt(prompt, [node.id]) !== false) {
@@ -251,7 +251,7 @@ export const CandidateComparisonCard = memo(function CandidateComparisonCard({
         {settledChoice && (
           <span className="inline-flex items-center gap-1 rounded-[6px] border border-ok/25 bg-ok/12 px-2 py-0.5 text-[11px] leading-none font-medium text-ok">
             <Check className="h-3 w-3" strokeWidth={2} />
-            <span>已选定推进</span>
+            <span>{copy('已确认选稿','已確認選稿','Choice confirmed')}</span>
           </span>
         )}
       </div>
@@ -420,7 +420,9 @@ export const CandidateComparisonCard = memo(function CandidateComparisonCard({
         <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
           {pending && <div className="w-full text-[11px] text-fg-muted" role="status">
             {changed ? copy('候选版本已变化，请重新选择。','候選版本已變化，請重新選擇。','Version changed. Select again.') :
-              <>{choice?.node.data.title} · {mode === 'auto'
+              <>{choice?.node.data.title} · {!tweakNote.trim()
+                ? copy('仅确认方向，产生对话用量','僅確認方向，產生對話用量','Confirm only · chat usage applies')
+                : mode === 'auto'
                 ? copy('发送后可自动生成并计费','送出後可自動生成並計費','Sending may start paid generation')
                 : mode === 'manual' ? copy('只写参数','只寫參數','Parameters only')
                 : copy('生成前需确认','生成前需確認','Approval before generation')}</>}
@@ -437,7 +439,7 @@ export const CandidateComparisonCard = memo(function CandidateComparisonCard({
           {pending && <button type="button" disabled={isRunBusy || submitting || changed}
             className="h-7 rounded-full bg-cta px-3 text-[11px] font-medium text-cta-fg disabled:opacity-45"
             onClick={() => void proceed()}>
-            {copy('发送并继续','送出並繼續','Send and continue')}
+            {tweakNote.trim() ? copy('发送并继续','送出並繼續','Send and continue') : copy('确认选稿','確認選稿','Confirm choice')}
           </button>}
           {!pending && <button
             type="button"

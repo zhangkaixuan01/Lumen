@@ -153,7 +153,9 @@ export JWT_SECRET_KEY="$(openssl rand -hex 32)"
 
 ### 多标签与交付回归
 
-在上面的隔离环境中，进入 `frontend` 目录运行 `LUMEN_BENCH=1 npm run test:e2e -- --grep 'four tabs share|versioned delivery' --workers=1 --reporter=list`。测试会按 1、2、4 个标签页记录健康请求的协议、浏览器排队和总耗时，同时检查画布事件流、协作通知接管、草稿恢复，以及交付卡刷新和 ZIP 下载。健康请求只能定位连接等待，模型响应时间请查看用量审计。
+在上面的隔离环境中，进入 `frontend` 目录运行 `LUMEN_BENCH=1 npm run test:e2e -- --grep 'six tabs share|versioned delivery' --workers=1 --reporter=list`。测试会按 1、2、4、5、6 个标签页记录健康请求的协议、浏览器排队和总耗时，同时检查画布事件流、协作通知接管、草稿恢复，以及交付卡刷新和 ZIP 下载。健康请求只能定位连接等待，模型响应时间请查看用量审计。
+
+HTTP/1.1 下，支持 Web Locks 的浏览器将同源画布事件流限制在四条，前三条持续工作。第四条有其他标签页等待时会轮换，按各自的游标恢复并重新核对画布。标签页较多时，流式回复可能分批出现。HTTP/2 和 HTTP/3 不使用此限制。
 
 同账号的通知复用依赖 Web Locks 和 BroadcastChannel。浏览器不支持或拒绝访问时，每页保留自己的订阅。排查慢请求时，先区分浏览器连接排队、服务端并发限制和模型处理时间。浏览器性能面板里的 `lumen:` 时间标记可按运行 ID 对照提交、首个反馈、审批、任务返回、预览和下载。`worker-start` 记录浏览器收到任务开始事件的时间，`download` 记录文件请求成功并交给浏览器的时间。图片或播放控件进入视口不表示媒体已经完整播放。
 

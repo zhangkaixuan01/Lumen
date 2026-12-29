@@ -1,3 +1,4 @@
+import { reserveCanvasStream } from './canvasStreamSlots';
 import { markGeneration } from '@/lib/generationTiming';
 import { getSessionGeneration } from '@/store/useNavigationStore';
 import {
@@ -784,6 +785,7 @@ export function subscribeCanvasEvents(
     let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
     let watchdogTimer: number | null = null;
     let watchdogTimedOut = false;
+    let lease: Awaited<ReturnType<typeof reserveCanvasStream>> = null;
 
     const clearWatchdog = () => {
       if (watchdogTimer !== null && typeof window !== 'undefined') {
@@ -811,6 +813,14 @@ export function subscribeCanvasEvents(
     };
 
     try {
+      lease = await reserveCanvasStream(controller.signal, () => {
+        if (closedByCaller || controller.signal.aborted || gen !== connectGen) return;
+        watchdogTimedOut = true;
+        controller.abort();
+      });
+      if (closedByCaller || controller.signal.aborted || gen !== connectGen || !canAttemptConnect()) return;
+      if (currentSessionToken() !== token) return;
+      if (lease?.queued) sawError = true; // reconcile any gap since the initial snapshot
       const headers: Record<string, string> = {
         Accept: 'text/event-stream',
         Authorization: `Bearer ${token}`,
@@ -991,6 +1001,7 @@ export function subscribeCanvasEvents(
       lifecycle?.onError?.({ readyState: 2 });
       scheduleReconnect(gen);
     } finally {
+      lease?.release();
       clearWatchdog();
       if (activeReader === reader) {
         activeReader = null;

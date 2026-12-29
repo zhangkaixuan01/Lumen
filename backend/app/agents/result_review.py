@@ -114,6 +114,8 @@ def cost_note(deps: AgentDeps) -> str:
     if not cost.spent_cny and (cost.reserved_cny or cost.has_unpriced):
         return "本轮有待结算或未定价项目，尚无法确认费用"
     note = f"本轮累计约 ¥{cost.displayed_spend}，含对话和工具调用，非供应商账单"
+    if cost.generation_cny:
+        note += f"，其中生成约 ¥{cost.generation_cny:.6f}，审批估价不能作实付"
     if cost.reserved_cny or cost.has_unpriced:
         note += "，另有待结算或未定价项目"
     return note
