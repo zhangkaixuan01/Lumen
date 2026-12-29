@@ -613,6 +613,56 @@ test('media review provides unbound-name recovery without mistaking email for a 
   await expect(page.locator('summary').filter({ hasText: '引用 车站' }).first()).toBeVisible();
 });
 
+test('media review compares the bound source version and proofs a separate title locally', async ({ page, request }) => {
+  const { go, create, card, headers, route } = await seed(page, request);
+  const img = await page.screenshot();
+  await page.route('**/proof-*.png', r => r.fulfill({ body: img, contentType: 'image/png' }));
+  const versions = [1, 2].map(version => ({ id: 'src' + version, version, url: '/proof-' + version + '.png',
+    width: 1440, height: 900, mime_type: 'image/png', prompt: '' }));
+  const base = await create({ node_type: 'image', title: '母图', position_x: 640,
+    output: { ...versions[1], active_version: 2, active_version_id: 'src2', versions } });
+  await create({ title: '片名', position_x: 640, position_y: 530, output: { text: '等一班夜车' } });
+  const output = { url: '/proof-result.png', width: 1440, height: 900, mime_type: 'image/png',
+    image_revision: { id: base.id, version: 1, version_id: 'src1', protected_outside: true } };
+  const result = await create({ node_type: 'image', title: '夜车', output });
+  await go();
+  await card(result.id).click();
+  await page.getByRole('button', { name: '全屏查看', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: /全屏审片/ });
+  await dialog.getByRole('button', { name: '对照底图' }).click({ timeout: 8000 });
+  await expect(dialog.getByAltText('编辑底图')).toHaveAttribute('src', '/proof-1.png');
+  await expect(dialog.getByText('底图 v1', { exact: true })).toBeVisible();
+  await dialog.getByRole('button', { name: '标题试排' }).click();
+  await expect(dialog.getByAltText('编辑底图')).toHaveCount(0);
+  const title = dialog.getByLabel('试排文字');
+  await expect(title).toHaveText('等一班夜车');
+  const first = (await title.boundingBox())!;
+  await dialog.getByLabel('标题位置').selectOption('3');
+  await dialog.getByLabel('标题字号').fill('10');
+  await expect(title).toHaveCSS('text-align', 'right');
+  expect((await title.boundingBox())!.y).toBeGreaterThan(first.y);
+  await dialog.getByRole('button', { name: '隐藏试排' }).click();
+  await expect(title).toHaveCount(0);
+  const canvas = await (await request.get(route, { headers })).json();
+  expect(canvas.nodes.find((n: { id: string }) => n.id === result.id).output).toMatchObject(output);
+  expect(canvas.nodes.find((n: { id: string }) => n.id === base.id).output.active_version).toBe(2);
+});
+
+test('media review distinguishes the rendered revision from the draft after reload', async ({ page, request }) => {
+  const { go, create, card } = await seed(page, request);
+  const spec = { revision: 2, video_clips: [{ clip_id: 'cut1', node_id: 'source', out_sec: 3 }] };
+  const item = await create({ node_type: 'video', title: '切点', config: { timeline_spec: spec },
+    output: { active_version: 1, url: '/preview.mp4', versions: [{ version: 1, url: '/preview.mp4',
+      timeline_spec: { ...spec, revision: 1 } }] } });
+  await go();
+  await expect(card(item.id)).toContainText('预览 r1 · 草稿 r2');
+  await page.reload();
+  await expect(card(item.id)).toContainText('预览 r1 · 草稿 r2');
+  await card(item.id).click();
+  await page.getByRole('button', { name: '全屏播放', exact: true }).click({ timeout: 5000 });
+  await expect(page.getByRole('dialog', { name: /全屏审片/ })).toContainText('预览 r1 · 草稿 r2');
+});
+
 test('media review allows a same-source choice before loading the timeline', async ({ page, request }) => {
   const { go, create } = await seed(page, request);
   const base = await create({ title: '母片', node_type: 'video', output: { url: '/base.mp4', duration: 4.5 } });

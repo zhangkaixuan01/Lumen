@@ -20,7 +20,7 @@ from pydantic_ai import BinaryContent, RunContext, ToolReturn
 from sqlalchemy import or_, select
 
 from app.agents.aliases import is_group_node
-from app.agents.audio_evidence import SILENCE_NOTICE, is_digital_silence
+from app.agents.audio_evidence import ASR_PERMISSION_NOTICE, probe_audio_signal, transcript_caution
 from app.agents.canvas_ops import _as_str_list, execute_canvas_ops_batch
 from app.agents.character_cards import (
     merge_character_cards,
@@ -704,6 +704,7 @@ async def _run_video_audio_asr_extract(
             reset_subprocess_cancel_token(ctx_tok)
 
     async def _run_inner() -> str:
+        denied = ""
         # Path 1: Preferred SAUC 2.0 WebSocket ASR via speech API key or app_id + access_token
         if has_speech:
             try:
@@ -722,11 +723,15 @@ async def _run_video_audio_asr_extract(
                             operation="inspect_media_asr",
                         )
                         if sauc_txt:
-                            return sauc_txt
+                            return "【专用听写 · SAUC】\n" + sauc_txt
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                logger.warning("video_audio SAUC 2.0 ASR failed; will fallback if Ark available: %s", exc)
+                from app.providers.volcengine.audio import asr_permission_denied
+
+                if asr_permission_denied(exc):
+                    denied = ASR_PERMISSION_NOTICE
+                logger.warning("video_audio SAUC unavailable: %s", denied or type(exc).__name__)
 
         # Path 2: Fallback audio-only transcription via Ark `doubao-seed-2-1-lite` or DashScope `qwen3.8-omni-flash`
         mp3_bytes: bytes | None = None
@@ -739,7 +744,7 @@ async def _run_video_audio_asr_extract(
         if has_ark or has_dashscope:
             mp3_bytes = await asyncio.to_thread(_extract_audio_bytes_sync, "mp3")
             if not mp3_bytes or len(mp3_bytes) > 18 * 1024 * 1024:
-                return ""
+                return denied
             data_uri = "data:audio/mpeg;base64," + base64.b64encode(mp3_bytes).decode("ascii")
 
             if has_ark:
@@ -766,7 +771,7 @@ async def _run_video_audio_asr_extract(
                     )
                     raw_ans = str(getattr(res, "text", "") or "").strip()
                     if raw_ans and raw_ans not in ('""', "''", "无", "无人声", "无台词"):
-                        return raw_ans
+                        return f"【{denied}备用听写 · 方舟，时码与逐字内容需复核】\n" + raw_ans
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -804,12 +809,12 @@ async def _run_video_audio_asr_extract(
                         )
                         raw_ans = str(getattr(res, "text", "") or "").strip()
                         if raw_ans and raw_ans not in ('""', "''", "无", "无人声", "无台词"):
-                            return raw_ans
+                            return f"【{denied}备用听写 · 百炼，时码与逐字内容需复核】\n" + raw_ans
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
                     logger.warning("video_audio DashScope Qwen Omni ASR fallback failed: %s", exc)
-        return ""
+        return denied
 
     async def _reap_ffmpeg() -> None:
         if cancel_token.has_active_procs():
@@ -938,7 +943,14 @@ async def _run_native_video_audio_review(
             node=nd,
         )
 
+    signal_note = ""
     try:
+        if want_asr and eff_media is not None:
+            signal = await asyncio.to_thread(probe_audio_signal, eff_media.local_path, eff_media.data)
+            if signal.stop:
+                want_asr = False
+                va_prompt += " 已实测 " + signal.notice + " 仅分析画面。"
+            signal_note = signal.notice + "\n"
         if want_asr:
             vlm_ans, asr_ans = await asyncio.gather(_vlm_task(), _asr_task())
         else:
@@ -949,13 +961,17 @@ async def _run_native_video_audio_review(
 
     vlm_clip = vlm_ans[:1200] if vlm_ans else ""
     asr_clip = asr_ans[:1200] if asr_ans else ""
+    if asr_clip == ASR_PERMISSION_NOTICE:
+        signal_note += ASR_PERMISSION_NOTICE + "未取得听写结果。\n"
+        asr_clip = ""
+    signal_note += transcript_caution(vlm_clip, asr_clip)
     if vlm_clip and asr_clip:
-        return f"[音画审片]\n{vlm_clip}\n\n[ASR 逐句台词时间戳]\n{asr_clip}"
+        return signal_note + f"[音画审片]\n{vlm_clip}\n\n[ASR 逐句台词时间戳]\n{asr_clip}"
     if vlm_clip:
-        return f"[音画审片]\n{vlm_clip}" if want_asr else vlm_clip
+        return signal_note + (f"[音画审片]\n{vlm_clip}" if want_asr else vlm_clip)
     if asr_clip:
-        return f"[ASR 逐句台词时间戳]\n{asr_clip}"
-    return ""
+        return signal_note + f"[ASR 逐句台词时间戳]\n{asr_clip}"
+    return signal_note.strip()
 
 
 async def inspect(
@@ -1227,6 +1243,13 @@ async def inspect(
                 )
             return text_out
 
+        check_motion = bool(
+            re.search(
+                r"运动|横移|匀速|机位|镜头|位移|速度|窗影|光带|motion|speed|camera",
+                (question or "") + " " + scope.text,
+                re.I,
+            )
+        )
         if detail == "keyframes":
             llm_prov, model_id = deps.models.resolve_agent_llm(deps.agent_model)
             supports_vis = is_vision_capable_agent_model(llm_prov.provider_name, model_id)
@@ -1278,10 +1301,12 @@ async def inspect(
                 node_preauth = preauth_by_node.get(nd.id, set()) | shared_preauth
                 ver_tag = f" [v{version}]" if version is not None else ""
                 async with kf_sem:
+                    motion_notes = [] if check_motion else None
                     sheet_png, native_va_summary = await asyncio.gather(
                         build_video_keyframes_sheet(
                             v_url,
                             num_frames=5,
+                            motion_notes=motion_notes,
                             storage=deps.storage,
                             node=nd,
                             db=None,
@@ -1301,12 +1326,15 @@ async def inspect(
                         ),
                     )
                 if not sheet_png:
+                    evidence = "\n".join([native_va_summary or "", *(motion_notes or [])]).strip()
                     return (
-                        f"- {al}{ver_tag}「{nd.title}」{c_meta}：未能提取关键帧胶片（视频尚未就绪或格式不支持）。",
+                        f"- {al}{ver_tag}「{nd.title}」{c_meta}：未能提取关键帧胶片。{evidence}",
                         None,
                     )
                 nb, nm, tw, th = await asyncio.to_thread(_normalize_image_for_deepseek_vision, sheet_png, "image/png")
                 va_sfx = f"\n  [原生音画流感知]: {native_va_summary}" if native_va_summary else ""
+                if motion_notes:
+                    va_sfx += "\n  [本地抽样] " + motion_notes[0]
                 if (
                     allow_inline
                     and supports_vis
@@ -1487,10 +1515,13 @@ async def inspect(
 
                         aud_q = (question or "").strip() or "请审听音质清晰度、说话人音色与逐句台词内容"
                         async with va_sem:
-                            if shared_aud_media and await asyncio.to_thread(
-                                is_digital_silence, shared_aud_media.local_path, shared_aud_media.data
-                            ):
-                                return f"- {al}{ver_tag}「{nd.title}」{c_meta} {aud_track_meta}。{SILENCE_NOTICE}", None
+                            signal = await asyncio.to_thread(
+                                probe_audio_signal,
+                                shared_aud_media.local_path if shared_aud_media else None,
+                                shared_aud_media.data if shared_aud_media else None,
+                            )
+                            if signal.stop:
+                                return f"- {al}{ver_tag}「{nd.title}」{c_meta} {aud_track_meta}。{signal.notice}", None
                             if (
                                 check_pauses
                                 and shared_aud_media
@@ -1530,6 +1561,9 @@ async def inspect(
                             shared_aud_media.cleanup()
 
                     aud_asr_s = (aud_asr or "").strip()[:1200]
+                    denied = aud_asr_s == ASR_PERMISSION_NOTICE
+                    if denied:
+                        aud_asr_s = ""
                     aud_cap_raw = (aud_cap or "").strip()
                     if aud_asr_s and ("未配置火山方舟" in aud_cap_raw or "未配置火山方舟或百炼" in aud_cap_raw):
                         kept_aud_segs = [
@@ -1541,6 +1575,9 @@ async def inspect(
                         ]
                         aud_cap_raw = " | ".join(kept_aud_segs)
                     aud_cap_s = aud_cap_raw[:1200]
+                    warning = signal.notice + "\n" + transcript_caution(aud_cap_s, aud_asr_s)
+                    if denied:
+                        warning += ASR_PERMISSION_NOTICE + "未取得听写结果。\n"
                     if aud_cap_s and aud_asr_s:
                         body_a = f"[音频审听]\n{aud_cap_s}\n\n[ASR 逐句台词时间戳]\n{aud_asr_s}"
                     elif aud_asr_s:
@@ -1550,7 +1587,7 @@ async def inspect(
                     else:
                         body_a = "暂未获取到音频审听或语音识别结果（请检查音频文件或语音/方舟密钥配置，切勿猜测台词）。"
                     return (
-                        f"- {al}{ver_tag}「{nd.title}」{c_meta}（{aud_track_meta}）原生音频审听：\n  {body_a}",
+                        f"- {al}{ver_tag}「{nd.title}」{c_meta}（{aud_track_meta}）原生音频审听：\n  {warning}{body_a}",
                         None,
                     )
 
@@ -1611,6 +1648,17 @@ async def inspect(
                         else v_url
                     )
                     async with va_sem:
+                        if (
+                            check_motion
+                            and shared_va_media
+                            and (source := shared_va_media.local_path or shared_va_media.data)
+                        ):
+                            import imageio_ffmpeg
+
+                            from app.services.video_evidence import motion_summary
+
+                            if note := await asyncio.to_thread(motion_summary, source, imageio_ffmpeg.get_ffmpeg_exe()):
+                                track_meta += " · 本地抽样 " + note
                         if want_vis_sheet:
                             native_va, sheet_png = await asyncio.gather(
                                 _run_native_video_audio_review(
@@ -2643,7 +2691,7 @@ async def ui_action(
     - ask_specs: 在昂贵批量生成前展示结构化规格确认卡片（questions，最多 4 题，
       每题含 {id, header, question, multi_select, options:[{label, description}]}）
     - compare_candidates: 展示多方案 A/B 比稿选片卡片（targets 支持候选节点或分组别名自动展开，
-      options 可附各方案看点简述）
+      label 说明推荐及依据，options 按展开后的候选顺序写具体差别、代价和验证办法，缺项留空）
     - present_deliverables: 展示最终核心成片交付画廊卡片（targets，支持成品节点或分组别名自动展开）
     - download_zip / open_preview / open_settings: 在消息下方附带可点击的动作按钮
     """
@@ -2815,13 +2863,21 @@ async def _execute_ui_action_locked(
                 )
 
             eff_label = label or "多方案比稿选片"
-            clean_notes = [str(o).strip()[:80] for o in _as_str_list(options) if str(o).strip()][:6]
+            # Keep empty positions. A note for B must never slide into the slot for A.
+            clean_notes = [str(note or "").strip()[:120] for note in (options or [])[: len(cand_ids)]]
+            if options and isinstance(targets, list) and set(cand_ids).issubset(resolved_ids):
+                notes_by_id = {}
+                for tok, note in zip(targets, options, strict=False):
+                    nid = deps.aliases.resolve(tok, preferred_ids=deps.selected_node_ids or None)
+                    if nid:
+                        notes_by_id.setdefault(nid, str(note or "").strip()[:120])
+                clean_notes = [notes_by_id.get(nid, "") for nid in cand_ids]
             cmp_payload: dict[str, Any] = {
                 "run_id": deps.run_id,
                 "action": "compare_candidates",
                 "node_ids": cand_ids,
                 "label": eff_label,
-                **({"options": clean_notes} if clean_notes else {}),
+                **({"options": clean_notes} if any(clean_notes) else {}),
             }
             deps.client_actions = [
                 a

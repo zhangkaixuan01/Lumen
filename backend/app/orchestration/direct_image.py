@@ -80,6 +80,8 @@ class _ImagePlan:
     original: bytes | None
     transparent_bg: bool
     seed: int | None
+    edit_source: dict | None = None
+    region_mask: bytes | None = None
 
 
 async def generate_image(
@@ -137,6 +139,8 @@ async def _prepare_image(
     transparent_bg = settings.transparent_bg
     is_image_layer_decomp = settings.decompose
     eff_inpaint = settings.inpaint
+    edit_source = dict(eff_inpaint["edit_source"]) if eff_inpaint.get("edit_source") else None
+    region_mask = None
     studio_mode = settings.studio_mode
     all_cards = cards.all_cards
     matched_cards = cards.matched
@@ -212,7 +216,7 @@ async def _prepare_image(
                 ry0 = _safe_num(raw_bbox.get("y0", 0), 0.0)
                 ry1 = _safe_num(raw_bbox.get("y1", 100), 100.0)
                 bbox_vals = (rx0, rx1, ry0, ry1)
-                is_frac_bbox = max(bbox_vals) <= 1.0 and any(0.0 < v < 1.0 for v in bbox_vals)
+                is_frac_bbox = not edit_source and max(bbox_vals) <= 1.0 and any(0.0 < v < 1.0 for v in bbox_vals)
                 scale_pct = 100.0 if is_frac_bbox else 1.0
                 x0_f = max(0.0, min(100.0, rx0 * scale_pct))
                 x1_f = max(x0_f, min(100.0, rx1 * scale_pct))
@@ -224,7 +228,7 @@ async def _prepare_image(
                 bw = _safe_num(raw_bbox.get("w", 100), 100.0)
                 bh = _safe_num(raw_bbox.get("h", 100), 100.0)
                 bbox_vals = (bx, by, bw, bh)
-                is_frac_bbox = max(bbox_vals) <= 1.0 and any(0.0 < v < 1.0 for v in bbox_vals)
+                is_frac_bbox = not edit_source and max(bbox_vals) <= 1.0 and any(0.0 < v < 1.0 for v in bbox_vals)
                 scale_pct = 100.0 if is_frac_bbox else 1.0
                 x0_f = max(0.0, min(100.0, bx * scale_pct))
                 x1_f = max(x0_f, min(100.0, (bx + bw) * scale_pct))
@@ -254,7 +258,9 @@ async def _prepare_image(
             *((u, lbl, None) for lbl, u in _eff_edge_img_entries),
             *character_ref_entries_standard,
         ]
-        if resolved_mask or isinstance(raw_bbox, dict) or point_tags:
+        if edit_source and (layer_decomp or (raw_mask_url and not resolved_mask)):
+            raise ValueError("局部修改缺少有效蒙版或所选路线不能保留底图。")
+        if edit_source or resolved_mask or isinstance(raw_bbox, dict) or point_tags:
             inpaint_base_raw_url = (
                 str(
                     eff_inpaint.get("source_image_url")
@@ -276,6 +282,39 @@ async def _prepare_image(
                     allow_ark_asset=False,
                     allow_tos_uri=False,
                 )
+                if edit_source:
+                    from app.orchestration.image_evidence import measure_region, visual_size
+
+                    if not base_provider_pairs or base_provider_pairs[0][0] == resolved_mask:
+                        raise ValueError("底图未能转换成模型输入，已阻止整图重画。")
+                    inpaint_orig_bytes_cached = await _load_media_bytes_for_processing(
+                        inpaint_base_raw_url, db=db, node=node, storage=storage, requester_user_id=owner_user_id
+                    )
+                    if not inpaint_orig_bytes_cached:
+                        raise ValueError("无法核对局部修改底图，请重新选择。")
+                    dims = await asyncio.to_thread(visual_size, inpaint_orig_bytes_cached)
+                    if not explicit_ratio or explicit_ratio == "auto":
+                        ratio = _closest_canonical_image_ratio(*dims) or ratio
+                    if resolved_mask:
+                        region_mask = await _load_media_bytes_for_processing(
+                            resolved_mask, db=db, node=node, storage=storage, requester_user_id=owner_user_id
+                        )
+                        if not region_mask:
+                            raise ValueError("无法读取蒙版，请重新圈选。")
+                    elif bbox_postprocess_pct is not None:
+                        region_mask = await asyncio.to_thread(
+                            _synthesize_bbox_mask_bytes_sync, *dims, *bbox_postprocess_pct
+                        )
+                    if region_mask:
+                        if re.fullmatch(r"\d+:\d+", ratio):
+                            w, h = map(int, ratio.split(":"))
+                            if not w or not h or abs(dims[0] * h / (dims[1] * w) - 1) > 0.03:
+                                raise ValueError("底图与生成画幅不匹配，请选择相同画幅后再修改。")
+                        edit_source["region"] = await asyncio.to_thread(
+                            measure_region, inpaint_orig_bytes_cached, region_mask
+                        )
+                    elif edit_source["mode"] in ("mask", "region"):
+                        raise ValueError("无法验证指定的修改范围。")
                 if base_provider_pairs:
                     base_img_entries_ordered = [
                         (base_provider_pairs[0][0], base_provider_pairs[0][1], None),
@@ -283,7 +322,7 @@ async def _prepare_image(
                         *((u, lbl, None) for lbl, u in _eff_edge_img_entries),
                         *character_ref_entries_standard,
                     ]
-                if not explicit_ratio:
+                if not explicit_ratio and not edit_source:
                     prev_out_url_s = str(prev_output.get("url") or "").strip()
                     prev_out_ratio_s = str(prev_output.get("ratio") or "").strip().replace("：", ":")
                     same_as_prev_out = not prev_out_url_s or inpaint_base_raw_url == prev_out_url_s
@@ -291,7 +330,7 @@ async def _prepare_image(
                     if same_as_prev_out and prev_out_ratio_s in _CANONICAL_IMAGE_RATIO_SET:
                         inferred_inpaint_ratio = prev_out_ratio_s
                     if inferred_inpaint_ratio is None:
-                        inpaint_orig_bytes_cached = await _load_media_bytes_for_processing(
+                        inpaint_orig_bytes_cached = inpaint_orig_bytes_cached or await _load_media_bytes_for_processing(
                             inpaint_base_raw_url,
                             db=db,
                             node=node,
@@ -330,6 +369,8 @@ async def _prepare_image(
         )
         final_img_entries_list = merged_img_entries[:max_img_refs]
         ref_imgs = [u for u, _, _ in final_img_entries_list]
+        if edit_source and (not ref_imgs or not inpaint_base_raw_url or ref_imgs[0] != base_provider_pairs[0][0]):
+            raise ValueError("局部编辑的实际首张输入与指定底图不一致，未发送请求。")
 
         img_char_first_idx: dict[str, int] = {}
         img_token_map: dict[str, str] = {}
@@ -486,6 +527,7 @@ async def _prepare_image(
         _img_has_annotated_ref = bool(str(params.get("annotated_ref_url") or "").strip())
         _img_skip_bible = bool(
             _coerce_bool(params.get("ignore_production_bible"), False)
+            or edit_source
             or resolved_mask
             or bbox_constraint_block
             or point_tags
@@ -501,7 +543,7 @@ async def _prepare_image(
             not explicit_ratio
             and not inferred_studio_src_ratio
             and _img_studio_mode != "outpaint"
-            and not (resolved_mask or isinstance(raw_bbox, dict) or point_tags)
+            and not (edit_source or resolved_mask or isinstance(raw_bbox, dict) or point_tags)
             and (
                 _img_transparent
                 or _img_is_cutout
@@ -544,6 +586,15 @@ async def _prepare_image(
             missing_pts = [pt for pt in point_tags if pt not in img_prompt_body]
             if missing_pts:
                 img_mandatory_tails.append(("\n", f"（定位点：{'、'.join(missing_pts)}）"))
+        elif point_tags and edit_source:
+            coords = [
+                f"左起 {int(x) / 10:g}%，上起 {int(y) / 10:g}%"
+                for tag in point_tags
+                for x, y in re.findall(r"<point>(\d{1,3}) (\d{1,3})</point>", tag)
+            ]
+            if not coords:
+                raise ValueError("无法识别局部修改点标，请重新标注。")
+            img_mandatory_tails.append(("\n", f"参考图1定位点：{'、'.join(coords)}，请保留其余画面。"))
         if resolved_mask:
             if _img_studio_mode == "outpaint":
                 inpaint_cn_instruction = (
@@ -656,6 +707,8 @@ async def _prepare_image(
         img_action = "image_edit"
     else:
         img_action = "image_gen"
+    if edit_source and layer_decomp:
+        raise ValueError("局部修改不支持图层拆分。")
     details = dict(
         category="image",
         provider=getattr(provider, "provider_name", None),
@@ -666,6 +719,7 @@ async def _prepare_image(
             "prompt": effective_prompt,
             "refs": ref_imgs,
             "has_mask": bool(resolved_mask),
+            **({"edit_source": edit_source} if edit_source else {}),
         },
         params={
             "size": img_size,
@@ -698,6 +752,8 @@ async def _prepare_image(
         bbox=bbox_postprocess_pct,
         base_url=inpaint_base_raw_url,
         original=inpaint_orig_bytes_cached,
+        edit_source=edit_source,
+        region_mask=region_mask,
         transparent_bg=transparent_bg,
         seed=coerced_img_seed,
     )
@@ -830,6 +886,13 @@ async def _composite_inpaint(
                 requester_user_id=owner_user_id,
             )
         )
+        if plan.edit_source:
+            from app.orchestration.image_evidence import apply_region
+
+            if not (orig_b and gen_b and plan.region_mask):
+                raise ValueError("局部合成缺少有效输入，未保存整图替代稿。")
+            data, mime = await asyncio.to_thread(apply_region, orig_b, gen_b, plan.region_mask)
+            return None, data, mime
         mask_b: bytes | None = None
         if resolved_mask:
             mask_b = await _load_media_bytes_for_processing(
@@ -865,6 +928,21 @@ async def _composite_inpaint(
                 persist_bytes, persist_mime = comp
 
     return persist_url, persist_bytes, persist_mime
+
+
+async def _record_revision(io: GenerationIO, plan: _ImagePlan, entry: dict, candidate: bytes | None) -> None:
+    if not (plan.original and plan.edit_source):
+        return
+    from app.orchestration.image_evidence import compare_images
+
+    evidence = {**plan.edit_source, "protected_outside": bool(plan.region_mask)}
+    # Read only the freshly persisted object, never re-fetch a provider URL for comparison.
+    with contextlib.suppress(Exception):
+        if not candidate and (object_key := entry.get("object_key")):
+            candidate = await io.storage.get_bytes(object_key, max_bytes=32 * 1024 * 1024)
+        if candidate:
+            evidence["difference"] = await asyncio.to_thread(compare_images, plan.original, candidate)
+    entry["image_revision"] = evidence
 
 
 async def _convert_image(
@@ -936,6 +1014,7 @@ async def _convert_image(
             prompt=prompt,
             pending_assets=pending_assets,
         )
+        await _record_revision(io, plan, result_entry, persist_bytes)
         result_entry["model_id"] = model_id
         result_entry["ratio"] = ratio
         result_entry["resolution"] = img_size
@@ -1162,6 +1241,15 @@ async def _convert_image(
                     requester_user_id=owner_user_id,
                 )
                 await release_readonly_tx(db)
+                extra_mime = res.mime_type
+                if plan.edit_source and plan.region_mask:
+                    from app.orchestration.image_evidence import apply_region
+
+                    if not (plan.original and extra_bytes):
+                        raise ValueError("附加图片缺少有效输入，未保存未保护的替代稿。")
+                    extra_bytes, extra_mime = await asyncio.to_thread(
+                        apply_region, plan.original, extra_bytes, plan.region_mask
+                    )
                 extra_dims = await asyncio.to_thread(_probe_image_dimensions_sync, extra_bytes)
                 l_entry = await io.persist(
                     db,
@@ -1169,11 +1257,12 @@ async def _convert_image(
                     storage,
                     None if extra_bytes else extra_u,
                     extra_bytes,
-                    res.mime_type,
+                    extra_mime,
                     owner_user_id=owner_user_id,
                     prompt=f"{prompt} (分镜 #{l_idx})",
                     pending_assets=pending_assets,
                 )
+                await _record_revision(io, plan, l_entry, extra_bytes)
                 l_entry["model_id"] = (
                     f"{generated_provider_name}:{model_id}"
                     if (generated_provider_name and ":" not in str(model_id))

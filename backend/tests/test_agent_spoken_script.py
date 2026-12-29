@@ -755,3 +755,198 @@ async def test_disconnect_by_id_cannot_mutate_reference_inputs(speech_case):
     deps.latest_user_text = "请断开这条连线"
     assert (await execute_canvas_ops_batch(deps=deps, ops=[op]))["ok"]
     assert await deps.db.get(CanvasEdge, "link") is None
+
+
+def _with_pauses(n=1):
+    import io
+    import wave
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setparams((2, 2, 16000, 0, "NONE", ""))
+        phrase = b"\xff\x30\x00\x90" * 5600
+        w.writeframes(phrase + (b"\0" * 4 * 6400 + phrase) * n)
+    return buf.getvalue()
+
+
+async def test_extend_pause_saves_new_version_and_shifts_cues(speech_case):
+    import io
+    import wave
+
+    deps, _, node, target = speech_case
+    source = _with_pauses()
+    stored = await deps.storage.put_bytes(source, object_key="canvas/canvas/source.wav", content_type="audio/wav")
+    node.status = "done"
+    node.output = {
+        "url": stored.public_url,
+        "object_key": stored.object_key,
+        "duration": 1.1,
+        "mime_type": "audio/wav",
+        "subtitle_srt": "1\n00:00:00,000 --> 00:00:00,350\n甲\n\n2\n00:00:00,750 --> 00:00:01,100\n乙\n",
+    }
+    await deps.db.commit()
+    deps.latest_user_text = "原声不动，只把旁白逗号处多停0.3秒，不要变速"
+    op = {"op": "audio_clip", "mode": "extend_pause", "target": target, "delta_sec": 0.3}
+    scaled = await execute_canvas_ops_batch(deps=deps, ops=[{"op": "audio_clip", "target": target, "speed": 0.9}])
+    assert not scaled["ok"] and "extend_pause" in str(scaled)
+    wrong = await execute_canvas_ops_batch(deps=deps, ops=[dict(op, delta_sec=0.7)])
+    assert "增量" in str(wrong)
+    deps.latest_user_text = "只把 0.55 秒附近的停顿延长 0.3 秒，保留原声。"
+    wrong_at = await execute_canvas_ops_batch(deps=deps, ops=[dict(op, at_sec=0.51)])
+    assert not wrong_at["ok"] and "at_sec" in str(wrong_at)
+    result = await execute_canvas_ops_batch(deps=deps, ops=[op])
+    assert result["ok"] and "0.400s → 0.700s" in str(result), result
+    new = (await deps.db.scalars(select(CanvasNode).where(CanvasNode.id != node.id))).one()
+    assert new.output["pause_edit"]["added_frames"] == 4800
+    assert new.output["duration"] == 1.4 and new.output["origin_node_id"] == node.id
+    assert "00:00:01,050 --> 00:00:01,400" in new.output["subtitle_srt"]
+    assert node.output["url"] == stored.public_url and "00:00:00,750" in node.output["subtitle_srt"]
+    with wave.open(io.BytesIO(await deps.storage.get_bytes(new.output["object_key"])), "rb") as w:
+        assert w.getnframes() == 22400
+        expected = source[44:]
+        assert w.readframes(22400) == expected[:35200] + b"\x00" * 19200 + expected[35200:]
+
+
+def test_pause_requires_unique_gap_and_positive_delta(tmp_path):
+    from app.services.pause_edit import extend_pause_sync, pause_parameters
+
+    for invalid in (-1, 0, True, float("nan"), "0.3", None, 11):
+        with pytest.raises(ValueError):
+            pause_parameters({"delta_sec": invalid})
+    source = tmp_path / "input.wav"
+    source.write_bytes(_with_pauses(2))
+    for at in (None, 0.1, 100):
+        with pytest.raises(ValueError, match="at_sec"):
+            extend_pause_sync(source, tmp_path, 0.3, at, {})
+    _, duration, fields = extend_pause_sync(source, tmp_path, 0.3, 1.3, {"transcript": "甲乙丙"})
+    assert fields["transcript"] == "甲乙丙" and duration == 2.15
+    assert fields["pause_edit"]["at_sec"] == 1.3
+
+
+def test_audio_signal_weak_not_silence_and_parallel_conflict():
+    from app.agents.audio_evidence import probe_audio_signal, transcript_caution
+
+    assert probe_audio_signal(None, None).state == "missing"
+    assert probe_audio_signal(None, b"not really a recorded file").state == "decode_failed"
+    assert probe_audio_signal(None, _stereo_wav()).state == "silent"
+    assert probe_audio_signal(None, _stereo_wav(signal=True)).state == "near_silent"
+    assert probe_audio_signal(None, _stereo_wav(1)[:-1] + b"\x81").state == "low"
+    assert probe_audio_signal(None, _with_pauses()).state == "signal"
+    speech = "【备用听写】\n[0s–1s] 欢迎回家"
+    assert "冲突" in transcript_caution("无对白", speech)
+    assert "冲突" in transcript_caution("未发现明显的人声", speech)
+    assert probe_audio_signal(None, _stereo_wav()[:-8]).state == "decode_failed"
+    assert "冲突" in transcript_caution("听到“回家吧”", speech)
+    assert not transcript_caution("听到“欢迎回家”", speech)
+    assert not transcript_caution("无对白", "【SAUC 403】")
+
+
+async def test_permission_backoff_only_for_same_sauc_configuration(monkeypatch):
+    from app.providers.volcengine import audio
+
+    monkeypatch.setattr(audio, "_ASR_RETRY_AT", {})
+    now = 200.0
+    monkeypatch.setattr(audio, "time", SimpleNamespace(monotonic=lambda: now))
+    provider = audio.VolcengineAudioProvider(Settings(volcengine_speech_api_key="test_one"))
+    attempts = []
+
+    async def fake(*_):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise RuntimeError("HTTP 403")
+        if len(attempts) == 2:
+            raise TimeoutError()
+        yield "ok"
+
+    monkeypatch.setattr(provider, "_sauc_stream", fake)
+
+    async def run():
+        return [r async for r in provider.stream_transcribe(None)]
+
+    with pytest.raises(RuntimeError, match="403"):
+        await run()
+    with pytest.raises(PermissionError):
+        await run()
+    assert len(attempts) == 1
+    provider.settings.volcengine_speech_api_key = "test_two"
+    with pytest.raises(TimeoutError):
+        await run()
+    assert await run() == ["ok"]
+    provider.settings.volcengine_speech_api_key = "test_one"
+    provider.settings.volcengine_asr_resource_id = "other"
+    assert await run() == ["ok"]
+    provider.settings.volcengine_asr_resource_id = "volc.seedasr.sauc.duration"
+    with pytest.raises(PermissionError):
+        await run()
+    now += 61
+    assert await run() == ["ok"] and len(attempts) == 5
+
+
+def test_existing_recording_timing_not_resynthesized():
+    from app.agents.audio_guardrails import validate_audio_batch, voice_continuity_notice
+
+    items = [(SimpleNamespace(node_type="audio", title="录音"), SEED10, {"purpose": "voice"}, SCRIPT)]
+    for request in ["原声只延长停顿，别重配", "把这条旁白在句中多停 300 毫秒"]:
+        with pytest.raises(ValueError, match="extend_pause"):
+            validate_audio_batch(items, request)
+    for request in ["重配原声，句中多停半秒", "给我新录一版，逗号后多停半秒"]:
+        assert validate_audio_batch(items, request) == [0]
+    assert voice_continuity_notice("保持原音色", [{"voice_id": "auto"}])
+    assert not voice_continuity_notice("保持原音色", [{"voice_id": OLD}])
+
+
+async def test_auto_voice_unbound_needs_approval_instead_of_implying_continuity(speech_case):
+    deps, _, node, target = speech_case
+    deps.generation_mode = "auto"
+    deps.latest_user_text = "用同一个音色重配一版，朗读原句“" + SCRIPT + "”"
+    node.config = {"model": SEED10, "params": {"purpose": "voice", "voice_id": "auto"}}
+    await deps.db.commit()
+    msg = await generate(SimpleNamespace(deps=deps), [{"target": target, "prompt": SCRIPT, "model": SEED10}])
+    item = (await deps.db.scalars(select(TaskItem))).one()
+    assert item.result_payload["awaiting_approval"] and "无法确认沿用原音色" in msg
+    assert "音色" in deps.approval_plan_note
+
+
+@pytest.mark.parametrize("with_point", [True, False])
+async def test_approximate_edits_require_approval_and_the_same_selection(speech_case, with_point):
+    from fastapi import HTTPException
+
+    from app.agents.execution_scope import bind_scope
+    from app.models.canvas import CanvasEdge
+
+    deps, run, _, _ = speech_case
+    source = CanvasNode(
+        id="blue",
+        canvas_id="canvas",
+        node_type="image",
+        status="done",
+        title="雾蓝版本",
+        output={"active_version": 2, "url": "https://example.com/blue.png", "ratio": "16:9"},
+    )
+    dest = CanvasNode(id="revision", canvas_id="canvas", node_type="image", title="新稿", status="idle")
+    deps.db.add_all([source, dest])
+    await deps.db.flush()
+    deps.db.add(CanvasEdge(canvas_id="canvas", source_node_id=source.id, target_node_id=dest.id))
+    await deps.db.commit()
+    deps.generation_mode = "auto"
+    deps.latest_user_text = "只把花盆再调浅一点"
+    deps.selected_node_ids = [source.id]
+    deps.aliases.register_node(source)
+    alias = deps.aliases.register_node(dest)
+    if with_point:
+        deps.spatial_annotations = [{"kind": "point", "node_id": source.id, "point_norm": {"x": 0.2, "y": 0.5}}]
+    deps.execution_scope = (deps.latest_user_text, bind_scope(deps.latest_user_text, [source, dest], [source.id]))
+    msg = await generate(SimpleNamespace(deps=deps), [{"target": alias, "prompt": "把蓝色花盆调浅，保持原构图"}])
+    assert "等待用户审批" in msg and "雾蓝版本" in msg and "近似" in msg
+    task = (await deps.db.scalars(select(TaskItem))).one()
+    payload = task.result_payload
+    ep = payload["ephemeral_inpaint"]
+    assert ep["edit_source"]["mode"] == ("point" if with_point else "reference")
+    assert ep["edit_source"]["version"] == 2 and ep["source_image_url"] == source.output["url"]
+    assert payload["awaiting_approval"] and "近似" in deps.approval_plan_note
+    run.status = "waiting_approval"
+    task.result_payload = {**payload, "ephemeral_inpaint": {**ep, "point_tags": ["<point>100 900</point>"]}}
+    await deps.db.commit()
+    with pytest.raises(HTTPException) as error:
+        await approve_run_pending_generations(db=deps.db, run=run)
+    assert error.value.status_code == 409 and task.status == "pending"

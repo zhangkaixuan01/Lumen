@@ -346,6 +346,13 @@ def prepare_agent_audio(
     return prompt, removed
 
 
+def wants_pause_extension(text: str) -> bool:
+    return bool(
+        re.search(r"多停|(?:延长|增加|加长).{0,4}(?:停顿|间隙)|(?:停顿|间隙).{0,4}(?:延长|增加|加长)", text)
+        and re.search(r"原声|母带|原录音|现有录音|只(?:把|改|动|调|将|需|要|延长|增加|加长)|这(?:条|段|句)旁白", text)
+    )
+
+
 def validate_audio_batch(
     items: Iterable[tuple[CanvasNode, str | None, dict[str, Any], str]], user_text: str
 ) -> list[int]:
@@ -357,8 +364,26 @@ def validate_audio_batch(
         check_spoken_script_length(prompt, model, params)
         if is_spoken_request(model, params):
             spoken.append((idx, node.title, prompt, is_verbatim_tts_audio_target("audio", model, params)))
+    if spoken:
+        from app.agents.execution_scope import instruction_scope
+
+        request = instruction_scope(user_text).text
+        if re.search(r"(?:不(?:要|用|许)?|别)(?:整句|整段)?重新?(?:录|配|合成)", request) or (
+            wants_pause_extension(request) and not re.search(r"(?:重新?|新)(?:录|配|合成)", request)
+        ):
+            raise ValueError("请保留原声，用 audio_clip(mode='extend_pause') 定点延长停顿，不要重新配音。")
     for _, title, prompt, verbatim in spoken:
         problem = validate_spoken_script(prompt, title, user_text, single_voice=len(spoken) == 1, verbatim=verbatim)
         if problem:
             raise ValueError(f"配音节点「{title}」{problem}")
     return [idx for idx, *_ in spoken]
+
+
+def voice_continuity_notice(text: str, voices: list[dict]) -> str:
+    if re.search(
+        r"同一(?:个|种)?(?:音色|声音)|(?:沿用|保持|保留|不换)(?:原来|之前|原)?的?(?:音色|声音|原声)|音色不变", text
+    ):
+        for params in voices:
+            if not any(str(params.get(k) or "").strip().lower() not in ("", "auto") for k in _VOICE_KEYS + _CLONE_KEYS):
+                return "无法确认沿用原音色，请在审批卡中核对或选择音色后再批准。"
+    return ""

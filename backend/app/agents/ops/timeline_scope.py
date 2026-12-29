@@ -48,12 +48,42 @@ def _verify_companion_tracks(text: str, before: TimelineSpec, after: TimelineSpe
             raise ValueError("仅允许移动用户指明的音效起点。")
 
 
-def verify_timeline_scope(scope: ExecutionScope, target: str, before: TimelineSpec, after: TimelineSpec) -> None:
+def verify_timeline_scope(
+    scope: ExecutionScope, target: str, before: TimelineSpec, after: TimelineSpec, *, render_only: bool = False
+) -> None:
     text = scope.text
     if "选中" in text and len(scope.focused) == 1 and target not in scope.focused:
         raise ValueError("当前操作的时间轴不是用户指定的工程，请核对目标。")
     if re.search("旁白(?:不动|别动|不变)|保留原旁白|不要改旁白", text) and before.voice_clips != after.voice_clips:
         raise ValueError("用户要求保留旁白轨道，请勿移动或改写。")
+    cut = re.search(
+        r"(?:第\s*([一二三四五六七八九十两\d]+)\s*个?)?(?:剪辑点|切点|切换点|转场点)(?:再|往前|整体|\s|，|,)*"
+        r"(提前|前移|推迟|后移|延后)\s*([一二三四五六七八九十两\d]+)\s*帧",
+        text,
+    )
+    if render_only and before == after:
+        # A render-only follow-up has no cut or cue edits to validate.
+        return
+    if re.search(
+        r"(?:不(?:要|用)?|禁止|别)(?:再)?(?:动|调(?:整)?|改(?:动)?|移动|提前|推迟).{0,6}切点|切点(?:别动|不动|不变)",
+        text,
+    ):
+        from app.services.timeline_spec import compute_timeline_layout
+
+        if compute_timeline_layout(before).clips != compute_timeline_layout(after).clips:
+            raise ValueError("用户要求保留切点，请勿移动镜头边界。")
+    editable = re.sub(
+        r"(?:不(?:要|用)?|禁止|别|勿)(?:再)?(?:做|进行)?(?:波纹(?:编辑)?|联动|同步(?:调|改|移))", "", text
+    )
+    if cut and not re.search(r"波纹|联动|同步(?:调|改|移)|并(?:且)?(?:把|将|调|改|移)", editable):
+        from app.services.timeline_cuts import verify_cut_shift
+
+        count = number(cut[3])
+        if not count:
+            raise ValueError("请明确要移动的帧数。")
+        verify_cut_shift(
+            before, after, -count if cut[2] in ("提前", "前移") else count, number(cut[1]) if cut[1] else None
+        )
     if not re.search(r"只(?:调|改|动|把|将|更新|编辑)|其[他余].{0,5}不变|只留草稿", text):
         return
     cue_hits = list(_CUE.finditer(text))

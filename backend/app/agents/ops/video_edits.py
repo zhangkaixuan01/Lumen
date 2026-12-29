@@ -436,6 +436,9 @@ def dispatch_extract_video_frame(batch: BatchContext, idx: int, raw_op: dict[str
             else "尾帧"
         )
     )
+    if which_f == "before":
+        which_label = f"{ts_f:.3f}s 事件前一帧"
+    sample = s_res.get("frame_sample")
     frame_title = str(raw_op.get("title") or "").strip()[:200] or f"{target.title} · {which_label}"
     frame_ratio = _infer_ratio_bucket(fw, fh)
     card_w, card_h = _estimate_node_dimensions("image", {"ratio": frame_ratio})
@@ -485,6 +488,7 @@ def dispatch_extract_video_frame(batch: BatchContext, idx: int, raw_op: dict[str
         "origin_node_id": target.id,
         "origin_version": identity[1],
         "operation": "extract_video_frame",
+        **({"frame_sample": sample} if sample else {}),
         "frame_request": {"which": which_f, "timestamp_sec": ts_f, "exact": bool(s_res.get("exact"))},
     }
     frame_cfg: dict[str, Any] = {
@@ -547,7 +551,15 @@ def dispatch_extract_video_frame(batch: BatchContext, idx: int, raw_op: dict[str
         }
     )
     batch.new_changeset_entries.append({"kind": "create_node", "node_id": frame_nd.id, "title": frame_nd.title})
-    batch.results_lines.append(f"#{idx + 1} 已提取视频{which_label}为图片节点 {al_f}「{frame_title}」({fw}x{fh})")
+    detail = (
+        f" · 来源 v{identity[1]} · 第 {sample['frame_index']} 帧（从零计）"
+        f" · 展示 {sample['presentation_sec']:.6f}s · PTS {sample['pts']} × {sample['time_base']}"
+        if sample
+        else ""
+    )
+    batch.results_lines.append(
+        f"#{idx + 1} 已提取视频{which_label}为图片节点 {al_f}「{frame_title}」({fw}x{fh}){detail}"
+    )
     batch.summary_tags.append("视频抽帧")
 
 

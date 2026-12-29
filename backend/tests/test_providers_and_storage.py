@@ -278,10 +278,17 @@ async def test_multimodal_perception_bridge_and_node_cache(tmp_path, monkeypatch
     )
     storage = LocalStorageProvider(settings)
 
-    # Store real binary headers for PNG, MP4, and WAV in local storage
+    import io
+    import wave
+
+    # Audio is decoded before any recognition request. Supply non-zero, decodable PCM.
     png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
     mp4_bytes = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 32
-    wav_bytes = b"RIFF\x24\x00\x00\x00WAVEfmt " + b"\x00" * 24
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", ""))
+        wav.writeframes((b"\x00\x20" * 20 + b"\x00\xe0" * 20) * 400)
+    wav_bytes = buf.getvalue()
 
     calls: list[tuple[str, str]] = []
 
@@ -406,6 +413,25 @@ async def test_multimodal_perception_bridge_and_node_cache(tmp_path, monkeypatch
             )
             assert calls == []
             assert "赛博朋克雨夜霓虹街景" in bundle_pro_cached.context_block
+
+            # A header without complete PCM must not reach the provider or inherit a stale transcript.
+            damaged = await storage.put_bytes(
+                wav_bytes[:-32], object_key=f"canvas/{canvas.id}/broken.wav", content_type="audio/wav"
+            )
+            broken = CanvasNode(
+                id="broken",
+                canvas_id=canvas.id,
+                node_type="audio",
+                title="损坏的旁白",
+                output={"url": damaged.public_url, "mime_type": "audio/wav", "transcript": "旧版内容"},
+            )
+            db.add(broken)
+            await db.flush()
+            bad = await perceive_media_nodes_for_agent(
+                db=db, nodes=[broken], models=registry, storage=storage, agent_model_spec="deepseek:deepseek-v4-pro"
+            )
+            assert "无法完整解码" in bad.context_block and "旧版内容" not in bad.context_block
+            assert calls == []
 
             # 4. Unreachable public OSS/CDN URL fails closed with unreadable notice (no raw dead ImageUrl crash!),
             #    while reachable public URLs download & normalize into safe inline BinaryContent!

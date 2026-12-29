@@ -22,13 +22,17 @@ from app.core.media_versions import effective_version
 from app.core.model_catalog import normalize_node_model_spec
 
 
-def frame_position(op: dict[str, Any]) -> tuple[Literal["timestamp", "first", "last"], float | None, bool, bool]:
+def frame_position(
+    op: dict[str, Any],
+) -> tuple[Literal["timestamp", "first", "last", "before"], float | None, bool, bool]:
     raw = op.get("timestamp_sec")
+    if "which" in op and (not isinstance(op["which"], str) or not op["which"].strip()):
+        raise ValueError("取帧位置无效，请指定 first、last、timestamp 或 before。")
     which = str(op.get("which") or ("timestamp" if raw is not None else "last")).strip().lower()
     if any(key in op for key in ("time", "time_sec", "timestamp", "at_sec", "frame_index", "frame_sec")):
         raise ValueError("请仅用 timestamp_sec 指定取帧时间（秒）。")
-    if which not in ("first", "last", "timestamp") or (which == "timestamp") != (raw is not None):
-        raise ValueError("取帧位置冲突或缺失，请使用 first、last 或 timestamp 配合 timestamp_sec。")
+    if which not in ("first", "last", "timestamp", "before") or (which in ("timestamp", "before")) != (raw is not None):
+        raise ValueError("取帧位置冲突或缺失，请使用 first、last 或 timestamp / before 配合 timestamp_sec。")
     if raw is not None:
         if isinstance(raw, bool) or not isinstance(raw, (float, int, str)):
             raise ValueError("指定时间必须是非负秒数。")
@@ -40,7 +44,13 @@ def frame_position(op: dict[str, Any]) -> tuple[Literal["timestamp", "first", "l
             raise ValueError("指定时间必须是非负秒数。")
     else:
         ts = None
-    exact = _coerce_timeline_bool(op.get("exact"), default=ts is not None)
+    if ts is None and "which" not in op and ("timestamp_sec" in op or _coerce_timeline_bool(op.get("exact"))):
+        raise ValueError("请明确指定首帧、尾帧或精确时间，不能默认取尾帧。")
+    if which == "before" and (ts is None or ts == 0):
+        raise ValueError("事件前一帧需要大于零的事件时间。")
+    if which == "before" and not _coerce_timeline_bool(op.get("exact"), default=True):
+        raise ValueError("事件前一帧必须精确取帧，不能指定 exact=false。")
+    exact = which == "before" or _coerce_timeline_bool(op.get("exact"), default=ts is not None)
     return which, ts, exact, not exact and _coerce_timeline_bool(op.get("smart_sharp"), default=True)
 
 
@@ -197,11 +207,19 @@ async def plan_video(plan: MediaPlan, idx: int, raw_op: dict[str, Any], op_name:
                 if len(scope.focused) == 1 and tspec["id"] not in scope.focused:
                     raise ValueError("取帧对象不是当前指定的视频，请核对来源。")
                 match = re.search(
-                    r"(?:在|第|于|^|[，。 ])\s*(\d+(?:\.\d+)?)\s*(?:秒|s\b)(?!钟?的?(?:视频|短片|原片|素材))",
+                    r"(?:在|第|于|取|截|抽|^|[，。 ])\s*(\d+(?:\.\d+)?)\s*(?:秒|s\b)(?!钟?的?(?:视频|短片|原片|素材))",
                     scope.text,
                 )
+                if not match and ("首帧" in scope.text) != ("尾帧" in scope.text):
+                    required = "first" if "首帧" in scope.text else "last"
+                    if which != required:
+                        raise ValueError("取帧参数与指定的首帧或尾帧不符。")
                 if match and (ts_sec is None or abs(ts_sec - float(match[1])) > 0.0005):
                     raise ValueError("指定时间必须用 timestamp_sec 按秒精确取帧，不可退回首尾帧。")
+                if match and which == "before" and not re.search(r"前一帧|之前|前取|前的|门前", scope.text):
+                    raise ValueError("指定时刻的画面请用 which=timestamp，不能改取前一帧。")
+                if "前一帧" in scope.text and which != "before":
+                    raise ValueError("事件前一帧请用 which=before 和事件的 timestamp_sec，不要按标称帧率换算。")
                 if which == "last" and re.search(r"之前|前一帧|前取|前的|关门前|开门", scope.text):
                     raise ValueError("用户要的是事件前画面，请核对事件时间后按 timestamp_sec 取帧。")
                 if which == "timestamp" or (
@@ -216,7 +234,7 @@ async def plan_video(plan: MediaPlan, idx: int, raw_op: dict[str, Any], op_name:
             return
         auth_err = await plan.authorize(
             tspec,
-            check_last_frame=(which == "last" and ts_sec is None and (exact or not smart_sharp)),
+            check_last_frame=(which == "last" and ts_sec is None and not exact and not smart_sharp),
         )
         if auth_err:
             plan.results[idx] = {"ok": False, "error": auth_err, "refused": True}
@@ -426,10 +444,13 @@ async def plan_audio(plan: MediaPlan, idx: int, raw_op: dict[str, Any], op_name:
     deps = plan.deps
     canvas = plan.canvas
     mode = str(raw_op.get("mode") or "process").strip().lower()
-    if mode not in ("process", "extract_subtitles", "concat", "extract_audio"):
+    if mode not in ("process", "extend_pause", "extract_subtitles", "concat", "extract_audio"):
         plan.results[idx] = {
             "ok": False,
-            "error": (f"不支持的 audio_clip 模式: {mode}（可选 process / concat / extract_audio / extract_subtitles）"),
+            "error": (
+                f"不支持的 audio_clip 模式: {mode}（可选 "
+                "process / extend_pause / concat / extract_audio / extract_subtitles）"
+            ),
         }
         return
     ac_common_keys = {
@@ -443,7 +464,55 @@ async def plan_audio(plan: MediaPlan, idx: int, raw_op: dict[str, Any], op_name:
         "output_format",
         "save_as_new",
     }
+    pause = None
     if mode == "process":
+        text = current_scope(deps).text
+        from app.agents.audio_guardrails import wants_pause_extension
+
+        editable = re.sub(
+            r"(?:不(?:要|用|许)?|别|禁止|勿)(?:再|整体|整段|全局)?(?:变速|放慢|调速|减速|加速|倍速|裁剪)", "", text
+        )
+        if wants_pause_extension(text) and not re.search("变速|放慢|调速|减速|加速|倍速|裁剪", editable):
+            plan.results[idx] = {
+                "ok": False,
+                "refused": True,
+                "error": "仅延长停顿请用 extend_pause，不能整段变速或重录。",
+            }
+            return
+    if mode == "extend_pause":
+        from app.services.pause_edit import pause_parameters
+
+        ac_allowed_keys = ac_common_keys | {"at_sec", "delta_sec"}
+        try:
+            pause = pause_parameters(raw_op)
+            text = current_scope(deps).text
+            anchor = re.search(
+                r"(?:在|把|将|第|从|^|[，, ])\s*(\d+(?:\.\d+)?)\s*(?:秒|s)\s*"
+                r"(?:处|位置|附近)?的?(?:停顿|间隙|气口|多停)",
+                text,
+            )
+            if anchor:
+                requested_at = float(anchor[1])
+                if pause[1] is not None and abs(pause[1] - requested_at) > 0.0005:
+                    raise ValueError("请按用户指定的原声位置填写 at_sec，不要移动其他停顿。")
+                pause = pause_parameters({**raw_op, "at_sec": requested_at})
+            requested = re.search(
+                r"(?:多停|延长|增加|加长|多留|多加)(?:顿|留|停顿|间隙)?\s*(半|\d+(?:\.\d+)?)\s*(毫秒|秒|ms|s\b)", text
+            )
+            if (
+                requested
+                and abs(
+                    pause[0]
+                    - (0.5 if requested[1] == "半" else float(requested[1]))
+                    / (1000 if requested[2] in ("ms", "毫秒") else 1)
+                )
+                > 0.0005
+            ):
+                raise ValueError("请按用户要求的停顿增量填写 delta_sec，不要填停顿总长。")
+        except ValueError as exc:
+            plan.results[idx] = {"ok": False, "refused": True, "error": str(exc)}
+            return
+    elif mode == "process":
         ac_allowed_keys = ac_common_keys | {
             "start_sec",
             "end_sec",
@@ -476,7 +545,9 @@ async def plan_audio(plan: MediaPlan, idx: int, raw_op: dict[str, Any], op_name:
         ac_allowed_keys = ac_common_keys | {"dialogue_hint"}
     ac_unknown_keys = sorted(str(k) for k, v in raw_op.items() if k not in ac_allowed_keys and v is not None)
     if ac_unknown_keys:
-        if mode == "process":
+        if mode == "extend_pause":
+            ac_hint = "delta_sec / at_sec / title / placement / ref"
+        elif mode == "process":
             ac_hint = (
                 "start_sec / end_sec / pitch_semitones(-12~+12) / speed(0.5~2.0) / "
                 "volume_gain_db(-20~+20) / normalize_loudness / fade_in_sec / fade_out_sec / "
@@ -671,7 +742,15 @@ async def plan_audio(plan: MediaPlan, idx: int, raw_op: dict[str, Any], op_name:
     if not tspec["url"] and not tspec.get("from_stage_b_ref"):
         plan.results[idx] = {"ok": False, "error": "目标音频节点尚未生成音频文件"}
         return
-    save_as_new = True if mode == "extract_subtitles" else bool(raw_op.get("save_as_new", False))
+    save_as_new = True if mode in ("extend_pause", "extract_subtitles") else bool(raw_op.get("save_as_new", False))
+    if pause:
+        if tspec.get("orm_node") and effective_version(tspec["output"], tspec["orm_node"].version) is None:
+            plan.results[idx] = {"ok": False, "refused": True, "error": "原声版本冲突，请先核对。"}
+            return
+        focused = current_scope(deps).focused
+        if len(focused) == 1 and tspec["id"] not in focused:
+            plan.results[idx] = {"ok": False, "refused": True, "error": "请核对要延长停顿的原声节点。"}
+            return
     if mode == "process" and not save_as_new and tspec["orm_node"] is not None:
         w_err = await _check_node_writable(tspec["orm_node"], deps)
         if w_err:
@@ -786,6 +865,15 @@ async def plan_audio(plan: MediaPlan, idx: int, raw_op: dict[str, Any], op_name:
         "mode": mode,
         "save_as_new": save_as_new,
         "inplace_ref": inplace_ref_ac,
+        "pause": pause,
+        "pause_version": (
+            tspec["id"],
+            effective_version(tspec["output"], tspec["orm_node"].version),
+            tspec["output"].get("active_version_id"),
+            tspec["object_key"],
+        )
+        if pause and tspec.get("orm_node") and not tspec.get("from_stage_b_ref")
+        else None,
         "target_spec": job_tspec_ac,
         "start_sec": ac_start_sec,
         "end_sec": ac_end_sec,
@@ -811,7 +899,7 @@ async def plan_audio(plan: MediaPlan, idx: int, raw_op: dict[str, Any], op_name:
         if ref:
             plan.aliases.bind_ref(ref, str(upd_ac["id"]))
     elif ref:
-        inherited_proc_purpose = _extract_audio_purpose_from_spec(tspec) if mode == "process" else ""
+        inherited_proc_purpose = _extract_audio_purpose_from_spec(tspec) if mode in ("process", "extend_pause") else ""
         v_aud = {
             "id": f"virt_{idx}_{ref}",
             "ref": ref,

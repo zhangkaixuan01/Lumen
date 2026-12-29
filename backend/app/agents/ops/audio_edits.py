@@ -382,6 +382,29 @@ async def dispatch_audio_clip(batch: BatchContext, idx: int, raw_op: dict[str, A
         a_mime = str(s_res["mime_type"])
         a_dur = float(s_res["duration"])
         dialogue = dict(s_res.get("dialogue") or {})
+        if pause_source := s_res.get("pause_source_url"):
+            from app.core.media_versions import effective_version
+
+            live = target.output or {}
+            active = effective_version(live, target.version)
+            if (
+                pause_source != live.get("url")
+                or active is None
+                or s_res.get("pause_version")
+                not in (
+                    None,
+                    (
+                        target.id,
+                        active,
+                        live.get("active_version_id"),
+                        str(live.get("object_key") or "").strip() or None,
+                    ),
+                )
+            ):
+                batch.unused_stage_b_keys.extend(list(s_res.get("uploaded_keys") or []))
+                batch.results_lines.append(f"#{idx + 1} audio_clip 拒绝: 原声音频已变更，请重新定位停顿。")
+                return
+            dialogue.update(origin_node_id=target.id, origin_version=active, operation="extend_pause")
         dialogue_prompt = str(dialogue.get("transcript") or dialogue.get("text") or "")
         save_new_ac = bool(s_res["save_as_new"])
         applied_ops_ac = [str(x) for x in (s_res.get("applied_ops") or []) if str(x)]
@@ -485,7 +508,8 @@ async def dispatch_audio_clip(batch: BatchContext, idx: int, raw_op: dict[str, A
                 node_h=ah_card,
             )
             new_aid = generate_id("nod")
-            a_title = str(raw_op.get("title") or "").strip()[:200] or f"{target.title} · 剪辑"
+            suffix = "延长停顿" if dialogue.get("pause_edit") else "剪辑"
+            a_title = str(raw_op.get("title") or "").strip()[:200] or f"{target.title} · {suffix}"
             ast = Asset(
                 id=generate_id("ast"),
                 canvas_id=batch.deps.canvas_id,

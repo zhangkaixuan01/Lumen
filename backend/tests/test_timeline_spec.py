@@ -653,6 +653,7 @@ def test_all_contract_op_types_registered():
         "remove_video",
         "reorder_videos",
         "trim_video",
+        "shift_cut_frames",
         "set_video_speed",
         "set_video_audio",
         "set_transition",
@@ -1056,7 +1057,7 @@ def test_strip_timeline_snapshots():
     }
     original = copy.deepcopy(output)
     out = strip_timeline_snapshots(output)
-    assert out["versions"][0] == {"version": 1, "url": "a", "has_timeline_spec": True}
+    assert out["versions"][0] == {"version": 1, "url": "a", "has_timeline_spec": True, "rendered_revision": 1}
     assert out["versions"][1] == {"version": 2, "url": "b"}
     assert out["versions"][2] == "garbage"
     assert output == original
@@ -1547,16 +1548,17 @@ def test_p3_1_split_video_clip_with_xfade_clamp_reanchors_by_local_offset():
 def test_p2_4_strip_timeline_snapshots_cleans_orphan_has_timeline_spec():
     raw = {
         "versions": [
-            {"version": 1, "url": "u1", "has_timeline_spec": True},
+            {"version": 1, "url": "u1", "has_timeline_spec": True, "rendered_revision": 7},
             {"version": 2, "url": "u2", "timeline_spec": None, "has_timeline_spec": True},
             {"version": 3, "url": "u3", "timeline_spec": "invalid", "has_timeline_spec": True},
             {"version": 4, "url": "u4", "timeline_spec": {"revision": 2}},
         ]
     }
     cleaned = strip_timeline_snapshots(raw)
+    assert "rendered_revision" not in cleaned["versions"][0]
     assert "has_timeline_spec" not in cleaned["versions"][0]
     assert "has_timeline_spec" not in cleaned["versions"][1]
     assert "timeline_spec" not in cleaned["versions"][1]
     assert "has_timeline_spec" not in cleaned["versions"][2]
     assert "timeline_spec" not in cleaned["versions"][2]
-    assert cleaned["versions"][3] == {"version": 4, "url": "u4", "has_timeline_spec": True}
+    assert cleaned["versions"][3] == {"version": 4, "url": "u4", "has_timeline_spec": True, "rendered_revision": 2}

@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.ops.event_snapshots import _edge_snapshot
+from app.core.media_versions import VERSIONED_MEDIA_OUTPUT_KEYS, effective_version
 from app.models.asset import Asset
 from app.models.canvas import Canvas, CanvasNode
 from app.models.voice_clone import UserVoiceClone
@@ -184,6 +185,24 @@ async def stage_result(
     fresh_versions: list[dict[str, Any]] = [
         dict(v) for v in list(fresh_output.get("versions") or []) if isinstance(v, dict)
     ]
+
+    # A legacy upload may only have a top-level URL. Preserve it as a selectable
+    # version before an in-place correction replaces that URL.
+    edit = result_entry.get("image_revision")
+    if (
+        not fresh_versions
+        and isinstance(edit, dict)
+        and edit.get("id") == node_id
+        and fresh_output.get("url")
+        and fresh_output.get("url") == inputs.prev_output.get("url")
+        and effective_version(fresh_output, node.version) == edit.get("version")
+        and fresh_output.get("active_version_id") == edit.get("version_id")
+    ):
+        prior = {key: fresh_output[key] for key in VERSIONED_MEDIA_OUTPUT_KEYS if key in fresh_output}
+        prior["version"] = edit["version"]
+        if edit.get("version_id"):
+            prior["id"] = edit["version_id"]
+        fresh_versions.append(prior)
 
     next_ver = next_version(node.version, {**fresh_output, "versions": fresh_versions})
     if pending_summary:

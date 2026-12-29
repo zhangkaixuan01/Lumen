@@ -3,7 +3,7 @@ import { resolveShotAspectRatio } from '@/components/canvas/studios/timeline/can
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest';
 import { layoutMediaBatch, placeGraphCopies } from '@/lib/viewportGeometry';
-import { assetDescription, assetEntries, fromAsset, mediaSoundRole, resultSource } from '@/lib/mediaFacts';
+import { assetDescription, assetEntries, fromAsset, mediaSoundRole, resultSource, revisionDetails, staleTimelineNotice } from '@/lib/mediaFacts';
 import { versionOutput } from '@/lib/mediaNodeRules';
 import { withTimelineTarget } from '@/lib/timelineTarget';
 import { frameCandidates, frameShape } from '@/components/canvas/FrameCandidates';
@@ -240,4 +240,27 @@ it('places a generated duplicate clear of both its source and its neighbour', ()
   for (const n of [source, neighbour]) {
     expect(x >= n.position.x + 420 || x + 420 <= n.position.x || y + 236 <= 0 || y >= n.data.cardHeight!).toBe(true);
   }
+});
+
+it('shows only measured facts for the version under review', () => {
+  const gap = { original_sec: 1.12, new_sec: 1.42, delta_sec: .3, at_sec: 3, threshold_db: -40, minimum_sec: .18 };
+  expect(revisionDetails({ pause_edit: gap })).toContain('1.120s → 1.420s（+0.300s）');
+  const sample = { frame_index: 1, pts: 2100, time_base: '1/1000', presentation_sec: .1 };
+  const request = { which: 'before', exact: true, timestamp_sec: .5 };
+  const item = { prompt: '', created_at: '', version: 2, frame_request: request, frame_sample: sample, origin_version: 3 };
+  const output = versionOutput(item);
+  expect(revisionDetails(output)).toContain('源 v3 · 请求 0.5s 前一帧 · 第 1 帧');
+  expect(revisionDetails(output)).toContain('PTS 2100 × 1/1000');
+  expect(revisionDetails(versionOutput({ prompt: '', created_at: '', version: 1 }, output))).toBe('');
+  expect(revisionDetails({ frame_request: request })).toBe('');
+  expect(revisionDetails({ ...item, frame_sample: { ...sample, time_base: '1/0' } })).toBe('');
+  expect(revisionDetails({ ...item, frame_request: { ...request, which: 'invalid' } })).toBe('');
+});
+
+it('only shows a revision warning when both the displayed render and draft are identified', () => {
+  const render = { version: 2, prompt: '', created_at: '', rendered_revision: 3 };
+  expect(staleTimelineNotice(render, 4)).toBe('预览 r3 · 草稿 r4');
+  expect(staleTimelineNotice(render, 3)).toBe('');
+  expect(staleTimelineNotice(render, undefined)).toBe('');
+  expect(staleTimelineNotice(undefined, 4)).toBe('');
 });

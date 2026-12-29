@@ -57,7 +57,6 @@ from app.services.timeline_spec import (
     TimelineVideoClip,
     TimelineVoiceClip,
     clamp_to_media,
-    clip_effective_duration,
     compute_timeline_layout,
     normalize_timeline_spec,
     resolve_timeline_anchors,
@@ -912,6 +911,11 @@ def _build_stage1_normalize_cmd(
     crf: str,
     audio_bitrate: str,
 ) -> list[str]:
+    # End both streams on the same frame grid. Intermediate ALAC avoids the encoder
+    # delay of a separate AAC stream per clip (1024 samples can move a cut by a frame).
+    # The final mix still uses the selected AAC bitrate.
+    n_frames = max(1, round(target_d * fps))
+    samples = n_frames * 44100 // fps
     if vclip.media_type == "image":
         # CRITICAL: NEVER pass `-loop 1` before `-i` with `zoompan` (causes infinite CPU hang)!
         # Prepend `trim=end_frame=1` so multi-frame GIF/WebP/mislabelled videos feed strictly 1 frame,
@@ -919,7 +923,6 @@ def _build_stage1_normalize_cmd(
         # strips cannot OOM during `scale`.
         ow, oh = _compute_image_oversample_dims(target_w, target_h)
         ar = ow / float(oh)
-        n_frames = max(1, int(round(target_d * fps)))
         vf_chain: list[str] = [
             "trim=end_frame=1",
             f"crop='min(iw,ih*{ar:.8f})':'min(ih,iw/{ar:.8f})'",
@@ -937,7 +940,7 @@ def _build_stage1_normalize_cmd(
             ),
             "setsar=1",
             "format=yuv420p",
-            f"trim=0:{target_d:.4f}",
+            f"trim=end_frame={n_frames}",
             "setpts=PTS-STARTPTS",
         ]
         if fade_in_black > 0.01:
@@ -949,7 +952,7 @@ def _build_stage1_normalize_cmd(
             f"[0:v:0]{','.join(vf_chain)}[vout];"
             f"anullsrc=channel_layout=stereo:sample_rate=44100,"
             f"aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
-            f"atrim=0:{target_d:.4f},asetpts=PTS-STARTPTS[aout]"
+            f"atrim=end_sample={samples},asetpts=PTS-STARTPTS[aout]"
         )
         return [
             ffmpeg_exe,
@@ -972,22 +975,28 @@ def _build_stage1_normalize_cmd(
             "-pix_fmt",
             "yuv420p",
             "-c:a",
-            "aac",
+            "alac",
             "-ar",
             "44100",
             "-ac",
             "2",
-            "-b:a",
-            audio_bitrate,
+            "-movie_timescale",
+            str(1000 * fps),
             str(norm_path),
         ]
 
+    # The project stores milliseconds. Recover frame boundaries rounded by a roll edit
+    # before trimming so that e.g. 0.417s at 24 fps includes source frame 10.
+    if abs(in_s - round(in_s * fps) / fps) <= 0.000501:
+        in_s = round(in_s * fps) / fps
+    if abs(out_s - round(out_s * fps) / fps) <= 0.000501:
+        out_s = round(out_s * fps) / fps
     play_dur = max(0.0, out_s - in_s) / speed
     pad_hold = max(float(vclip.hold_sec), max(0.0, target_d - play_dur))
     clip_motion = str(getattr(vclip, "motion", "none") or "none").strip().lower()
     has_video_motion = clip_motion not in ("", "none")
     vf_chain: list[str] = [
-        f"trim=start={in_s:.4f}:end={out_s:.4f}",
+        f"trim=start={in_s:.7f}:end={out_s:.7f}",
         f"setpts=(PTS-STARTPTS)/{speed:.6f}",
     ]
     if pad_hold > 0.005 and has_video_motion:
@@ -1001,8 +1010,9 @@ def _build_stage1_normalize_cmd(
         [
             "setsar=1",
             f"fps={fps}",
+            f"tpad=stop_mode=clone:stop={n_frames}",
             "format=yuv420p",
-            f"trim=0:{target_d:.4f}",
+            f"trim=end_frame={n_frames}",
             "setpts=PTS-STARTPTS",
         ]
     )
@@ -1023,8 +1033,8 @@ def _build_stage1_normalize_cmd(
             [
                 "aresample=44100:async=1:first_pts=0",
                 "aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo",
-                f"apad=whole_dur={target_d:.4f}",
-                f"atrim=0:{target_d:.4f}",
+                f"apad=whole_len={samples}",
+                f"atrim=end_sample={samples}",
                 "asetpts=PTS-STARTPTS",
             ]
         )
@@ -1042,7 +1052,7 @@ def _build_stage1_normalize_cmd(
             f"[0:v:0]{','.join(vf_chain)}[vout];"
             f"anullsrc=channel_layout=stereo:sample_rate=44100,"
             f"aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,"
-            f"atrim=0:{target_d:.4f},asetpts=PTS-STARTPTS[aout]"
+            f"atrim=end_sample={samples},asetpts=PTS-STARTPTS[aout]"
         )
     return [
         ffmpeg_exe,
@@ -1065,13 +1075,13 @@ def _build_stage1_normalize_cmd(
         "-pix_fmt",
         "yuv420p",
         "-c:a",
-        "aac",
+        "alac",
         "-ar",
         "44100",
         "-ac",
         "2",
-        "-b:a",
-        audio_bitrate,
+        "-movie_timescale",
+        str(1000 * fps),
         str(norm_path),
     ]
 
@@ -1571,7 +1581,8 @@ def render_timeline_media_sync(
         in_s = max(0.0, float(vclip.in_sec))
         out_s = max(in_s + 0.1, float(vclip.out_sec))
         speed = float(vclip.speed)
-        target_d = clip_effective_duration(vclip)
+        # Quantize cumulative boundaries, not each duration in isolation.
+        target_d = (round(cl.end_sec * fps) - round(cl.start_sec * fps)) / fps
 
         fade_in_black = cl.transition_sec if cl.transition_type == "fade_black" else 0.0
         nxt_cl = layout.clips[idx + 1] if idx + 1 < n_vids else None

@@ -640,7 +640,13 @@ async def dispatch_edit_timeline(batch: BatchContext, idx: int, raw_op: dict[str
     from app.agents.ops.timeline_scope import verify_timeline_scope
 
     try:
-        verify_timeline_scope(current_scope(batch.deps), target.id, live_tl_spec, eff_tl_spec)
+        verify_timeline_scope(
+            current_scope(batch.deps),
+            target.id,
+            live_tl_spec,
+            eff_tl_spec,
+            render_only=bool(s_res.get("rendered")) and not (raw_op.get("timeline_ops") or raw_op.get("ops")),
+        )
     except ValueError as exc:
         batch.unused_stage_b_keys.extend(s_res.get("uploaded_keys") or [])
         batch.results_lines.append(f"#{idx + 1} edit_timeline 拒绝: {exc}")
@@ -878,7 +884,7 @@ async def dispatch_edit_timeline(batch: BatchContext, idx: int, raw_op: dict[str
         if base_rev_mismatch:
             head_line = (
                 f"#{idx + 1} 已生成 480p 代理预览 {al_tl}「{target.title}」"
-                f"（当前草稿 r{persisted_spec_for_summary.revision} · "
+                f"（预览基于 r{base_rev_c} · 当前草稿 r{persisted_spec_for_summary.revision} · "
                 f"预览链接: {s_res['stored'].public_url}）"
             )
         else:
@@ -889,7 +895,8 @@ async def dispatch_edit_timeline(batch: BatchContext, idx: int, raw_op: dict[str
     elif is_rendered_tl:
         head_line = (
             f"#{idx + 1} 已更新并渲染成片时间轴 {al_tl}「{target.title}」"
-            f"（v{target.version} · r{persisted_spec_for_summary.revision} · {s_res['duration']}s）"
+            f"（v{target.version} · r{base_rev_c if base_rev_mismatch else persisted_spec_for_summary.revision}"
+            f" · {s_res['duration']}s）"
         )
     else:
         head_line = (
@@ -918,6 +925,12 @@ async def dispatch_edit_timeline(batch: BatchContext, idx: int, raw_op: dict[str
             f"  字幕样式：{sub_preset_tl}（实际视觉色值：{sub_color_tl}，"
             f"共 {len(persisted_spec_for_summary.subtitle.cues)} 条字幕）"
         )
+    if (
+        persisted_spec_for_summary.subtitle
+        and persisted_spec_for_summary.subtitle.enabled
+        and persisted_spec_for_summary.subtitle.cues
+    ):
+        tl_out_lines.append("  独立字幕可从分镜剪辑台下载 SRT，无需重渲染。")
     if change_summary_tl:
         tl_out_lines.append("  变更摘要：" + _escape_external_content("；".join(change_summary_tl)))
     if combined_warns_c:

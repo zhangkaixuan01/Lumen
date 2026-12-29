@@ -7,12 +7,14 @@ import re
 import subprocess
 import tempfile
 import wave
+from dataclasses import dataclass
 from pathlib import Path
 
 import imageio_ffmpeg
 
 from app.services.image_studio import run_ffmpeg_killable
 
+ASR_PERMISSION_NOTICE = "SAUC 403，专用听写资源无权限，短时暂停重试。"
 SILENCE_NOTICE = "数字静音。已完整解码并检查所有声道，采样均为零，没有可听人声或环境声。不要引用历史台词或猜测声音。"
 
 
@@ -32,8 +34,23 @@ def _silent_pcm(source: str | io.BytesIO) -> bool:
         return True
 
 
+@dataclass(frozen=True)
+class Signal:
+    state: str
+    notice: str = ""
+
+    @property
+    def stop(self) -> bool:
+        return self.state in {"missing", "no_track", "silent", "decode_failed"}
+
+
 def is_digital_silence(path: Path | None, data: bytes | None) -> bool:
-    """True only for a nonempty all-zero stream. No downmix, trimming or resampling."""
+    return probe_audio_signal(path, data, only_zero=True).state == "silent"
+
+
+def probe_audio_signal(path: Path | None, data: bytes | None, *, only_zero: bool = False) -> Signal:
+    """Measure the selected stream before recognition. Never discard weak signals."""
+    failed = Signal("decode_failed", "无法完整解码音频，不能判断是否有人声。")
     try:
         if path is not None and path.is_file():
             with path.open("rb") as f:
@@ -42,11 +59,17 @@ def is_digital_silence(path: Path | None, data: bytes | None) -> bool:
             path = None
             head = data[:12]
         else:
-            return False
+            return Signal("missing", "没有可读取的音频文件，不能判断声音内容。")
         if head.startswith(b"RIFF") and head[8:12] == b"WAVE":
-            return _silent_pcm(str(path) if path else io.BytesIO(data or b""))
+            try:
+                if _silent_pcm(str(path) if path else io.BytesIO(data or b"")):
+                    return Signal("silent", SILENCE_NOTICE)
+                if only_zero:
+                    return Signal("unknown")
+            except wave.Error:
+                pass  # Float or compressed WAV may still be readable by FFmpeg.
         if len(head) < 12:
-            return False
+            return failed
         with tempfile.TemporaryDirectory(prefix="lumen_audio_check_") as tmp:
             if path is None:
                 path = Path(tmp) / "input.audio"
@@ -77,13 +100,48 @@ def is_digital_silence(path: Path | None, data: bytes | None) -> bool:
                 timeout=8,
             )
             peaks = re.findall(r"Peak level dB: (\S+)", result.stderr)
-            return (
-                result.returncode == 0
-                and peaks == ["-inf"]
-                and bool(re.search(r"Number of samples: [1-9]\d*", result.stderr))
-            )
-    except (wave.Error, EOFError, OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-        return False
+            if result.returncode:
+                if (
+                    "Video:" in result.stderr
+                    and "Audio:" not in result.stderr
+                    and "matches no streams" in result.stderr.lower()
+                ):
+                    return Signal("no_track", "源文件未发现音轨。")
+                return failed
+            if len(peaks) != 1 or not re.search(r"Number of samples: [1-9]\d*", result.stderr):
+                return Signal("unknown", "未测得可靠电平，不能断言静音。")
+            if peaks == ["-inf"]:
+                return Signal("silent", SILENCE_NOTICE)
+            peak = float(peaks[0])
+            if peak <= -35:
+                near = peak <= -60
+                label = "近静音" if near else "低电平"
+                return Signal(
+                    "near_silent" if near else "low",
+                    f"{label}（峰值 {peak:.1f} dBFS），存在非零采样，保留原片段。人声需回听核对。",
+                )
+            return Signal("signal", f"检测到音频信号（峰值 {peak:.1f} dBFS），不代表一定有人声。")
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return Signal("unknown", "音频探测未完成，不能断言静音。")
+    except (wave.Error, EOFError, ValueError):
+        return failed
+
+
+def transcript_caution(caption: str, asr: str) -> str:
+    if not caption or not asr or asr == ASR_PERMISSION_NOTICE:
+        return ""
+    lines = asr.splitlines()
+    if lines and lines[0].startswith("【"):
+        lines = lines[1:]
+    spoken = re.sub(r"\[[^]]*\]|[^\w]", "", "".join(lines))
+    if not spoken:
+        return ""
+    quotes = re.findall(r"[“「]([^”」]{3,})[”」]", caption)
+    if re.search(
+        r"(?:无|没(?:有|听到)|未(?:听到|发现|识别到))(?:明显|清晰|可辨认)?的?(?:人声|台词|语音|对白)", caption
+    ) or any(re.sub(r"[^\w]", "", q) not in spoken for q in quotes):
+        return "审听与听写可能冲突，保留两种结果并回听对应时段，不可据此确认逐字一致。\n"
+    return ""
 
 
 def internal_pauses(source: bytes | Path, duration: float | None) -> list[tuple[float, float]]:

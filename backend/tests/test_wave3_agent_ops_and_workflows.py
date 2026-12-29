@@ -958,6 +958,40 @@ async def test_video_audio_parallel_sauc_asr_and_ark_fallback(tmp_path: Path, mo
     assert "[音画审片]" in out_fb
     assert "[ASR 逐句台词时间戳]" in out_fb
     assert "咕咕嘎嘎不上班" in out_fb
+    assert "备用听写 · 方舟" in out_fb and "403" not in out_fb
+    assert "专用听写 · SAUC" in out_sauc
+
+    class Denied:
+        async def stream_transcribe(self, *_args, **_kwargs):
+            raise RuntimeError("HTTP 403")
+            yield
+
+    models_ark_only.settings.volcengine_speech_api_key = "denied"
+    models_ark_only._audio["volcengine"] = Denied()
+    denied = await _run_native_video_audio_review(
+        nd=nd,
+        v_url=stored_v.public_url,
+        question=None,
+        deps=deps_ark,
+        db=None,
+        preauthorized_keys={stored_v.object_key},
+        include_asr=True,
+        has_audio_track=True,
+    )
+    assert "SAUC 403" in denied and "备用听写 · 方舟" in denied and "咕咕嘎嘎不上班" in denied
+
+    models_ark_only.settings.volcengine_ark_api_key = ""
+    no_fallback = await _run_native_video_audio_review(
+        nd=nd,
+        v_url=stored_v.public_url,
+        question=None,
+        deps=deps_ark,
+        db=None,
+        preauthorized_keys={stored_v.object_key},
+        include_asr=True,
+        has_audio_track=True,
+    )
+    assert "SAUC 403" in no_fallback and "未取得听写" in no_fallback and "逐句台词时间戳" not in no_fallback
 
 
 # ---------------------------------------------------------------------------
@@ -3430,10 +3464,7 @@ async def test_track_b2_audio_inspect_parallel_sauc_asr_and_subgrid_layout(
                 aliases=deps.aliases,
                 question="请审片核查口型与台词时间戳",
             )
-            assert (
-                "ASR 逐句台词时间戳（可直接用于 export_rough_cut subtitles 打轴，无需再调 inspect）"
-                in bundle.context_block
-            )
+            assert "SAUC 专用听写 · ASR 逐句台词时间戳，句内落字需回听" in bundle.context_block
             assert "我宣布取消上班" in bundle.context_block
 
             # 3) Compact 2-column preprocess sub-grid + horizontal `+X` downstream generative pipeline

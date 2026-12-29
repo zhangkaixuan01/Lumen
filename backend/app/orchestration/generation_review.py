@@ -277,6 +277,22 @@ async def _summarize_completed_generations(
         elif tr.status == "completed" and nd is not None:
             done_nodes.append(nd)
             nd_out = dict(nd.output or {})
+            edit = nd_out.get("image_revision")
+            if isinstance(edit, dict) and nd.node_type == "image":
+                diff = edit.get("difference") or {}
+                protection = (
+                    "蒙版外已按底图合成" if edit.get("protected_outside") else "仅近似保持，须比较构图与非目标区域"
+                )
+                measured = ""
+                if (
+                    isinstance(diff, dict)
+                    and diff.get("comparable")
+                    and isinstance(diff.get("changed_fraction"), (float, int))
+                ):
+                    measured = f"。缩略图通道差超过 24 的像素约 {diff['changed_fraction']:.1%}，不代表语义一致"
+                rep_lines.append(
+                    f"- {al} 修改底图 v{edit.get('version')}，{protection}{measured}。不可仅凭指令宣称只改了目标。"
+                )
             meta_bits_gd: list[str] = [nd.node_type]
             nd_model_used = str(
                 nd_out.get("model_id") or (nd.config or {}).get("model") or tr_pl.get("model_spec") or ""

@@ -19,6 +19,16 @@ export type NodeStatus =
 export type ExecutionMode = 'manual' | 'agent';
 
 export interface MediaFacts {
+  frame_sample?: { frame_index: number; pts: number; time_base: string; presentation_sec: number };
+  frame_request?: { which: string; timestamp_sec?: number | null; exact: boolean };
+  pause_edit?: { original_sec: number; new_sec: number; delta_sec: number; at_sec: number; threshold_db: number; minimum_sec: number };
+  image_revision?: {
+    id: string;
+    version: number;
+    version_id?: string | null;
+    protected_outside?: boolean;
+    difference?: { comparable: boolean; changed_fraction?: number };
+  };
   purpose?: string;
   has_audio?: boolean;
   fps?: number;
@@ -28,6 +38,7 @@ export interface MediaFacts {
 }
 
 export interface NodeVersionItem extends MediaFacts {
+  rendered_revision?: number;
   asset_id?: string;
   generation_provider?: string;
   fps?: number;

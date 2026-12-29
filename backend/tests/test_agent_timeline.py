@@ -3391,7 +3391,12 @@ async def test_frame_request_matches_pixels_and_leaves_source_unchanged(tmp_path
             deps.execution_scope = (deps.latest_user_text, bind_scope(deps.latest_user_text, [src], [src.id]))
             alias = deps.aliases.register_node(src)
             frame = {"op": "extract_video_frame", "target": alias, "ref": "cover"}
-            for invalid in ({"which": "last"}, {"timestamp_sec": 2.5}, {"time": 1.5}):
+            for invalid in (
+                {"which": "last"},
+                {"timestamp_sec": 2.5},
+                {"time": 1.5},
+                {"which": "before", "timestamp_sec": 1.5},
+            ):
                 error = await execute_canvas_ops_batch(deps=deps, ops=[{**frame, **invalid}])
                 assert not error["ok"], error
             request = {**frame, "timestamp_sec": 1.5, "exact": False}
@@ -3399,6 +3404,7 @@ async def test_frame_request_matches_pixels_and_leaves_source_unchanged(tmp_path
             assert result["ok"], result
             cover = await db.get(CanvasNode, deps.aliases.resolve("cover"))
             assert cover.output["origin_version"] == 1 and cover.output["origin_node_id"] == "source"
+            assert cover.output["frame_sample"]["presentation_sec"] == pytest.approx(1.5, abs=0.05)
             assert cover.output["frame_request"] == {"which": "timestamp", "timestamp_sec": 1.5, "exact": True}
             with Image.open(BytesIO(await storage.get_bytes(cover.output["object_key"]))) as image:
                 r, _, b = image.convert("RGB").getpixel((20, 20))
@@ -3406,5 +3412,102 @@ async def test_frame_request_matches_pixels_and_leaves_source_unchanged(tmp_path
             assert not (await execute_canvas_ops_batch(deps=deps, ops=[request]))["ok"]
             await db.refresh(src)
             assert src.output == out and src.version == 3
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_agent_roll_cut_persists_only_the_requested_frame_boundary(tmp_path: Path) -> None:
+    from app.agents.execution_scope import bind_scope
+
+    engine, factory = await _make_db(tmp_path, "cut-frame.db")
+    storage = _make_local_storage(tmp_path)
+    try:
+        stored = await storage.put_bytes(
+            _synth_mp4_with_scene_cut(tmp_path / "src.mp4", duration_sec=3),
+            object_key="canvas/cut/clip.mp4",
+            content_type="video/mp4",
+        )
+        async with factory() as db:
+            user = User(id="viewer", username="editor", nickname="剪辑", password_hash="x")
+            canvas = Canvas(id="cut", user_id=user.id, title="移动硬切点", settings={})
+            src = CanvasNode(
+                id="src",
+                canvas_id=canvas.id,
+                node_type="video",
+                title="母片",
+                version=3,
+                status="done",
+                output={
+                    "url": stored.public_url,
+                    "object_key": stored.object_key,
+                    "duration": 3,
+                    "active_version_id": "v1",
+                    "versions": [{"id": "v1", "version": 1, "url": stored.public_url}],
+                },
+            )
+            timeline = CanvasNode(
+                id="draft",
+                canvas_id=canvas.id,
+                node_type="video",
+                title="样片",
+                status="idle",
+                config={
+                    "timeline_spec": {
+                        "revision": 1,
+                        "fps": 25,
+                        "video_clips": [
+                            {"clip_id": "left", "node_id": src.id, "source_version": 1, "out_sec": 3},
+                            {"clip_id": "right", "node_id": src.id, "source_version": 1, "in_sec": 1, "out_sec": 3},
+                        ],
+                    }
+                },
+            )
+            db.add_all([user, canvas, src, timeline])
+            await db.commit()
+            deps = AgentDeps(
+                db=db,
+                models=ModelRegistry(Settings()),
+                storage=storage,
+                canvas_id=canvas.id,
+                requester_user_id=user.id,
+                selected_node_ids=[timeline.id],
+            )
+            deps.aliases.register_node(src)
+            alias = deps.aliases.register_node(timeline)
+
+            async def move(text: str, frames: int, revision=1):
+                deps.latest_user_text = text
+                deps.execution_scope = (text, bind_scope(text, [src, timeline], [timeline.id]))
+                return await execute_canvas_ops_batch(
+                    deps=deps,
+                    ops=[
+                        {
+                            "op": "edit_timeline",
+                            "target": alias,
+                            "expected_revision": revision,
+                            "render": False,
+                            "timeline_ops": [{"op": "shift_cut_frames", "clip_id": "right", "frames": frames}],
+                        }
+                    ],
+                )
+
+            assert not (await move("切点延后两帧，先留草稿", 2))["ok"]  # No handle past source end.
+            assert not (await move("切点提前两帧，不要联动，先留草稿", -1))["ok"]
+            result = await move("切点提前两帧，不要联动，先留草稿", -2)
+            assert result["ok"], result
+            await db.refresh(timeline)
+            spec = timeline.config["timeline_spec"]
+            assert spec["revision"] == 2 and not timeline.output.get("url")
+            assert [(v["in_sec"], v["out_sec"]) for v in spec["video_clips"]] == [(0, 2.92), (0.92, 3)]
+            assert not (await move("切点再提前两帧", -2))["ok"]  # Old revision.
+            src.output = {
+                **src.output,
+                "active_version_id": "v2",
+                "versions": [{"id": "v2", "version": 2, "url": stored.public_url}],
+            }
+            await db.commit()
+            stale = await move("切点再提前两帧", -2, revision=2)
+            assert not stale["ok"] and "素材" in str(stale)
     finally:
         await engine.dispose()

@@ -70,6 +70,8 @@ import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
 import { LAYERS } from '@/lib/layers';
 import { captureVideoFrameToFile } from '@/lib/mediaTools';
 import { placeImageCopy } from './imageCopy';
+import { revisionDetails, staleTimelineNotice } from '@/lib/mediaFacts';
+import { ImageProof } from './ImageProof';
 import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
 import {
   useCanvasStore,
@@ -534,6 +536,9 @@ export function FullscreenMediaModal() {
     null;
 
   const displayedVersion = isComparing ? rightVerObj : comparingPrev && prevVer ? prevVer : activeVerObj;
+  const receipt = node.data.modality === 'video'
+    ? staleTimelineNotice(displayedVersion, node.data.timelineSpec?.revision)
+    : revisionDetails(displayedVersion ?? node.data.output);
   const displayedPrompt = isComparing || comparingPrev ? displayedVersion?.prompt ?? '' : node.data.prompt;
   const fallbackMediaUrl = node.data.output?.url || node.data.output?.thumbnail_url || '';
   const leftUrl = resolveVersionUrl(leftVerObj, fallbackMediaUrl);
@@ -1604,6 +1609,10 @@ export function FullscreenMediaModal() {
                     )}
                   </div>
                 </div>
+              ) : node.data.modality === 'image' ? (
+                <ImageProof key={node.id + ':' + (displayedVersion?.version ?? activeVerNum) + ':' + displayUrl}
+                  nodes={nodes} src={displayUrl} title={node.data.title} surface={darkStageSurfaceCls}
+                  revision={displayedVersion ? displayedVersion.image_revision : node.data.output?.image_revision} />
               ) : (
                 <div
                   className={`overflow-hidden rounded-[12px] border border-line shadow-lm-lg ${darkStageSurfaceCls}`}
@@ -1616,6 +1625,7 @@ export function FullscreenMediaModal() {
                 </div>
               ))}
 
+            {receipt && <p className="my-2 text-center text-xs text-fg-muted tabular-nums">{receipt}</p>}
             {node.data.modality === 'audio' && displayUrl && (
               <div className="flex w-[460px] max-w-full flex-col items-center gap-4 rounded-[16px] border border-line-strong bg-panel p-6 shadow-lm-lg">
                 <div className="flex items-center gap-2.5">

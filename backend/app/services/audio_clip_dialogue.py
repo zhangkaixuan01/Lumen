@@ -5,7 +5,13 @@ from __future__ import annotations
 from typing import Any
 
 from app.orchestration.audio_subtitles import _build_subtitle_markdown, has_timed_raw_subtitle
-from app.services.subtitle_timing import SubtitleTimingError, has_timing, slice_timed_track, timed_cues
+from app.services.subtitle_timing import (
+    SubtitleTimingError,
+    has_timing,
+    insert_timed_gap,
+    slice_timed_track,
+    timed_cues,
+)
 
 DIALOGUE_FIELDS = (
     "transcript",
@@ -33,14 +39,21 @@ def is_uploaded_audio(output: dict[str, Any], config: dict[str, Any]) -> bool:
 
 
 def edited_dialogue(
-    output: dict[str, Any], *, start: float, end: float | None, duration: float, speed: float, output_duration: float
+    output: dict[str, Any],
+    *,
+    start: float,
+    end: float | None,
+    duration: float,
+    speed: float,
+    output_duration: float,
+    gap: tuple[float, float] | None = None,
 ) -> dict[str, Any]:
     """Only carry known words. Preserve raw tracks on gain-only edits; remap timed ones on cuts."""
     if abs(speed - 1) < 0.01:  # Same threshold as _run_audio_process_sync.
         speed = 1
     full = start == 0 and (end is None or (duration > 0 and end >= duration - 0.0005))
     result: dict[str, Any] = {"audio_clip_processed": True}
-    if full and speed == 1:
+    if full and speed == 1 and gap is None:
         return {**{k: output[k] for k in DIALOGUE_FIELDS if k in output}, **result}
 
     transcript = str(output.get("transcript") or output.get("text") or "").strip()
@@ -63,11 +76,17 @@ def edited_dialogue(
                     track = transcript
             if not track or not has_timing(track):
                 continue
-            shifted = slice_timed_track(
-                track, start=start, end=end, speed=speed, duration=duration, output_duration=output_duration
+            shifted = (
+                insert_timed_gap(track, duration, *gap)
+                if gap
+                else slice_timed_track(
+                    track, start=start, end=end, speed=speed, duration=duration, output_duration=output_duration
+                )
             )
         except SubtitleTimingError:
             # Do not fail the edit or carry corrupt timestamps into the derived node.
+            if gap:
+                result["subtitle_error"] = "原时间码无法可靠移动，需重新核对字幕。"
             continue
         if shifted:
             result[key] = shifted

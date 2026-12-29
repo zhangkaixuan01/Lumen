@@ -287,3 +287,16 @@ def parse_timed_text(text: str, duration: float) -> tuple[str, str]:
         label = _speaker_label(cue.speaker, speakers)
         body.extend([str(i), f"{_format_srt_ts(cue.start)} --> {_format_srt_ts(cue.end)}", f"{label}{cue.text}\n"])
     return "\n".join(body), "\n".join(cue.text for cue in groups)
+
+
+def insert_timed_gap(text: str, duration: float, at: float, delta: float) -> str:
+    """Shift later cues, extend spanning cues, and leave a cue ending at the insertion untouched."""
+    cues = timed_cues(text, duration)
+    speakers = {cue.speaker.lower() for cue in cues if cue.speaker}
+    lines = []
+    for i, cue in enumerate(cues, 1):
+        st = cue.start + (delta if cue.start >= at else 0)
+        end = cue.end + (delta if cue.end > at else 0)
+        label = _speaker_label(cue.speaker, speakers)
+        lines.append(f"{i}\n{_format_srt_ts(st)} --> {_format_srt_ts(end)}\n{label}{cue.text}\n")
+    return "\n".join(lines)

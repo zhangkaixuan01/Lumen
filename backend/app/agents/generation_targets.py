@@ -1,7 +1,6 @@
 """Recheck Agent targets in a short transaction after media preflight."""
 
 import copy
-import re
 from collections import Counter
 from dataclasses import dataclass
 from graphlib import CycleError, TopologicalSorter
@@ -86,28 +85,13 @@ async def check_requested_outputs(
         if isinstance(raw.get("params"), dict):
             params.update(raw["params"])
         counts[kind] += requested_units(kind, params)
-        if scope.local_edit and kind == "image" and not re.search("重画整|整[张幅图]重|重新构图", scope.text):
-            sources = incoming.get(node.id, set())
-            base = {
-                sid
-                for sid in sources
-                if sid in nodes
-                and nodes[sid].node_type == "image"
-                and ((nodes[sid].output or {}).get("url") or (nodes[sid].output or {}).get("object_key"))
-            }
-            if not base:
-                return "局部修改必须引用用户要改的那一版图片作为底图。请连接该图后编辑，不能直接文生图重画。"
-            target_id = scope.edit_base or (next(iter(scope.focused)) if len(scope.focused) == 1 else None)
-            if target_id and target_id not in base:
-                target = await deps.db.get(CanvasNode, target_id)
-                if (
-                    target
-                    and target.canvas_id == deps.canvas_id
-                    and target.node_type == "image"
-                    and (target.output or {}).get("url")
-                ):
-                    return "局部修改没有引用当前选中的底图，请先核对版本。需要从原始参考重做时请用户确认。"
+        if scope.local_edit and kind == "image" and not getattr(deps, "spatial_annotations", None):
+            from app.agents.image_revision import bind_edit_source
 
+            try:
+                bind_edit_source(scope, node, incoming.get(node.id, set()), nodes, params, None)
+            except ValueError as exc:
+                return str(exc)
     if not scope.limits:
         return None
     # A second tool call must not turn a single-image request into a batch.

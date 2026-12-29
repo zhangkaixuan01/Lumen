@@ -22,6 +22,9 @@ SKILL_INDEX_LINES = (
 SKILL_CARDS: dict[str, str] = {
     "image_edit": (
         "【Skill · image_edit 图像生成、交互编辑、透明底/拆层与工坊精修规范】\n"
+        "- 换场景可用角色参考，局部改色用选中的实际版本作底图。‘再浅点’承接当前稿，明确重来才换原稿。"
+        "仅点标或参考图只能近似保留，先说明并确认。审片先核对目标，再比主体、机位、文字和背景。"
+        "像素变化可能来自未对齐或光照，不能据此断言只改了某物。底图和标题分卡时可在全屏审片试排，未合成。\n"
         "- 图片价格按本次模型、尺寸和张数读取审批预估，完成后按用量记录核对。不要承诺固定单价。\n"
         "- 模型 (`model`，须带 `<provider>:` 前缀；省略时按已配置密钥与档位智能分层)：\n"
         '  - `"volcengine:doubao-seedream-5-5-261028"`（5.5：4K/透明底/99层拆解/角色卡与最多14图一致性）\n'
@@ -72,6 +75,9 @@ SKILL_CARDS: dict[str, str] = {
     "video_motion": (
         "【Skill · video_motion 四厂视频模型边界、方言隔离、槽位闸门、2.6/2.5/2.0 铁律与人像合规】\n"
         "\n"
+        "- 固定机位先列首末位置、保持项、运动风险和替代办法。审片问 keyframes 运动或匀速，"
+        "区分主体、窗外、桌面和中段速度。端点及变化重心不能证明匀速，有遮挡或反光须说清不确定性。"
+        "只要建议时每次提一个可检验变量，不重抽。\n"
         "### ① 模型与参数边界（务必认准黑板已配置引擎，严禁建无 Key 厂商节点）\n"
         '- `"volcengine:doubao-seedance-2-6-261215"`（2.6 影视旗舰，`quality` 档默认）：`duration` `4~30`s/`-1`，'
         "上限 **30图/10视/10音(总≤50)**，**`720p(默认)|1080p|4k(并发仅1)`（不支持 `480p` 与 `is_draft`）**。\n"
@@ -213,6 +219,11 @@ SKILL_CARDS: dict[str, str] = {
     ),
     "audio_voice": (
         "【Skill · audio_voice 专业声音复刻、Seed Audio 1.5/1.0 脚本、逐字保真与分轨翻配】\n"
+        '- 只加长已有原声停顿用 audio_clip(mode="extend_pause", target, delta_sec, at_sec?) 另存 WAV。'
+        "delta_sec 是增量。多处间隙需试听确认原声时间 at_sec，不稳就停下，不能擅自重配。"
+        "报告原间隙、新间隙、增量与测法，回听接缝和两端。数字静音不猜语义，弱信号保留。"
+        "听写来源、权限降级或冲突须讲明，逐字要求需核对实际发音、数字和空白，不能只靠转写。"
+        "台词、表演要求、音色和拟音分开。对画检查动作落点与总长，独立音效按用户时长约束验收。\n"
         "- **🎙️ 从视频提取/切片参考人声（零成本 `extract_audio`）**：\n"
         "  - 若用户要求提取原视频音频且未指定时间段，省略 `start_sec`/`end_sec` 完整保留全轨音频；\n"
         "  - 从较长视频切 8~15s 干净人声样本做声音复刻时，**必须先调 "
@@ -343,7 +354,9 @@ SKILL_CARDS: dict[str, str] = {
         "防远景伪造乱码字；\n"
         '  - 单场景连续声画优先 `extend_video(mode="native")`，'
         '取帧用 extract_video_frame(target,which="timestamp",timestamp_sec=1.5,exact=true)，单位为秒。'
-        "首帧用 first，尾帧用 last。事件前取帧先核对事件时刻，不得裁切或换版母本代替取帧。核对回执与画面再交付。\n"
+        "首帧用 first，尾帧用 last，精确位置加 exact=true。\n"
+        "事件前一帧用 which=before 和核对后的事件时间 timestamp_sec，按实际展示时间选取。"
+        "不得裁切或换版母本代替取帧。核对回执与画面再交付。\n"
         '跨场景切镜用 `extract_video_frame(which="last")` 或 `extend_video(mode="last_frame")` 接戏。\n'
         "- **成片工程工具铁律分工 (`export_rough_cut` vs `edit_timeline`)**：\n"
         "  - 用户要求完整保留原片或原分辨率时，先核对源文件规格与工程取段。"
@@ -387,7 +400,10 @@ SKILL_CARDS: dict[str, str] = {
         "    - 视频/图片(V1)：`add_video`(图片片段支持 `motion`: "
         "`none|ken_burns_in|ken_burns_out|pan_left|pan_right|shake` "
         "与 `duration_sec`: `0.5~30s`) / `remove_video` / `reorder_videos`(`order:[...]`) / "
-        "`trim_video`(`in_sec`,`out_sec`,`hold_sec` 0~10s尾帧定格，"
+        "硬切移动用 shift_cut_frames(clip_id=右侧片段,frames=-2) 提前两帧，先核 expected_revision。"
+        "检查音轨及总长。仅有整句时码须注明估点和试听区间，不能声称字级同步。"
+        "草稿、预览修订、导出成片与 SRT 区分交付，独立字幕可在分镜剪辑台下载。\n"
+        "    - `trim_video`(`in_sec`,`out_sec`,`hold_sec` 0~10s尾帧定格，"
         "视频支持 `scale` 1.0~2.5 梗片跳切放大，图片支持调 `duration_sec` 0.5~30s 与 `motion`) / "
         "`set_video_speed`(`speed` 0.5~2.0) / "
         "`set_video_audio`(`volume_db`,`muted`,`clip_audio_mode`) / "

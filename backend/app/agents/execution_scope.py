@@ -32,7 +32,8 @@ _NO_GENERATION = re.compile(
 )
 _STOP = re.compile(r"^(?:请|先)?(?:停|停止|停下|取消生成|stop|cancel)(?:[。，,！!、\s]|$)", re.I)
 _FRAME = re.compile(
-    r"(?:提取|截取|截|抽取|取|抽|导出)(?:一张|一|一幅|1|关键|首|尾|个)?帧|抽帧"
+    r"(?:提取|截取|截|抽取|取|抽|导出)(?:一张|一|一幅|1|关键|首|尾|个)?帧|抽帧|(?:取|截|提取|导出)[^，。]{0,12}前一帧"
+    r"|(?:截取?|提取|取|抽取?)\s*第?\s*\d+(?:\.\d+)?\s*(?:秒|s)[^，。]{0,10}(?:画面|封面|一帧)"
     r"|(?:\d\s*秒|门前|门后).{0,5}取一张[^，。]{0,10}封面|extract (?:a )?frame",
     re.I,
 )
@@ -51,7 +52,8 @@ _NUMBERS = {**dict(zip("一二三四五六七八九十", range(1, 11), strict=Tr
 _SINGLE = re.compile(r"(?:只|仅)(?:要|做|给|生成|准备|画|出)?\s*(?:一|1)张(?=[，。！\s]|$)")
 _EDIT_IMAGE = re.compile(
     r"局部(?:修改|调整|编辑)|只有第.{1,3}张|只(?:把|改|换|调整|动)(?!.{0,5}(?:提示词|文字|文案|参数|字幕|台词|画幅|比例|标题|镜头|方案|模型|草稿|配音|秒|音效))"
-    r"|其[他余].{0,6}不变"
+    r"|(?:把|将)(?:这张|选中|图里|图中|画面中)[^，。]{1,14}(?:换成|改成|改为|调成|变成)"
+    r"|其[他余].{0,6}(?:不变|别动|不要动)|(?:再|继续)(?:调|改|变)?(?:浅|深|暗|亮|淡|暖|冷|饱和)(?:一?点|一些|些)"
 )
 _LATEST = re.compile(
     r"(?:现在|改为|改成|还是|继续|可以|重新|直接|同意|批准)(?:请|开始|允许)?(?:生成|制作|做|画|执行)|^(?:请)?(?:生成|执行|开始生成)"
@@ -124,6 +126,7 @@ class ExecutionScope:
     clarify: str = ""
     local_edit: bool = False
     edit_base: str | None = None
+    restart_base: str | None = None
     versions: dict[str, tuple[Any, ...]] = field(default_factory=dict)
     frames_created: int = 0
 
@@ -286,6 +289,8 @@ def instruction_scope(raw: str) -> ExecutionScope:
             scope.preserve_source |= previous.preserve_source
             scope.approval_required |= previous.approval_required
             scope.temporary |= previous.temporary
+            if not overrides_input and not explicit_write:
+                scope.local_edit |= previous.local_edit
             if not overrides_input:
                 scope.text_references_only |= previous.text_references_only
                 overrides_input = bool(
@@ -329,6 +334,16 @@ def _bind_titles(scope: ExecutionScope, titles: Mapping[str, str], direct: set[s
                 r"(?:这[张个条])?(?:不(?:要|用|再)|别|勿)(?:再)?(?:用|看|读|使用|选用|参考|带入|分析|检查)", right
             ):
                 scope.excluded.update(ids)
+            # Title matching runs on the original text, before quoted names are removed from action parsing.
+            if (
+                re.search(r"(?:从|回到|基于|用)$", left)
+                and not re.search(_NEG + r"(?:再)?(?:从|回到|基于|用)$", left)
+                and re.match(r"(?:重新来|重来|重新改|重新开始|重新做|再改)", right)
+            ):
+                if len(ids) != 1 or scope.restart_base not in (None, ids[0]):
+                    scope.clarify = "指定的重做底图不唯一，请先确认具体版本。"
+                else:
+                    scope.restart_base = ids[0]
             if re.match(r"(?:只|仅)(?:作|做|用作|用于)?参考", right):
                 if len(ids) == 1:
                     scope.references.update(ids)
@@ -399,7 +414,16 @@ def bind_scope(
     scope.focused = selected
     titles = {n.id: n.title for n in nodes}
     _bind_turns(scope, titles, selected, raw)
-    scope.versions = {n.id: scope.identity(n) for n in nodes if n.id in selected and n.id not in scope.excluded}
+    scope.versions = {
+        n.id: scope.identity(n)
+        for n in nodes
+        if (n.id in selected or n.id == scope.restart_base) and n.id not in scope.excluded
+    }
+    if scope.restart_base:
+        if any(n.id == scope.restart_base and n.node_type == "image" for n in nodes):
+            scope.local_edit = True
+        else:
+            scope.restart_base = None
     _bind_numbered_series(scope, nodes)
     pair = [n for n in nodes if n.id in selected and n.node_type == "image"]
     if len(pair) == 1 and pair[0].id not in scope.references | scope.excluded:

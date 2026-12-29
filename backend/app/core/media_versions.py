@@ -29,6 +29,9 @@ VERSIONED_MEDIA_OUTPUT_KEYS = (
     "purpose",
     "operation",
     "frame_request",
+    "frame_sample",
+    "pause_edit",
+    "image_revision",
     "origin_version",
     "origin_node_id",
     "size_bytes",
@@ -184,6 +187,12 @@ def effective_version(output: dict[str, Any], row_number: int | None) -> int | N
             return None
         active = linked[0]
     number = active or row_number or 1
-    if sum(_safe_int(v.get("version"), 0) == number for v in rows) != 1:
+    matched = [v for v in rows if _safe_int(v.get("version"), 0) == number]
+    if len(matched) != 1:
+        return None
+    row = matched[0]
+    # A stable object key can legitimately have two different signed URLs.
+    key = "object_key" if row.get("object_key") and output.get("object_key") else "url"
+    if row.get(key) and output.get(key) and row[key] != output[key]:
         return None
     return number

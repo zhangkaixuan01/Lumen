@@ -1261,10 +1261,13 @@ def strip_timeline_snapshots(output: dict) -> dict:
             if isinstance(v, dict):
                 snap = v.get("timeline_spec")
                 has_valid_snap = isinstance(snap, dict) and bool(snap)
-                if "timeline_spec" in v or "has_timeline_spec" in v:
+                if "timeline_spec" in v or "has_timeline_spec" in v or "rendered_revision" in v:
                     nv = {k: val for k, val in v.items() if k != "timeline_spec"}
+                    nv.pop("rendered_revision", None)
                     if has_valid_snap:
                         nv["has_timeline_spec"] = True
+                        if type(snap.get("revision")) is int and snap["revision"] >= 0:
+                            nv["rendered_revision"] = snap["revision"]
                     else:
                         nv.pop("has_timeline_spec", None)
                     new_versions.append(nv)
@@ -1650,6 +1653,17 @@ def _op_reorder_videos(ctx: _OpCtx, op: Mapping[str, Any]) -> None:
         clip = clips.pop(idx)
         clips.insert(target, clip)
     ctx.summary.append("调整视频顺序：" + " → ".join(c.clip_id for c in ctx.spec.video_clips))
+
+
+def _op_shift_cut_frames(ctx: _OpCtx, op: Mapping[str, Any]) -> None:
+    from app.services.timeline_cuts import shift_cut_frames
+
+    clip_id = op.get("clip_id")
+    if not isinstance(clip_id, str) or clip_id not in {clip.clip_id for clip in ctx.spec.video_clips}:
+        raise ValueError("移动硬切点需要右侧片段的准确 clip_id。")
+    idx = _video_idx(ctx, clip_id)
+    ctx.spec, summary = shift_cut_frames(ctx.spec, idx, op.get("frames"), ctx.node_resolver)
+    ctx.summary.append(summary)
 
 
 def _op_trim_video(ctx: _OpCtx, op: Mapping[str, Any]) -> None:
@@ -2470,6 +2484,7 @@ _OP_HANDLERS: dict[str, Callable[[_OpCtx, Mapping[str, Any]], None]] = {
     "remove_video": _op_remove_video,
     "reorder_videos": _op_reorder_videos,
     "trim_video": _op_trim_video,
+    "shift_cut_frames": _op_shift_cut_frames,
     "set_video_speed": _op_set_video_speed,
     "set_video_audio": _op_set_video_audio,
     "set_transition": _op_set_transition,

@@ -1056,6 +1056,7 @@ async def test_batch_executor_extract_video_frame_smart_sharp_wiring(
         exact: bool = False,
         window_sec: float = 0.8,
         samples: int = 5,
+        sample_info: dict | None = None,
     ) -> tuple[bytes, int, int]:
         recorded_calls.append(
             {

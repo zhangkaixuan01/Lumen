@@ -1,6 +1,6 @@
 import { needsMediaInsets } from '@/lib/flowGeometry';
 import { FrameFormat } from '../FrameCandidates';
-import { pixelSize, mediaSeconds } from '@/lib/mediaFacts';
+import { pixelSize, mediaSeconds, staleTimelineNotice } from '@/lib/mediaFacts';
 import { mediaExtension } from '@/lib/mediaFileRules';
 import { useGenerationNow } from '@/hooks/useGenerationNow';
 import { elapsedSeconds } from '@/lib/taskProgress';
@@ -218,6 +218,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     typeof rawTimelineSpec?.revision === 'number' && Number.isFinite(rawTimelineSpec.revision)
       ? Math.max(0, Math.round(rawTimelineSpec.revision))
       : 0;
+  const stalePreview = hasVideo && staleTimelineNotice(activeVerItem, timelineRevision);
   const refPick = useNodeRefPickState(id, 'video', hasVideo);
 
   const {
@@ -2329,9 +2330,14 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         }}
         extraBadge={
           hasTimelineSpec ? (
-            <Badge tone="accent">
-              {hasVideo ? '成片工程' : '时间轴草稿'}
-              {timelineRevision > 0 ? ` r${timelineRevision}` : ''}
+            <Badge tone={stalePreview ? 'warn' : 'accent'}>
+              {stalePreview ? (
+                <span title="当前视频与草稿修订不同，请在剪辑台重新渲染">
+                  {stalePreview}
+                </span>
+              ) : (
+                <>{hasVideo ? '成片工程' : '时间轴草稿'}{timelineRevision > 0 ? ` r${timelineRevision}` : ''}</>
+              )}
             </Badge>
           ) : activeIsDraft && hasVideo ? (
             <Badge tone="warn">样片 480P</Badge>

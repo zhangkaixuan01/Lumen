@@ -10,13 +10,18 @@ import io
 import re
 from typing import Any
 
-from PIL import Image, ImageChops, ImageDraw
+from PIL import Image, ImageChops, ImageDraw, ImageOps
 from pydantic_ai import RunContext, ToolReturn
 from sqlalchemy import select, update
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.aliases import is_group_node, sanitize_reply_aliases
-from app.agents.audio_guardrails import is_spoken_request, prepare_agent_audio, validate_audio_batch
+from app.agents.audio_guardrails import (
+    is_spoken_request,
+    prepare_agent_audio,
+    validate_audio_batch,
+    voice_continuity_notice,
+)
 from app.agents.canvas_ops import (
     MODALITY_BADGES,
     _as_str_list,
@@ -36,6 +41,12 @@ from app.agents.generation_targets import (
     generation_snapshot,
     lock_generation_targets,
     prepare_generation_receipts,
+)
+from app.agents.image_revision import (
+    _compute_bbox_pct_from_annotation,
+    _extract_point_999_from_annotation,
+    bind_edit_source,
+    edit_notice,
 )
 from app.agents.model_hints import (
     _NEGATED_SPOKEN_DIALOGUE_RE,
@@ -389,61 +400,11 @@ def _resolve_item_character_ids(
     return selected
 
 
-def _extract_point_999_from_annotation(ann: dict[str, Any]) -> tuple[int, int] | None:
-    pnorm = ann.get("point_norm")
-    if not isinstance(pnorm, dict):
-        return None
-    has_pct = "x_pct" in pnorm or "y_pct" in pnorm
-    has_xy = "x" in pnorm or "y" in pnorm
-    if not (has_pct or has_xy):
-        return None
-    unit_low = str(pnorm.get("unit") or "").strip().lower()
-    is_pct_mode = has_pct or unit_low in ("pct", "percent", "%")
-    if is_pct_mode:
-        raw_x = _safe_float(pnorm.get("x_pct", pnorm.get("x", 0.0)), 0.0)
-        raw_y = _safe_float(pnorm.get("y_pct", pnorm.get("y", 0.0)), 0.0)
-        return (
-            min(999, max(0, round((raw_x / 100.0) * 1000.0))),
-            min(999, max(0, round((raw_y / 100.0) * 1000.0))),
-        )
-    raw_x = _safe_float(pnorm.get("x", 0.0), 0.0)
-    raw_y = _safe_float(pnorm.get("y", 0.0), 0.0)
-    scale = 1000.0 if (0.0 <= raw_x <= 1.0 and 0.0 <= raw_y <= 1.0) else 10.0
-    return (
-        min(999, max(0, round(raw_x * scale))),
-        min(999, max(0, round(raw_y * scale))),
-    )
-
-
-def _compute_bbox_pct_from_annotation(ann: dict[str, Any]) -> dict[str, int] | None:
-    raw_bbox = ann.get("mask_bbox_pct")
-    if isinstance(raw_bbox, dict) and ("x0" in raw_bbox or "x1" in raw_bbox):
-        x0 = max(0, min(100, round(_safe_float(raw_bbox.get("x0"), 0.0))))
-        y0 = max(0, min(100, round(_safe_float(raw_bbox.get("y0"), 0.0))))
-        x1 = max(x0, min(100, round(_safe_float(raw_bbox.get("x1"), 100.0))))
-        y1 = max(y0, min(100, round(_safe_float(raw_bbox.get("y1"), 100.0))))
-        return {"x0": x0, "y0": y0, "x1": x1, "y1": y1}
-    reg = ann.get("region_norm") or ann.get("bbox_norm") or ann.get("rect_norm")
-    if isinstance(reg, dict):
-        rx = _safe_float(reg.get("x"), 0.0)
-        ry = _safe_float(reg.get("y"), 0.0)
-        rw = _safe_float(reg.get("w"), 0.0)
-        rh = _safe_float(reg.get("h"), 0.0)
-        x0 = max(0, min(100, round(rx * 100.0)))
-        y0 = max(0, min(100, round(ry * 100.0)))
-        x1 = max(x0, min(100, round((rx + rw) * 100.0)))
-        y1 = max(y0, min(100, round((ry + rh) * 100.0)))
-        return {"x0": x0, "y0": y0, "x1": x1, "y1": y1}
-    return None
-
-
 def _decode_mask_to_l_sync(mask_bytes: bytes) -> Image.Image | None:
     try:
         with Image.open(io.BytesIO(mask_bytes)) as im:
-            if im.mode == "RGBA":
-                _, _, _, a_ch = im.split()
-                return ImageChops.multiply(im.convert("L"), a_ch)
-            return im.convert("L").copy()
+            rgba = ImageOps.exif_transpose(im).convert("RGBA")
+            return ImageChops.multiply(rgba.convert("L"), rgba.getchannel("A"))
     except Exception:
         return None
 
@@ -456,13 +417,15 @@ def _union_masks_to_png_sync(
     acc: Image.Image | None = None
     for mb in mask_bytes_list:
         m_l = _decode_mask_to_l_sync(mb)
-        if m_l is None:
-            continue
+        if m_l is None or not m_l.getbbox():
+            raise ValueError("有一处蒙版为空或不可读，请核实后再试。")
         if acc is None:
             acc = m_l
         else:
             if m_l.size != acc.size:
-                m_l = m_l.resize(acc.size, Image.Resampling.BILINEAR)
+                if abs(m_l.width * acc.height / (m_l.height * acc.width) - 1) > 0.03:
+                    raise ValueError("多处蒙版的方向或画幅不一致。")
+                m_l = m_l.resize(acc.size, Image.Resampling.NEAREST)
             acc = ImageChops.lighter(acc, m_l)
     if extra_bboxes:
         clean_ratio = str(ratio or "").strip().replace("：", ":")
@@ -608,6 +571,13 @@ async def _maybe_inherit_spatial_annotation_mask(
             if hid not in matched_source_nids:
                 matched_source_nids.append(hid)
 
+    if len(matched_source_nids) > 1:
+        raise ValueError("同一局部编辑收到多张不同底图的标记，请分开操作。")
+    if matched_source_nids:
+        # The user's current selection takes precedence over inferred boxes and earlier drafts.
+        eff_mask_u, eff_bbox, cfg_ep, point_tags = "", None, {}, []
+    if any(a.get("kind") == "loop" and not str(a.get("mask_url") or "").strip() for a in matched_anns):
+        raise ValueError("手绘选区的蒙版未上传成功，请重新圈选，不能扩大成外接矩形。")
     for pann in matched_point_anns:
         pt999 = _extract_point_999_from_annotation(pann)
         if pt999 is not None:
@@ -616,7 +586,7 @@ async def _maybe_inherit_spatial_annotation_mask(
                 point_tags.append(tag)
 
     if eff_mask_u or eff_bbox is not None:
-        ep_explicit: dict[str, Any] = {}
+        ep_explicit: dict[str, Any] = {"edit_source": cfg_ep["edit_source"]} if cfg_ep.get("edit_source") else {}
         if eff_mask_u:
             ep_explicit["mask_url"] = eff_mask_u
         if eff_bbox is not None:
@@ -629,7 +599,7 @@ async def _maybe_inherit_spatial_annotation_mask(
         return ep_explicit
 
     if not matched_anns and not point_tags:
-        return None
+        return cfg_ep if cfg_ep.get("edit_source") else None
 
     bboxes: list[dict[str, int]] = []
     mask_urls: list[str] = []
@@ -637,6 +607,8 @@ async def _maybe_inherit_spatial_annotation_mask(
     for ann in matched_anns:
         bb = _compute_bbox_pct_from_annotation(ann)
         if bb is not None:
+            if bb["x0"] >= bb["x1"] or bb["y0"] >= bb["y1"]:
+                raise ValueError("标注范围太小，请放大后重新圈选。")
             bboxes.append(bb)
         mu = str(ann.get("mask_url") or "").strip()
         if mu:
@@ -654,7 +626,10 @@ async def _maybe_inherit_spatial_annotation_mask(
             "y1": max(b["y1"] for b in bboxes),
         }
 
-    source_image_url = str(cfg_ep.get("source_image_url") or (nd.output or {}).get("url") or "").strip()
+    own_source = not matched_source_nids or nd.id in matched_source_nids
+    source_image_url = str(
+        cfg_ep.get("source_image_url") or ((nd.output or {}).get("url") if own_source else "") or ""
+    ).strip()
     source_ratio_hint = str(
         merged_params.get("ratio") or merged_params.get("aspect_ratio") or (nd.output or {}).get("ratio") or ""
     ).strip()
@@ -663,6 +638,8 @@ async def _maybe_inherit_spatial_annotation_mask(
         nd_oh = float((nd.output or {}).get("height") or 0.0)
         if nd_ow > 0 and nd_oh > 0:
             source_ratio_hint = _infer_ratio_bucket(nd_ow, nd_oh)
+    if not own_source:
+        source_ratio_hint = ""
     if not source_image_url or not source_ratio_hint:
         for cand_nid in matched_source_nids:
             if cand_nid == nd.id:
@@ -685,6 +662,8 @@ async def _maybe_inherit_spatial_annotation_mask(
                 if source_image_url and source_ratio_hint:
                     break
 
+    if not own_source and not source_image_url:
+        raise ValueError("标注所在的底图不可用，请核对标注。")
     final_mask_url: str | None = None
     if len(mask_urls) == 1 and not unmasked_bboxes:
         final_mask_url = mask_urls[0]
@@ -692,8 +671,9 @@ async def _maybe_inherit_spatial_annotation_mask(
         loaded_masks: list[bytes] = []
         for mu in mask_urls:
             mb = await _load_mask_bytes(mu, nd=nd, deps=deps)
-            if mb:
-                loaded_masks.append(mb)
+            if not mb:
+                raise ValueError("有一处蒙版不可用，未合并不完整的修改范围。")
+            loaded_masks.append(mb)
         if (
             len(loaded_masks) >= 2
             or (loaded_masks and unmasked_bboxes)
@@ -715,8 +695,8 @@ async def _maybe_inherit_spatial_annotation_mask(
                         uploaded_keys_out.append(stored_m.object_key)
                 except Exception:
                     final_mask_url = "data:image/png;base64," + base64.b64encode(unioned_png).decode("ascii")
-        if not final_mask_url and mask_urls:
-            final_mask_url = mask_urls[-1]
+        if not final_mask_url:
+            raise ValueError("无法合并标注，请核对各处选区。")
 
     ephemeral: dict[str, Any] = {}
     if final_mask_url:
@@ -727,6 +707,8 @@ async def _maybe_inherit_spatial_annotation_mask(
         ephemeral["point_tags"] = point_tags
     if source_image_url and (final_mask_url or union_bbox is not None or point_tags):
         ephemeral["source_image_url"] = source_image_url
+    if matched_source_nids and ephemeral:
+        ephemeral["annotation_node_id"] = matched_source_nids[0]
     return ephemeral or None
 
 
@@ -1346,6 +1328,15 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                         pending_cfg_ephemeral=pending_cfg_ep_m,
                         uploaded_keys_out=manual_mask_keys,
                     )
+                    ep_manual = bind_edit_source(
+                        scope,
+                        nd,
+                        graph.planned[nd.id],
+                        graph.nodes,
+                        merged_manual_p,
+                        ep_manual,
+                        explicit_ratio=isinstance(raw_p_manual, dict) and "ratio" in raw_p_manual,
+                    )
                     if nd.node_type == "audio":
                         pre_manual_prompt = _compute_effective_prompt(raw, nd, eff_params=merged_manual_p)
                         item_manual_cids = _resolve_item_character_ids(
@@ -1593,6 +1584,21 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                 if item_mask_keys:
                     inherited_mask_keys.extend(item_mask_keys)
                 per_item_mask_keys.append(item_mask_keys)
+                ep_inpaint = bind_edit_source(
+                    scope,
+                    nd,
+                    graph.planned[nd.id],
+                    graph.nodes,
+                    merged_p,
+                    ep_inpaint,
+                    explicit_ratio=isinstance(raw_p, dict) and "ratio" in raw_p,
+                )
+                if (
+                    ep_inpaint
+                    and ep_inpaint.get("edit_source", {}).get("id") in nodes_by_id
+                    and ep_inpaint["edit_source"]["id"] != nd.id
+                ):
+                    raise ValueError("局部编辑不能同时重做它的底图，请等底图完成后再核对。")
                 rem_bgt = max(0.0, deps.cost.remaining_cny - batch_est) if deps.cost.remaining_cny is not None else None
                 if nd.node_type == "audio":
                     pre_prompt_i = _compute_effective_prompt(raw, nd, eff_params=merged_p)
@@ -1696,7 +1702,18 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                 idx_e for idx_e, est_v in enumerate(per_item_est) if requires_high_cost_approval(est_v)
             }
             has_high_cost_guard = bool(high_cost_indices)
-            needs_approval = (eff_gen_mode != "auto") or scope.approval_required or has_high_cost_guard or cleared_voice
+            approximate = any(
+                (ep or {}).get("edit_source", {}).get("mode") in ("point", "reference") for ep in ephemeral_inpaint_list
+            )
+            voice_note = voice_continuity_notice(scope.text, [merged_params_list[i] for i in voice_audio_task_indices])
+            needs_approval = (
+                bool(voice_note)
+                or (eff_gen_mode != "auto")
+                or scope.approval_required
+                or has_high_cost_guard
+                or cleared_voice
+                or approximate
+            )
 
             async def _abort_missing_keys(missing_msgs: list[str]) -> str:
                 await emit_step(
@@ -2833,9 +2850,12 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
             "如无需等待审片或下游推进，可直接回复用户结束；"
             "如需等出图/出视频完成后看片再决定下一步，请调用 await_generations()。" + overflow_notice
         )
+        edit_note = voice_note + edit_notice(ephemeral_inpaint_list, graph.nodes)
+        approval_out = edit_note + approval_out
+        base_dispatched_out = edit_note + base_dispatched_out
         if needs_approval:
             deps.waiting_approval_task_ids.extend([t.id for t in created_tasks])
-            new_note = _build_sanitized_approval_plan_note(deps, plan_note, created_tasks)
+            new_note = (edit_note + _build_sanitized_approval_plan_note(deps, plan_note, created_tasks))[:240]
             if cleared_voice:
                 new_note = "已移除旧模型音色，请核对或重选音色后再批准。" + new_note
             if eff_gen_mode == "auto" and has_high_cost_guard:

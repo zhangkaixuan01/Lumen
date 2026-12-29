@@ -258,7 +258,9 @@ async def _inputs(
         if target is None:
             raise ValueError("生成目标已移除，请重新选择。")
         params = {**((task.result_payload or {}).get("params") or {}), **((target.config or {}).get("params") or {})}
+        edit = (task.result_payload or {}).get("ephemeral_inpaint") or {}
         result[task.id] = {
+            **({"edit": _digest(edit)} if edit.get("edit_source") else {}),
             "target": content_key(target),
             "inputs": sources,
             "references": _digest(media_parameters(params)),

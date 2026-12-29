@@ -240,7 +240,7 @@ export const CandidateComparisonCard = memo(function CandidateComparisonCard({
           <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] border border-line bg-control text-fg-muted">
             <Columns2 className="h-3.5 w-3.5" strokeWidth={1.75} />
           </span>
-          <span className="truncate text-[13px] font-semibold text-fg">
+          <span className="min-w-0 break-words text-[13px] font-semibold text-fg">
             {headerTitle}
           </span>
           <span className="shrink-0 rounded-[6px] border border-line bg-control px-1.5 py-0.5 font-mono text-[11px] leading-none font-medium text-fg-muted tabular-nums">
@@ -355,7 +355,7 @@ export const CandidateComparisonCard = memo(function CandidateComparisonCard({
                 <div className="border-b border-line px-2.5 py-1.5">
                   <p
                     title={optionNote}
-                    className="line-clamp-2 text-[11px] leading-relaxed text-fg-muted"
+                    className={`break-words text-[11px] leading-relaxed text-fg-muted ${action.options?.[originalIndex] ? '' : 'line-clamp-2'}`}
                   >
                     {optionNote}
                   </p>

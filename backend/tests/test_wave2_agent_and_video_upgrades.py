@@ -644,6 +644,12 @@ async def test_circle_to_agent_mask_inheritance_and_pil_fallback_synthesis(
     async def _tok() -> str:
         return "lk"
 
+    # This path decodes and verifies both images. Use a real 16:9 fixture.
+    def solid_png(color: str) -> bytes:
+        buf = io.BytesIO()
+        Image.new("RGB", (160, 90), color).save(buf, "PNG")
+        return buf.getvalue()
+
     captured_img_reqs: list[ImageGenerationRequest] = []
 
     class _CapImageProvider(ImageGenProvider):
@@ -660,7 +666,8 @@ async def test_circle_to_agent_mask_inheritance_and_pil_fallback_synthesis(
             return MediaGenerationResult(
                 provider="volcengine",
                 model_id=req.model_id,
-                media_bytes=TINY_PNG,
+                media_bytes=solid_png("green"),
+                extra_media_urls=[secondary],
                 mime_type="image/png",
             )
 
@@ -675,7 +682,7 @@ async def test_circle_to_agent_mask_inheritance_and_pil_fallback_synthesis(
             await db.flush()
 
             base_stored = await local_storage.put_bytes(
-                TINY_PNG, object_key=f"canvas/{cvs.id}/base_poster.png", content_type="image/png"
+                solid_png("blue"), object_key=f"canvas/{cvs.id}/base_poster.png", content_type="image/png"
             )
 
             src_img = CanvasNode(
@@ -746,6 +753,7 @@ async def test_circle_to_agent_mask_inheritance_and_pil_fallback_synthesis(
                     {
                         "target": aliases.alias_of(dst_img.id),
                         "prompt": "保留原图背景与构图，仅将圈选区域的水杯替换为白玫瑰花瓶",
+                        "params": {"mask_bbox_pct": {"x0": 0, "y0": 0, "x1": 100, "y1": 100}},
                     }
                 ],
             )
@@ -766,14 +774,17 @@ async def test_circle_to_agent_mask_inheritance_and_pil_fallback_synthesis(
 
             # P1-3: Bbox-only edit injects native Seedream 0..999 `图 1 <bbox>x1 y1 x2 y2</bbox>`
             # without wasting reference slot 2 on a synthesized rectangle PNG mask (still keeps
-            # feathered Pillow bbox composite post-processing!).
+            # local bbox composite post-processing!).
+            import base64
+
+            secondary = "data:image/png;base64," + base64.b64encode(solid_png("red")).decode()
             await execute_node_directly(
                 db=db,
                 node=dst_img,
                 prompt=task_row.instruction,
                 models=reg,
                 storage=local_storage,
-                params=task_row.result_payload["params"],
+                params={**task_row.result_payload["params"], "reference_images": [secondary]},
                 ephemeral_inpaint=task_row.result_payload["ephemeral_inpaint"],
             )
             assert len(captured_img_reqs) == 1
@@ -781,7 +792,51 @@ async def test_circle_to_agent_mask_inheritance_and_pil_fallback_synthesis(
             assert "左起 20%~60%、上起 30%~80%" in ireq.prompt
             assert "图 1 <bbox>200 300 600 800</bbox>" in ireq.prompt
             assert ireq.mask_image_url is None
+            assert base64.b64decode(ireq.reference_image_urls[0].split(",")[1]) == solid_png("blue")
+            assert ireq.reference_image_urls[1] == secondary
             assert ireq.background == "opaque"
+            assert dst_img.output["image_revision"]["id"] == src_img.id
+            assert dst_img.output["image_revision"]["protected_outside"] is True
+            assert dst_img.output["image_revision"]["region"]["bounds"] == [32, 27, 96, 72]
+            assert dst_img.output["versions"][-1]["image_revision"] == dst_img.output["image_revision"]
+            extra = await db.get(CanvasNode, dst_img.output["spawned_layer_node_ids"][0])
+            assert extra.output["image_revision"]["protected_outside"] is True
+            for item, color in [(dst_img, (0, 128, 0)), (extra, (255, 0, 0))]:
+                saved = await local_storage.get_bytes(item.output["object_key"])
+                with Image.open(io.BytesIO(saved)) as im:
+                    assert im.getpixel((31, 27)) == (0, 0, 255)
+                    assert im.getpixel((32, 27)) == color
+                    assert im.getpixel((96, 72)) == (0, 0, 255)
+
+            # Opening a manual draft after the source was switched must not send a paid request.
+            src_img.version = 2
+            await db.commit()
+            with pytest.raises(ValueError, match="底图已换版"):
+                await execute_node_directly(
+                    db=db,
+                    node=dst_img,
+                    prompt="继续局部修改",
+                    models=reg,
+                    storage=local_storage,
+                    params={"_ephemeral_inpaint": task_row.result_payload["ephemeral_inpaint"]},
+                )
+            assert len(captured_img_reqs) == 1
+
+            # An in-place correction on a legacy upload still has a real v1 to compare or undo.
+            await db.refresh(src_img)
+            src_img.version = 1
+            await db.commit()
+            await execute_node_directly(
+                db=db,
+                node=src_img,
+                prompt="把蓝色调浅",
+                models=reg,
+                storage=local_storage,
+                params={"ratio": "16:9", "_ephemeral_inpaint": task_row.result_payload["ephemeral_inpaint"]},
+            )
+            old, new = src_img.output["versions"]
+            assert old["version"] == 1 and old["url"] == base_stored.public_url
+            assert new["version"] == 2 and new["image_revision"]["version"] == 1
     finally:
         await engine.dispose()
 
@@ -848,7 +903,9 @@ async def test_ui_action_compare_candidates_group_expansion_and_dedup(
                 ctx,
                 kind="compare_candidates",
                 targets=[aliases.alias_of(c1.id), aliases.alias_of(c2.id)],
+                options=["", "只给第二案的判断"],
             )
+            assert deps.client_actions[-1]["options"] == ["", "只给第二案的判断"]
             published.clear()
             out_msg = await ui_action(
                 ctx,

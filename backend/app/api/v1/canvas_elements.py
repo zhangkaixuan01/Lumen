@@ -161,6 +161,7 @@ def _normalize_validated_timeline_spec_dict(node_type: str, raw_ts: Any) -> dict
 
 def _sanitize_unmatched_version_entry(v: dict[str, Any]) -> dict[str, Any]:
     out = dict(v)
+    out.pop("rendered_revision", None)
     if not isinstance(out.get("timeline_spec"), dict):
         out.pop("has_timeline_spec", None)
         if "timeline_spec" in out:
@@ -176,6 +177,7 @@ def _preserve_version_timeline_snapshot(
 ) -> dict[str, Any]:
     """Preserve server-only `timeline_spec` dict when incoming version lacks it (e.g. stripped client echo)."""
     out = dict(merged_or_incoming)
+    out.pop("rendered_revision", None)
     existing_snap = existing_ev.get("timeline_spec")
     if isinstance(existing_snap, dict) and not isinstance(out.get("timeline_spec"), dict):
         out["timeline_spec"] = existing_snap

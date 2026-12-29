@@ -1,4 +1,4 @@
-import type { AssetItem, LumenMediaNode, MediaNodeData, NodeModality, NodeVersionItem } from '@/types/canvas';
+import type { AssetItem, LumenMediaNode, MediaFacts, MediaNodeData, NodeModality, NodeVersionItem } from '@/types/canvas';
 import { activeMediaVersion, isUploadedMedia } from './mediaNodeRules';
 
 export type SoundRole = 'voice' | 'sfx' | 'music' | 'unknown';
@@ -27,7 +27,8 @@ export function resultSource(data: MediaNodeData) {
   const version = activeMediaVersion(data.output);
   const operation = version?.operation || data.output?.operation;
   const origin = isUploadedMedia(data) ? '本地素材' : version?.model_id || data.output?.model_id;
-  return [origin, operation].filter(Boolean).join(' · ') || '来源未记录';
+  const label = operation === 'extend_pause' ? '延长停顿' : operation === 'extract_video_frame' ? '视频取帧' : operation;
+  return [origin, label].filter(Boolean).join(' · ') || '来源未记录';
 }
 
 export function mediaSeconds(value?: number | null) {
@@ -90,4 +91,32 @@ export function composerFactsKey(node: LumenMediaNode) {
   const revision = timeline && typeof timeline === 'object' ? (timeline as { revision?: number }).revision : null;
   return JSON.stringify([output?.active_version, output?.active_version_id, activeMediaVersion(output)?.version,
     output?.duration, !!(output?.transcript || output?.subtitle_srt || output?.text), !!prompt, revision]);
+}
+
+export function staleTimelineNotice(item: NodeVersionItem | undefined, draft: unknown) {
+  const rendered = item?.rendered_revision;
+  if (typeof rendered !== 'number' || !Number.isInteger(rendered) || rendered < 0 ||
+    typeof draft !== 'number' || !Number.isInteger(draft) || draft <= 0 || draft === rendered) return '';
+  return `预览 r${rendered} · 草稿 r${draft}`;
+}
+
+// Read facts only from the version being viewed. Older items may have no receipt.
+export function revisionDetails(facts?: MediaFacts) {
+  if (!facts) return '';
+  const { origin_version: version, pause_edit: gap, frame_sample: frame, frame_request: request } = facts;
+  const origin = version ? '源 v' + version + ' · ' : '';
+  if (gap && [gap.original_sec, gap.new_sec, gap.delta_sec, gap.at_sec, gap.threshold_db,
+    gap.minimum_sec].every(Number.isFinite)) {
+    return `${origin}停顿 ${gap.original_sec.toFixed(3)}s → ${gap.new_sec.toFixed(3)}s` +
+      `（+${gap.delta_sec.toFixed(3)}s）· ${gap.threshold_db} dB，最短 ${gap.minimum_sec}s · 在 ${gap.at_sec.toFixed(3)}s 试听`;
+  }
+  if (request?.exact !== true || !['first', 'last', 'before', 'timestamp'].includes(request.which) ||
+    !frame || !Number.isInteger(frame.frame_index) || frame.frame_index < 0 ||
+    !Number.isSafeInteger(frame.pts) || !Number.isFinite(frame.presentation_sec) || frame.presentation_sec < 0 ||
+    typeof frame.time_base !== 'string' || !/^[1-9]\d*([/][1-9]\d*)?$/.test(frame.time_base)) return '';
+  const position = request.which === 'first' ? '首帧' : request.which === 'last' ? '尾帧'
+    : typeof request.timestamp_sec === 'number' && Number.isFinite(request.timestamp_sec)
+      ? request.timestamp_sec + 's' + (request.which === 'before' ? ' 前一帧' : '') : '';
+  if (!position) return '';
+  return `${origin}请求 ${position} · 第 ${frame.frame_index} 帧（从 0 起）· ${frame.presentation_sec.toFixed(3)}s · PTS ${frame.pts} × ${frame.time_base}`;
 }

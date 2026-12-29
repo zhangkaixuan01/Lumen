@@ -67,7 +67,8 @@ def test_prompt_skills_and_spec_changelog_v0004() -> None:
     assert "v0004-intent-portrait-ux-and-dag-layout" in entry_tags
     assert "v0005-domestic-models-4p-18s-and-multibrain" in entry_tags
     assert "v0006-director-art-omnimedia-knowledge-engine" in entry_tags
-    assert entries[-1]["tag"] == "v0007-agent-execution-scope"
+    assert "v0007-agent-execution-scope" in entry_tags
+    assert entries[-1]["tag"] == "v0008-creative-revisions"
     assert entries[-1]["match_latest_if_unmatched"] is True
     md_v4, src_v4 = _resolve_initial_changelog(
         spec_hash=snap["spec_hash"],
@@ -99,7 +100,7 @@ def test_prompt_skills_and_spec_changelog_v0004() -> None:
     current, source = _resolve_initial_changelog(
         spec_hash=snap["spec_hash"],
         git_commit=None,
-        version_tag="v0007",
+        version_tag="v0007-agent-execution-scope",
         diff_summary={"is_initial": False, "changed_components": []},
         existing_changelogs=set(),
     )

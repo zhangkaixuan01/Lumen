@@ -716,6 +716,11 @@ async def execute_node_directly(
             # A fresh session also discards any cached permission decision.
             async with AsyncSession(bind=db.bind) as check_db:
                 await direct_jobs.check_inputs(check_db, direct_job_id, node_id, expected_config=prepared)
+        if node.node_type == "image" and "edit_source" in eff_inpaint:
+            from app.orchestration.image_evidence import verify_edit_source
+
+            async with AsyncSession(bind=db.bind) as check_db:
+                await verify_edit_source(check_db, canvas_id, node_id, eff_inpaint)
         if lease.lost.is_set():
             raise NodeLockLostError(f"Node {node_id} lock expired before dispatch.")
 

@@ -315,10 +315,12 @@ async def render_media_jobs(
                             if (
                                 which == "last"
                                 and ts_sec is None
-                                and (op_type == "extend_video" or job_exact or not job_smart_sharp)
+                                and (op_type == "extend_video" or (not job_exact and not job_smart_sharp))
                             )
                             else ""
                         )
+
+                        sample_info: dict = {}
 
                         def _do_extract_frame(
                             fast_last_url: str = fast_last_url,
@@ -328,6 +330,7 @@ async def render_media_jobs(
                             ts_sec: float | None = ts_sec,
                             job_exact: bool = job_exact,
                             job_smart_sharp: bool = job_smart_sharp,
+                            sample_info: dict = sample_info,
                         ) -> tuple[bytes, int, int, str]:
                             if fast_last_url:
                                 try:
@@ -362,6 +365,7 @@ async def render_media_jobs(
                                 timestamp_sec=ts_sec,
                                 exact=job_exact,
                                 smart_sharp=job_smart_sharp,
+                                **({"sample_info": sample_info} if job_exact else {}),
                             )
                             return png_bytes, w, h, "image/png"
 
@@ -389,6 +393,7 @@ async def render_media_jobs(
                             "timestamp_sec": ts_sec,
                             "source_identity": job.get("source_identity"),
                             "exact": job_exact,
+                            "frame_sample": sample_info,
                             "uploaded_keys": op_uploaded_keys,
                         }
                         frame_ref_b = job.get("frame_ref") if op_type == "extend_video" else job.get("ref")
@@ -531,7 +536,7 @@ async def render_media_jobs(
                                 }
                             continue
 
-                        if job["mode"] == "process":
+                        if job["mode"] in ("process", "extend_pause"):
                             out_fmt = job["output_format"]
 
                             def _do_audio_proc(
@@ -553,6 +558,10 @@ async def render_media_jobs(
                                     ),
                                     event_loop=stage_b_loop,
                                 )
+                                if job.get("pause"):
+                                    from app.services.pause_edit import extend_pause_sync
+
+                                    return extend_pause_sync(in_path, tmp_dir, *job["pause"], tspec.get("output") or {})
                                 dur = probe_audio_duration_sync(ffmpeg_exe, in_path)
                                 eff_total = dur if dur > 0 else 10.0
                                 st, ed = clip_window(job["start_sec"], job["end_sec"], eff_total)
@@ -586,6 +595,12 @@ async def render_media_jobs(
                                 asyncio.to_thread(_do_audio_proc),
                                 timeout=STAGE_B_OP_TIMEOUT_SEC,
                             )
+                            if change := dialogue.get("pause_edit"):
+                                job["applied_ops"] = [
+                                    f"句中间隙 {change['original_sec']:.3f}s → {change['new_sec']:.3f}s，"
+                                    f"增加 {change['delta_sec']:.3f}s（-40 dB，最短 0.18s），"
+                                    f"请在 {change['at_sec']:.3f}s 试听接缝"
+                                ]
                             a_mime = "audio/mpeg" if out_fmt == "mp3" else "audio/wav"
                             a_key = deps.storage.build_object_key(
                                 category=f"canvas/{deps.canvas_id}/audio_clips",
@@ -598,6 +613,8 @@ async def render_media_jobs(
                                 "ok": True,
                                 "mode": "process",
                                 "dialogue": dialogue,
+                                "pause_version": job.get("pause_version"),
+                                "pause_source_url": tspec["url"] if job.get("pause") else None,
                                 "save_as_new": job["save_as_new"],
                                 "stored": stored_a,
                                 "mime_type": a_mime,

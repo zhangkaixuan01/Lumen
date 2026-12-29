@@ -583,6 +583,18 @@ async def test_timeline_draft_render_concurrency_conflict_fallback_proxy_and_can
             assert stale.status_code == 409 and stale.json()["draft_node_id"] == tl_nid
             assert stale.json()["current_title"] == "第1集精剪草稿"
 
+            second = await client.post(
+                f"/api/v1/canvases/{cid}/timeline-draft",
+                headers=h_owner,
+                json={"timeline_spec": base_spec, "title": "第1集精剪草稿乙", "operation_id": "retry-draft-00000002"},
+            )
+            assert second.status_code == 200
+            other = second.json()["node"]
+            assert other["id"] != tl_nid
+            assert any(
+                abs(other[pos] - draft_node[pos]) >= draft_node[dim]
+                for pos, dim in (("position_x", "width"), ("position_y", "height"))
+            )
             # Update draft r1 -> r2
             spec_r2 = {**base_spec, "fps": 30}
             r_put_ok = await client.put(

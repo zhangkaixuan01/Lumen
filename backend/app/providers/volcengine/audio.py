@@ -16,6 +16,7 @@ import base64
 import binascii
 import contextlib
 import gzip
+import hashlib
 import json
 import logging
 import re
@@ -553,6 +554,18 @@ def _attach_audio_err_meta(
         except Exception:
             pass
     return exc
+
+
+_ASR_RETRY_AT: dict[bytes, float] = {}
+
+
+def asr_permission_denied(exc: Exception) -> bool:
+    response = getattr(exc, "response", None)
+    return (
+        getattr(response, "status_code", None) == 403
+        or getattr(exc, "status_code", None) == 403
+        or bool(re.search(r"\b403\b|\bpermission denied\b|resource (?:is )?not granted", str(exc), re.I))
+    )
 
 
 class VolcengineAudioProvider(AudioProvider):
@@ -1842,6 +1855,32 @@ class VolcengineAudioProvider(AudioProvider):
     ) -> AsyncIterator[ASRTranscriptChunk]:
         """Bidirectional streaming ASR over Volcengine SAUC v3 WebSocket."""
         headers = self._speech_auth_headers(is_asr=True)
+        auth = sorted((k, v) for k, v in headers.items() if k != "X-Api-Request-Id")
+        key = hashlib.sha256(json.dumps(auth).encode()).digest()
+        if _ASR_RETRY_AT.get(key, 0) > time.monotonic():
+            raise PermissionError("SAUC 403，当前听写资源暂不可用，稍后重试。")
+        try:
+            async with contextlib.aclosing(
+                self._sauc_stream(audio_chunks, headers, audio_format, sample_rate, hotwords)
+            ) as stream:
+                async for chunk in stream:
+                    yield chunk
+            _ASR_RETRY_AT.pop(key, None)
+        except Exception as exc:
+            if asr_permission_denied(exc):
+                if len(_ASR_RETRY_AT) >= 256:
+                    _ASR_RETRY_AT.pop(next(iter(_ASR_RETRY_AT)), None)
+                _ASR_RETRY_AT[key] = time.monotonic() + 60
+            raise
+
+    async def _sauc_stream(
+        self,
+        audio_chunks: AsyncIterator[bytes],
+        headers: dict[str, str],
+        audio_format: str,
+        sample_rate: int,
+        hotwords: list[str] | None,
+    ) -> AsyncIterator[ASRTranscriptChunk]:
         clean_fmt = (audio_format or "pcm").strip().lower()
         if clean_fmt not in ("pcm", "wav", "mp3", "ogg"):
             clean_fmt = "pcm"

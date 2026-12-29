@@ -550,17 +550,31 @@ async def test_p0_p1_spatial_bounds_aliases_cards_erase_mask_await_approval_and_
             await db.flush()
 
             # Create erase target node with `mask_url` & `mask_bbox_pct` in `config["params"]`
-            own_img = await storage.put_bytes(TINY_PNG, object_key=f"canvas/{cvs.id}/src.png", content_type="image/png")
+            def upload_png(mask: bool):
+                im = Image.new("RGB", (160, 90), "black" if mask else "blue")
+                if mask:
+                    im.paste("white", (16, 9, 64, 36))
+                buf = io.BytesIO()
+                im.save(buf, format="PNG")
+                return buf.getvalue()
+
+            own_img = await storage.put_bytes(
+                upload_png(False), object_key=f"canvas/{cvs.id}/src.png", content_type="image/png"
+            )
+            own_mask = await storage.put_bytes(
+                upload_png(True), object_key=f"canvas/{cvs.id}/mask.png", content_type="image/png"
+            )
             erase_nd = CanvasNode(
                 canvas_id=cvs.id,
                 node_type="image",
                 title="待消除图片",
-                status="idle",
+                status="done",
+                output={"url": own_img.public_url, "mime_type": "image/png"},
                 config={
                     "prompt": "消除路人",
                     "params": {
                         "ratio": "16:9",
-                        "mask_url": own_img.public_url,
+                        "mask_url": own_mask.public_url,
                         "mask_bbox_pct": {"x0": 10, "y0": 10, "x1": 40, "y1": 40},
                     },
                 },
@@ -609,7 +623,8 @@ async def test_p0_p1_spatial_bounds_aliases_cards_erase_mask_await_approval_and_
             tsk = await db.scalar(select(TaskItem).where(TaskItem.target_node_id == erase_nd.id))
             assert tsk is not None
             eph = (tsk.result_payload or {}).get("ephemeral_inpaint") or {}
-            assert eph.get("mask_url") == own_img.public_url
+            assert eph["edit_source"]["id"] == erase_nd.id
+            assert eph.get("mask_url") == own_mask.public_url
             assert eph.get("mask_bbox_pct") == {"x0": 10, "y0": 10, "x1": 40, "y1": 40}
 
             # 4b. await_generations() MUST NOT overwrite `waiting_approval`

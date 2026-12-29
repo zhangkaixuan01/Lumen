@@ -37,7 +37,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.aliases import AliasRegistry
-from app.agents.audio_evidence import SILENCE_NOTICE, is_digital_silence
+from app.agents.audio_evidence import ASR_PERMISSION_NOTICE, SILENCE_NOTICE, probe_audio_signal, transcript_caution
 from app.agents.media_selection import DEFAULT_GENERIC_TITLES as DEFAULT_GENERIC_TITLES
 from app.agents.media_selection import _is_generic_upload_summary
 from app.agents.media_selection import select_referenced_media_nodes as select_referenced_media_nodes
@@ -2156,7 +2156,11 @@ async def run_sauc_timestamped_asr_for_media(
         raise
     except Exception as exc:
         await _reap_proc()
-        logger.debug("Parallel SAUC 2.0 ASR failed (non-fatal): %s", exc)
+        from app.providers.volcengine.audio import asr_permission_denied
+
+        if asr_permission_denied(exc):
+            return ASR_PERMISSION_NOTICE
+        logger.debug("Parallel SAUC 2.0 ASR failed (non-fatal): %s", type(exc).__name__)
         return ""
 
 
@@ -2164,10 +2168,10 @@ def _append_sauc_asr_to_caption(caption: str | None, asr_text: str) -> str | Non
     clean_asr = " / ".join(ln.strip() for ln in (asr_text or "").splitlines() if ln.strip()).strip()
     if not clean_asr:
         return caption
-    asr_line = (
-        "\n  - [ASR 逐句台词时间戳（可直接用于 export_rough_cut subtitles 打轴，无需再调 inspect）]: "
-        f"{clean_asr[:1000]}"
-    )
+    if clean_asr == ASR_PERMISSION_NOTICE:
+        return ((caption or "") + "\n" + ASR_PERMISSION_NOTICE + "没有取得专用听写，勿确认台词。").strip()
+    caution = transcript_caution(caption or "", asr_text)
+    asr_line = f"\n  - {caution}[SAUC 专用听写 · ASR 逐句台词时间戳，句内落字需回听] {clean_asr[:1000]}"
     if caption:
         return f"{caption}{asr_line}"
     return asr_line.lstrip("\n")
@@ -2987,6 +2991,7 @@ async def _perceive_single_node(
                 reference_status[node.id] = "已验证数字静音"
             return SILENCE_NOTICE, None, False, (0, 0)
         aud_media = checked_audio
+        signal_note = ""
         mime = str(out.get("mime_type") or "").lower()
         lossless = "wav" in mime or "flac" in mime or url.split("?", 1)[0].lower().endswith((".wav", ".flac"))
         uploaded = out.get("is_uploaded") or out.get("source") == "upload"
@@ -3008,12 +3013,17 @@ async def _perceive_single_node(
                     preauthorized_keys=preauthorized_keys,
                     allow_temp_file=True,
                 )
-                if aud_media and await asyncio.to_thread(is_digital_silence, aud_media.local_path, aud_media.data):
-                    if reference_status is not None:
-                        reference_status[node.id] = "已验证数字静音"
-                    if can_persist_caption:
-                        _save_caption_on_node(node, url, SILENCE_NOTICE)
-                    return SILENCE_NOTICE, None, can_persist_caption, (0, 0)
+                if aud_media:
+                    signal = await asyncio.to_thread(probe_audio_signal, aud_media.local_path, aud_media.data)
+                    if signal.stop:
+                        silent = signal.state == "silent"
+                        if reference_status is not None:
+                            reference_status[node.id] = "已验证数字静音" if silent else signal.notice
+                        if silent and can_persist_caption:
+                            _save_caption_on_node(node, url, SILENCE_NOTICE)
+                        return signal.notice, None, silent and can_persist_caption, (0, 0)
+                    if signal.state in ("near_silent", "low"):
+                        signal_note = signal.notice
             if dur_sec is None and aud_media is not None:
                 if aud_media.local_path is not None or aud_media.data:
                     try:
@@ -3042,7 +3052,7 @@ async def _perceive_single_node(
                     except (TypeError, ValueError):
                         pass
 
-            meta_bits: list[str] = []
+            meta_bits: list[str] = [signal_note] if signal_note else []
             if purpose:
                 meta_bits.append(f"用途:{purpose}")
             if dur_sec is not None and dur_sec > 0:
@@ -3343,7 +3353,9 @@ async def _perceive_single_node(
                 sauc_asr_aud = ""
 
             if reference_status is not None:
-                if sauc_asr_aud and sauc_asr_aud.strip():
+                if sauc_asr_aud == ASR_PERMISSION_NOTICE:
+                    reference_status[node.id] = "专用听写无权限，未取得听写"
+                elif sauc_asr_aud and sauc_asr_aud.strip():
                     reference_status[node.id] = "已取得听写文本"
                 elif ac_txt and ac_txt.strip():
                     reference_status[node.id] = "已取得音频解析"
@@ -3719,11 +3731,17 @@ def _build_video_keyframes_sheet_sync(
     ffmpeg_exe: str,
     num_frames: int = 5,
     *,
+    motion_notes: list[str] | None = None,
     duration_sec: float | None = None,
 ) -> bytes | None:
     """Extract `num_frames` (4~6) timestamped frames via concurrent input-side `-ss` seeks."""
     if not video_path.is_file():
         return None
+    if motion_notes is not None:
+        from app.services.video_evidence import motion_summary
+
+        if summary := motion_summary(video_path, ffmpeg_exe):
+            motion_notes.append(summary)
     n_clamped = max(2, min(8, int(num_frames or 5)))
     if duration_sec is not None and math.isfinite(duration_sec) and duration_sec > 0:
         dur = float(duration_sec)
@@ -3782,6 +3800,7 @@ async def build_video_keyframes_sheet(
     db: AsyncSession | None = None,
     requester_user_id: str | None = None,
     preauthorized_keys: set[str] | None = None,
+    motion_notes: list[str] | None = None,
     duration_sec: float | None = None,
 ) -> bytes | None:
     """Reusable async helper extracting a 4~6 frame timestamped contact sheet PNG from `video_url`."""
@@ -3797,6 +3816,7 @@ async def build_video_keyframes_sheet(
                 video_url,
                 ffmpeg_exe,
                 num_frames,
+                motion_notes=motion_notes,
                 duration_sec=duration_sec,
             )
         return None
@@ -3813,6 +3833,7 @@ async def build_video_keyframes_sheet(
                 cand_p,
                 ffmpeg_exe,
                 num_frames,
+                motion_notes=motion_notes,
                 duration_sec=duration_sec,
             )
 
@@ -3837,6 +3858,7 @@ async def build_video_keyframes_sheet(
                 v_media.local_path,
                 ffmpeg_exe,
                 num_frames,
+                motion_notes=motion_notes,
                 duration_sec=duration_sec,
             )
         if v_media.data:
@@ -3846,7 +3868,9 @@ async def build_video_keyframes_sheet(
                 with tempfile.TemporaryDirectory(prefix="lumen_kfs_") as td:
                     vp = Path(td) / "clip.mp4"
                     vp.write_bytes(raw_b)
-                    return _build_video_keyframes_sheet_sync(vp, ffmpeg_exe, num_frames, duration_sec=duration_sec)
+                    return _build_video_keyframes_sheet_sync(
+                        vp, ffmpeg_exe, num_frames, motion_notes=motion_notes, duration_sec=duration_sec
+                    )
 
             return await asyncio.to_thread(_write_and_build)
         return None

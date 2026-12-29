@@ -686,7 +686,9 @@ async def plan_timeline(plan: MediaPlan, idx: int, raw_op: dict[str, Any], op_na
     from app.agents.ops.timeline_scope import verify_timeline_scope
 
     try:
-        verify_timeline_scope(current_scope(deps), tspec_tl["id"], base_tl_spec, stage_a_tl_res.spec)
+        verify_timeline_scope(
+            current_scope(deps), tspec_tl["id"], base_tl_spec, stage_a_tl_res.spec, render_only=not tl_ops_list
+        )
     except ValueError as exc:
         plan.results[idx] = {"ok": False, "refused": True, "error": str(exc)}
         return

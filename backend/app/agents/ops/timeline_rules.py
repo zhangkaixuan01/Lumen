@@ -16,8 +16,8 @@ from sqlalchemy.orm.attributes import flag_modified
 from app.agents.aliases import is_group_node
 from app.agents.ops.batch_rules import _coerce_timeline_bool, _extract_positive_duration_sec, _is_svg_url_or_output
 from app.agents.ops.serializers import MODALITY_BADGES
-from app.core.canvas_values import _safe_float, _safe_int
-from app.core.media_versions import append_edit
+from app.core.canvas_values import _safe_float
+from app.core.media_versions import append_edit, effective_version
 from app.models.canvas import CanvasNode
 
 
@@ -269,7 +269,7 @@ def _vspec_to_media_ref_info(sp: dict[str, Any]) -> Any:
     act_ver: int | None = None
     if has_media:
         default_v = int(orm_nd.version) if (orm_nd is not None and orm_nd.version is not None) else 1
-        act_ver = _safe_int(out_d.get("active_version"), default_v)
+        act_ver = effective_version(out_d, default_v)
     return MediaRefInfo(
         node_id=str(sp["id"]),
         node_type=ntype,
@@ -291,7 +291,7 @@ def _orm_node_to_media_ref_info(nd: CanvasNode) -> Any:
         and url_s
         and not (nd.node_type in ("video", "image") and _is_svg_url_or_output(url_s, out_d))
     )
-    act_ver = _safe_int(out_d.get("active_version"), int(nd.version or 1)) if has_media else None
+    act_ver = effective_version(out_d, nd.version) if has_media else None
     return MediaRefInfo(
         node_id=nd.id,
         node_type=nd.node_type,
