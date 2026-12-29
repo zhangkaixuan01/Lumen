@@ -29,6 +29,22 @@ it('offers SRT download only for complete, parseable subtitle code', () => {
   expect(isSrtDocument(srt.replace('回家。', ''))).toBe(false);
 });
 
+it('requires every downloaded SRT block to have a number, a time range and a body', () => {
+  const first = srt.split('\n\n')[0];
+  for (const invalid of [
+    first + '\n\n2',
+    first + '\n\n# 字幕说明',
+    srt.replace('\n\n2\n', '\n\n'),
+    srt.replace('\n\n2\n', '\n2\n'),
+    srt.replace('00:00:03,400', '00:00:03'),
+  ]) {
+    expect(isSrtDocument(invalid)).toBe(false);
+    expect(render('```srt\n' + invalid + '\n```')).not.toContain('下载 SRT');
+  }
+  expect(isSrtDocument(srt.replace('回家。', '007'))).toBe(true);
+  expect(isSrtDocument('\uFEFF' + srt.replaceAll('\n', '\r\n') + '\r\n')).toBe(true);
+});
+
 it('keeps UTF-8 text intact, fixes the extension and releases each object URL', () => {
   vi.useFakeTimers();
   const capture = vi.fn(() => 'blob:test');

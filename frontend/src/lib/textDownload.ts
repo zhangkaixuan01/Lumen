@@ -19,10 +19,17 @@ export function sanitizeFileBase(raw: string, fallback = '成片'): string {
   return raw.replace(/[\\/:*?"<>|]/g, '_').trim() || fallback;
 }
 
+// The editor can import loose snippets and skip headings or an orphaned
+// index. A download preserves the original bytes, so every block must be usable.
+const SRT_BLOCK = /^[ \t]*\d+[ \t]*\n[ \t]*\d{2,3}:\d\d:\d\d,\d{3}[ \t]+-->[ \t]+\d{2,3}:\d\d:\d\d,\d{3}[ \t]*\n[ \t]*\S/;
+
 export function isSrtDocument(text: string) {
-  if (!/^\s*\d+\s*\r?\n\d{2,3}:\d\d:\d\d,\d{3} --> /.test(text)) return false;
+  const normalized = text.trim().replace(/\r\n?/g, '\n');
+  if (!SRT_BLOCK.test(normalized)) return false;
+  const blocks = normalized.split(/\n(?:[ \t]*\n)+/);
+  if (!blocks.every(block => SRT_BLOCK.test(block))) return false;
   try {
-    return parseSrtText(text).length > 0;
+    return parseSrtText(normalized).length === blocks.length;
   } catch {
     return false;
   }
