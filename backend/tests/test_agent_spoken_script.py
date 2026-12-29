@@ -332,3 +332,426 @@ async def test_background_music_does_not_disable_exact_script_check(speech_case,
     await deps.db.refresh(node)
     await deps.db.refresh(music)
     assert "prompt" not in node.config and "prompt" not in music.config
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "底噪：以轻雨声作为全程环境底声。人声说“晚上好。末班车已到站。”",
+        "成年女声说“末班车已到站。”，背景音：混入轻雨声。",
+        "女声先说“早上好”，再说“末班车已到站。”",
+    ],
+)
+async def test_separate_track_rejects_outdated_single_line_before_approval(speech_case, bad):
+    deps, _, node, target = speech_case
+    deps.latest_user_text = "只做封面和一句“末班车已到站。”雨声另放一轨，已有可用就复用。"
+    msg = await generate(SimpleNamespace(deps=deps), [{"target": target, "prompt": bad, "model": SEED15}])
+    assert "无法派发" in msg
+    assert not (await deps.db.scalars(select(TaskItem))).all()
+    assert node.status == "idle"
+    good = "成年女声，干声，无背景音，不混入雨声。只说“末班车已到站。”"
+    msg = await generate(SimpleNamespace(deps=deps), [{"target": target, "prompt": good, "model": SEED15}])
+    assert "等待用户审批" in msg
+
+
+async def test_chat_only_refuses_both_mutation_and_media_task(speech_case):
+    deps, _, node, target = speech_case
+    deps.latest_user_text = "只在聊天里给两种方案，不要改动画布，也别生成。"
+    result = await execute_canvas_ops_batch(deps=deps, ops=[{"op": "update_node", "target": target, "title": "误写"}])
+    assert not result["ok"] and node.title == TITLE
+    await generate(SimpleNamespace(deps=deps), [{"target": target, "prompt": SCRIPT, "model": SEED10}])
+    assert not (await deps.db.scalars(select(TaskItem))).all()
+
+
+async def test_approval_rechecks_only_selected_sources_and_tracks_final_prompt(speech_case):
+    from fastapi import HTTPException
+
+    from app.models.canvas import CanvasEdge
+    from app.orchestration.generation_contract import dispatch_key, verify_generation_inputs
+
+    deps, run, node, target = speech_case
+    source = CanvasNode(
+        id="src",
+        canvas_id="canvas",
+        node_type="text",
+        status="done",
+        output={"active_version": 1, "text": "旧台词"},
+        title="文案",
+    )
+    deps.db.add(source)
+    await deps.db.flush()
+    edge = CanvasEdge(id="edge", canvas_id="canvas", source_node_id="src", target_node_id=node.id)
+    deps.db.add(edge)
+    await deps.db.commit()
+    msg = await generate(SimpleNamespace(deps=deps), [{"target": target, "prompt": SCRIPT, "model": SEED10}])
+    assert "等待用户审批" in msg
+    task = (await deps.db.scalars(select(TaskItem))).one()
+    run.status = "waiting_approval"
+    source.output = {"active_version": 2, "text": "替换台词"}
+    await deps.db.commit()
+    with pytest.raises(HTTPException) as error:
+        await approve_run_pending_generations(db=deps.db, run=run)
+    assert error.value.status_code == 409 and task.status == "pending"
+    source.output = {"active_version": 1, "text": "旧台词"}
+    source.position_x = 100
+    await deps.db.commit()
+    assert await approve_run_pending_generations(db=deps.db, run=run) == [task.id]
+    assert task.result_payload["dispatch_key"] == dispatch_key(task, node)
+    node.config = {**node.config, "prompt": "批准后变更"}
+    assert dispatch_key(task, node) != task.result_payload["dispatch_key"]
+    await deps.db.delete(edge)
+    await deps.db.commit()
+    with pytest.raises(ValueError, match="引用版本"):
+        await verify_generation_inputs(deps.db, "canvas", [task])
+
+
+async def test_generation_unit_limit_covers_batches_and_multiple_images(speech_case):
+    from app.agents.execution_scope import instruction_scope
+    from app.agents.generation_targets import check_requested_outputs
+
+    deps, run, _, _ = speech_case
+    s = instruction_scope("做一张封面")
+    a, b = [CanvasNode(id=t, canvas_id="canvas", node_type="image", title=t, config={}) for t in ("a", "b")]
+    assert not await check_requested_outputs(deps, s, [({}, a)], {}, {})
+    assert await check_requested_outputs(deps, s, [({}, a), ({}, b)], {}, {})
+    assert await check_requested_outputs(
+        deps, s, [({"params": {"sequential_image_generation_options": {"max_images": 2}}}, a)], {}, {}
+    )
+    assert await check_requested_outputs(deps, instruction_scope("只把背包改绿"), [({}, a)], {}, {})
+    assert await check_requested_outputs(deps, instruction_scope("只把背包改绿"), [({}, a)], {"a": {"b"}}, {"b": b})
+    b.output = {"url": "b.png"}
+    assert not await check_requested_outputs(deps, instruction_scope("只把背包改绿"), [({}, a)], {"a": {"b"}}, {"b": b})
+    deps.db.add(a)
+    await deps.db.flush()
+    task = TaskItem(
+        id="a1",
+        run_id=run.id,
+        canvas_id="canvas",
+        status="completed",
+        target_node_id="a",
+        assigned_agent="image_agent",
+        title="A",
+        instruction="out",
+        result_payload={"modality": "image"},
+    )
+    deps.db.add(task)
+    await deps.db.commit()
+    assert await check_requested_outputs(deps, s, [({}, b)], {}, {})
+    task.status = "cancelled"
+    await deps.db.commit()
+    assert not await check_requested_outputs(deps, s, [({}, b)], {}, {})
+
+
+def _stereo_wav(width=2, *, signal=False):
+    import io
+    import wave
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav:
+        wav.setnchannels(2)
+        wav.setsampwidth(width)
+        wav.setframerate(16000)
+        zero = b"\x80" if width == 1 else b"\0" * width
+        wav.writeframes(zero * 31999 + (b"\1" + zero[1:] if signal else zero))
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize("width", [1, 2, 3, 4])
+def test_silence_requires_complete_pcm_and_every_sample(width):
+    from app.agents.audio_evidence import is_digital_silence
+
+    data = _stereo_wav(width)
+    assert is_digital_silence(None, data)
+    assert not is_digital_silence(None, _stereo_wav(width, signal=True))
+    assert not is_digital_silence(None, data[:-1])
+    assert not is_digital_silence(None, b"invalid")
+
+
+async def test_zero_audio_rejects_stale_transcript_and_skips_asr(speech_case, monkeypatch):
+    from app.agents.perception import _perceive_single_node
+    from app.agents.tools import canvas_tools
+
+    deps, _, audio, target = speech_case
+    stored = await deps.storage.put_bytes(
+        _stereo_wav(), object_key="canvas/canvas/recording.wav", content_type="audio/wav"
+    )
+    audio.output = {
+        "url": stored.public_url,
+        "object_key": stored.object_key,
+        "mime_type": "audio/wav",
+        "duration": 1,
+        "transcript": "虚构台词",
+        "media_caption_url": stored.public_url,
+        "media_caption": "人群在说话",
+    }
+    await deps.db.commit()
+    spy = AsyncMock(return_value="虚构台词")
+    monkeypatch.setattr(canvas_tools, "_run_video_audio_asr_extract", spy)
+    for question in ("有没有声音？", None):
+        cap, _, persist, _ = await _perceive_single_node(
+            audio,
+            models=deps.models,
+            storage=deps.storage,
+            agent_supports_vision=False,
+            db=deps.db,
+            requester_user_id="user",
+            question=question,
+        )
+        assert "数字静音" in cap and "虚构" not in cap and "人群" not in cap
+        assert persist is (not question)
+    result = await canvas_tools.inspect(
+        SimpleNamespace(deps=deps, tool_call_id="aud"), targets=[target], detail="video_audio"
+    )
+    assert "数字静音" in str(result)
+    spy.assert_not_awaited()
+
+
+async def test_rough_cut_draft_never_produces_a_render_job(speech_case):
+    from app.models.canvas import CanvasEdge
+
+    deps, _, _, _ = speech_case
+    deps.latest_user_text = "用现成材料做一个小样，先留一个能编辑的草稿。"
+    st = await deps.storage.put_bytes(
+        b"not a rendered movie", object_key="canvas/canvas/movie.mp4", content_type="video/mp4"
+    )
+    video = CanvasNode(
+        id="src",
+        canvas_id="canvas",
+        node_type="video",
+        status="done",
+        title="原片",
+        config={},
+        output={"url": st.public_url, "object_key": st.object_key, "duration": 5, "ratio": "16:9"},
+    )
+    deps.db.add(video)
+    await deps.db.commit()
+    al = deps.aliases.register_node(video)
+    reply = await execute_canvas_ops_batch(
+        deps=deps, ops=[{"op": "export_rough_cut", "video_targets": [al], "ref": "cut"}]
+    )
+    assert reply["ok"] and "未渲染" in str(reply), reply
+    draft = await deps.db.get(CanvasNode, deps.aliases.resolve("cut"))
+    assert draft and draft.status == "idle" and not draft.output
+    spec = draft.config["timeline_spec"]
+    assert spec["revision"] == 1 and spec["video_clips"][0]["node_id"] == "src"
+    assert await deps.db.scalar(
+        select(CanvasEdge.id).where(CanvasEdge.target_node_id == draft.id, CanvasEdge.source_node_id == "src")
+    )
+    assert not await deps.db.scalar(select(TaskItem.id))
+
+
+async def test_request_for_approval_overrides_auto_and_a_followup_respects_manual(speech_case):
+    deps, _, _, target = speech_case
+    deps.generation_mode = "auto"
+    deps.latest_user_text = "只准备参数，先别生成。"
+    await generate(SimpleNamespace(deps=deps), [{"target": target, "prompt": SCRIPT, "model": SEED10}])
+    assert not await deps.db.scalar(select(TaskItem.id))
+    deps.latest_user_text = "准备这一条配音，先等我批准。"
+    await generate(SimpleNamespace(deps=deps), [{"target": target, "prompt": SCRIPT, "model": SEED10}])
+    item = (await deps.db.scalars(select(TaskItem))).one()
+    assert item.result_payload["awaiting_approval"] and item.status == "pending"
+
+
+def test_real_pause_comparison_measures_delta_only_for_two_single_gaps():
+    import io
+    import wave
+
+    from app.agents.audio_evidence import describe_pauses, internal_pauses
+
+    def voice(gap: int):
+        f = io.BytesIO()
+        with wave.open(f, "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(16000)
+            tone = b"\x00\x60" * 8000
+            wav.writeframes(tone + b"\0\0" * gap + tone)
+        return internal_pauses(f.getvalue(), None)
+
+    a = voice(18240)
+    assert len(a) == 1
+    assert "增量" in describe_pauses([("v1", a)])
+    assert "+0.000s" in describe_pauses([("v1", a), ("v2", voice(18240))])
+    assert "+0.300s" in describe_pauses([("v1", a), ("v2", voice(23040))])
+    assert "时长差" not in describe_pauses([("v1", a), ("v2", [])])
+
+
+def test_compressed_silence_is_distinct_from_decode_failure(tmp_path: Path):
+    import imageio_ffmpeg
+
+    from app.agents.audio_evidence import is_digital_silence
+    from app.services.image_studio import run_ffmpeg_killable
+
+    src = tmp_path / "source.wav"
+    src.write_bytes(_stereo_wav())
+    out = tmp_path / "audio.flac"
+    res = run_ffmpeg_killable([imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-i", str(src), str(out)])
+    assert res.returncode == 0
+    assert is_digital_silence(out, None)
+    assert not is_digital_silence(None, b"this is not audio at all")
+
+
+@pytest.mark.parametrize("change", ["none", "disabled", "permission", "switch", "params", "locked", "stopped"])
+async def test_post_preflight_guard_uses_current_access_and_inputs(speech_case, change):
+    from app.orchestration.direct_dispatch import ExecutionCancelledError
+    from app.orchestration.generation_contract import verify_agent_submission
+    from app.services.direct_jobs import config_key
+
+    deps, run, node, target = speech_case
+    msg = await generate(SimpleNamespace(deps=deps), [{"target": target, "prompt": SCRIPT, "model": SEED10}])
+    assert "等待用户审批" in msg
+    task = (await deps.db.scalars(select(TaskItem))).one()
+    run.status = "waiting_approval"
+    await deps.db.commit()
+    assert await approve_run_pending_generations(db=deps.db, run=run) == [task.id]
+    task.status = "running"
+    before = config_key(node.config)
+    if change == "disabled":
+        (await deps.db.get(User, "user")).is_active = False
+    elif change == "permission":
+        deps.db.add(
+            User(id="someone-else", username="other", nickname="owner", email="other@example.org", password_hash="x")
+        )
+        await deps.db.flush()
+        (await deps.db.get(Canvas, run.canvas_id)).user_id = "someone-else"
+    elif change == "switch":
+        node.output = {"active_version": 2}
+    elif change == "params":
+        node.config = {**node.config, "prompt": "偷偷换了台词"}
+    elif change == "locked":
+        node.config = {**node.config, "locked": True}
+    elif change == "stopped":
+        run.state = {**run.state, "in_flight_steers": [{"content": "先别生成。"}]}
+    await deps.db.commit()
+    if change == "none":
+        await verify_agent_submission(deps.db, task.id, node.id, run.canvas_id, before)
+    else:
+        with pytest.raises((ExecutionCancelledError, ValueError)):
+            await verify_agent_submission(deps.db, task.id, node.id, run.canvas_id, before)
+
+
+async def test_text_only_and_exclusions_apply_to_parameter_references(speech_case):
+    from app.agents.execution_scope import bind_scope
+    from app.agents.generation_targets import generation_graph
+
+    deps, _, _, _ = speech_case
+    src = CanvasNode(
+        id="old", title="样片", canvas_id="canvas", node_type="image", status="done", output={"url": "old.png"}
+    )
+    dst = CanvasNode(
+        id="new",
+        title="封面",
+        canvas_id="canvas",
+        node_type="image",
+        config={"params": {"reference_images": ["old.png"]}},
+    )
+    deps.db.add_all([src, dst])
+    await deps.db.commit()
+    for request in ("这次只参考文字", "不再参考样片"):
+        scope = bind_scope(request, [src, dst])
+        with pytest.raises(ValueError, match="参考|排除"):
+            await generation_graph(deps, scope, [({}, dst)], {dst.id: dst})
+        await generation_graph(deps, scope, [({"params": {"reference_images": []}}, dst)], {dst.id: dst})
+    await generation_graph(deps, bind_scope("参考样片", [src, dst]), [({}, dst)], {dst.id: dst})
+
+
+async def test_reviewed_task_can_still_finish_through_local_runner(speech_case, monkeypatch):
+    from dataclasses import replace
+
+    from app.orchestration import direct_runner
+
+    deps, run, node, target = speech_case
+    original_resolver = direct_runner.resolve_direct_model
+    monkeypatch.setattr(
+        direct_runner,
+        "resolve_direct_model",
+        lambda **kwargs: replace(original_resolver(**kwargs), sandbox=True, configured=False),
+    )
+    monkeypatch.setattr(direct_runner, "_safe_publish", AsyncMock())
+    monkeypatch.setattr(direct_runner, "acquire_node_lock", AsyncMock(return_value="local"))
+    monkeypatch.setattr(direct_runner, "release_node_lock", AsyncMock())
+    monkeypatch.setattr("app.core.redis.is_run_cancelled", AsyncMock(return_value=False))
+    monkeypatch.setattr("app.core.redis.is_task_cancelled", AsyncMock(return_value=False))
+    msg = await generate(SimpleNamespace(deps=deps), [{"target": target, "prompt": SCRIPT, "model": SEED10}])
+    assert "等待用户审批" in msg
+    task = (await deps.db.scalars(select(TaskItem))).one()
+    run.status = "waiting_approval"
+    await deps.db.commit()
+    assert await approve_run_pending_generations(db=deps.db, run=run) == [task.id]
+    task.status = "running"
+    await deps.db.commit()
+    await direct_runner.execute_node_directly(
+        db=deps.db,
+        node=node,
+        prompt=SCRIPT,
+        params=node.config["params"],
+        model_spec=SEED10,
+        allow_sandbox=True,
+        models=deps.models,
+        storage=deps.storage,
+        requester_user_id="user",
+        task_id=task.id,
+        run_id=run.id,
+        execution_mode="agent",
+    )
+    await deps.db.refresh(node)
+    assert node.status == "done"
+    assert node.output["url"] and node.output["versions"]
+
+
+async def test_verified_compressed_silence_never_replays_stale_transcript(speech_case, tmp_path):
+    import imageio_ffmpeg
+
+    from app.agents.perception import _perceive_single_node
+    from app.services.image_studio import run_ffmpeg_killable
+
+    deps, _, audio, _ = speech_case
+    wav = tmp_path / "zero.wav"
+    wav.write_bytes(_stereo_wav())
+    flac = tmp_path / "upload.flac"
+    assert run_ffmpeg_killable([imageio_ffmpeg.get_ffmpeg_exe(), "-i", str(wav), str(flac)]).returncode == 0
+    stored = await deps.storage.put_bytes(
+        flac.read_bytes(), object_key="canvas/canvas/upload.flac", content_type="audio/flac"
+    )
+    audio.output = {
+        "url": stored.public_url,
+        "object_key": stored.object_key,
+        "mime_type": "audio/flac",
+        "source": "upload",
+        "duration": 1,
+        "transcript": "错误台词",
+        "media_caption": "错误解析",
+        "media_caption_url": stored.public_url,
+    }
+    await deps.db.commit()
+    for _ in range(2):
+        cap, *_ = await _perceive_single_node(
+            audio,
+            models=deps.models,
+            storage=deps.storage,
+            agent_supports_vision=False,
+            db=deps.db,
+            requester_user_id="user",
+        )
+        assert "数字静音" in cap and "错误" not in cap
+
+
+async def test_disconnect_by_id_cannot_mutate_reference_inputs(speech_case):
+    from app.agents.execution_scope import bind_scope
+    from app.models.canvas import CanvasEdge
+
+    deps, _, node, _ = speech_case
+    src = CanvasNode(id="copy", canvas_id="canvas", node_type="text", title="文案")
+    deps.db.add(src)
+    await deps.db.flush()
+    deps.db.add(CanvasEdge(id="link", canvas_id="canvas", source_node_id=src.id, target_node_id=node.id))
+    await deps.db.commit()
+    deps.latest_user_text = f"「{TITLE}」只作参考，不改它"
+    deps.execution_scope = (deps.latest_user_text, bind_scope(deps.latest_user_text, [src, node]))
+    op = {"op": "disconnect", "edge_id": "link"}
+    result = await execute_canvas_ops_batch(deps=deps, ops=[op])
+    assert not result["ok"]
+    assert await deps.db.get(CanvasEdge, "link") is not None
+    deps.latest_user_text = "请断开这条连线"
+    assert (await execute_canvas_ops_batch(deps=deps, ops=[op]))["ok"]
+    assert await deps.db.get(CanvasEdge, "link") is None

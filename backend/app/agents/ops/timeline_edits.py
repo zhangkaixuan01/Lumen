@@ -44,12 +44,10 @@ def dispatch_export_rough_cut(batch: BatchContext, idx: int, raw_op: dict[str, A
         batch.results_lines.append(f"#{idx + 1} export_rough_cut 失败: {err_msg}")
         return
 
-    stored_rc = s_res["stored"]
-    rc_dur = float(s_res["duration"])
-    rc_w, rc_h = int(s_res["width"]), int(s_res["height"])
+    draft = s_res.get("draft_spec")
     rc_ratio = str(s_res["ratio"])
     rc_res = str(s_res["resolution"])
-    rc_clip_cnt = int(s_res["clip_count"])
+    rc_clip_cnt = len(draft.video_clips) if draft else int(s_res["clip_count"])
     ref_rc = str(raw_op.get("ref") or "").strip() or None
     cut_title = str(raw_op.get("title") or "分镜粗剪成片").strip()[:200] or "分镜粗剪成片"
 
@@ -147,6 +145,55 @@ def dispatch_export_rough_cut(batch: BatchContext, idx: int, raw_op: dict[str, A
             node_h=card_h,
         )
 
+    if draft is not None:
+        from app.services.rough_cut import build_timeline_node_config
+        from app.services.timeline_spec import compute_timeline_layout
+
+        if any(src not in batch.by_id or src in batch.removed_node_ids for src in s_res["source_ids"]):
+            batch.results_lines.append(f"#{idx + 1} 草稿失败: 来源已变化，请核对画布。")
+            return
+        duration = compute_timeline_layout(draft).total_duration_sec
+        cfg = build_timeline_node_config(
+            draft,
+            ratio=rc_ratio,
+            resolution=rc_res,
+            duration_sec=duration,
+            prompt_desc=f"时间轴工程草稿（共 {rc_clip_cnt} 镜）",
+        )
+        node = CanvasNode(
+            id=generate_id("nod"),
+            canvas_id=batch.deps.canvas_id,
+            node_type="video",
+            status="idle",
+            execution_mode="manual",
+            title=cut_title if raw_op.get("title") else "分镜粗剪草稿",
+            position_x=pos_x,
+            position_y=pos_y,
+            width=card_w,
+            height=card_h,
+            config=cfg,
+            output={},
+            summary=f"可编辑草稿 · {rc_clip_cnt} 镜 · {duration:.2f}s",
+            version=1,
+        )
+        batch.db.add(node)
+        batch.all_nodes.append(node)
+        batch.by_id[node.id] = node
+        batch.created_node_ids.add(node.id)
+        batch.record_op_node(idx, node.id)
+        alias = batch.deps.aliases.register_node(node, ref=ref_rc)
+        batch.upserted_nodes[node.id] = node
+        batch.touch(node.id)
+        batch.new_changeset_entries.append({"kind": "create_node", "node_id": node.id, "title": node.title})
+        for src in s_res["source_ids"]:
+            batch.create_edge_internal(src, node.id)
+        batch.results_lines.append(f"#{idx + 1} 已保存可编辑工程草稿 {alias} r1，未渲染。后续请用 edit_timeline。")
+        batch.summary_tags.append("工程草稿")
+        return
+
+    stored_rc = s_res["stored"]
+    rc_dur = float(s_res["duration"])
+    rc_w, rc_h = int(s_res["width"]), int(s_res["height"])
     from app.services.timeline_spec import (
         normalize_timeline_spec,
         remap_timeline_node_ids,
@@ -589,6 +636,15 @@ async def dispatch_edit_timeline(batch: BatchContext, idx: int, raw_op: dict[str
         remapped_d = remap_timeline_node_ids(spec_to_storage_dict(eff_tl_spec), id_remap_c)
         eff_tl_spec, _ = normalize_timeline_spec(remapped_d)
 
+    from app.agents.execution_scope import current_scope
+    from app.agents.ops.timeline_scope import verify_timeline_scope
+
+    try:
+        verify_timeline_scope(current_scope(batch.deps), target.id, live_tl_spec, eff_tl_spec)
+    except ValueError as exc:
+        batch.unused_stage_b_keys.extend(s_res.get("uploaded_keys") or [])
+        batch.results_lines.append(f"#{idx + 1} edit_timeline 拒绝: {exc}")
+        return
     unresolved_tl_virts = _collect_unresolved_virt_ids(eff_tl_spec)
     if unresolved_tl_virts:
         batch.unused_stage_b_keys.extend(list(s_res.get("uploaded_keys") or []))

@@ -218,7 +218,7 @@ def reconcile_voice_params(
 # Only unambiguous, single, directly quoted instructions qualify. A title,
 # quoted mood or arbitrary example in the message must not supply TTS text.
 _EXACT_DIRECTIVE = re.compile(
-    r"(?<![不别勿用要])(?:只(?:朗读|读|念)|逐字(?:朗读|读|念|配音)|原样(?:朗读|读|念)|照读|"
+    r"(?<![不别勿用要])(?:只(?:朗读|读|念|说)|(?:只做|只要|只生成|只录|只配)(?:封面和)?一句|逐字(?:朗读|读|念|配音)|原样(?:朗读|读|念)|照读|"
     r"read\s+(?:only|verbatim))\s*"
     r"(?:[^，。；\n“「『\"]{0,20}(?:原句|原文|台词|旁白|这句|这句话|内容))?\s*[:：]?\s*"
     r'(?:“([^”]+)”|「([^」]+)」|『([^』]+)』|"([^"]+)")',
@@ -246,13 +246,40 @@ def validate_spoken_script(
         return "朗读原文为空。请从用户指定的原稿读取完整台词写入 prompt，不能用标题代替。"
     exact = None
     if single_voice:
-        quotes = list(_EXACT_DIRECTIVE.finditer(user_text))
+        from app.agents.model_hints import USER_TURN_DELIMITER
+
+        for part in reversed(user_text.split(USER_TURN_DELIMITER)):
+            quotes = list(_EXACT_DIRECTIVE.finditer(part))
+            if quotes:
+                break
         if len(quotes) == 1:
             hit = quotes[0]
-            if not _MORE_QUOTED_COPY.match(user_text[hit.end() :]):
+            if not _MORE_QUOTED_COPY.match(part[hit.end() :]):
                 exact = next(x for x in hit.groups() if x).strip()
     if exact and (prompt != exact if verbatim else exact not in prompt):
         return "朗读内容与用户指定的逐字原文不一致，请核对引文及标点并重新填写 prompt。"
+    if exact and not verbatim:
+        # Descriptive speech models accept direction as well as dialogue. The
+        # requested sentence merely being a substring of a longer script is unsafe.
+        lines = [
+            a or b or c or d for a, b, c, d in re.findall(r'“([^”]+)”|「([^」]+)」|『([^』]+)』|"([^"]+)"', prompt)
+        ]
+        if lines and (any(exact in s and s.strip() != exact for s in lines) or (exact in lines and len(lines) > 1)):
+            return "待生成的引文含其他台词，请仅保留用户指定的单句原文，表演说明不要放进引文。"
+        if prompt.count(exact) != 1:
+            return "请只朗读用户原文一次，不要重复。"
+    if not verbatim and re.search(r"干声|另放一轨|另[一分]轨|雨声分开|不要混入", user_text):
+        directions = prompt.replace(exact, "") if exact else prompt
+        for clause in re.split(r"[,，。;；\n]", directions):
+            if re.search(r"(?:不(?:要|含|带|加|混)|禁止|别|无|没有|去除|避免|另放)", clause):
+                continue
+            if re.search(
+                r"(?:混入|混合|叠加|铺[在入]|加入|伴有|伴随).{0,12}(?:雨|环境|底噪|音乐|音效|配乐)"
+                r"|(?:底噪|背景音|环境声|背景音乐)[：:].{0,30}(?:雨声|音乐|风声|音效|环境音)"
+                r"|(?:雨声|音乐|环境音).{0,20}(?:底声|背景|铺在|混入)",
+                clause,
+            ):
+                return "用户要求单独干声，当前提示词仍要求混入环境音。请移除混音要求，保留独立音轨。"
     if prompt == str(title or "").strip() and not (
         exact == prompt or user_text.strip() == prompt or _TITLE_DIRECTIVE.search(user_text)
     ):

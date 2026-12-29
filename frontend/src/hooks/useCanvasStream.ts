@@ -44,6 +44,7 @@ import {
   parseCostBreakdown,
   parseCostState,
   parseCostBasis,
+  stopCostFields,
   parseGenerationOutcomes,
   parseEntityLinks,
   parseThreadContextUsage,
@@ -1656,11 +1657,12 @@ export function useCanvasStream(canvasId: string) {
             runtime.appendThreadMessage(threadId, {
               id: `msg_stop_${stopRunId}`,
               role: 'system_stopped',
+              ...stopCostFields(evt.data),
               changesetSummary: parseChangesetSummary(evt.data.changeset_summary),
               selectedNodeIds: Array.isArray(evt.data.selected_node_ids) ? evt.data.selected_node_ids.map(String) : undefined,
               content: typeof evt.data.stop_content === 'string' ? evt.data.stop_content :
                 landingCount > 0
-                  ? `你已停止本次回复（${landingCount} 项已发起的生成将收尾落盘，不再执行后续步骤）`
+                  ? `你已停止本次回复（${landingCount} 项生成状态待确认，已提交的请求可能计费）`
                   : '你已停止本次回复',
               runId: rawStopRunId || undefined,
               createdAt: evt.timestamp || new Date().toISOString(),

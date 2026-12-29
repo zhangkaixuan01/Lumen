@@ -129,7 +129,7 @@ async def sync_run_reply_cost(db: AsyncSession, run: AgentRun, snapshot: dict[st
         select(Message)
         .where(
             Message.thread_id == run.thread_id,
-            Message.sender_role == "assistant",
+            Message.sender_role.in_(("assistant", "system_stopped")),
             Message.metadata_json["run_id"].as_string() == run.id,
         )
         .order_by(case((interim.is_(True), 1), else_=0), Message.created_at.desc(), Message.id.desc())

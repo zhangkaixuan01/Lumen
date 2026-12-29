@@ -1,3 +1,4 @@
+import { withReconciledCost } from './runtimePayloads';
 import { registerKnownStyleMeta, buildFallbackStyleRefs } from './styleReferences';
 import { useChatStreamStore } from '@/store/useChatStreamStore';
 import { type ReceptionMessage, type SelectedStyleRef, type TaskBoardItem } from '@/types/canvas';
@@ -232,15 +233,11 @@ export function createRuntimeApprovalActions(context: RuntimeActionContext): Act
         if (!cost.reconciled) return { runCostByRunId };
         for (const [thread, messages] of Object.entries(state.messagesByThread)) {
           let idx = messages.length - 1;
-          while (idx >= 0 && (messages[idx].role !== 'assistant' || messages[idx].runId !== runId ||
+          while (idx >= 0 && (!['assistant', 'system_stopped'].includes(messages[idx].role) || messages[idx].runId !== runId ||
             (cost.replyId && messages[idx].id !== cost.replyId))) idx--;
           if (idx < 0) continue;
           const updated = messages.slice();
-          updated[idx] = {
-            ...messages[idx], costCny: cost.spentCny, costBreakdown: cost.breakdown,
-            generationOutcomes: cost.generationOutcomes ?? messages[idx].generationOutcomes,
-            costBasis: cost.costBasis, budgetCny: cost.budgetCny, hasUnpriced: cost.hasUnpriced,
-          };
+          updated[idx] = withReconciledCost(messages[idx], cost);
           return { runCostByRunId, messagesByThread: { ...state.messagesByThread, [thread]: updated } };
         }
         return { runCostByRunId };

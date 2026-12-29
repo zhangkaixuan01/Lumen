@@ -37,6 +37,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.aliases import AliasRegistry
+from app.agents.audio_evidence import SILENCE_NOTICE, is_digital_silence
 from app.agents.media_selection import DEFAULT_GENERIC_TITLES as DEFAULT_GENERIC_TITLES
 from app.agents.media_selection import _is_generic_upload_summary
 from app.agents.media_selection import select_referenced_media_nodes as select_referenced_media_nodes
@@ -2188,6 +2189,7 @@ async def _perceive_single_node(
     character_cards: Sequence[dict[str, Any]] | None = None,
     explicit_character_ids: Sequence[str] | None = None,
     include_sauc_asr: bool = True,
+    checked_audio: LoadedMedia | None = None,
     reference_status: dict[str, str] | None = None,
 ) -> tuple[str | None, BinaryContent | ImageUrl | None, bool, tuple[int, int]]:
     """Analyze a single media node if needed. Returns `(caption, image_part, mutated, dims)`."""
@@ -2979,9 +2981,23 @@ async def _perceive_single_node(
             except (TypeError, ValueError):
                 dur_sec = None
 
-        aud_media: LoadedMedia | None = None
+        if cached_caption == SILENCE_NOTICE:
+            # A cached, verified silence must not be concatenated with an old transcript.
+            if reference_status is not None:
+                reference_status[node.id] = "已验证数字静音"
+            return SILENCE_NOTICE, None, False, (0, 0)
+        aud_media = checked_audio
+        mime = str(out.get("mime_type") or "").lower()
+        lossless = "wav" in mime or "flac" in mime or url.split("?", 1)[0].lower().endswith((".wav", ".flac"))
+        uploaded = out.get("is_uploaded") or out.get("source") == "upload"
         try:
-            if dur_sec is None:
+            if aud_media is None and (
+                dur_sec is None
+                or lossless
+                or uploaded
+                or bypass_cache
+                or (not cached_caption and not out.get("transcript"))
+            ):
                 aud_media = await load_node_media(
                     node,
                     storage,
@@ -2992,7 +3008,14 @@ async def _perceive_single_node(
                     preauthorized_keys=preauthorized_keys,
                     allow_temp_file=True,
                 )
-                if aud_media is not None and (aud_media.local_path is not None or aud_media.data):
+                if aud_media and await asyncio.to_thread(is_digital_silence, aud_media.local_path, aud_media.data):
+                    if reference_status is not None:
+                        reference_status[node.id] = "已验证数字静音"
+                    if can_persist_caption:
+                        _save_caption_on_node(node, url, SILENCE_NOTICE)
+                    return SILENCE_NOTICE, None, can_persist_caption, (0, 0)
+            if dur_sec is None and aud_media is not None:
+                if aud_media.local_path is not None or aud_media.data:
                     try:
                         ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
                         if aud_media.local_path is not None and aud_media.local_path.is_file():
@@ -3377,7 +3400,7 @@ async def _perceive_single_node(
                 )
             return (" | ".join(meta_bits) if meta_bits else None), None, False, (0, 0)
         finally:
-            if aud_media is not None:
+            if aud_media is not None and aud_media is not checked_audio:
                 aud_media.cleanup()
 
     return None, None, False, (0, 0)

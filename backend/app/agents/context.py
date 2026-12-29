@@ -2806,6 +2806,20 @@ async def build_canvas_blackboard_and_diff(
             )
         ).all()
     )
+    from app.agents.execution_scope import bind_scope
+
+    raw_scope = getattr(deps, "latest_user_text", "") or focus_text
+    scope = bind_scope(
+        raw_scope, nodes, selected_node_ids or focused_node_ids or (), getattr(deps, "spatial_annotations", ()) or ()
+    )
+    if hasattr(deps, "execution_scope"):
+        deps.execution_scope = (raw_scope, scope)
+    if scope.excluded:
+        nodes = [n for n in nodes if n.id not in scope.excluded]
+        edges = [e for e in edges if not scope.excluded.intersection((e.source_node_id, e.target_node_id))]
+        selected_node_ids = [i for i in selected_node_ids if i not in scope.excluded]
+        focused_node_ids = [i for i in focused_node_ids or () if i not in scope.excluded]
+
     in_viewport_ids: set[str] = set()
     in_viewport_order: list[str] = []
     if viewport_rect:
@@ -2838,6 +2852,8 @@ async def build_canvas_blackboard_and_diff(
     if cost_summary_line:
         header_bits.append(cost_summary_line)
     sections.append(" | ".join(header_bits))
+    if limits := scope.hint():
+        sections.append("【本轮执行范围】" + limits)
 
     eff_canvas_memories = canvas_memories if canvas_memories is not None else memories
     mem_guidance_block = _render_scoped_memory_guidance(

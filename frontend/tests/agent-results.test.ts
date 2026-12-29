@@ -159,3 +159,14 @@ it.each(['minimax:speech-2.8-turbo', newer, seed])('blocks an explicitly cleared
     vi.unstubAllGlobals();
   }
 });
+
+it('counts one settled cost per run and excludes unrelated later messages', async () => {
+  const { recordedSpend } = await import('@/components/chat/chatHelpers');
+  const message = (id: string, runId: string, costCny: number) => ({
+    id, runId, costCny, content: '', createdAt: '', role: 'assistant' as const,
+  });
+  const list = [message('m1','a',0.8), message('m2','a',1), message('m3','b',0.003), message('m4','c',4)];
+  expect(recordedSpend(list, list[1])).toBeNull();
+  expect(recordedSpend(list, list[2])).toEqual({ count: 2, total: 1.003 });
+  expect(recordedSpend(list, message('m1','other',5))).toBeNull();
+});

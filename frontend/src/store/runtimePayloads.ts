@@ -308,6 +308,24 @@ export function parseCostBreakdown(raw: unknown): AgentCostBreakdown {
   };
 }
 
+export function withReconciledCost(message: ReceptionMessage, cost?: AgentCostState): ReceptionMessage {
+  if (!cost?.reconciled || (cost.replyId && cost.replyId !== message.id)) return message;
+  return {
+    ...message, costCny: cost.spentCny, costBreakdown: cost.breakdown, costBasis: cost.costBasis,
+    generationOutcomes: cost.generationOutcomes ?? message.generationOutcomes,
+    budgetCny: cost.budgetCny, hasUnpriced: cost.hasUnpriced,
+  };
+}
+
+export function stopCostFields(data: Record<string, unknown>): Partial<ReceptionMessage> {
+  if (typeof data.cost_cny !== 'number' || !Number.isFinite(data.cost_cny)) return {};
+  return {
+    costCny: data.cost_cny, costBasis: parseCostBasis(data.cost_basis),
+    costBreakdown: parseCostBreakdown(data.cost_breakdown), hasUnpriced: Boolean(data.has_unpriced),
+    generationOutcomes: parseGenerationOutcomes(data.generation_outcomes),
+  };
+}
+
 export function parseCostState(raw: unknown): AgentCostState | null {
   if (!raw || typeof raw !== 'object') return null;
   const r = raw as Record<string, unknown>;

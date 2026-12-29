@@ -20,6 +20,7 @@ from pydantic_ai import BinaryContent, RunContext, ToolReturn
 from sqlalchemy import or_, select
 
 from app.agents.aliases import is_group_node
+from app.agents.audio_evidence import SILENCE_NOTICE, is_digital_silence
 from app.agents.canvas_ops import _as_str_list, execute_canvas_ops_batch
 from app.agents.character_cards import (
     merge_character_cards,
@@ -1020,6 +1021,13 @@ async def inspect(
             nid = deps.aliases.resolve(tok, preferred_ids=deps.selected_node_ids or None)
             if nid:
                 resolved_nids_ordered.append(nid)
+        from app.agents.execution_scope import current_scope
+
+        scope = current_scope(deps)
+        if scope.text_references_only and detail in ("video_audio", "image", "keyframes", "anchors"):
+            return "用户只允许参考文字，请仅检查允许的文字内容。"
+        if scope.excluded.intersection(resolved_nids_ordered):
+            return "检查请求包含本轮已排除的对象，请只检查允许的节点。"
         unique_nids = list(dict.fromkeys(resolved_nids_ordered))
         resolved_by_id: dict[str, CanvasNode] = {}
         if unique_nids:
@@ -1043,7 +1051,11 @@ async def inspect(
             )
             cmts = list((canvas.settings or {}).get("comments") or []) if canvas else []
             filter_ids = {n.id for n in resolved_nodes}
-            matched = [c for c in cmts if (not filter_ids or c.get("node_id") in filter_ids)]
+            matched = [
+                c
+                for c in cmts
+                if c.get("node_id") not in scope.excluded and (not filter_ids or c.get("node_id") in filter_ids)
+            ]
             await emit_step(
                 deps,
                 tool="inspect",
@@ -1422,6 +1434,8 @@ async def inspect(
                 await release_readonly_tx(db)
 
             va_sem = asyncio.Semaphore(6)
+            pause_results: dict[str, tuple[str, list[tuple[float, float]]]] = {}
+            check_pauses = bool(re.search(r"停顿|间隙|间隔|气口|停连|句间|pause", (question or "") + scope.text, re.I))
 
             async def _inspect_single_video_audio(
                 spec: tuple[CanvasNode, str, str, str, dict[str, Any], bool, bool],
@@ -1473,6 +1487,19 @@ async def inspect(
 
                         aud_q = (question or "").strip() or "请审听音质清晰度、说话人音色与逐句台词内容"
                         async with va_sem:
+                            if shared_aud_media and await asyncio.to_thread(
+                                is_digital_silence, shared_aud_media.local_path, shared_aud_media.data
+                            ):
+                                return f"- {al}{ver_tag}「{nd.title}」{c_meta} {aud_track_meta}。{SILENCE_NOTICE}", None
+                            if (
+                                check_pauses
+                                and shared_aud_media
+                                and (source := shared_aud_media.local_path or shared_aud_media.data)
+                            ):
+                                from app.agents.audio_evidence import internal_pauses
+
+                                gaps = await asyncio.to_thread(internal_pauses, source, eff_dur_a)
+                                pause_results[nd.id] = (al + ver_tag, gaps)
                             (aud_cap, _bin_a, _chg_a, _dims_a), aud_asr = await asyncio.gather(
                                 _perceive_single_node(
                                     nd,
@@ -1489,6 +1516,7 @@ async def inspect(
                                     character_cards=eff_cards,
                                     explicit_character_ids=eff_explicit_cids,
                                     include_sauc_asr=False,
+                                    checked_audio=shared_aud_media,
                                 ),
                                 _run_video_audio_asr_extract(
                                     deps=deps,
@@ -1755,6 +1783,10 @@ async def inspect(
                 if bin_img is not None and len(va_binaries) < MAX_FLASH_INLINE_IMAGES:
                     va_binaries.append(bin_img)
 
+            if pause_results:
+                from app.agents.audio_evidence import describe_pauses
+
+                va_lines.append(describe_pauses([pause_results[n.id] for n in resolved_nodes if n.id in pause_results]))
             if all(n.node_type == "audio" for n in resolved_nodes):
                 va_step_summary = f"审听 {len(resolved_nodes)} 个音频节点"
             elif all(n.node_type == "video" for n in resolved_nodes):
@@ -1786,7 +1818,7 @@ async def inspect(
             for nd in resolved_nodes:
                 if is_group_node(nd):
                     for mid in list((nd.config or {}).get("member_node_ids") or []):
-                        if mid and mid not in all_mids:
+                        if mid and mid not in scope.excluded and mid not in all_mids:
                             all_mids.append(mid)
             if all_mids:
                 all_members = list(
@@ -1819,6 +1851,8 @@ async def inspect(
             )
             all_up_src_ids: list[str] = []
             for e in all_up_edges:
+                if e.source_node_id in scope.excluded:
+                    continue
                 upstream_edges_by_target.setdefault(e.target_node_id, []).append(e)
                 if e.source_node_id not in all_up_src_ids:
                     all_up_src_ids.append(e.source_node_id)
@@ -1892,7 +1926,9 @@ async def inspect(
                     except Exception:
                         pass
 
-            all_nb_ids = list({nb_id for s in neighbor_id_sets.values() for nb_id in s} | tl_referenced_ids)
+            all_nb_ids = list(
+                {nb_id for s in neighbor_id_sets.values() for nb_id in s}.union(tl_referenced_ids) - scope.excluded
+            )
             nb_by_id: dict[str, CanvasNode] = dict(resolved_by_id)
             if all_nb_ids:
                 all_nb_rows = list(
@@ -1994,7 +2030,7 @@ async def inspect(
                         pass
 
             anc_nodes_by_id: dict[str, CanvasNode] = dict(resolved_by_id)
-            missing_anc_ids = [i for i in anc_ref_ids_needed if i not in anc_nodes_by_id]
+            missing_anc_ids = [i for i in anc_ref_ids_needed if i not in anc_nodes_by_id and i not in scope.excluded]
             if missing_anc_ids:
                 anc_rows = list(
                     (
@@ -2109,15 +2145,21 @@ async def inspect(
                 if not vers:
                     lines_out.append(f"- {al}「{nd.title}」{c_meta} 暂无历史版本")
                 else:
-                    cur_ver = int(nd.version or 1)
-                    v_lines: list[str] = []
+                    from app.core.media_versions import effective_version
+
+                    cur_ver = effective_version(out, nd.version)
+                    v_lines: list[str] = [] if cur_ver else ["主版信息与历史不一致，请先确认生效版本。"]
                     cand_vers = (
-                        [v for v in vers if isinstance(v, dict) and int(v.get("version") or -1) == int(version)]
+                        [
+                            v
+                            for v in vers
+                            if isinstance(v, dict) and _coerce_version_int(v.get("version")) == int(version)
+                        ]
                         if version is not None
                         else [v for v in vers[-15:] if isinstance(v, dict)]
                     )
                     for v in cand_vers:
-                        v_num = v.get("version")
+                        v_num = _coerce_version_int(v.get("version"))
                         cur_badge = "[当前] " if int(v_num or 0) == cur_ver else ""
                         v_bits: list[str] = []
                         v_text = str(v.get("text") or "").strip()
@@ -2148,6 +2190,13 @@ async def inspect(
                         if v_text:
                             t_cap = safe_lim if version is not None else 240
                             v_bits.append(f"text={v_text[:t_cap]}")
+                            if "汉字" in scope.text:
+                                counts = [
+                                    len(re.findall(r"[\u3400-\u4dbf\u4e00-\u9fff\U00020000-\U0002fa1f]", line))
+                                    for line in v_text.splitlines()
+                                    if line.strip()
+                                ]
+                                v_bits.append(f"逐行汉字数(不含标点)={counts[:30]}")
                         if v_prompt:
                             v_bits.append(f"prompt={v_prompt[:120]}")
                         if v_seed is not None:

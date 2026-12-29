@@ -496,3 +496,184 @@ async def test_approval_uses_launch_budget_not_later_user_preferences(sessions, 
         user = SimpleNamespace(id="actor", preferences={"agent_budget_cny": preference})
         with pytest.raises(ValueError, match="¥1.00.*启动时的预算.*重新发起"):
             await approvals.approve_run_pending_generations(db=db, run=run, current_user=user)
+
+
+@pytest.mark.parametrize("change", ["none", "prompt", "source", "edge"])
+async def test_dispatch_uses_only_the_reviewed_body_and_references(sessions, change):
+    from app.orchestration.generation_contract import bind_generation_inputs
+
+    run, [task] = await seed(sessions)
+    async with sessions() as db:
+        src = CanvasNode(
+            canvas_id=run.canvas_id,
+            node_type="image",
+            status="done",
+            output={"url": "example.png", "active_version": 1},
+        )
+        db.add(src)
+        await db.flush()
+        edge = CanvasEdge(
+            canvas_id=run.canvas_id,
+            source_node_id=src.id,
+            target_node_id=task.target_node_id,
+            edge_meta={"slot": "first_frame"},
+        )
+        db.add(edge)
+        item = await db.get(TaskItem, task.id)
+        await bind_generation_inputs(db, run.canvas_id, [item], set())
+        await db.commit()
+        assert await approvals.approve_run_pending_generations(db=db, run=run) == [task.id]
+        if change == "source":
+            src.output = {**src.output, "active_version": 2}
+        if change == "edge":
+            edge.edge_meta = {"slot": "last_frame"}
+        if change == "prompt":
+            nd = await db.get(CanvasNode, task.target_node_id)
+            nd.config = {**nd.config, "prompt": "changed"}
+        await db.commit()
+    if change == "none":
+        with pytest.raises(SentToProvider):
+            await execute(task)
+        worker.execute_node_directly.assert_awaited_once()
+    else:
+        result = await execute(task)
+        worker.execute_node_directly.assert_not_awaited()
+        assert result["status"] == "failed"
+
+
+async def test_approval_can_skip_only_the_outdated_source(sessions):
+    from app.orchestration.generation_contract import bind_generation_inputs
+
+    run, [a, b] = await seed(sessions, count=2)
+    async with sessions() as db:
+        items = [await db.get(TaskItem, t.id) for t in (a, b)]
+        await bind_generation_inputs(db, run.canvas_id, items, set())
+        nd = await db.get(CanvasNode, a.target_node_id)
+        nd.output = {"active_version": 2}
+        await db.commit()
+        assert await approvals.approve_run_pending_generations(
+            db=db, run=run, approved_task_ids=[b.id], skipped_task_ids=[a.id]
+        ) == [b.id]
+        assert items[0].status == "cancelled" and items[1].status == "ready"
+        assert "dispatch_key" not in items[0].result_payload
+
+
+async def test_stop_steer_after_approval_blocks_new_vendor_submission(sessions):
+    run, [task] = await seed(sessions)
+    async with sessions() as db:
+        assert await approvals.approve_run_pending_generations(db=db, run=run) == [task.id]
+        parent = await db.get(AgentRun, run.id)
+        parent.state = {**parent.state, "queued_steers": [{"content": "停，不要再生成。"}]}
+        await db.commit()
+    await execute(task)
+    worker.execute_node_directly.assert_not_awaited()
+    async with sessions() as db:
+        assert (await db.get(TaskItem, task.id)).status == "cancelled"
+
+
+async def test_excluded_provenance_is_not_an_input_but_reusing_it_is_blocked(sessions):
+    from app.orchestration.generation_contract import bind_generation_inputs
+
+    run, [task] = await seed(sessions)
+    async with sessions() as db:
+        src = CanvasNode(canvas_id=run.canvas_id, node_type="image", status="done")
+        db.add(src)
+        await db.flush()
+        edge = CanvasEdge(
+            canvas_id=run.canvas_id,
+            source_node_id=src.id,
+            target_node_id=task.target_node_id,
+            edge_meta={"relation": "derived"},
+        )
+        db.add(edge)
+        item = await db.get(TaskItem, task.id)
+        await bind_generation_inputs(db, run.canvas_id, [item], {src.id})
+        assert item.result_payload["generation_inputs"]["inputs"] == []
+        edge.edge_meta = {"slot": "first_frame"}
+        with pytest.raises(ValueError, match="排除项"):
+            await bind_generation_inputs(db, run.canvas_id, [item], {src.id})
+
+
+async def test_reviewed_input_order_and_upstream_prompt_context_must_stay_stable(sessions):
+    from datetime import UTC, datetime, timedelta
+
+    from app.orchestration.generation_contract import bind_generation_inputs, verify_generation_inputs
+
+    run, [task] = await seed(sessions)
+    async with sessions() as db:
+        a, b = [
+            CanvasNode(canvas_id=run.canvas_id, node_type="text", title=t, status="done", summary=t) for t in ("a", "b")
+        ]
+        db.add_all([a, b])
+        await db.flush()
+        now = datetime.now(UTC)
+        edges = [
+            CanvasEdge(
+                canvas_id=run.canvas_id,
+                source_node_id=n.id,
+                target_node_id=task.target_node_id,
+                created_at=now + timedelta(seconds=i),
+            )
+            for i, n in enumerate([a, b])
+        ]
+        db.add_all(edges)
+        item = await db.get(TaskItem, task.id)
+        await bind_generation_inputs(db, run.canvas_id, [item], set())
+        await db.commit()
+        a.position_x = 1
+        await db.commit()
+        await verify_generation_inputs(db, run.canvas_id, [item])
+        edges[0].created_at = now + timedelta(seconds=3)
+        await db.commit()
+        with pytest.raises(ValueError, match="引用版本"):
+            await verify_generation_inputs(db, run.canvas_id, [item])
+        edges[0].created_at = now
+        a.summary = "替换文本"
+        await db.commit()
+        with pytest.raises(ValueError, match="引用版本"):
+            await verify_generation_inputs(db, run.canvas_id, [item])
+
+
+@pytest.mark.parametrize("steer", ["先别生成。", "暂时不要生成任何媒体", "只讨论，不要写画布。"])
+async def test_late_hold_does_not_become_a_new_submission(sessions, steer):
+    run, [task] = await seed(sessions)
+    async with sessions() as db:
+        assert await approvals.approve_run_pending_generations(db=db, run=run) == [task.id]
+        parent = await db.get(AgentRun, run.id)
+        parent.state = {**parent.state, "queued_steers": [{"content": steer}]}
+        await db.commit()
+    await execute(task)
+    worker.execute_node_directly.assert_not_awaited()
+
+
+async def test_implicit_references_and_style_follow_reviewed_context_only(sessions):
+    from app.orchestration.generation_contract import bind_generation_inputs, verify_generation_inputs
+
+    run, [task] = await seed(sessions)
+    async with sessions() as db:
+        canvas = await db.get(Canvas, run.canvas_id)
+        target = await db.get(CanvasNode, task.target_node_id)
+        item = await db.get(TaskItem, task.id)
+        target.config = {**target.config, "prompt": "主角 @晨星 望向海面"}
+        source = CanvasNode(canvas_id=canvas.id, node_type="image", output={"url": "before.png"}, status="done")
+        db.add(source)
+        await db.flush()
+        card = {"id": "hero", "name": "晨星", "source_node_ids": [source.id]}
+        canvas.settings = {"character_cards": [card], "production_bible": {"visual_style": "水墨"}}
+        with pytest.raises(ValueError, match="只参考文字"):
+            await bind_generation_inputs(db, canvas.id, [item], set(), text_only=True)
+        with pytest.raises(ValueError, match="排除"):
+            await bind_generation_inputs(db, canvas.id, [item], {source.id})
+        await bind_generation_inputs(db, canvas.id, [item], set())
+        canvas.settings = {**canvas.settings, "comments": [{"body": "备注"}]}
+        await db.commit()
+        await verify_generation_inputs(db, canvas.id, [item])
+        source.output = {"url": "after.png"}
+        await db.commit()
+        with pytest.raises(ValueError, match="引用版本"):
+            await verify_generation_inputs(db, canvas.id, [item])
+        source.output = {"url": "before.png"}
+        canvas.settings = {**canvas.settings, "production_bible": {"visual_style": "油画"}}
+        await db.commit()
+        with pytest.raises(ValueError, match="引用版本"):
+            await verify_generation_inputs(db, canvas.id, [item])

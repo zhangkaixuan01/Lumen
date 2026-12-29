@@ -3336,3 +3336,75 @@ async def test_round2_p3_1_inspect_historical_plain_video_version_anchors_and_ti
             assert "成片时间轴坐标（r5" in anc_live
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("by_id", [False, True])
+async def test_frame_request_matches_pixels_and_leaves_source_unchanged(tmp_path: Path, by_id: bool) -> None:
+    from io import BytesIO
+
+    from PIL import Image
+
+    from app.agents.execution_scope import bind_scope
+
+    engine, factory = await _make_db(tmp_path, "exact.db")
+    storage = _make_local_storage(tmp_path)
+    try:
+        clip = _synth_mp4_with_scene_cut(tmp_path / "two.mp4", duration_sec=4.0)
+        stored = await storage.put_bytes(clip, object_key="canvas/frames/clip.mp4", content_type="video/mp4")
+        async with factory() as db:
+            user = User(id="viewer", username="frameviewer", nickname="审片", password_hash="x")
+            canvas = Canvas(id="frames", user_id=user.id, title="封面", settings={})
+            out = {
+                "url": stored.public_url,
+                "object_key": stored.object_key,
+                "active_version": 1,
+                "duration": 4,
+                "mime_type": "video/mp4",
+                "versions": [{"version": 1, "url": stored.public_url}],
+            }
+            if by_id:
+                out.pop("active_version")
+                out["active_version_id"] = "original"
+                out["versions"][0]["id"] = "original"
+            src = CanvasNode(
+                id="source",
+                canvas_id="frames",
+                node_type="video",
+                title="短版",
+                status="done",
+                version=3,
+                config={},
+                output=dict(out),
+            )
+            db.add_all([user, canvas, src])
+            await db.commit()
+            deps = AgentDeps(
+                db=db,
+                models=ModelRegistry(Settings()),
+                storage=storage,
+                canvas_id="frames",
+                requester_user_id=user.id,
+                selected_node_ids=[src.id],
+                latest_user_text="短版v1，在1.50秒取一帧做封面，只要一张，不要改母本。",
+            )
+            deps.execution_scope = (deps.latest_user_text, bind_scope(deps.latest_user_text, [src], [src.id]))
+            alias = deps.aliases.register_node(src)
+            frame = {"op": "extract_video_frame", "target": alias, "ref": "cover"}
+            for invalid in ({"which": "last"}, {"timestamp_sec": 2.5}, {"time": 1.5}):
+                error = await execute_canvas_ops_batch(deps=deps, ops=[{**frame, **invalid}])
+                assert not error["ok"], error
+            request = {**frame, "timestamp_sec": 1.5, "exact": False}
+            result = await execute_canvas_ops_batch(deps=deps, ops=[request])
+            assert result["ok"], result
+            cover = await db.get(CanvasNode, deps.aliases.resolve("cover"))
+            assert cover.output["origin_version"] == 1 and cover.output["origin_node_id"] == "source"
+            assert cover.output["frame_request"] == {"which": "timestamp", "timestamp_sec": 1.5, "exact": True}
+            with Image.open(BytesIO(await storage.get_bytes(cover.output["object_key"]))) as image:
+                r, _, b = image.convert("RGB").getpixel((20, 20))
+                assert r > b + 120
+            assert not (await execute_canvas_ops_batch(deps=deps, ops=[request]))["ok"]
+            await db.refresh(src)
+            assert src.output == out and src.version == 3
+    finally:
+        await engine.dispose()

@@ -200,6 +200,21 @@ export function formatCostCny(cny: number): string {
   return cny.toFixed(4).replace(/(\.\d{2}\d*?)0+$/, '$1');
 }
 
+export function recordedSpend(messages: ReceptionMessage[], current: ReceptionMessage) {
+  // A steering reply, stop receipt and reconciled cost may describe the same run.
+  const latest = new Map<string, number>();
+  for (const msg of messages) {
+    if (msg.role !== 'user' && msg.runId && typeof msg.costCny === 'number' && Number.isFinite(msg.costCny)) {
+      latest.set(msg.runId, msg.costCny);
+    }
+    if (msg.id === current.id) {
+      if (!msg.runId || msg.runId !== current.runId || latest.size < 2) return null;
+      return { count: latest.size, total: [...latest.values()].reduce((a, b) => a + b, 0) };
+    }
+  }
+  return null;
+}
+
 export function generationOutcomeParts(counts?: GenerationOutcomes): string[] {
   if (!counts) return [];
   const parts = [];

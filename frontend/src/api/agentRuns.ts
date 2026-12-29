@@ -356,6 +356,11 @@ export async function stopReceptionRunApi(
   landing_count?: number;
   landing_titles?: string[];
   stop_content?: string;
+  cost_cny?: number;
+  cost_basis?: string;
+  has_unpriced?: boolean;
+  cost_breakdown?: unknown;
+  generation_outcomes?: unknown;
   selected_node_ids?: string[];
   changeset_summary?: AgentChangesetSummary;
 }> {
@@ -379,6 +384,7 @@ export async function stopReceptionRunApi(
 }
 
 export interface ReviewedApprovalTask {
+  model_spec?: string;
   depends_on?: string[];
   target_node_id: string | null;
   estimated_cny: number;

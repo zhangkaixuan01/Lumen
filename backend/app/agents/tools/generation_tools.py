@@ -29,7 +29,14 @@ from app.agents.character_cards import (
     merge_character_cards,
 )
 from app.agents.deps import AgentDeps, normalize_generation_mode
-from app.agents.generation_targets import BUSY_TARGET_STATUSES, generation_snapshot, lock_generation_targets
+from app.agents.generation_targets import (
+    BUSY_TARGET_STATUSES,
+    check_requested_outputs,
+    generation_graph,
+    generation_snapshot,
+    lock_generation_targets,
+    prepare_generation_receipts,
+)
 from app.agents.model_hints import (
     _NEGATED_SPOKEN_DIALOGUE_RE,
     _PURE_MUSIC_SFX_NODE_KEYWORDS,
@@ -958,41 +965,35 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
         if not resolved_items:
             return "无法派发生成：" + "；".join(errors or ["参数列表为空"]) + overflow_notice
 
+        from app.agents.execution_scope import current_scope
+
+        scope = current_scope(deps)
+        if scope.read_only or scope.frame_only:
+            return "无法派发生成：本次仅允许读取或取帧，不得改写参数或生成。"
+        if scope.clarify:
+            return scope.clarify
+        if (scope.excluded | scope.references).intersection(seen_target_ids):
+            return "无法派发生成：目标已排除或仅供参考，请核对目标。"
+        if scope.preserve_source and any(
+            (n.output or {}).get("url") and (not scope.focused or n.id in scope.focused) for _, n in resolved_items
+        ):
+            return "用户要求保留原件，请新建派生稿，不要在原节点覆盖生成。"
+        from app.agents.visual_overrides import resolve_visual_overrides
+
+        resolved_items = [
+            (resolve_visual_overrides(scope.text, raw, visual=True) if n.node_type in ("image", "video") else raw, n)
+            for raw, n in resolved_items
+        ]
         validated_targets = {nd.id: generation_snapshot(nd) for _, nd in resolved_items}
-        upstream_by_target: dict[str, set[str]] = {}
-        edge_slots_by_target: dict[str, list[tuple[str, str]]] = {}
-        cvs_edges_all = list((await db.scalars(select(CanvasEdge).where(CanvasEdge.canvas_id == deps.canvas_id))).all())
-        for ce in cvs_edges_all:
-            if _is_derived_provenance_edge(ce):
-                continue
-            upstream_by_target.setdefault(ce.target_node_id, set()).add(ce.source_node_id)
-            ce_meta = ce.edge_meta if isinstance(getattr(ce, "edge_meta", None), dict) else {}
-            ce_slot = str(ce_meta.get("slot") or "").strip().lower()
-            edge_slots_by_target.setdefault(ce.target_node_id, []).append((ce.source_node_id, ce_slot))
-
-        all_upstream_ids = {src_id for _, nd in resolved_items for src_id in upstream_by_target.get(nd.id, set())}
-        for raw, _ in resolved_items:
-            for dep_tok in _as_str_list(raw.get("depends_on")):
-                dep_nid_u = deps.aliases.resolve(dep_tok, preferred_ids=pref_ids)
-                if dep_nid_u:
-                    all_upstream_ids.add(dep_nid_u)
-        upstream_node_types: dict[str, str] = {}
-        upstream_nodes_by_id: dict[str, CanvasNode] = dict(nodes_by_id)
-        if all_upstream_ids:
-            up_rows = list(
-                (
-                    await db.scalars(
-                        select(CanvasNode).where(
-                            CanvasNode.canvas_id == deps.canvas_id,
-                            CanvasNode.id.in_(list(all_upstream_ids)),
-                        )
-                    )
-                ).all()
-            )
-            for ur in up_rows:
-                upstream_node_types[ur.id] = ur.node_type
-                upstream_nodes_by_id[ur.id] = ur
-
+        try:
+            graph = await generation_graph(deps, scope, resolved_items, nodes_by_id)
+        except ValueError as exc:
+            return f"无法派发生成：{exc}"
+        upstream_by_target = graph.upstream
+        edge_slots_by_target = graph.slots
+        upstream_nodes_by_id = graph.nodes
+        upstream_node_types = graph.node_types
+        cvs_edges_all = graph.edges
         # Reuse the graph already loaded for model selection. These are
         # quote-only inputs and must never be saved as generation parameters.
         video_quotes = reference_video_context(
@@ -1305,6 +1306,11 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
         cleared_voice = False
 
         eff_gen_mode = normalize_generation_mode(getattr(deps, "generation_mode", "smart"))
+        if scope.no_generation:
+            eff_gen_mode = "manual"
+        if eff_gen_mode != "manual":
+            if issue := await check_requested_outputs(deps, scope, resolved_items, graph.planned, graph.nodes):
+                return "无法派发生成：" + issue
         if eff_gen_mode == "manual":
             updated_nodes: list[CanvasNode] = []
             manual_changesets: list[dict[str, Any]] = []
@@ -1690,7 +1696,7 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                 idx_e for idx_e, est_v in enumerate(per_item_est) if requires_high_cost_approval(est_v)
             }
             has_high_cost_guard = bool(high_cost_indices)
-            needs_approval = (eff_gen_mode != "auto") or has_high_cost_guard or cleared_voice
+            needs_approval = (eff_gen_mode != "auto") or scope.approval_required or has_high_cost_guard or cleared_voice
 
             async def _abort_missing_keys(missing_msgs: list[str]) -> str:
                 await emit_step(
@@ -2740,6 +2746,9 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                             task.depends_on = [d for d in task.depends_on if d not in done_act_ids]
                             flag_modified(task, "depends_on")
 
+            await prepare_generation_receipts(
+                deps, scope, graph, created_tasks, auto_created_edges, needs_approval=needs_approval
+            )
             root_tasks = [t for t in created_tasks if not t.depends_on]
             if not needs_approval:
                 for rt in root_tasks:

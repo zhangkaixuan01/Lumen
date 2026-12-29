@@ -70,6 +70,7 @@ import { LAYERS } from '@/lib/layers';
 import {
   resolveEffectiveGenerationMode
 } from '@/lib/generationModeSync';
+import { composerFactsKey } from '@/lib/mediaFacts';
 import {
   findNonOverlappingPosition,
   resolveViewportFlowCenter,
@@ -137,7 +138,7 @@ export function MainChatDrawer({
   const threads = useCanvasStore((s) => s.threads);
   const addNode = useCanvasStore((s) => s.addNode);
 
-  // Split nodePillSig (id/modality/title/thumb/url/color/lastVerTs ONLY — NO prompt/output.text)
+  // Split nodePillSig (id/modality/title/thumb/url/color/lastVerTs/active version — NO prompt/output.text)
   // gated on graphMetaVersion so 60–120Hz drags NEVER run this loop.
   const pillCacheRef = useRef<{ ver: number; key: string }>({ ver: -1, key: '' });
   const nodePillAndDupKey = useCanvasStore(
@@ -163,7 +164,7 @@ export function MainChatDrawer({
             versions && versions.length > 0
               ? (versions[versions.length - 1]?.created_at ?? '')
               : '';
-          sig += `M:${n.id}:${n.data.modality}:${title}:${thumb}:${url}:${lastVerTs}|`;
+          sig += `M:${n.id}:${n.data.modality}:${title}:${thumb}:${url}:${lastVerTs}:${composerFactsKey(n)}|`;
         } else if (n.type === 'groupNode') {
           const title = n.data.title;
           if (title) {

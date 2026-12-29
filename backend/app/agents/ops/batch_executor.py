@@ -9,6 +9,7 @@ from typing import Any
 from sqlalchemy import select
 
 from app.agents.deps import AgentDeps
+from app.agents.execution_scope import current_scope, verify_text_edit
 from app.agents.ops.audio_edits import dispatch_audio_clip
 from app.agents.ops.batch_context import BatchContext
 from app.agents.ops.batch_rules import _NODE_HEADER_CLEARANCE_H as _NODE_HEADER_CLEARANCE_H
@@ -65,6 +66,7 @@ from app.agents.ops.timeline_rules import _vspec_to_media_ref_info as _vspec_to_
 from app.agents.ops.versions import dispatch_lock, dispatch_pin, dispatch_set_active_version, dispatch_split_version
 from app.agents.ops.video_edits import dispatch_extend_video, dispatch_extract_video_frame, dispatch_video_clip
 from app.agents.tool_lease import STALE_TURN, current_turn, lock_turn
+from app.agents.visual_overrides import resolve_visual_overrides
 from app.core.canvas_values import _as_str_list
 from app.core.database import release_readonly_tx
 from app.core.events import CanvasEvent
@@ -124,6 +126,9 @@ async def execute_canvas_ops_batch(
         return {"ok": False, "error": STALE_TURN}
 
     raw_ops_all = list(ops or [])
+    scope = current_scope(deps)
+    if problem := scope.mutation_error(raw_ops_all):
+        return {"ok": False, "error": problem}
     executable_ops = raw_ops_all[:MAX_CANVAS_OPS_PER_BATCH]
     overflow_ops = raw_ops_all[MAX_CANVAS_OPS_PER_BATCH:]
 
@@ -263,6 +268,16 @@ async def execute_canvas_ops_batch(
             staged_media=staged_media,
         )
         batch.plan_references(executable_ops)
+        for item in executable_ops:
+            if not isinstance(item, dict):
+                continue
+            for key in ("target", "targets", "source", "video_targets", "audio_targets"):
+                for token in _as_str_list(item.get(key)):
+                    target = batch.resolve_node(token)
+                    if target is not None:
+                        scope.verify_current(target)
+                        if key == "target" and str(item.get("op") or item.get("type")).strip().lower() == "update_node":
+                            verify_text_edit(scope, target, item)
         for idx, raw_op in enumerate(executable_ops):
             if not isinstance(raw_op, dict):
                 batch.results_lines.append(f"#{idx + 1} 失败: 操作必须是对象")
@@ -270,8 +285,15 @@ async def execute_canvas_ops_batch(
             op_name = str(raw_op.get("op") or raw_op.get("type") or "").strip().lower()
 
             if op_name == "create_node":
+                raw_op = resolve_visual_overrides(
+                    scope.text, raw_op, visual=raw_op.get("node_type") in ("video", "image")
+                )
                 await dispatch_create_node(batch, idx, raw_op)
             elif op_name == "update_node":
+                target = batch.resolve_node(str(raw_op.get("target") or ""))
+                raw_op = resolve_visual_overrides(
+                    scope.text, raw_op, visual=bool(target and target.node_type in ("video", "image"))
+                )
                 await dispatch_update_node(batch, idx, raw_op)
             elif op_name == "duplicate_node":
                 dispatch_duplicate_node(batch, idx, raw_op)
@@ -400,6 +422,17 @@ async def execute_canvas_ops_batch(
             except Exception:
                 refreshed_cards = None
 
+        protected = scope.excluded | scope.references
+        if protected:
+            # A reference may feed another node, but its own inputs are read-only.
+            changed_edges = [
+                *batch.upserted_edges.values(),
+                *(edge_by_id[eid] for eid in batch.removed_edge_ids if eid in edge_by_id),
+            ]
+            if any(edge.target_node_id in protected for edge in changed_edges):
+                raise ValueError("不能修改只读参考或排除对象的输入连线。")
+        if protected.intersection(batch.upserted_nodes.keys() | batch.removed_node_ids):
+            raise ValueError("本批改变了仅供参考或被排除的对象，请只提交已授权的修改。")
         canvas.updated_at = datetime.now(UTC)
         pending = (
             reserve_sync(db, deps.canvas_id)
@@ -412,7 +445,11 @@ async def execute_canvas_ops_batch(
             )
             else None
         )
+        new_versions = {nid: scope.identity(nd) for nid, nd in batch.upserted_nodes.items() if nid in scope.versions}
         await db.commit()
+        scope.versions.update(new_versions)
+        if scope.frame_only:
+            scope.frames_created += len(batch.created_node_ids)
     except asyncio.CancelledError:
         deps.aliases.restore(alias_snap)
 

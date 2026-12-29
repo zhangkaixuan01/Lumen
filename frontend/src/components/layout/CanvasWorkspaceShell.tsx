@@ -743,6 +743,35 @@ function CollapsedTopNavBar() {
 }
 
 export function CanvasWorkspaceShell() {
+  // A deep link can mount before its first bootstrap. At that point the
+  // default edit grant and empty thread cannot own edits or restore drafts.
+  const ready = useCanvasStore((s) => Boolean(s.activeCanvasId));
+  const opening = useCanvasStore((s) => Boolean(s.openingCanvasId));
+  const copy = useCopy();
+  if (ready) return <CanvasEditor />;
+
+  return (
+    <main className="flex h-dvh flex-col items-center justify-center gap-4 bg-canvas text-sm text-fg">
+      <p role="status" aria-busy={opening}>
+        {opening
+          ? copy('正在加载画布…', '正在載入畫布…', 'Loading canvas…')
+          : copy('画布未能加载', '畫布未能載入', 'Could not load the canvas')}
+      </p>
+      <div className="flex gap-2">
+        {!opening && (
+          <Button variant="primary" onClick={() => window.location.reload()}>
+            {copy('重新加载', '重新載入', 'Reload')}
+          </Button>
+        )}
+        <Button onClick={() => useCanvasStore.getState().enterWorkspace()}>
+          {copy('返回工作空间', '返回工作空間', 'Back to workspace')}
+        </Button>
+      </div>
+    </main>
+  );
+}
+
+function CanvasEditor() {
   const copy = useCopy();
   const [visibleHeight, setVisibleHeight] = useState(() => window.visualViewport?.height ?? window.innerHeight);
   useEffect(() => {

@@ -29,7 +29,7 @@ from app.agents.ops.spatial import (
     get_node_dimensions,
 )
 from app.core.canvas_values import _as_str_list
-from app.core.media_versions import append_edit
+from app.core.media_versions import append_edit, effective_version
 from app.core.model_catalog import normalize_node_model_spec
 from app.core.user_credentials import assert_registry_can_generate
 from app.models.asset import Asset
@@ -407,6 +407,18 @@ def dispatch_extract_video_frame(batch: BatchContext, idx: int, raw_op: dict[str
         batch.results_lines.append(f"#{idx + 1} extract_video_frame 失败: 目标视频节点不存在")
         return
 
+    live = target.output or {}
+    identity = (
+        target.id,
+        effective_version(live, target.version),
+        live.get("active_version_id"),
+        str(live.get("url") or "").strip(),
+        str(live.get("object_key") or "").strip() or None,
+    )
+    if s_res.get("source_identity") and s_res["source_identity"] != identity:
+        batch.unused_stage_b_keys.extend(s_res.get("uploaded_keys") or [])
+        batch.results_lines.append(f"#{idx + 1} 取帧拒绝: 源视频或生效版本已变化，请重新核对。")
+        return
     stored_f = s_res["stored"]
     fw, fh = int(s_res["width"]), int(s_res["height"])
     fmime = str(s_res["mime_type"])
@@ -418,7 +430,11 @@ def dispatch_extract_video_frame(batch: BatchContext, idx: int, raw_op: dict[str
     which_label = (
         "首帧"
         if which_f == "first"
-        else (f"{ts_f:.1f}s帧" if (which_f == "timestamp" and ts_f is not None) else "尾帧")
+        else (
+            f"{ts_f:.3f}s{'精确' if s_res.get('exact') else '附近'}帧"
+            if (which_f == "timestamp" and ts_f is not None)
+            else "尾帧"
+        )
     )
     frame_title = str(raw_op.get("title") or "").strip()[:200] or f"{target.title} · {which_label}"
     frame_ratio = _infer_ratio_bucket(fw, fh)
@@ -466,6 +482,10 @@ def dispatch_extract_video_frame(batch: BatchContext, idx: int, raw_op: dict[str
         "width": fw,
         "height": fh,
         "ratio": frame_ratio,
+        "origin_node_id": target.id,
+        "origin_version": identity[1],
+        "operation": "extract_video_frame",
+        "frame_request": {"which": which_f, "timestamp_sec": ts_f, "exact": bool(s_res.get("exact"))},
     }
     frame_cfg: dict[str, Any] = {
         "prompt": frame_title,

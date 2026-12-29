@@ -68,6 +68,11 @@ async def save_memory(
 category: style/character/workflow/constraint/general；冲突时传 replaces=<旧ID> 替换。"""
     deps = ctx.deps
     tc_id = getattr(ctx, "tool_call_id", None)
+    from app.agents.execution_scope import current_scope
+
+    instruction = current_scope(deps)
+    if instruction.read_only or instruction.temporary or instruction.frame_only or instruction.clarify:
+        return instruction.clarify or "本次限定只读、取帧或临时要求，不写入长期记忆。"
     probe_block = check_mid_turn_probe_write_block(deps)
     if probe_block:
         return probe_block
@@ -203,6 +208,11 @@ async def revert_run(ctx: RunContext[AgentDeps], run_id: str | None = None) -> s
     """当用户说「撤销刚才的操作」时，撤销本会话上一个已完成 Run 的画布变更（自动跳过之后被用户手改过的节点）。"""
     deps = ctx.deps
     tc_id = getattr(ctx, "tool_call_id", None)
+    from app.agents.execution_scope import current_scope
+
+    scope = current_scope(deps)
+    if scope.read_only or scope.clarify or scope.frame_only:
+        return scope.clarify or "用户限定只读或取帧，不撤销画布或记忆。"
     probe_block = check_mid_turn_probe_write_block(deps)
     if probe_block:
         return probe_block

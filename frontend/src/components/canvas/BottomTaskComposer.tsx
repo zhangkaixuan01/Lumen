@@ -117,6 +117,7 @@ import {
 } from '@/config/models';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
+import { composerFactsKey } from '@/lib/mediaFacts';
 import { resolveEffectiveGenerationMode } from '@/lib/generationModeSync';
 import { LAYERS } from '@/lib/layers';
 import { validateMediaUploadFile } from '@/lib/mediaTools';
@@ -641,7 +642,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
           const thumb = n.data.output?.thumbnail_url || '';
           const url = n.data.output?.url || '';
           const txt = String(n.data.output?.text || n.data.prompt || '');
-          sig += `M:${n.id}:${n.selected ? 1 : 0}:${n.data.modality}:${n.data.title}:${thumb}:${url}:${txt.length}:${txt.slice(0, 120)}|`;
+          sig += `M:${n.id}:${n.selected ? 1 : 0}:${n.data.modality}:${n.data.title}:${thumb}:${url}:${txt.length}:${txt.slice(0, 120)}:${composerFactsKey(n)}|`;
         } else if (n.type === 'groupNode') {
           const members = (n.data.memberNodeIds ?? []).join(',');
           sig += `G:${n.id}:${n.selected ? 1 : 0}:${n.data.title}:${n.data.color ?? 'slate'}:${members}|`;

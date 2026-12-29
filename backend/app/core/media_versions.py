@@ -28,6 +28,7 @@ VERSIONED_MEDIA_OUTPUT_KEYS = (
     "has_audio",
     "purpose",
     "operation",
+    "frame_request",
     "origin_version",
     "origin_node_id",
     "size_bytes",
@@ -168,3 +169,21 @@ def video_resolution_label(width: int | None, height: int | None) -> str | None:
     if short >= 420:
         return "480p"
     return f"{short}p"
+
+
+def effective_version(output: dict[str, Any], row_number: int | None) -> int | None:
+    """Resolve historical selection by stable id, then number. Never guess through conflicting pointers."""
+    rows = [entry for entry in (output.get("versions") or ()) if isinstance(entry, dict)]
+    active = _safe_int(output.get("active_version"), 0)
+    version_id = output.get("active_version_id")
+    if not rows:
+        return active or row_number or 1
+    if version_id:
+        linked = [_safe_int(v.get("version"), 0) for v in rows if v.get("id") == version_id]
+        if len(linked) != 1 or not linked[0] or (active and active != linked[0]):
+            return None
+        active = linked[0]
+    number = active or row_number or 1
+    if sum(_safe_int(v.get("version"), 0) == number for v in rows) != 1:
+        return None
+    return number

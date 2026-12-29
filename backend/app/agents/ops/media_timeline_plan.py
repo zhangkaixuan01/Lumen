@@ -491,6 +491,26 @@ async def plan_rough_cut(plan: MediaPlan, idx: int, raw_op: dict[str, Any], op_n
             rc_resolver_snapshot[title_k] = rc_resolver_snapshot[nids_t[0]]
 
     prelim_spec_v1 = prelim_spec.model_copy(update={"revision": 1}, deep=True)
+    from app.agents.execution_scope import current_scope
+
+    if current_scope(plan.deps).draft_only or not _coerce_timeline_bool(raw_op.get("render"), default=True):
+        # The validated simulation already contains the complete editable timeline.
+        # Do not allocate a render job or promise a video in the current batch.
+        ids = {m.node_id for m in collect_timeline_media_refs(prelim_spec_v1) if m.node_id}
+        if sub_spec:
+            ids.add(sub_spec["id"])
+        if any(str(n).startswith("virt_") for n in ids):
+            plan.results[idx] = {"ok": False, "error": "请先保存本批上游素材，再单独创建工程草稿。"}
+            return
+        plan.results[idx] = {
+            "ok": True,
+            "draft_spec": prelim_spec_v1,
+            "source_ids": sorted(ids),
+            "clip_ids": list(dict.fromkeys(c["id"] for c in clip_specs[:24])),
+            "ratio": cut_ratio_req or "16:9",
+            "resolution": cut_res,
+        }
+        return
     eff_rc_b_ref = ref or f"__rc_{idx}"
     plan.jobs[idx] = {
         "op": "export_rough_cut",
@@ -660,6 +680,15 @@ async def plan_timeline(plan: MediaPlan, idx: int, raw_op: dict[str, Any], op_na
             )
     except ValueError as exc:
         plan.results[idx] = {"ok": False, "error": str(exc)}
+        return
+
+    from app.agents.execution_scope import current_scope
+    from app.agents.ops.timeline_scope import verify_timeline_scope
+
+    try:
+        verify_timeline_scope(current_scope(deps), tspec_tl["id"], base_tl_spec, stage_a_tl_res.spec)
+    except ValueError as exc:
+        plan.results[idx] = {"ok": False, "refused": True, "error": str(exc)}
         return
 
     # Collect referenced canvas nodes & builtin SFX for validation and pre-authorization

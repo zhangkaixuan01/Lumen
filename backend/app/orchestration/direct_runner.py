@@ -700,6 +700,16 @@ async def execute_node_directly(
         if task_id:
             async with AsyncSession(bind=db.bind) as check_db:
                 landing = await _check_agent_task(check_db, task_id=task_id, node_id=node_id, run_id=run_id)
+                if not landing and not resume_provider_task_id:
+                    from app.orchestration.generation_contract import verify_agent_submission
+
+                    await verify_agent_submission(
+                        check_db,
+                        task_id,
+                        node_id,
+                        canvas_id,
+                        prepared if prepared is not None else direct_jobs.config_key(initial_config),
+                    )
             if landing and not allow_graceful_resume:
                 raise ExecutionCancelledError("任务在发起模型请求前已停止")
         if direct_job_id and (prepared or resume_provider_task_id):
@@ -724,7 +734,7 @@ async def execute_node_directly(
             except Exception:
                 pass
         if is_gl:
-            eff_msg = "已停止后续，等待当前已扣费生成落盘…"
+            eff_msg = "已停止后续步骤，正在等待已发起的请求返回结果…"
         await _safe_publish(
             canvas_id,
             CanvasEvent(
@@ -944,6 +954,10 @@ async def execute_node_directly(
             await direct_jobs.check_inputs(db, direct_job_id, node_id)
         elif direct_job_id:
             prepared = await direct_jobs.prepare(db, direct_job_id, node_id, new_cfg)
+        if task_id and not resume_provider_task_id:
+            if direct_jobs.config_key(node.config or {}) != direct_jobs.config_key(initial_config):
+                raise ValueError("准备生成期间参数已变更，请重新确认。")
+            prepared = direct_jobs.config_key(new_cfg)
         if task_id:
             await _check_agent_task(db, task_id=task_id, node_id=node_id, run_id=run_id)
         if lease.lost.is_set():

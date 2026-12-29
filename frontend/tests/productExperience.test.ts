@@ -315,6 +315,7 @@ it('renders exactly one confirmed stop receipt with only live targets and the gu
   recordStopReceipt('a', 'r', { status: 'completed' });
   expect(useRuntimeStore.getState().messagesByThread.a ?? []).toHaveLength(0);
   const receipt = { status: 'cancelled', stop_content: '保留 2 项已写入的改动',
+    cost_cny: 0.003054, cost_basis: 'pending', generation_outcomes: { completed: 1, cancelled: 2 },
     changeset_summary: { created: 2, updated: 0, deleted: 0, connected: 0, grouped: 0, layout: 0, generated: 0, total: 2 }, selected_node_ids: ['blue','deleted'] };
   recordStopReceipt('a', 'r', receipt);
   recordStopReceipt('a', 'r', receipt);
@@ -322,6 +323,12 @@ it('renders exactly one confirmed stop receipt with only live targets and the gu
   expect(messages).toHaveLength(1);
   const { onFocusNode, onRevertRun } = messageCard(messages[0], new Map([['blue', useCanvasStore.getState().nodes[0]]]));
   act(() => byText('blue').click());
+  expect(host.textContent).toContain('结算中');
+  expect(host.textContent).toContain('¥0.003054');
+  expect(host.textContent).toContain('生成成功 1');
+  act(() => useRuntimeStore.getState().setRunCost('r', { spentCny: 0.333, budgetCny: null,
+    breakdown: { generation: 0.33, llm: 0.003, tools: 0 }, reconciled: true, replyId: 'msg_stop_r', costBasis: 'exact_usage' }));
+  expect(useRuntimeStore.getState().messagesByThread.a[0].costCny).toBe(0.333);
   act(() => byText('撤销本轮改动').click());
   expect(onFocusNode).toHaveBeenCalledWith('blue');
   expect(byText('deleted')).toBeUndefined();
@@ -381,4 +388,23 @@ it('skips only the displayed batch in both approval views and disables an empty 
   render([]);
   expect(byText('等待同步清单')?.disabled).toBe(true);
   expect(handlers.onReject).toHaveBeenCalledTimes(2);
+});
+
+it('keeps reconciliation when the stop receipt is delivered last or redelivered with more details', () => {
+  const receipt = { status: 'cancelled', stop_content: '已停止后续任务', cost_cny: 0, cost_basis: 'pending' };
+  useRuntimeStore.getState().setRunCost('settled', {
+    spentCny: 0.7, budgetCny: null, breakdown: { generation: 0.7, llm: 0, tools: 0 },
+    reconciled: true, costBasis: 'exact_usage', replyId: 'msg_stop_settled', generationOutcomes: { completed: 1 },
+  });
+  recordStopReceipt('a', 'settled', receipt);
+  recordStopReceipt('a', 'settled', { ...receipt, stop_content: '已停止后续任务，保留已完成内容' });
+  const messages = useRuntimeStore.getState().messagesByThread.a;
+  expect(messages).toHaveLength(1);
+  expect(messages[0]).toMatchObject({
+    content: '已停止后续任务，保留已完成内容', costCny: 0.7, costBasis: 'exact_usage', generationOutcomes: { completed: 1 },
+  });
+
+  recordStopReceipt('a', 'delayed', { status: 'cancelled', stop_content: receipt.stop_content });
+  recordStopReceipt('a', 'delayed', { ...receipt, cost_cny: 0.25 });
+  expect(useRuntimeStore.getState().messagesByThread.a[1].costCny).toBe(0.25);
 });

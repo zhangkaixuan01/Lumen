@@ -1633,7 +1633,10 @@ async def execute_generation_task(
                     return {"status": "skipped", "task_id": task_id}
                 task = fresh
                 payload = dict(task.result_payload or {})
-                if parent is None or parent.status == "cancelled" or payload.get("stop_after_land"):
+                from app.orchestration.generation_contract import pending_generation_hold
+
+                stop_queued = bool(parent and pending_generation_hold(parent, node.node_type))
+                if parent is None or parent.status == "cancelled" or payload.get("stop_after_land") or stop_queued:
                     return await _cancel_running_generation(
                         db,
                         task,
@@ -1656,10 +1659,23 @@ async def execute_generation_task(
                         est_cny_check=recomputed_est,
                         live_est_cny=recomputed_est,
                     )
+                from app.orchestration.generation_contract import dispatch_key, verify_generation_inputs
+
+                if payload.get("dispatch_key"):
+                    prepared_key = dispatch_key(task, node)
+                    await verify_generation_inputs(db, task.canvas_id, [task])
+                    if prepared_key != payload["dispatch_key"] or dispatch_key(task, node) != prepared_key:
+                        raise ValueError("生成指令或来源在确认后发生变化，本项未派发，请按最新内容重新确认。")
+                    if (
+                        payload.get("explicitly_approved")
+                        and recomputed_est > float(payload["estimated_cny"]) + 0.00005
+                    ):
+                        raise ValueError("实际预估费用已高于批准金额，本项未派发，请重新核对报价。")
                 denial = await replace_reservation(db, parent, task_id, recomputed_est)
                 if denial is not None:
                     return await _reject_generation_budget(db, task, node, denial, recomputed_est)
                 payload.update(
+                    submission_started=True,
                     estimated_cny=recomputed_est,
                     model_spec=model_spec or DEFAULT_NODE_MODELS.get(node.node_type),
                     provider_key=_resolve_task_provider_key(node.node_type, model_spec),
@@ -1877,6 +1893,10 @@ async def execute_generation_task(
             fresh_node_done = await db.scalar(
                 select(CanvasNode).where(CanvasNode.id == node_id_str).execution_options(populate_existing=True)
             )
+            from app.orchestration.generation_contract import content_key
+
+            if fresh_node_done is not None:
+                task_pl_after["completed_content_key"] = content_key(fresh_node_done)
             task.status = "completed"
             task.progress = 100
             task.result_payload = {

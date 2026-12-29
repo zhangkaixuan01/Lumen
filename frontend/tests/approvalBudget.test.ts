@@ -69,6 +69,10 @@ it('shows the budget of the current run and updates the difference after selecti
     expect(el.textContent).toContain('预计剩余 ¥0.00');
     render(9);
     expect(el.textContent).toContain('预计超出 ¥2.00');
+    act(() => root.render(createElement(ApprovalBudget, { runId: 'selected', selected: 5, skipped: 3 })));
+    expect(el.textContent).toContain('跳过项估价（未计入） ¥3.00');
+    expect(el.textContent).toContain('本轮已用 ¥1.00');
+    expect(el.textContent).toContain('预计剩余 ¥2.00');
   } finally {
     act(() => root.unmount());
     useRuntimeStore.setState({ runCostByRunId: before });

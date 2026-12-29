@@ -1242,9 +1242,16 @@ def extract_video_frame_sync(
         if not attempts or abs(best_ts) > 1e-4:
             attempts.append(["-ss", "0.000", "-i", resolved])
     elif which == "timestamp" or (timestamp_sec is not None and which != "last"):
+        if exact and (
+            timestamp_sec is None
+            or not math.isfinite(float(timestamp_sec))
+            or float(timestamp_sec) < 0
+            or (duration > 0 and float(timestamp_sec) >= duration)
+        ):
+            raise ValueError("取帧时间缺失或超出视频时长。")
         raw_ts = float(timestamp_sec) if (timestamp_sec is not None and math.isfinite(float(timestamp_sec))) else 0.0
         ts = max(0.0, raw_ts)
-        if duration > 0.0:
+        if duration > 0.0 and not exact:
             ts = min(ts, max(0.0, duration - 0.05))
         eff_ts = (
             select_sharpest_frame_timestamp_sync(
@@ -1260,7 +1267,18 @@ def extract_video_frame_sync(
         attempts.append(["-ss", f"{eff_ts:.3f}", "-i", resolved])
         if abs(eff_ts - ts) > 1e-3:
             attempts.append(["-ss", f"{ts:.3f}", "-i", resolved])
-        attempts.append(["-sseof", "-0.1", "-i", resolved])
+        if not exact:
+            attempts.append(["-sseof", "-0.1", "-i", resolved])
+    elif which == "last" and exact:
+        # Seeking to duration - 80 ms can select the penultimate frame.
+        # Decode to EOF and overwrite one PNG, including for variable frame rates.
+        for window in (0.12, 1.0):
+            if duration > 0:
+                attempts.append(["-ss", f"{max(0.0, duration - window):.6f}", "-i", resolved])
+                if duration <= window:
+                    break
+            else:
+                attempts.append(["-sseof", f"-{window}", "-i", resolved])
     else:
         if duration > 0.0:
             seek_last = max(0.0, duration - 0.08)
@@ -1288,14 +1306,16 @@ def extract_video_frame_sync(
         tmp_dir = Path(tmp_str)
         for a_idx, input_args in enumerate(attempts):
             out_png = tmp_dir / f"frame_{a_idx}.png"
+            output_args = (
+                ["-fps_mode", "passthrough", "-update", "1"] if which == "last" and exact else ["-frames:v", "1"]
+            )
             proc = run_ffmpeg_killable(
                 [
                     ffmpeg_exe,
                     "-y",
                     "-hide_banner",
                     *input_args,
-                    "-frames:v",
-                    "1",
+                    *output_args,
                     "-f",
                     "image2",
                     "-vcodec",

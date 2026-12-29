@@ -383,6 +383,14 @@ async def approve_run_pending_generations(
 
     nodes_by_id = scope.nodes
     to_approve, to_cancel = scope.approved, scope.cancelled
+    from app.orchestration.generation_contract import dispatch_key, verify_generation_inputs
+
+    if to_approve and state.get("queued_steers"):
+        raise HTTPException(409, "有新的用户指令待处理，请等待更新后的审批清单。")
+    try:
+        await verify_generation_inputs(db, locked_run.canvas_id, to_approve)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
     skip_reasons = scope.reasons
     user_skipped_titles, locked_skipped_titles = scope.user_skips, scope.locked_skips
     cascaded_skipped_titles = scope.cascaded_skips
@@ -741,6 +749,15 @@ async def approve_run_pending_generations(
                 merged_p["prompt"] = str(ncfg.get("prompt", pt.instruction or pl.get("prompt")) or "")
             elif nd.node_type == "video":
                 merged_p.update(video_quotes.get(nd.id, {}))
+            from app.agents.generation_targets import requested_units
+
+            if pl.get("max_approved_units") and requested_units(nd.node_type, merged_p) > pl["max_approved_units"]:
+                raise HTTPException(409, "审批参数超出原要求数量，请减少输出数量或重新申请。")
+            if reviewed_tasks is not None and (reviewed_model := reviewed_tasks[pt.id].model_spec):
+                requested = normalize_node_model_spec(nd.node_type, reviewed_model)[0] or reviewed_model
+                actual = normalize_node_model_spec(nd.node_type, eff_model)[0] or eff_model
+                if requested != actual:
+                    raise HTTPException(409, "生成模型已变化，请刷新后重新确认。")
             est, _ = estimate_generation_cost_cny(nd.node_type, eff_model, merged_p)
             if requires_high_cost_approval(est):
                 high_quotes[pt.id] = approval_quote(nd.node_type, eff_model, merged_p, est)
@@ -1040,6 +1057,8 @@ async def approve_run_pending_generations(
                 nd.status = "queued"
                 queued_nodes.append(nd)
         pt.result_payload = pl
+        if nd is not None:
+            pl["dispatch_key"] = dispatch_key(pt, nd)
         flag_modified(pt, "result_payload")
         if all(d in done_ids for d in list(pt.depends_on or [])):
             pt.status = "ready"

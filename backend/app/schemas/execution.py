@@ -152,6 +152,7 @@ class ReceptionPromptRequest(BaseModel):
 
 
 class ReviewedTask(BaseModel):
+    model_spec: str | None = None
     depends_on: list[str] | None = None
     target_node_id: str | None = None
     estimated_cny: float = Field(ge=0, allow_inf_nan=False)

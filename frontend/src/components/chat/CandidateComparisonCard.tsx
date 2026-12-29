@@ -10,6 +10,11 @@ import {
 import { getModalityIcon } from '@/components/chat/chatHelpers';
 import { MediaThumbPreview } from '@/components/common/MediaThumbPreview';
 import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
+import { useCopy } from '@/lib/localeText';
+import { composerFactsKey } from '@/lib/mediaFacts';
+import { resolveEffectiveGenerationMode } from '@/lib/generationModeSync';
+import { useAuthStore } from '@/store/useAuthStore';
+import { usePreferencesStore } from '@/store/usePreferencesStore';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import type {
   AgentClientAction,
@@ -24,6 +29,11 @@ const MODALITY_LABELS: Record<NodeModality, string> = {
   audio: '音频',
   text: '文本',
 };
+
+function choiceKey(node: LumenMediaNode) {
+  return JSON.stringify([node.data.title, node.data.output?.url, node.data.output?.text,
+    node.data.prompt, composerFactsKey(node)]);
+}
 
 export interface CandidateComparisonCardProps {
   action: AgentClientAction;
@@ -51,8 +61,21 @@ export const CandidateComparisonCard = memo(function CandidateComparisonCard({
 }: CandidateComparisonCardProps) {
   const [clickedNodeId, setClickedNodeId] = useState<string | null>(null);
   const [tweakNote, setTweakNote] = useState('');
+  const [pending, setPending] = useState<{ id: string; key: string; fromCanvas: boolean } | null>(null);
+  const copy = useCopy();
+  const mode = resolveEffectiveGenerationMode(
+    useCanvasStore(s => s.canvasSettings.generation_mode),
+    useAuthStore(s => s.user?.preferences?.generation_mode),
+    usePreferencesStore(s => s.generationMode),
+  );
   const [submitting, setSubmitting] = useState(false);
   const prevNextMsgRef = useRef(nextMessageContent);
+  const slots = JSON.stringify(action.nodeIds);
+  useEffect(() => {
+    setPending(null);
+    setClickedNodeId(null);
+    setTweakNote('');
+  }, [slots]);
 
   useEffect(() => {
     const hadNext = Boolean(prevNextMsgRef.current?.trim());
@@ -131,7 +154,7 @@ export const CandidateComparisonCard = memo(function CandidateComparisonCard({
         let sig = '';
         for (const n of s.nodes) {
           if (n.type === 'mediaNode' && targetNodeIds.has(n.id)) {
-            sig += `${n.id}:${n.data.output?.text ?? ''}\0${n.data.prompt ?? ''}|`;
+            sig += `${n.id}:${choiceKey(n)}|`;
           }
         }
         lastSigCacheRef.current = { ver: s.graphMetaVersion, ids: targetNodeIds, sig };
@@ -143,11 +166,12 @@ export const CandidateComparisonCard = memo(function CandidateComparisonCard({
 
   const liveTextById = useMemo(() => {
     void liveTextSig;
-    const map = new Map<string, { text: string; prompt: string }>();
+    const map = new Map<string, { text: string; prompt: string; key: string }>();
     if (targetNodeIds.size === 0) return map;
     for (const n of useCanvasStore.getState().nodes) {
       if (n.type === 'mediaNode' && targetNodeIds.has(n.id)) {
         map.set(n.id, {
+          key: choiceKey(n),
           text: String(n.data.output?.text ?? ''),
           prompt: String(n.data.prompt ?? ''),
         });
@@ -160,24 +184,48 @@ export const CandidateComparisonCard = memo(function CandidateComparisonCard({
     if (clickedNodeId) return clickedNodeId;
     const reply = (nextMessageContent ?? '').trim();
     if (!reply) return null;
-    const hasExplicitBracketTitle = /\[[^\]]+\]/.test(reply);
-    for (const { node: nd } of candidates) {
-      const title = (nd.data.title || '').trim();
-      if (title && reply.includes(`[${title}]`)) {
-        return nd.id;
-      }
+    // Duplicate titles are common. An explicit choice retains its original slot
+    // even if an earlier candidate has since been deleted.
+    const slot = /^(?:(?:我)?(?:就)?(?:选定|选择|选|用)\s*方案\s*([A-Z])(?![A-Za-z])|方案\s*([A-Z])\s*[。！!]?$)/i.exec(reply);
+    if (slot) {
+      const letter = (slot[1] || slot[2]).toUpperCase();
+      return candidates.find(c => c.originalIndex === letter.charCodeAt(0) - 65)?.node.id ?? null;
     }
-    if (!hasExplicitBracketTitle) {
-      for (const { node: nd, originalIndex } of candidates) {
-        const letter = String.fromCharCode(65 + originalIndex);
-        const letterRe = new RegExp(`方案\\s*${letter}(?![A-Za-z])`, 'i');
-        if (letterRe.test(reply)) {
-          return nd.id;
-        }
-      }
-    }
-    return null;
+    if (!/^(?:我)?(?:就)?(?:选定|选择|选|用)\s*\[/.test(reply)) return null;
+    const matches = candidates.filter(({ node }) => {
+      const title = node.data.title?.trim();
+      return title && reply.includes('[' + title + ']');
+    });
+    return matches.length === 1 ? matches[0].node.id : null;
   }, [candidates, clickedNodeId, nextMessageContent]);
+
+  const currentKey = (node: LumenMediaNode) => liveTextById.get(node.id)?.key ?? choiceKey(node);
+  const choice = candidates.find(c => c.node.id === pending?.id);
+  const changed = !!pending && (
+    !choice || (pending.fromCanvas && !liveTextById.has(pending.id)) || currentKey(choice.node) !== pending.key
+  );
+  const proceed = async () => {
+    if (!choice || !pending || changed || readOnly || isRunBusy || submitting || settledChoice) return;
+    const { node, originalIndex } = choice;
+    const current = useCanvasStore.getState().nodes.find(n => n.id === node.id);
+    if ((pending.fromCanvas && !current) || (current && (current.type !== 'mediaNode' || choiceKey(current) !== pending.key))) return;
+    const letter = String.fromCharCode(65 + originalIndex);
+    const instruction = tweakNote.trim();
+    const prompt = `我选定方案 ${letter} [${node.data.title}]，` +
+      (instruction ? `仅按以下要求处理此版，保留其他方案。\n${instruction}` : '请以此版为准继续推进下一步');
+    setSubmitting(true);
+    try {
+      if (await onSendPrompt(prompt, [node.id]) !== false) {
+        setClickedNodeId(node.id);
+        setTweakNote('');
+        setPending(null);
+      }
+    } catch {
+      // The caller displays the delivery error. Keep the unsent note.
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
   if (candidates.length === 0) return null;
 
@@ -225,9 +273,10 @@ export const CandidateComparisonCard = memo(function CandidateComparisonCard({
           const livePrompt = liveInfo ? liveInfo.prompt : (nd.data.prompt || '');
           const textExcerpt = (liveOutputText || livePrompt).trim();
           const optionNote = (action.options?.[originalIndex] || livePrompt).trim();
-          const isSelectedCard = settledChoice === nd.id;
+          const isSelectedCard = (settledChoice || (!changed && pending?.id)) === nd.id;
           const isOtherDimmed = Boolean(settledChoice && !isSelectedCard);
-          const ctaDisabled = readOnly || isRunBusy || submitting || Boolean(settledChoice);
+          const removed = !liveInfo && (liveTextById.size > 0 || (pending?.id === nd.id && pending.fromCanvas));
+          const ctaDisabled = readOnly || isRunBusy || submitting || Boolean(settledChoice) || removed;
 
           return (
             <div
@@ -337,30 +386,19 @@ export const CandidateComparisonCard = memo(function CandidateComparisonCard({
                 <button
                   type="button"
                   disabled={ctaDisabled}
+                  aria-pressed={isSelectedCard}
+                  aria-label={copy(`选择方案 ${letter}`, `選擇方案 ${letter}`, `Select option ${letter}`)}
                   title={
                     readOnly
                       ? '只读浏览模式下不可选定方案'
                       : settledChoice
                         ? '本轮已选定候选方案'
-                        : `选定方案 ${letter} 并继续推进`
+                        : copy("选择后可补充要求，不会立即发送", "選擇後可補充要求，不會立即送出", "Select without sending")
                   }
                   onClick={() => {
                     if (ctaDisabled) return;
-                    const cleanTweak = tweakNote.trim();
-                    const prompt = cleanTweak
-                      ? `我选定方案 ${letter} [${nd.data.title}]，请以此版为准继续推进下一步，并按以下微调意见优化：${cleanTweak}`
-                      : `我选定方案 ${letter} [${nd.data.title}]，请以此版为准继续推进下一步`;
                     onFocusNode(nd.id);
-                    setSubmitting(true);
-                    void Promise.resolve(onSendPrompt(prompt, [nd.id]))
-                      .then((res) => {
-                        if (res !== false) {
-                          setClickedNodeId(nd.id);
-                          setTweakNote('');
-                        }
-                      })
-                      .catch(() => {})
-                      .finally(() => setSubmitting(false));
+                    setPending(isSelectedCard ? null : { id: nd.id, key: currentKey(nd), fromCanvas: liveTextById.has(nd.id) });
                   }}
                   className={`inline-flex h-7 w-full items-center justify-center gap-1.5 rounded-full text-[12px] font-medium transition-colors cursor-pointer disabled:cursor-not-allowed ${
                     isSelectedCard
@@ -369,7 +407,7 @@ export const CandidateComparisonCard = memo(function CandidateComparisonCard({
                   }`}
                 >
                   <Check className="h-3.5 w-3.5" strokeWidth={2} />
-                  <span>{isSelectedCard ? '已选定此版' : '选定此版推进'}</span>
+                  <span>{isSelectedCard ? copy('已选此版','已選此版','Selected') : copy('选择此版','選擇此版','Select')}</span>
                 </button>
               </div>
             </div>
@@ -380,7 +418,15 @@ export const CandidateComparisonCard = memo(function CandidateComparisonCard({
       {/* Optional Lightweight Director Tweak Input + Retry Direction */}
       {!settledChoice && !readOnly && (
         <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+          {pending && <div className="w-full text-[11px] text-fg-muted" role="status">
+            {changed ? copy('候选版本已变化，请重新选择。','候選版本已變化，請重新選擇。','Version changed. Select again.') :
+              <>{choice?.node.data.title} · {mode === 'auto'
+                ? copy('发送后可自动生成并计费','送出後可自動生成並計費','Sending may start paid generation')
+                : mode === 'manual' ? copy('只写参数','只寫參數','Parameters only')
+                : copy('生成前需确认','生成前需確認','Approval before generation')}</>}
+          </div>}
           <input
+            aria-label={copy('微调要求','微調要求','Adjustment notes')}
             type="text"
             value={tweakNote}
             disabled={isRunBusy || submitting}
@@ -388,7 +434,12 @@ export const CandidateComparisonCard = memo(function CandidateComparisonCard({
             placeholder="附一句微调意见，如「保留构图，光影更暖」…"
             className="h-7 min-w-[160px] flex-1 rounded-[8px] border border-line bg-control px-2.5 text-[11px] text-fg placeholder:text-fg-faint outline-none focus:border-accent focus:bg-panel disabled:opacity-50"
           />
-          <button
+          {pending && <button type="button" disabled={isRunBusy || submitting || changed}
+            className="h-7 rounded-full bg-cta px-3 text-[11px] font-medium text-cta-fg disabled:opacity-45"
+            onClick={() => void proceed()}>
+            {copy('发送并继续','送出並繼續','Send and continue')}
+          </button>}
+          {!pending && <button
             type="button"
             disabled={isRunBusy || submitting}
             onClick={() => {
@@ -398,7 +449,7 @@ export const CandidateComparisonCard = memo(function CandidateComparisonCard({
                 ? `这几版候选都不太满意，请换个方向重新生成候选方案，参考方向：${cleanTweak}`
                 : '这几版候选都不太满意，请换个风格/构图方向重新生成几版候选方案';
               setSubmitting(true);
-              void Promise.resolve(onSendPrompt(retryPrompt, allIds))
+              void Promise.resolve().then(() => onSendPrompt(retryPrompt, allIds))
                 .then((res) => {
                   if (res !== false) {
                     setTweakNote('');
@@ -411,7 +462,7 @@ export const CandidateComparisonCard = memo(function CandidateComparisonCard({
           >
             <RotateCcw className="h-3 w-3" strokeWidth={1.75} />
             <span>换方向重抽</span>
-          </button>
+          </button>}
         </div>
       )}
     </div>

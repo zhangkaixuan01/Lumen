@@ -9,6 +9,7 @@ from typing import Any, Literal
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.aliases import AliasRegistry
+from app.agents.execution_scope import ExecutionScope
 from app.agents.history_search import HistoryRankings
 from app.providers import ModelRegistry
 from app.storage import StorageProvider
@@ -38,6 +39,11 @@ class RunCostTracker:
     @property
     def spent_cny(self) -> float:
         return round(self.llm_cny + self.generation_cny + self.tools_cny, 6)
+
+    @property
+    def displayed_spend(self) -> str:
+        amount = self.spent_cny
+        return f"{amount:.6f}".rstrip("0") if 0 < amount < 0.01 else f"{amount:.2f}"
 
     @property
     def committed_cny(self) -> float:
@@ -190,6 +196,8 @@ class AgentDeps:
     op_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     canvas_ops_in_flight: int = 0
     canvas_ops_idle_event: asyncio.Event = field(default_factory=asyncio.Event)
+
+    execution_scope: tuple[str, ExecutionScope] | None = None
 
     def __post_init__(self) -> None:
         self.canvas_ops_idle_event.set()

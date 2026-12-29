@@ -81,3 +81,13 @@ export function versionLabel(node: LumenMediaNode) {
   const v = activeMediaVersion(node.data.output)?.version ?? node.data.output?.active_version;
   return node.data.title + (v ? ' · v' + v : '');
 }
+
+// Both chat surfaces cache their node catalog while dragging. A version switch
+// need not change the URL, the last history item, or even the visible text.
+export function composerFactsKey(node: LumenMediaNode) {
+  const { output, timelineSpec, params, prompt } = node.data;
+  const timeline = timelineSpec ?? params?.timeline_spec;
+  const revision = timeline && typeof timeline === 'object' ? (timeline as { revision?: number }).revision : null;
+  return JSON.stringify([output?.active_version, output?.active_version_id, activeMediaVersion(output)?.version,
+    output?.duration, !!(output?.transcript || output?.subtitle_srt || output?.text), !!prompt, revision]);
+}

@@ -812,6 +812,10 @@ async def search_workspace(
                     )
                 ).all()
             )
+            from app.agents.execution_scope import current_scope
+
+            excluded = current_scope(deps).excluded
+            all_nodes = [n for n in all_nodes if n.id not in excluded]
             for nd in all_nodes:
                 deps.aliases.register_node(nd)
             trust_cache_nodes: dict[tuple[str, ...], bool] = {}

@@ -450,6 +450,19 @@ test('guest request is still editable after login, cancelling provider setup and
   expect(runs).toBe(0);
 });
 
+test('a failed initial canvas load keeps editing closed and lets the user retry', async ({ page, request }) => {
+  const { route } = await seed(page, request);
+  const bootstrap = '**' + route + '/bootstrap*';
+  await page.route(bootstrap, r => r.fulfill({ status: 503, json: { detail: 'temporary' } }));
+  await page.goto('/?view=editor#canvas/' + route.split('/').at(-1));
+  await expect(page.getByText('画布未能加载', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: '圈画给 Agent' })).toHaveCount(0);
+  await page.unroute(bootstrap);
+  await page.getByRole('button', { name: '重新加载' }).click();
+  await expect(page.getByRole('main').getByRole('button', { name: 'Review', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: '圈画给 Agent' })).toBeEnabled();
+});
+
 test('conversation and spatial drafts survive closing and refreshing independently', async ({ page, request }) => {
   const { go, create, card, headers, route } = await seed(page, request);
   const versions = [{ id: 'station1', version: 1, text: '报站词' }, { id: 'station2', version: 2, text: '修订稿' }];
@@ -478,7 +491,22 @@ test('conversation and spatial drafts survive closing and refreshing independent
   await expect(page.getByPlaceholder(/补充整体修改说明/)).toBeHidden();
   await annotate.click();
   await expect(page.getByPlaceholder(/补充整体修改说明/)).toHaveValue('补充全局说明');
-  await page.reload();
+  // Hold the initial response so the first click cannot open a blank,
+  // unbound editor and be lost when the real thread arrives.
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  await page.route('**' + route + '/bootstrap*', async pending => {
+    await gate;
+    await pending.continue();
+  }, { times: 1 });
+  try {
+    await page.reload();
+    await expect(page.getByText('正在加载画布…', { exact: true })).toBeVisible();
+    await expect(annotate).toHaveCount(0);
+    await expect(input).toHaveCount(0);
+  } finally {
+    release();
+  }
   await annotate.click();
   await expect(page.getByPlaceholder(/补充整体修改说明/)).toHaveValue('补充全局说明');
   const send = page.getByRole('button', { name: '发送给 Agent', exact: true });

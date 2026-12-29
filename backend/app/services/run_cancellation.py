@@ -217,6 +217,10 @@ async def cancel_agent_run_in_tx(
     cost_obj = RunCostTracker.from_dict(st.get("cost"))
     await _recompute_task_costs_ssot(db, run.id, cost_obj)
     st["cost"] = cost_obj.to_dict()
+    if reason == "manual_stop":
+        from app.orchestration.generation_outcomes import generation_outcomes
+
+        st["generation_outcomes"] = await generation_outcomes(db, run.id)
     run.state = st
     run.status = "cancelled"
     flag_modified(run, "state")
@@ -289,7 +293,7 @@ async def cancel_agent_run_in_tx(
                 data={
                     "status": land_status,
                     "progress": land_prog,
-                    "message": "已停止后续，等待当前已扣费生成落盘…",
+                    "message": "已停止后续步骤，正在核对当前任务的提交与结算状态…",
                     "graceful_landing": True,
                 },
             )
@@ -323,7 +327,7 @@ async def cancel_agent_run_in_tx(
             canvas_id=run.canvas_id,
             run_id=run.id,
             thread_id=run.thread_id,
-            data={"run_id": run.id, **cost_obj.to_dict()},
+            data={"run_id": run.id, **cost_obj.to_dict(), "generation_outcomes": st.get("generation_outcomes")},
         )
     )
     req_uid = actor_user_id or (st.get("run_config") or {}).get("requester_user_id")
@@ -345,12 +349,33 @@ async def cancel_agent_run_in_tx(
             parts.append(f"保留 {summary['total']} 项已写入的改动")
         else:
             parts.append("没有记录到已写入的画布改动")
+        if done := st["generation_outcomes"].get("completed"):
+            parts.append(f"已完成生成 {done} 项")
         if landing_tasks:
-            parts.append(f"{len(landing_tasks)} 项已提交的生成仍在收尾，可能计费")
+            payloads = [t.result_payload or {} for t in landing_tasks.values()]
+            accepted = sum(bool(p.get("provider_task_id")) for p in payloads)
+            submitting = sum(bool(p.get("submission_started")) and not p.get("provider_task_id") for p in payloads)
+            if accepted:
+                parts.append(f"{accepted} 项已获供应商受理，继续查询结果，可能计费")
+            if submitting:
+                parts.append(f"{submitting} 项正在提交或等待响应，可能计费，受理及结算以供应商为准")
+            if unconfirmed := len(payloads) - accepted - submitting:
+                parts.append(f"{unconfirmed} 项正在停止，提交状态待核对")
         if cancelled_tasks:
             parts.append(f"取消 {len(cancelled_tasks)} 项后续任务")
+        if unapproved_cancelled_tasks:
+            parts.append(f"其中 {len(unapproved_cancelled_tasks)} 项未批准，未提交")
         content = "。".join(parts) + "。"
-        receipt = {"changeset_summary": summary, "selected_node_ids": targets, "run_id": run.id}
+        receipt = {
+            "changeset_summary": summary,
+            "selected_node_ids": targets,
+            "run_id": run.id,
+            "cost_cny": cost_obj.spent_cny,
+            "cost_breakdown": st["cost"]["breakdown"],
+            "cost_basis": cost_obj.cost_basis,
+            "has_unpriced": cost_obj.has_unpriced,
+            "generation_outcomes": st["generation_outcomes"],
+        }
         stopped_data.update(receipt, stop_content=content)
         db.add(
             Message(

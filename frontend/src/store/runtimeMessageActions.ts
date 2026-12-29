@@ -1,4 +1,4 @@
-import { parseChangesetSummary, parseGenerationOutcomes } from './runtimePayloads';
+import { parseChangesetSummary, parseGenerationOutcomes, withReconciledCost } from './runtimePayloads';
 import type { CanvasEventPayload } from '@/types/canvas';
 import { registerKnownStyleMeta } from './styleReferences';
 import { pruneApprovalSelections } from './runtimeApprovalActions';
@@ -110,8 +110,11 @@ export function createRuntimeMessageActions(context: RuntimeActionContext): Acti
         return nextMap ? { nodeRuntime: nextMap } : state;
       }),
 
-    appendThreadMessage: (threadId, msg) =>
+    appendThreadMessage: (threadId, incoming) =>
       set((state) => {
+        // HTTP, run.stopped and usage reconciliation can arrive in any order.
+        const msg = incoming.role === 'system_stopped' && incoming.runId
+          ? withReconciledCost(incoming, state.runCostByRunId[incoming.runId]) : incoming;
         if (msg.styleRefs && msg.styleRefs.length > 0) {
           registerKnownStyleMeta(msg.styleRefs);
         }
@@ -124,12 +127,27 @@ export function createRuntimeMessageActions(context: RuntimeActionContext): Acti
             msg.role === 'system_stopped' &&
             existingMsg.role === 'system_stopped' &&
             msg.content &&
-            msg.content !== existingMsg.content &&
-            !(existingMsg.content !== genericStopCopy && msg.content === genericStopCopy)
+            (msg.content !== existingMsg.content ||
+              (existingMsg.costCny == null && msg.costCny != null) ||
+              (!existingMsg.changesetSummary && msg.changesetSummary))
           ) {
-            const nextList = existing.map((m, i) =>
-              i === existingIdx ? { ...m, ...msg, createdAt: m.createdAt } : m,
-            );
+            const preserveCost = existingMsg.costBasis === 'exact_usage' && msg.costBasis !== 'exact_usage';
+            const updated: ReceptionMessage = {
+              ...existingMsg, ...msg, createdAt: existingMsg.createdAt,
+              content: msg.content === genericStopCopy ? existingMsg.content : msg.content,
+              changesetSummary: msg.changesetSummary ?? existingMsg.changesetSummary,
+              selectedNodeIds: msg.selectedNodeIds ?? existingMsg.selectedNodeIds,
+              generationOutcomes: msg.generationOutcomes ?? existingMsg.generationOutcomes,
+            };
+            if (preserveCost) {
+              updated.costCny = existingMsg.costCny;
+              updated.costBasis = existingMsg.costBasis;
+              updated.costBreakdown = existingMsg.costBreakdown;
+              updated.hasUnpriced = existingMsg.hasUnpriced;
+              updated.generationOutcomes = existingMsg.generationOutcomes ?? updated.generationOutcomes;
+            }
+            const nextList = existing.slice();
+            nextList[existingIdx] = updated;
             return {
               messagesByThread: {
                 ...state.messagesByThread,

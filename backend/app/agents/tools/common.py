@@ -710,6 +710,33 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
         return ""
     if hasattr(deps, "pending_spec_confirmation"):
         deps.pending_spec_confirmation = False
+    if hasattr(deps, "execution_scope"):
+        from app.agents.execution_scope import bind_scope
+
+        latest = next((s["selected_node_ids"] for s in reversed(steers) if s.get("selected_node_ids")), None)
+        focus_ids = latest or deps.selected_node_ids or deps.focused_node_ids
+        # A filtered blackboard can omit excluded nodes. Bind by current titles
+        # and positions, then read full versions only for the actual targets.
+        live = (
+            await deps.db.execute(
+                select(CanvasNode.id, CanvasNode.title, CanvasNode.node_type, CanvasNode.position_x).where(
+                    CanvasNode.canvas_id == deps.canvas_id
+                )
+            )
+        ).all()
+        updated_scope = bind_scope(deps.latest_user_text, live, focus_ids, deps.spatial_annotations)
+        if updated_scope.versions:
+            for nd in await deps.db.scalars(
+                select(CanvasNode)
+                .where(CanvasNode.canvas_id == deps.canvas_id, CanvasNode.id.in_(updated_scope.versions))
+                .execution_options(populate_existing=True)
+            ):
+                updated_scope.versions[nd.id] = updated_scope.identity(nd)
+        if updated_scope.frame_only and deps.execution_scope:
+            updated_scope.frames_created = deps.execution_scope[1].frames_created
+        deps.execution_scope = (deps.latest_user_text, updated_scope)
+        if hint := updated_scope.hint():
+            lines.append("【本轮执行范围】" + hint)
     if referenced_node_ids:
         for ref_nid in referenced_node_ids:
             if hasattr(deps, "node_retry_counts") and isinstance(deps.node_retry_counts, dict):

@@ -220,7 +220,17 @@ async def _check_node_writable(
 ) -> str | None:
     """Return error reason if node cannot be mutated right now, else None."""
     import app.agents.canvas_ops as _ops_facade
+    from app.agents.execution_scope import current_scope
 
+    scope = current_scope(deps)
+    if node.id in scope.excluded or node.id in scope.references:
+        return "目标已被排除或仅供参考，不能修改。"
+    if (
+        scope.preserve_source
+        and ((node.output or {}).get("url") or (node.output or {}).get("text"))
+        and (not scope.focused or node.id in scope.focused)
+    ):
+        return "用户要求保留原件，请另存派生稿，不可覆盖原节点。"
     cfg = dict(node.config or {})
     if cfg.get("locked"):
         return (

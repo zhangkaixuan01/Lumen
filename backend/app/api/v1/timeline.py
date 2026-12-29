@@ -23,10 +23,11 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.canvas_ops import serialize_node_for_sse
-from app.agents.ops.spatial import _estimate_node_dimensions
+from app.agents.ops.spatial import _estimate_node_dimensions, _find_non_overlapping_pos
 from app.agents.perception import (
     _extract_storage_object_key,
     _is_local_object_key_authorized,
@@ -607,6 +608,24 @@ async def create_canvas_timeline_draft_node(
     layout = compute_timeline_layout(saved_spec)
     eff_ratio = saved_spec.canvas_ratio if saved_spec.canvas_ratio in SUPPORTED_CANVAS_RATIOS else "16:9"
     card_w, card_h = _estimate_node_dimensions("video", {"ratio": eff_ratio})
+    existing = list(
+        await db.scalars(
+            select(CanvasNode)
+            .where(CanvasNode.canvas_id == canvas_id)
+            .options(
+                load_only(
+                    CanvasNode.id,
+                    CanvasNode.node_type,
+                    CanvasNode.position_x,
+                    CanvasNode.position_y,
+                    CanvasNode.width,
+                    CanvasNode.height,
+                    CanvasNode.config,
+                )
+            )
+        )
+    )
+    pos_x, pos_y = _find_non_overlapping_pos(pos_x, pos_y, existing, w=card_w, h=card_h, prefer_axis="column")
     prompt_desc = f"时间轴成片工程草稿（共 {len(saved_spec.video_clips)} 镜）"
 
     node = CanvasNode(

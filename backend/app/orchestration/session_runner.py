@@ -988,7 +988,7 @@ async def run_canvas_agent_session(
             else ("quality" if media_tier.strip().lower() in ("quality", "flagship", "pro", "旗舰") else "auto")
         )
         cost_line = (
-            f"本次已花费约 ¥{deps.cost.spent_cny:.2f}"
+            f"本次已花费约 ¥{deps.cost.displayed_spend}"
             + (f" / 预算上限 ¥{deps.cost.budget_cny:.2f}" if deps.cost.budget_cny is not None else "（预算不限）")
             + f"；出片档位偏好：{tier_note_map[norm_tier_key]}"
         )

@@ -16,6 +16,7 @@ from app.agents.character_cards import (
     match_character_cards_in_prompt,
 )
 from app.agents.deps import AgentDeps
+from app.agents.execution_scope import current_scope
 from app.agents.ops.batch_rules import _resolve_split_grid_refs
 from app.agents.ops.event_snapshots import _node_snapshot
 from app.agents.ops.serializers import VALID_MODALITIES, _check_node_writable
@@ -212,7 +213,7 @@ class BatchContext:
 
     def resolve_node(self, token: str | None) -> CanvasNode | None:
         nid = self.deps.aliases.resolve(token, preferred_ids=self.deps.selected_node_ids or None)
-        if not nid or nid in self.removed_node_ids:
+        if not nid or nid in self.removed_node_ids or nid in current_scope(self.deps).excluded:
             return None
         return self.by_id.get(nid)
 

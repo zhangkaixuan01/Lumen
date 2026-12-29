@@ -342,6 +342,8 @@ SKILL_CARDS: dict[str, str] = {
         "`背景远景招牌彻底虚化为柔焦散景光斑（bokeh lights only, zero legible background text）` "
         "防远景伪造乱码字；\n"
         '  - 单场景连续声画优先 `extend_video(mode="native")`，'
+        '取帧用 extract_video_frame(target,which="timestamp",timestamp_sec=1.5,exact=true)，单位为秒。'
+        "首帧用 first，尾帧用 last。事件前取帧先核对事件时刻，不得裁切或换版母本代替取帧。核对回执与画面再交付。\n"
         '跨场景切镜用 `extract_video_frame(which="last")` 或 `extend_video(mode="last_frame")` 接戏。\n'
         "- **成片工程工具铁律分工 (`export_rough_cut` vs `edit_timeline`)**：\n"
         "  - 用户要求完整保留原片或原分辨率时，先核对源文件规格与工程取段。"

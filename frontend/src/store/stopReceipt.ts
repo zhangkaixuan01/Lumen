@@ -1,7 +1,7 @@
 import { fetchCanvasRuntimeSnapshot, type stopReceptionRunApi } from '@/api/agentRuns';
 import { getCanvasStoreState } from './canvasStoreRegistry';
 import { getSessionGeneration } from './useNavigationStore';
-import { parseChangesetSummary } from './runtimePayloads';
+import { parseChangesetSummary, stopCostFields } from './runtimePayloads';
 import { unmarkRunTerminated } from './useChatStreamStore';
 import { useRuntimeStore } from './useRuntimeStore';
 
@@ -41,11 +41,12 @@ export function recordStopReceipt(
     return;
   }
   const landing = Number(response.landing_count ?? 0);
-  const notice = '已停止后续步骤，仍有 ' + landing + ' 项已提交的生成在收尾，可能计费';
+  const notice = '已停止后续步骤，仍有 ' + landing + ' 项生成状态待确认，已提交的请求可能计费';
   if (threadId && threadId !== '__default__' && (!existing || response.stop_content)) {
     rt.appendThreadMessage(threadId, {
       id,
       role: 'system_stopped',
+      ...stopCostFields(response),
       content: response.stop_content || (landing > 0 ? notice : '你已停止本次回复'),
       changesetSummary: parseChangesetSummary(response.changeset_summary),
       selectedNodeIds: response.selected_node_ids,

@@ -387,6 +387,8 @@ async def render_media_jobs(
                             "mime_type": fmime,
                             "which": which,
                             "timestamp_sec": ts_sec,
+                            "source_identity": job.get("source_identity"),
+                            "exact": job_exact,
                             "uploaded_keys": op_uploaded_keys,
                         }
                         frame_ref_b = job.get("frame_ref") if op_type == "extend_video" else job.get("ref")

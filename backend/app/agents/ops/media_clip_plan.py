@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import math
+import re
 from typing import Any, Literal
 
+from app.agents.execution_scope import current_scope
 from app.agents.ops.batch_rules import (
+    _coerce_timeline_bool,
     _extract_audio_purpose_from_spec,
     _normalize_extend_direction,
     _parse_extract_audio_time_range,
@@ -15,7 +18,30 @@ from app.agents.ops.media_graph import MediaPlan, clone_spec
 from app.agents.ops.ops_catalog import VALID_IMAGE_PROCESS_MODES
 from app.agents.ops.serializers import _check_node_writable
 from app.core.canvas_values import _as_str_list, _safe_float, _safe_int
+from app.core.media_versions import effective_version
 from app.core.model_catalog import normalize_node_model_spec
+
+
+def frame_position(op: dict[str, Any]) -> tuple[Literal["timestamp", "first", "last"], float | None, bool, bool]:
+    raw = op.get("timestamp_sec")
+    which = str(op.get("which") or ("timestamp" if raw is not None else "last")).strip().lower()
+    if any(key in op for key in ("time", "time_sec", "timestamp", "at_sec", "frame_index", "frame_sec")):
+        raise ValueError("请仅用 timestamp_sec 指定取帧时间（秒）。")
+    if which not in ("first", "last", "timestamp") or (which == "timestamp") != (raw is not None):
+        raise ValueError("取帧位置冲突或缺失，请使用 first、last 或 timestamp 配合 timestamp_sec。")
+    if raw is not None:
+        if isinstance(raw, bool) or not isinstance(raw, (float, int, str)):
+            raise ValueError("指定时间必须是非负秒数。")
+        try:
+            ts = float(raw)
+        except (ValueError, OverflowError) as exc:
+            raise ValueError("指定时间必须是非负秒数。") from exc
+        if not math.isfinite(ts) or ts < 0:
+            raise ValueError("指定时间必须是非负秒数。")
+    else:
+        ts = None
+    exact = _coerce_timeline_bool(op.get("exact"), default=ts is not None)
+    return which, ts, exact, not exact and _coerce_timeline_bool(op.get("smart_sharp"), default=True)
 
 
 async def plan_video(plan: MediaPlan, idx: int, raw_op: dict[str, Any], op_name: str) -> None:
@@ -161,20 +187,33 @@ async def plan_video(plan: MediaPlan, idx: int, raw_op: dict[str, Any], op_name:
         if (not tspec["url"] and not tspec.get("from_stage_b_ref")) or is_svg_video_output(tspec["output"]):
             plan.results[idx] = {"ok": False, "error": "目标视频节点尚未生成真实视频文件"}
             return
-        ts_sec = (
-            max(0.0, _safe_float(raw_op.get("timestamp_sec"), 0.0)) if raw_op.get("timestamp_sec") is not None else None
-        )
-        raw_which_val = raw_op.get("which")
-        has_explicit_which = raw_which_val is not None and bool(str(raw_which_val).strip())
-        if not has_explicit_which and ts_sec is not None:
-            which_raw = "timestamp"
-        else:
-            which_raw = str(raw_which_val or "last").strip().lower()
-        which: Literal["first", "last", "timestamp"] = (
-            "first" if which_raw == "first" else ("timestamp" if which_raw == "timestamp" else "last")
-        )
-        exact = bool(raw_op.get("exact", False))
-        smart_sharp = False if exact else bool(raw_op.get("smart_sharp", True))
+        try:
+            which, ts_sec, exact, smart_sharp = frame_position(raw_op)
+            scope = current_scope(deps)
+            active = effective_version(tspec["output"], getattr(tspec.get("orm_node"), "version", 1))
+            if active is None:
+                raise ValueError("源视频的版本标记和历史冲突，请先核对。")
+            if scope.frame_only:
+                if len(scope.focused) == 1 and tspec["id"] not in scope.focused:
+                    raise ValueError("取帧对象不是当前指定的视频，请核对来源。")
+                match = re.search(
+                    r"(?:在|第|于|^|[，。 ])\s*(\d+(?:\.\d+)?)\s*(?:秒|s\b)(?!钟?的?(?:视频|短片|原片|素材))",
+                    scope.text,
+                )
+                if match and (ts_sec is None or abs(ts_sec - float(match[1])) > 0.0005):
+                    raise ValueError("指定时间必须用 timestamp_sec 按秒精确取帧，不可退回首尾帧。")
+                if which == "last" and re.search(r"之前|前一帧|前取|前的|关门前|开门", scope.text):
+                    raise ValueError("用户要的是事件前画面，请核对事件时间后按 timestamp_sec 取帧。")
+                if which == "timestamp" or (
+                    re.search("首帧|尾帧", scope.text) and not re.search("附近|清晰", scope.text)
+                ):
+                    exact, smart_sharp = True, False
+                requested_version = re.search(r"(?<![a-z0-9])v(\d+)(?![a-z0-9.])|第\s*(\d+)\s*版", scope.text, re.I)
+                if requested_version and int(requested_version[1] or requested_version[2]) != active:
+                    raise ValueError("当前生效版本与用户指定版本不同，请先核对，不能自动切换母本。")
+        except ValueError as exc:
+            plan.results[idx] = {"ok": False, "refused": True, "error": str(exc)}
+            return
         auth_err = await plan.authorize(
             tspec,
             check_last_frame=(which == "last" and ts_sec is None and (exact or not smart_sharp)),
@@ -186,6 +225,15 @@ async def plan_video(plan: MediaPlan, idx: int, raw_op: dict[str, Any], op_name:
         plan.jobs[idx] = {
             "op": "extract_video_frame",
             "target_spec": clone_spec(tspec),
+            "source_identity": None
+            if tspec.get("from_stage_b_ref")
+            else (
+                tspec["id"],
+                active,
+                tspec["output"].get("active_version_id"),
+                tspec["url"],
+                tspec["object_key"],
+            ),
             "which": which,
             "timestamp_sec": ts_sec,
             "exact": exact,

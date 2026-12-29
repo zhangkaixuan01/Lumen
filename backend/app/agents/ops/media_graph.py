@@ -227,6 +227,12 @@ async def load_plan(deps: AgentDeps, remote_urls: dict[str, bool]) -> MediaPlan 
         ).all()
     )
 
+    from app.agents.execution_scope import current_scope
+
+    excluded = current_scope(deps).excluded
+    if excluded:
+        stage_a_nodes = [node for node in stage_a_nodes if node.id not in excluded]
+        stage_a_edges = [e for e in stage_a_edges if not excluded.intersection((e.source_node_id, e.target_node_id))]
     sim_aliases = AliasRegistry()
     sim_aliases.restore(deps.aliases.snapshot())
     for nd in stage_a_nodes:

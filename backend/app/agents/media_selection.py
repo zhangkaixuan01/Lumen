@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 
+from app.agents.execution_scope import bind_scope, current_scope
 from app.models.canvas import CanvasNode
 
 DEFAULT_GENERIC_TITLES = frozenset(
@@ -170,7 +171,16 @@ def select_referenced_media_nodes(
                 selected.add(target)
                 direct.append(target)
 
-    media = {n.id: n for n in all_nodes if n.node_type in ("image", "video", "audio") and (n.output or {}).get("url")}
+    scope = bind_scope(prompt_text, all_nodes, selected, eff_anns or ())
+    if deps is not None:
+        scope.excluded.update(current_scope(deps).excluded)
+    if scope.text_references_only or (deps is not None and current_scope(deps).text_references_only):
+        return []
+    media = {
+        n.id: n
+        for n in all_nodes
+        if n.id not in scope.excluded and n.node_type in ("image", "video", "audio") and (n.output or {}).get("url")
+    }
     picked = {key: media[key] for key in direct if key in media}
     review = is_review_request(prompt_text, steer=steer)
     matched_titles = {(n.title or "").strip().lower() for n in all_nodes if n.id in selected}
@@ -222,7 +232,7 @@ def select_referenced_media_nodes(
         or re.search(r"@[^\s@\[\],，。！？；：]+|\[[^\[\]]+\]", prompt_text or "")
         or has_other_targets
     )
-    if not picked and not has_target:
+    if not picked and not has_target and not scope.excluded:
         if review:
             done = [(i, n) for i, n in enumerate(media.values()) if n.status == "done"]
             done.sort(key=lambda pair: (not _node_in_viewport(pair[1], eff_vp), -_node_sort_ts(pair[1]), -pair[0]))

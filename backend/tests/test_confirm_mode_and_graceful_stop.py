@@ -385,7 +385,8 @@ async def test_manual_stop_gracefully_lands_in_flight_vendor_image_without_runni
     assert stopped_ev is not None
     assert stopped_ev.data.get("landing_count") == 1
     assert stopped_ev.data.get("landing_titles") == ["法官正面像"]
-    assert "1 项已提交的生成仍在收尾，可能计费" in stopped_ev.data["stop_content"]
+    assert "1 项正在提交或等待响应，可能计费" in stopped_ev.data["stop_content"]
+    assert "已获供应商受理" not in stopped_ev.data["stop_content"]
     assert "取消 2 项后续任务" in stopped_ev.data["stop_content"]
     landing_node_ev = next(
         (e for e in stop_events if e.type == "node.status" and e.node_id == "nod_gl_judge"),

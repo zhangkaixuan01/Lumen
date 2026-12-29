@@ -2655,6 +2655,7 @@ async def test_stop_receipt_is_durable_idempotent_and_does_not_claim_generation(
     assert response["selected_node_ids"] == [node]
     assert response["changeset_summary"]["total"] == 1 and response["changeset_summary"]["generated"] == 0
     assert "保留 1 项" in response["stop_content"]
+    assert response["cost_cny"] == 0 and response["generation_outcomes"] == {}
     assert any(
         call.args[1].type == "run.stopped" and call.args[1].data["stop_content"] == response["stop_content"]
         for call in publish.await_args_list
@@ -2670,6 +2671,7 @@ async def test_stop_receipt_is_durable_idempotent_and_does_not_claim_generation(
         )
         assert len(messages) == 1 and messages[0].metadata_json["run_id"] == run.id
         assert messages[0].content == response["stop_content"]
+        assert messages[0].metadata_json["cost_basis"] == response["cost_basis"]
         assert (await db.get(CanvasNode, node)) is not None
     reverted = (await c.post(f"{base}/runs/{run.id}/revert")).raise_for_status().json()
     assert reverted["reverted"] > 0

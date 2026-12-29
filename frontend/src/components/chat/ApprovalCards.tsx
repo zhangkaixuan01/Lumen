@@ -2257,6 +2257,9 @@ function useWaitingApprovalBatchState(options: {
     (sum, t) => sum + (taskPricingById.get(t.id)?.estimatedCny ?? t.estimatedCny ?? 0),
     0,
   );
+  const skippedEstimate = skippedTasks.reduce(
+    (sum, t) => sum + (taskPricingById.get(t.id)?.estimatedCny ?? t.estimatedCny ?? 0), 0,
+  );
   const hasAnyPendingPrice = pendingTasks.some(
     (t) => (taskPricingById.get(t.id)?.estimatedCny ?? t.estimatedCny ?? 0) > 0,
   );
@@ -2440,6 +2443,7 @@ function useWaitingApprovalBatchState(options: {
     const node = task.targetNodeId ? nodeInfoById.get(task.targetNodeId) : undefined;
     return [task.id, {
       target_node_id: task.targetNodeId ?? null, estimated_cny: info.estimatedCny,
+      model_spec: info.modelSpec || undefined,
       depends_on: task.dependsOn,
       prompt: node?.prompt,
       ratio: typeof (p.ratio ?? p.aspect_ratio) === 'string' ? String(p.ratio ?? p.aspect_ratio) : undefined,
@@ -2500,7 +2504,7 @@ function useWaitingApprovalBatchState(options: {
   };
 
   return {
-    visiblePlanNote, reviewedTasks, gate, showPreview, tierCount: switches.length,
+    visiblePlanNote, reviewedTasks, gate, showPreview, skippedEstimate, tierCount: switches.length,
     pendingTasks,
     approvedTasks,
     skippedTasks,
@@ -2571,7 +2575,7 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
   }, [runId]);
 
   const {
-    visiblePlanNote, reviewedTasks, gate, showPreview, tierCount,
+    visiblePlanNote, reviewedTasks, gate, showPreview, skippedEstimate, tierCount,
     pendingTasks,
     approvedTasks,
     skippedTasks,
@@ -2783,7 +2787,7 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
         })}
       </div>
 
-      <ApprovalBudget runId={runId} selected={selectedTotalCny} />
+      <ApprovalBudget runId={runId} selected={selectedTotalCny} skipped={skippedEstimate} />
       {isBatchHighCost && (
         <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-amber-500/45 bg-amber-500/12 px-2.5 py-1.5 text-[11.5px] font-medium text-amber-800 dark:text-amber-300">
           <span className="inline-flex min-w-0 items-center gap-1.5">
@@ -3529,7 +3533,7 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
   }, [approvalRunId]);
 
   const {
-    visiblePlanNote, reviewedTasks, gate, showPreview, tierCount,
+    visiblePlanNote, reviewedTasks, gate, showPreview, skippedEstimate, tierCount,
     pendingTasks,
     approvedTasks,
     skippedTasks,
@@ -3693,7 +3697,7 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
         </div>
       ) : null}
 
-      {pendingTasks.length > 0 && <ApprovalBudget runId={approvalRunId} selected={totalEstCny} />}
+      {pendingTasks.length > 0 && <ApprovalBudget runId={approvalRunId} selected={totalEstCny} skipped={skippedEstimate} />}
       {isFloatingBatchHighCost && (
         <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-amber-500/45 bg-amber-500/12 px-2.5 py-1.5 text-[11.5px] font-medium text-amber-800 dark:text-amber-300">
           <span className="inline-flex min-w-0 items-center gap-1.5">

@@ -1,5 +1,6 @@
 import { agentErrorText, hasRetainedWork } from '@/lib/agentFeedback';
-import { historicalStepSummary } from './chatHelpers';
+import { historicalStepSummary, recordedSpend } from './chatHelpers';
+import { useCopy } from '@/lib/localeText';
 import { memo, useEffect, useState } from 'react';
 import {
   AlertCircle,
@@ -78,6 +79,26 @@ export interface SendPromptOptions {
   commentIds?: string[];
 }
 
+function RunSpend({ message }: { message: ReceptionMessage }) {
+  const copy = useCopy();
+  const messages = useRuntimeStore(s => s.activeComposerThreadId ? s.messagesByThread[s.activeComposerThreadId] : undefined);
+  const history = messages && recordedSpend(messages, message);
+  const amount = message.costCny;
+  if (amount == null) return null;
+  const pending = message.costBasis === 'pending' || message.generationOutcomes?.pending;
+  const basis = pending ? copy('结算中', '結算中', 'Pending')
+    : message.hasUnpriced || message.costBasis === 'unpriced' ? copy('部分计价', '部分計價', 'Partial')
+    : message.costBasis === 'exact_usage' ? copy('已核算', '已核算', 'Reconciled') : copy('预估', '預估', 'Estimate');
+  return (
+    <span className="flex flex-wrap gap-x-2 text-[11px] tabular-nums text-fg-muted">
+      <span>{copy('本次', '本次', 'Run')} · {basis} {amount || !pending ? '¥' + amount.toFixed(6) : ''}</span>
+      {history && <span title={copy('仅统计已加载的记录，部分费用可能尚未结算', '僅統計已載入的紀錄，部分費用可能尚未結算', 'Loaded records only. Some charges may be pending.')}>
+        {copy('对话已载入记录合计', '對話已載入紀錄合計', 'Loaded conversation total')} ({history.count}) ¥{formatCostCny(history.total)}
+      </span>}
+    </span>
+  );
+}
+
 export interface ChatMessageCardProps {
   message: ReceptionMessage;
   prevMessage: ReceptionMessage | null;
@@ -150,6 +171,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
   onRecallSteer,
 }: ChatMessageCardProps) {
   const [compactionOpen, setCompactionOpen] = useState(false);
+  const copy = useCopy();
   const queuedSteer = useRuntimeStore((s) =>
     m.role === 'user' ? (s.queuedSteers.find((qs) => qs.id === m.id) ?? null) : null,
   );
@@ -182,16 +204,18 @@ export const ChatMessageCard = memo(function ChatMessageCard({
   const hm = formatHm(m.createdAt);
 
   if (m.role === 'system_stopped') {
-    if (m.changesetSummary?.total) {
+    if (m.changesetSummary?.total || m.costCny != null) {
       const retained = (m.selectedNodeIds ?? []).filter((id) => nodesById.has(id));
       return (
         <section className="my-2 rounded-xl border border-line bg-panel p-3 text-xs leading-5 text-fg-muted">
           <p>{m.content}</p>
           <p>{buildChangesetSummaryParts(m.changesetSummary, false).join(' · ')}</p>
+          {m.generationOutcomes && <p>{generationOutcomeParts(m.generationOutcomes).join(' · ')}</p>}
+          <RunSpend message={m} />
           <div className="mt-1 flex flex-wrap items-center gap-2">
             {retained.map((id) => <button key={id} type="button" className="text-accent"
               onClick={() => onFocusNode(id)}>{nodesById.get(id)?.data.title || '查看节点'}</button>)}
-            {m.reverted ? <span>已撤销</span> : !readOnly && m.runId && (
+            {m.reverted ? <span>已撤销</span> : !readOnly && m.runId && Boolean(m.changesetSummary?.total) && (
               <button type="button" className="text-accent disabled:opacity-50"
                 disabled={isReverting || isRunBusy || isThisRunActive}
                 onClick={() => onRevertRun(m.runId!)}>撤销本轮改动</button>
@@ -698,6 +722,8 @@ export const ChatMessageCard = memo(function ChatMessageCard({
       ? `单次预算上限 ¥${formatCostCny(m.budgetCny)}`
       : `${costLabel}，以供应商账单为准`;
 
+  const costAmount = hasCost && m.costCny! > 0 && m.costCny! < 0.01
+    ? copy('少于 ¥0.01','少於 ¥0.01','Less than ¥0.01') : hasCost && !m.costCny && costLabel !== '用量核算' ? '' : '¥' + formatCostCny(m.costCny!);
   const showAgentHeader = !prevMessage || prevMessage.role !== 'assistant' || showTimeSep;
 
   const summaryLabelInner = (
@@ -721,7 +747,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                   : 'text-fg-faint'
               }`}
             >
-              · {costLabel} ¥{formatCostCny(m.costCny!)}
+              · {costLabel} {costAmount}
               {m.hasUnpriced ? '*' : ''}
             </span>
           )}
@@ -735,7 +761,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
               : 'text-fg-faint'
           }`}
         >
-          {costLabel} ¥{formatCostCny(m.costCny!)}
+          {costLabel} {costAmount}
           {m.hasUnpriced ? '*' : ''}
         </span>
       ) : null}
@@ -958,6 +984,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                         stepCount > 0 || hasReasoning ? 'border-t border-line pt-2' : ''
                       }`}
                     >
+                      <RunSpend message={m} />
                       <span>模型 ¥{formatCostCny(m.costBreakdown.llm)}</span>
                       <span>·</span>
                       <span>生成 ¥{formatCostCny(m.costBreakdown.generation)}</span>

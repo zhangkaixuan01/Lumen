@@ -66,7 +66,8 @@ def test_prompt_skills_and_spec_changelog_v0004() -> None:
     entry_tags = [e["tag"] for e in entries]
     assert "v0004-intent-portrait-ux-and-dag-layout" in entry_tags
     assert "v0005-domestic-models-4p-18s-and-multibrain" in entry_tags
-    assert entries[-1]["tag"] == "v0006-director-art-omnimedia-knowledge-engine"
+    assert "v0006-director-art-omnimedia-knowledge-engine" in entry_tags
+    assert entries[-1]["tag"] == "v0007-agent-execution-scope"
     assert entries[-1]["match_latest_if_unmatched"] is True
     md_v4, src_v4 = _resolve_initial_changelog(
         spec_hash=snap["spec_hash"],
@@ -89,12 +90,20 @@ def test_prompt_skills_and_spec_changelog_v0004() -> None:
     md, src = _resolve_initial_changelog(
         spec_hash=snap["spec_hash"],
         git_commit=None,
-        version_tag="v0006",
+        version_tag="v0006-director-art-omnimedia-knowledge-engine",
         diff_summary={"is_initial": False, "changed_components": []},
         existing_changelogs=set(),
     )
     assert src == "git_yaml"
     assert "双维正交考据级知识底座" in md
+    current, source = _resolve_initial_changelog(
+        spec_hash=snap["spec_hash"],
+        git_commit=None,
+        version_tag="v0007",
+        diff_summary={"is_initial": False, "changed_components": []},
+        existing_changelogs=set(),
+    )
+    assert source == "git_yaml" and "本轮执行范围" in current
 
 
 @pytest.mark.asyncio

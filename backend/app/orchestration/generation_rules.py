@@ -374,6 +374,9 @@ def _assemble_budgeted_media_prompt(
     optional enrichments (`参考上下文` -> `圣经` -> `冗长角色描述`) first and reserves mandatory
     control blocks (`<bbox>`, `<point>`, `inpaint_cn_instruction`) unconditionally.
     """
+    from app.agents.visual_overrides import reconcile_palette_defaults
+
+    bible_style, bible_neg = reconcile_palette_defaults(body, bible_style, bible_neg)
     valid_tails = [(sep, blk) for sep, blk in mandatory_tail_blocks if blk]
     tail_str = "".join(f"{sep}{blk}" for sep, blk in valid_tails)
     tail_budget = len(tail_str)

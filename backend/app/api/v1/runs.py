@@ -1684,7 +1684,18 @@ async def stop_reception_run(
             landing_count = int(ev.data.get("landing_count") or 0)
             landing_titles = list(ev.data.get("landing_titles") or [])
             receipt = {
-                k: ev.data[k] for k in ("stop_content", "changeset_summary", "selected_node_ids") if k in ev.data
+                k: ev.data[k]
+                for k in (
+                    "stop_content",
+                    "changeset_summary",
+                    "selected_node_ids",
+                    "cost_cny",
+                    "cost_basis",
+                    "cost_breakdown",
+                    "has_unpriced",
+                    "generation_outcomes",
+                )
+                if k in ev.data
             }
         await _safe_publish(ev.canvas_id, ev)
     return {

@@ -156,7 +156,7 @@ async def test_steer_changes_actual_generation_mode_and_survives_metadata_checkp
         assert await lease.drain_queued_steers(db, run.id, is_pg=False, lease_epoch=1) == []
 
 
-@pytest.mark.parametrize("competing", ["pending", "running", "direct", "edit", "needs_review"])
+@pytest.mark.parametrize("competing", ["pending", "running", "direct", "edit", "version", "needs_review"])
 async def test_stale_agent_preflight_cannot_steal_a_target(sessions, competing):
     async with sessions() as db:
         run, node, _ = await scene(db)
@@ -177,6 +177,8 @@ async def test_stale_agent_preflight_cannot_steal_a_target(sessions, competing):
                 )
             elif competing == "edit":
                 other.config = {"prompt": "preserved"}
+            elif competing == "version":
+                other.output = {**(other.output or {}), "active_version": 2, "active_version_id": "changed"}
             elif competing == "needs_review":
                 other.status = "needs_review"
             else:
@@ -831,3 +833,59 @@ async def test_force_abandon_after_regular_stop_preserves_other_edges(sessions, 
     events = [call.args[1] for call in runs._safe_publish.await_args_list]
     assert [e.data["edge_ids"] for e in events if e.type == "canvas.remove"] == ([[eid]] if ownership == "own" else [])
     assert [e.data for e in events if e.type == "run.cost"][-1]["generation_outcomes"] == {"cancelled": 1}
+
+
+async def test_steer_binds_unselected_numbered_version_and_keeps_exclusions(sessions):
+    from app.agents.execution_scope import current_scope
+
+    async with sessions() as db:
+        run, node, deps = await scene(db)
+        node.title = "场景图一"
+        deps.aliases.register_node(node)
+        second = CanvasNode(
+            canvas_id=run.canvas_id,
+            node_type="image",
+            title="场景图二",
+            output={"url": "active.png", "active_version": 2},
+            version=3,
+        )
+        blocked = CanvasNode(canvas_id=run.canvas_id, node_type="image", title="禁用图")
+        db.add_all([second, blocked])
+        deps.latest_user_text = "不要使用禁用图。"
+        run.state = {**run.state, "queued_steers": [{"message_id": "q", "content": "第二张例外，用暖色，其他仍旧。"}]}
+        await db.commit()
+        await common._drain_steers_suffix(deps)
+        scope = current_scope(deps)
+        assert scope.excluded == {blocked.id}
+        assert scope.edit_base == second.id and scope.references == {node.id}
+        scope.verify_current(second)
+        second.output = {"url": "new.png", "active_version": 3}
+        with pytest.raises(ValueError, match="v2.*v3"):
+            scope.verify_current(second)
+
+
+async def test_live_write_lease_rechecks_editor_permission_and_pending_steer(sessions):
+    from app.agents.tool_lease import lock_turn
+    from app.models.user import User
+
+    async with sessions() as db:
+        run, _, deps = await scene(db)
+        user = User(username="scope-owner", nickname="owner", email="owner@example.test", password_hash="test")
+        db.add(user)
+        await db.flush()
+        canvas = await db.get(Canvas, run.canvas_id)
+        canvas.user_id = user.id
+        deps.requester_user_id = user.id
+        await db.commit()
+        await lock_turn(deps)
+        await db.commit()
+        run.state = {**run.state, "queued_steers": [{"message_id": "new", "content": "停，别改画布。"}]}
+        await db.commit()
+        with pytest.raises(RuntimeError):
+            await lock_turn(deps)
+        await db.commit()
+        run.state = {**run.state, "queued_steers": []}
+        canvas.user_id = None
+        await db.commit()
+        with pytest.raises(RuntimeError):
+            await lock_turn(deps)

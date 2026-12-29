@@ -490,9 +490,9 @@ async def review_completed_generations(
         "【本轮生成任务已完成，仅根据实际提供的画面、音频或识别结果反馈，缺失的信息注明未知；"
         "已有信息足以核对时请直接推进下一步，"
         "不要对同一证据重复调用 inspect(keyframes/video_audio)】"
-        f"（当前花费约 ¥{deps.cost.spent_cny:.2f}）"
+        f"（当前花费约 ¥{deps.cost.displayed_spend}，含本轮其他调用）"
         if has_media_context
-        else f"【本轮生成任务已完成（当前花费约 ¥{deps.cost.spent_cny:.2f}），请审片或推进后续步骤】"
+        else f"【本轮生成任务已完成（当前花费约 ¥{deps.cost.displayed_spend}，含本轮其他调用），请审片或推进后续步骤】"
     )
     if not all_gen_succeeded:
         gd_wake_header = (
