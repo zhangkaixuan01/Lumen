@@ -1,3 +1,4 @@
+import { captureTurn } from '@/components/chat/turnBinding';
 import { agentSetupHint } from '@/lib/agentSetup';
 import { useAgentOptions } from '@/hooks/useAgentOptions';
 import { shortcut } from '@/lib/canvasShortcuts';
@@ -71,7 +72,7 @@ import {
   getMemoryScopeBannerLabel,
   undoSavedMemory,
 } from '@/components/chat/CanvasMemoryPopover';
-import { getModalityIcon } from '@/components/chat/chatHelpers';
+import { getModalityIcon, revertLabel } from '@/components/chat/chatHelpers';
 import { McpPlusMenuSection } from '@/components/common/McpPlusMenuSection';
 import {
   FloatingAgentReplyCard,
@@ -84,8 +85,6 @@ import {
   AtMentionMenu,
   type AtMentionMatch,
   buildAtMentionCandidates,
-  buildMentionRightGuard,
-  mentionStart,
   countMentionOccurrences,
   detectAtMentionAtCursor,
   spliceAtMention,
@@ -143,7 +142,6 @@ import {
 } from '@/store/useRuntimeStore';
 import type {
   AgentClientAction,
-  CharacterCardItem,
   LumenNode,
   MessageAttachmentItem,
   NodeModality,
@@ -154,142 +152,6 @@ import type {
 const ComposerScope = lazy(async () => ({
   default: (await import('@/components/chat/ComposerScope')).ComposerScope,
 }));
-
-function escapeRegExp(raw: string): string {
-  return raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function extractReferencedCharacterIds(
-  messageText: string,
-  activeCards: CharacterCardItem[],
-  trackedIds: Map<string, string>,
-): string[] {
-  if (!messageText || activeCards.length === 0) return [];
-  const cardById = new Map<string, CharacterCardItem>();
-  const tokenEntries: { token: string; cardId: string; isPrimary: boolean }[] = [];
-  for (const c of activeCards) {
-    const cleanName = (c?.name || '').trim().replace(/^@+/, '');
-    if (!cleanName || !c.id) continue;
-    cardById.set(c.id, c);
-    tokenEntries.push({ token: cleanName, cardId: c.id, isPrimary: true });
-    for (const rawAlias of c.aliases ?? []) {
-      const alias = (rawAlias || '').trim().replace(/^@+/, '');
-      if (alias && alias.toLowerCase() !== cleanName.toLowerCase()) {
-        tokenEntries.push({ token: alias, cardId: c.id, isPrimary: false });
-      }
-    }
-  }
-  if (tokenEntries.length === 0) return [];
-
-  tokenEntries.sort((a, b) => {
-    if (b.token.length !== a.token.length) return b.token.length - a.token.length;
-    const aTracked = Number(trackedIds.has(a.cardId));
-    const bTracked = Number(trackedIds.has(b.cardId));
-    if (bTracked !== aTracked) return bTracked - aTracked;
-    return Number(b.isPrimary) - Number(a.isPrimary);
-  });
-
-  const tokenToCardId = new Map<string, string>();
-  for (const entry of tokenEntries) {
-    const lower = entry.token.toLowerCase();
-    if (!tokenToCardId.has(lower)) {
-      tokenToCardId.set(lower, entry.cardId);
-    }
-  }
-
-  const claimed = new Array<boolean>(messageText.length).fill(false);
-  const isClaimed = (start: number, end: number): boolean => {
-    for (let i = start; i < end; i += 1) {
-      if (claimed[i]) return true;
-    }
-    return false;
-  };
-  const claim = (start: number, end: number): void => {
-    for (let i = start; i < end; i += 1) {
-      claimed[i] = true;
-    }
-  };
-
-  const matchedIds = new Set<string>();
-  const orderedTokens = Array.from(tokenToCardId.keys());
-  const altPattern = orderedTokens
-    .map((tok) => `${escapeRegExp(tok)}${buildMentionRightGuard(tok)}`)
-    .join('|');
-  if (altPattern) {
-    const atRe = new RegExp(`${mentionStart}(${altPattern})`, 'gi');
-    let m: RegExpExecArray | null;
-    while ((m = atRe.exec(messageText)) !== null) {
-      const start = m.index;
-      const end = start + m[0].length;
-      if (isClaimed(start, end)) continue;
-      const hitToken = (m[1] || '').toLowerCase();
-      const cid = tokenToCardId.get(hitToken);
-      if (cid) {
-        claim(start, end);
-        matchedIds.add(cid);
-      }
-    }
-  }
-
-  const delimAltPattern = orderedTokens.map((tok) => escapeRegExp(tok)).join('|');
-  if (delimAltPattern) {
-    for (const pat of [
-      `\\[(${delimAltPattern})\\]`,
-      `「(${delimAltPattern})」`,
-      `【(${delimAltPattern})】`,
-    ]) {
-      const delimRe = new RegExp(pat, 'gi');
-      let m: RegExpExecArray | null;
-      while ((m = delimRe.exec(messageText)) !== null) {
-        const start = m.index;
-        const end = start + m[0].length;
-        if (isClaimed(start, end)) continue;
-        const hitToken = (m[1] || '').toLowerCase();
-        const cid = tokenToCardId.get(hitToken);
-        if (cid) {
-          claim(start, end);
-          matchedIds.add(cid);
-        }
-      }
-    }
-  }
-
-  // Fallback for trackedIds ONLY against unclaimed spans after longest-first span-claiming
-  for (const [cid, trackedName] of trackedIds.entries()) {
-    if (matchedIds.has(cid)) continue;
-    const card = cardById.get(cid);
-    if (!card) continue;
-    const namesToCheck = Array.from(
-      new Set(
-        [
-          (card.name || '').trim().replace(/^@+/, ''),
-          (trackedName || '').trim().replace(/^@+/, ''),
-          ...(card.aliases ?? []).map((a) => (a || '').trim().replace(/^@+/, '')),
-        ].filter(Boolean),
-      ),
-    );
-    let hitUnclaimed = false;
-    for (const tok of namesToCheck) {
-      const re = new RegExp(`${mentionStart}${escapeRegExp(tok)}${buildMentionRightGuard(tok)}`, 'gi');
-      let m: RegExpExecArray | null;
-      while ((m = re.exec(messageText)) !== null) {
-        const start = m.index;
-        const end = start + m[0].length;
-        if (!isClaimed(start, end)) {
-          claim(start, end);
-          hitUnclaimed = true;
-          break;
-        }
-      }
-      if (hitUnclaimed) break;
-    }
-    if (hitUnclaimed) {
-      matchedIds.add(card.id);
-    }
-  }
-
-  return Array.from(matchedIds);
-}
 
 interface BottomTaskComposerProps {
   onFocusNode: (nodeId: string) => void;
@@ -417,7 +279,7 @@ const ViewportSuggestionPill = memo(function ViewportSuggestionPill() {
           const doHighlight = viewportSuggestion.highlight !== false;
           setViewportSuggestion(null);
           if (doHighlight) pulseFlashingNodes(ids);
-          requestViewportFocus({ nodeIds: ids, highlight: doHighlight, ts: Date.now() });
+          requestViewportFocus({ nodeIds: ids, highlight: doHighlight, ts: Date.now(), agent: 'requested', threadId: viewportSuggestion.threadId, runId: viewportSuggestion.runId });
         }}
         className="!h-6 !px-2.5 !text-[11px]"
       >
@@ -1442,6 +1304,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
         const cardName = (item.card.name || '角色').replace(/^@+/, '').trim();
         const { nextText, nextCaret } = spliceAtMention(composerDraft, atMatch, cardName);
         if (item.card.id) {
+          useRuntimeStore.setState(s => ({ literalCharacterIds: s.literalCharacterIds.filter(id => id !== item.card.id) }));
           mentionedCharacterIdsRef.current.set(item.card.id, cardName);
         }
         setText(nextText);
@@ -1594,6 +1457,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
         explicitFocusedNodeIds?: string[];
         explicitAnchor?: { x: number; y: number } | null;
         explicitCharacterIds?: string[];
+      turnBinding?: import('@/types/canvas').TurnBinding;
         explicitStyleRefs?: SelectedStyleRef[];
         explicitStyleCardIds?: string[];
         explicitStyleTitles?: string[];
@@ -1614,6 +1478,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
       explicitFocusedNodeIds?: string[];
       explicitAnchor?: { x: number; y: number } | null;
       explicitCharacterIds?: string[];
+      turnBinding?: import('@/types/canvas').TurnBinding;
       explicitStyleRefs?: SelectedStyleRef[];
       explicitStyleCardIds?: string[];
       explicitStyleTitles?: string[];
@@ -1710,13 +1575,12 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
       canvasSnap.folderCharacterCards,
       canvasSnap.canvasCharacterCards,
     );
-    const referencedCharacterIds =
-      opts?.explicitCharacterIds ??
-      extractReferencedCharacterIds(
-        clean,
-        latestCharacterCards,
-        isFromComposer ? mentionedCharacterIdsRef.current : new Map<string, string>(),
-      );
+    const { characterIds: referencedCharacterIds, turnBinding } = captureTurn(
+      clean, canvasSnap.nodes, selIds, focusedIds, latestCharacterCards,
+      isFromComposer ? [...mentionedCharacterIdsRef.current.keys()] : [],
+      isFromComposer ? useRuntimeStore.getState().literalCharacterIds : [],
+      { characterIds: opts?.explicitCharacterIds, turnBinding: opts?.turnBinding },
+    );
     const fromComposerStyles =
       isFromComposer &&
       opts?.explicitStyleRefs === undefined &&
@@ -1784,7 +1648,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
           explicitNodeIds: selIds,
           explicitFocusedNodeIds: focusedIds,
           explicitAnchor: anchor,
-          explicitCharacterIds: referencedCharacterIds,
+          explicitCharacterIds: referencedCharacterIds, turnBinding,
           ...(submittedStyleRefs.length > 0
             ? { explicitStyleRefs: submittedStyleRefs }
             : {}),
@@ -1919,7 +1783,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
         focusedNodeIds: focusedIds.length > 0 ? focusedIds : undefined,
         ...(wireAttachments.length > 0 ? { attachments: wireAttachments } : {}),
         pointAnchor: anchor ?? undefined,
-        characterIds: referencedCharacterIds.length > 0 ? referencedCharacterIds : undefined,
+        characterIds: referencedCharacterIds.length > 0 ? referencedCharacterIds : undefined, turnBinding,
         ...(submittedStyleRefs.length > 0 ? { styleRefs: submittedStyleRefs } : {}),
         ...(submittedStyleCardIds.length > 0 ? { styleCardIds: submittedStyleCardIds } : {}),
         ...(submittedStyleTitles.length > 0 ? { styleTitles: submittedStyleTitles } : {}),
@@ -1951,7 +1815,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
       selectedNodeIds: selIds,
       ...(focusedIds.length > 0 ? { focusedNodeIds: focusedIds } : {}),
       pointAnchor: anchor ?? undefined,
-      characterIds: referencedCharacterIds.length > 0 ? referencedCharacterIds : undefined,
+      characterIds: referencedCharacterIds.length > 0 ? referencedCharacterIds : undefined, turnBinding,
       ...(submittedStyleRefs.length > 0 ? { styleRefs: submittedStyleRefs } : {}),
       ...(submittedStyleCardIds.length > 0 ? { styleCardIds: submittedStyleCardIds } : {}),
       ...(submittedStyleTitles.length > 0 ? { styleTitles: submittedStyleTitles } : {}),
@@ -2017,7 +1881,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
           : {}),
         pointAnchor: anchor,
         viewportRect: resolveViewportFlowRect(),
-        ...(referencedCharacterIds.length > 0 ? { characterIds: referencedCharacterIds } : {}),
+        turnBinding, characterIds: referencedCharacterIds,
         ...(submittedStyleCardIds.length > 0 ? { styleCardIds: submittedStyleCardIds } : {}),
         ...(explicitCommentIds ? { commentIds: explicitCommentIds } : {}),
         ...(rawAnnotations ? { annotations: rawAnnotations } : {}),
@@ -2509,6 +2373,11 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
         skippedList.length > 0
           ? skippedList.map((s) => `${s.title || s.node_id}: ${s.reason}`).join('、')
           : '';
+      if (res.finished || (res.finished == null && res.reverted > 0)) markRunMessagesReverted(runId, res.revert_summary);
+      if (res.reverted === 0 && res.finished && !skippedList.length) {
+        showToast(revertLabel(res.revert_summary), res.revert_summary?.skipped ? 'warning' : 'info');
+        return;
+      }
       if (res.reverted === 0) {
         showToast(
           skippedSummary
@@ -2518,7 +2387,6 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
         );
         return;
       }
-      markRunMessagesReverted(runId);
       showToast(
         skippedSummary
           ? `已撤销 ${res.reverted} 项变更；跳过 ${skippedList.length} 项（${skippedSummary}）`
@@ -2725,6 +2593,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                     ...(sendOpts?.pointAnchor !== undefined
                       ? { explicitAnchor: sendOpts.pointAnchor }
                       : {}),
+                    turnBinding: sendOpts?.turnBinding,
                     ...(sendOpts?.characterIds !== undefined
                       ? { explicitCharacterIds: sendOpts.characterIds }
                       : {}),
@@ -3082,7 +2951,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                 <Suspense fallback={null}>
                   <ComposerScope text={composerDraft} nodes={allMentionableNodes} refs={refItems.map(r => r.id)}
                     ambient={ambientSelectedIds} cards={mergedCharacterCards}
-                    characterIds={extractReferencedCharacterIds(composerDraft, mergedCharacterCards, mentionedCharacterIdsRef.current)} />
+                    picked={[...mentionedCharacterIdsRef.current.keys()]} />
                 </Suspense>
                 {ambientSelectedIds.length > 0 && (
                   <div
@@ -3810,6 +3679,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       const retryCommentIds =
         info.commentIds && info.commentIds.length > 0 ? info.commentIds : undefined;
       const referencedCharacterIds = info.characterIds ?? [];
+      const turnBinding = info.turnBinding;
       const retryStyleRefs =
         info.styleRefs && info.styleRefs.length > 0
           ? info.styleRefs
@@ -3844,7 +3714,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
           focusedNodeIds: focusedIds.length > 0 ? focusedIds : undefined,
           ...(wireAttachments.length > 0 ? { attachments: wireAttachments } : {}),
           pointAnchor: anchor ?? undefined,
-          characterIds: referencedCharacterIds.length > 0 ? referencedCharacterIds : undefined,
+          characterIds: referencedCharacterIds.length > 0 ? referencedCharacterIds : undefined, turnBinding,
           ...(retryStyleRefs.length > 0 ? { styleRefs: retryStyleRefs } : {}),
           ...(retryStyleCardIds.length > 0 ? { styleCardIds: retryStyleCardIds } : {}),
           ...(retryStyleTitles.length > 0 ? { styleTitles: retryStyleTitles } : {}),
@@ -3903,7 +3773,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
             : {}),
           pointAnchor: anchor,
           viewportRect: resolveViewportFlowRect(),
-          ...(referencedCharacterIds.length > 0 ? { characterIds: referencedCharacterIds } : {}),
+          turnBinding, characterIds: referencedCharacterIds,
           ...(retryStyleCardIds.length > 0 ? { styleCardIds: retryStyleCardIds } : {}),
           ...(retryCommentIds ? { commentIds: retryCommentIds } : {}),
           ...(rawAnnotations ? { annotations: rawAnnotations } : {}),

@@ -674,7 +674,10 @@ async def _cascade_cancel_dependents_and_sync_cost(
             st["generation_outcomes"] = await generation_outcomes(db, run_id)
             parent_run.state = st
             flag_modified(parent_run, "state")
-            reply_id, _ = await sync_run_reply_cost(db, parent_run, cost_payload)
+            targets: list[str] = []
+            reply_id, _ = await sync_run_reply_cost(db, parent_run, cost_payload, targets=targets)
+            if targets:
+                cost_payload["settled_node_ids"] = targets
             cost_payload.update(reconciled=True, reply_id=reply_id, generation_outcomes=st["generation_outcomes"])
 
     await db.commit()
@@ -1873,6 +1876,8 @@ async def execute_generation_task(
                 exec_kwargs["resume_provider_task_id"] = existing_provider_task_id
                 if payload.get("_video_poll_snapshot") is not None:
                     exec_kwargs["poll_snapshot"] = payload["_video_poll_snapshot"]
+            if payload.get("literal_character_ids"):
+                exec_kwargs["literal_character_ids"] = payload["literal_character_ids"]
             output = await execute_node_directly(**exec_kwargs)
             # Read the committed landing decision AFTER observing any stop signal.
             run_stopped = await _ar.is_run_cancelled(run_id)

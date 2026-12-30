@@ -147,6 +147,13 @@ export function useToolbarViewportLayout(
       effectiveMaxRight = maxRight - MINIMAP_GUARD_W;
     }
 
+    if (stageRect && el.hasAttribute('data-node-actions')) {
+      const rail = el.closest('[data-canvas-stage]')?.querySelector('[data-creation-rail]')?.getBoundingClientRect();
+      if (rail && rail.top < clampedBottom + 4 && rail.bottom > clampedTop - 4) {
+        minLeft = Math.max(minLeft, rail.right + 6);
+      }
+      el.style.maxWidth = Math.max(48, effectiveMaxRight - minLeft) + 'px';
+    }
     const availableWidth = effectiveMaxRight - minLeft;
     let nextOffsetX = 0;
     if (availableWidth <= 0) {

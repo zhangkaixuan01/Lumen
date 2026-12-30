@@ -1,3 +1,4 @@
+import { NodeActionBounds } from './shared/NodeActionBounds';
 import { needsMediaInsets } from '@/lib/flowGeometry';
 import { mediaExtension } from '@/lib/mediaFileRules';
 import { markImageInView } from '@/lib/generationTiming';
@@ -1012,6 +1013,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           style={{ zIndex: 1020 }}
           className="lumen-node-hover-ui nodrag nopan"
         >
+          <NodeActionBounds>
         <div
           onPointerDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
@@ -1127,7 +1129,8 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
             fullscreenLabel="全屏查看"
           />
         </div>
-      </NodeToolbar>
+        </NodeActionBounds>
+        </NodeToolbar>
       )}
 
       {/* External Header Row Above Card */}

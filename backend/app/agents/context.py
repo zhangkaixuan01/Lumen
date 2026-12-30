@@ -2807,11 +2807,17 @@ async def build_canvas_blackboard_and_diff(
             )
         ).all()
     )
-    from app.agents.execution_scope import bind_scope
+    from app.agents.execution_scope import bind_scope, filter_turn_cards
 
+    if character_cards:
+        character_cards = filter_turn_cards(deps, character_cards)
     raw_scope = getattr(deps, "latest_user_text", "") or focus_text
     scope = bind_scope(
-        raw_scope, nodes, selected_node_ids or focused_node_ids or (), getattr(deps, "spatial_annotations", ()) or ()
+        raw_scope,
+        nodes,
+        selected_node_ids or focused_node_ids or (),
+        getattr(deps, "spatial_annotations", ()) or (),
+        getattr(deps, "turn_binding", None),
     )
     if hasattr(deps, "execution_scope"):
         deps.execution_scope = (raw_scope, scope)

@@ -261,7 +261,7 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
 
       collaborators: [],
       editingCollabLabelByNodeId: {},
-      followingUserId: null,
+      followingUserId: null, followPaused: false,
       spotlightInvite: null,
       activeComposerThreadId: '',
       composerDraftByThread: {},
@@ -269,7 +269,7 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
       composerDraft: '',
       composerRefNodeIds: [],
       composerMentionLinkedNodeIds: [],
-      composerStyleRefs: [],
+      composerStyleRefs: [], literalCharacterIds: [],
       excludedSelectedIds: [],
       refPickSession: null,
       wireDragSession: null,
@@ -1003,7 +1003,11 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
         });
         scheduleCollabExpiry(set, nextExpiryMs);
       },
-      setFollowingUserId: (followingUserId) => set({ followingUserId }),
+      pauseFollowing: () => {
+        markCanvasInteraction();
+        set(s => s.followingUserId && !s.followPaused ? { followPaused: true } : s);
+      },
+      setFollowingUserId: (followingUserId) => set({ followingUserId, followPaused: false }),
       setSpotlightInvite: (spotlightInvite) => set({ spotlightInvite }),
 
       ...createRuntimeComposerActions(context),
@@ -1084,7 +1088,7 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
           audioStudioNodeId: null,
           collaborators: [],
           editingCollabLabelByNodeId: {},
-          followingUserId: null,
+          followingUserId: null, followPaused: false,
           spotlightInvite: null,
           activeComposerThreadId: '',
           composerDraftByThread: {},
@@ -1092,7 +1096,7 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
           composerDraft: '',
           composerRefNodeIds: [],
           composerMentionLinkedNodeIds: [],
-          composerStyleRefs: [],
+          composerStyleRefs: [], literalCharacterIds: [],
           excludedSelectedIds: [],
           refPickSession: null,
           wireDragSession: null,

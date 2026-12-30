@@ -32,6 +32,7 @@ from app.agents.context import (
     format_edge_slot_badge,
 )
 from app.agents.deps import AgentDeps
+from app.agents.execution_scope import filter_turn_cards
 from app.agents.perception import (
     DEEPSEEK_SUPPORTED_IMAGE_MIMES,
     MAX_DEEPSEEK_VISION_BYTES,
@@ -1061,7 +1062,7 @@ async def inspect(
             for cid in list(getattr(deps, "explicit_character_ids", None) or [])
             if str(cid or "").strip()
         ]
-        eff_cards = list(getattr(deps, "character_cards", None) or [])
+        eff_cards = filter_turn_cards(deps, list(getattr(deps, "character_cards", None) or []))
         cards_prehydrated = False
         if detail in ("image", "keyframes", "video_audio") and (question or eff_explicit_cids):
             cvs_for_cards = (
@@ -1084,7 +1085,7 @@ async def inspect(
                     if fld_for_cards is not None:
                         folder_cards = list((fld_for_cards.settings or {}).get("character_cards") or [])
             if cvs_for_cards is not None:
-                eff_cards = merge_character_cards(folder_cards, canvas_cards)
+                eff_cards = filter_turn_cards(deps, merge_character_cards(folder_cards, canvas_cards))
             if eff_cards:
                 eff_cards = await _hydrate_character_cards_live_urls(db, canvas_id=deps.canvas_id, cards=eff_cards)
                 cards_prehydrated = True

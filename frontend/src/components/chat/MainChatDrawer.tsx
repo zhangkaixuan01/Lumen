@@ -1,3 +1,4 @@
+import { captureTurn } from './turnBinding';
 import { agentSetupHint } from '@/lib/agentSetup';
 import { shortcut } from '@/lib/canvasShortcuts';
 import { withTimelineTarget } from '@/lib/timelineTarget';
@@ -45,9 +46,7 @@ import {
   type SendPromptOptions,
 } from '@/components/chat/ChatMessageCard';
 import { ChatTimelineMinimap } from '@/components/chat/ChatTimelineMinimap';
-import {
-  formatTokens
-} from '@/components/chat/chatHelpers';
+import { formatTokens, revertLabel } from '@/components/chat/chatHelpers';
 import {
   type AttachedComposerFile, type UploadedAssetPayload
 } from '@/components/chat/ComposerAttachmentStrip';
@@ -110,7 +109,7 @@ import {
   type SelectedStyleRef, type TaskBoardItem
 } from '@/types/canvas';
 
-import { EMPTY_REACTIONS, EMPTY_MESSAGES, EMPTY_STR_ARR, EMPTY_STR_SET, VIRTUALIZE_THRESHOLD, shouldPreferNodeForTitle, resolvePromptCharacterIds, isDefaultReceptionTitle } from './drawerHelpers';
+import { EMPTY_REACTIONS, EMPTY_MESSAGES, EMPTY_STR_ARR, EMPTY_STR_SET, VIRTUALIZE_THRESHOLD, shouldPreferNodeForTitle, isDefaultReceptionTitle } from './drawerHelpers';
 import { DrawerComposer, type DrawerComposerBridge } from './DrawerComposer';
 import { LiveStreamSection } from './LiveStreamSection';
 
@@ -1370,7 +1369,7 @@ export function MainChatDrawer({
           graphMetaVersion: s.graphMetaVersion + 1,
         }));
       });
-      requestViewportFocus({ nodeIds: [nodeId], highlight: true, ts: Date.now() });
+      requestViewportFocus({ nodeIds: [nodeId], highlight: true, ts: Date.now(), agent: 'requested' });
     },
     [pulseHighlightNode, requestViewportFocus],
   );
@@ -1490,6 +1489,11 @@ export function MainChatDrawer({
         skippedList.length > 0
           ? skippedList.map((s) => `${s.title || s.node_id}: ${s.reason}`).join('、')
           : '';
+      if (res.finished || (res.finished == null && res.reverted > 0)) markRunMessagesReverted(runId, res.revert_summary);
+      if (res.reverted === 0 && res.finished && !skippedList.length) {
+        showToast(revertLabel(res.revert_summary), res.revert_summary?.skipped ? 'warning' : 'info');
+        return;
+      }
       if (res.reverted === 0) {
         showToast(
           skippedSummary
@@ -1499,7 +1503,6 @@ export function MainChatDrawer({
         );
         return;
       }
-      markRunMessagesReverted(runId);
       showToast(
         skippedSummary
           ? `已撤销 ${res.reverted} 项操作；跳过 ${skippedList.length} 项（${skippedSummary}）`
@@ -2032,11 +2035,10 @@ export function MainChatDrawer({
       cvsForChars.folderCharacterCards,
       cvsForChars.canvasCharacterCards,
     );
-    const resolvedCharacterIds = resolvePromptCharacterIds(
-      text,
-      latestCharacterCards,
+    const { characterIds: resolvedCharacterIds, turnBinding } = captureTurn(
+      text, cvsForChars.nodes, baseNodeIds, rawAmbientSelectedIds, latestCharacterCards,
       fromComposer && bridge ? bridge.getComposerCharacterIds() : [],
-      retryOpts?.characterIds,
+      fromComposer ? useRuntimeStore.getState().literalCharacterIds : [], retryOpts,
     );
     const submittedStyleRefs: SelectedStyleRef[] =
       retryOpts?.styleRefs && retryOpts.styleRefs.length > 0
@@ -2064,8 +2066,8 @@ export function MainChatDrawer({
       useRuntimeStore
         .getState()
         .setPendingByokAction(() =>
-          sendPromptRef.current(rawText, explicitNodeIds, true, fromComposer, {
-            ...retryOpts,
+          sendPromptRef.current(text, baseNodeIds, true, fromComposer, {
+            ...retryOpts, focusedNodeIds: rawAmbientSelectedIds, characterIds: resolvedCharacterIds, turnBinding,
             ...(submittedStyleRefs.length > 0 ? { styleRefs: submittedStyleRefs } : {}),
             ...(submittedStyleCardIds.length > 0
               ? { styleCardIds: submittedStyleCardIds }
@@ -2224,7 +2226,7 @@ export function MainChatDrawer({
       selectedNodeIds: boundNodeIds,
       ...(ambientFocusedIds.length > 0 ? { focusedNodeIds: ambientFocusedIds } : {}),
       pointAnchor: submittedAnchor ?? undefined,
-      characterIds: resolvedCharacterIds.length > 0 ? resolvedCharacterIds : undefined,
+      characterIds: resolvedCharacterIds.length > 0 ? resolvedCharacterIds : undefined, turnBinding,
       ...(submittedStyleRefs.length > 0 ? { styleRefs: submittedStyleRefs } : {}),
       ...(submittedStyleCardIds.length > 0 ? { styleCardIds: submittedStyleCardIds } : {}),
       ...(submittedStyleTitles.length > 0 ? { styleTitles: submittedStyleTitles } : {}),
@@ -2345,7 +2347,7 @@ export function MainChatDrawer({
             }
           : {}),
         ...(submittedCommentIds ? { commentIds: submittedCommentIds } : {}),
-        ...(resolvedCharacterIds.length > 0 ? { characterIds: resolvedCharacterIds } : {}),
+        turnBinding, characterIds: resolvedCharacterIds,
         ...(submittedStyleRefs.length > 0 ? { styleRefs: submittedStyleRefs } : {}),
         ...(submittedStyleCardIds.length > 0 ? { styleCardIds: submittedStyleCardIds } : {}),
         ...(submittedStyleTitles.length > 0 ? { styleTitles: submittedStyleTitles } : {}),
@@ -2411,7 +2413,7 @@ export function MainChatDrawer({
         ...(submittedAnnotations ? { annotations: submittedAnnotations } : {}),
         ...(submittedCommentIds ? { commentIds: submittedCommentIds } : {}),
         ...(viewportRect ? { viewportRect } : {}),
-        ...(resolvedCharacterIds.length > 0 ? { characterIds: resolvedCharacterIds } : {}),
+        turnBinding, characterIds: resolvedCharacterIds,
         ...(submittedStyleCardIds.length > 0 ? { styleCardIds: submittedStyleCardIds } : {}),
       });
       if (submissionSession !== getSessionGeneration()) return false;

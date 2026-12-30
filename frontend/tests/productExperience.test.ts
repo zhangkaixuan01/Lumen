@@ -303,7 +303,8 @@ function messageCard(message: ReceptionMessage, nodesById = new Map(), prevMessa
 it('renders past approval and removed nodes as historical text, not active actions', () => {
   const step = parseAgentStep({ step: 1, summary: '等待确认 1 项生成', status: 'done', node_ids: ['blue'], node_titles: { blue: '蓝调封面' } })!;
   messageCard({ id: 'e', role: 'assistant', content: '已跳过', runId: 'r', createdAt: '', reverted: true, steps: [step] });
-  expect(host.textContent).toContain('蓝调封面 · 已撤销');
+  expect(host.textContent).toContain('蓝调封面 · 撤销后不可用');
+  expect(host.textContent).toContain('已执行撤销，详情待核');
   expect(host.textContent).not.toContain('等待确认');
   expect(host.textContent).toContain('曾请求确认');
   expect(byText('定位节点')).toBeUndefined();
@@ -327,12 +328,25 @@ it('renders exactly one confirmed stop receipt with only live targets and the gu
   expect(host.textContent).toContain('¥0.003054');
   expect(host.textContent).toContain('生成成功 1');
   act(() => useRuntimeStore.getState().setRunCost('r', { spentCny: 0.333, budgetCny: null,
+    generationOutcomes: { completed: 2, cancelled: 1 }, settledNodeIds: ['late', 'blue'],
     breakdown: { generation: 0.33, llm: 0.003, tools: 0 }, reconciled: true, replyId: 'msg_stop_r', costBasis: 'exact_usage' }));
   expect(useRuntimeStore.getState().messagesByThread.a[0].costCny).toBe(0.333);
   act(() => byText('撤销本轮改动').click());
   expect(onFocusNode).toHaveBeenCalledWith('blue');
   expect(byText('deleted')).toBeUndefined();
   expect(onRevertRun).toHaveBeenCalledWith('r');
+  const updated = useRuntimeStore.getState().messagesByThread.a[0];
+  expect(updated.selectedNodeIds).toEqual(['blue', 'deleted', 'late']);
+  const card = messageCard({ ...updated, reverted: true,
+    revertSummary: { restored: 1, skipped: 1, retained: [{ node_id: 'late', title: '晚到图片', reason: '有手动修改' }] },
+  }, new Map([['late', { data: { title: '晚到图片' } }]]));
+  expect(host.textContent).toContain('停止时 · 保留 2 项已写入的改动');
+  expect(host.textContent).toContain('最新结果 · 生成成功 2');
+  expect(host.textContent).toContain('部分撤销 · 已恢复 1 · 保留 1');
+  expect(host.textContent).toContain('晚到图片 · 有手动修改');
+  act(() => byText('晚到图片').click());
+  expect(card.onFocusNode).toHaveBeenCalledWith('late');
+  expect(byText('撤销本轮改动')).toBeUndefined();
 });
 
 it('dismissing the specification card and using the quick start both leave defaults untouched', async () => {

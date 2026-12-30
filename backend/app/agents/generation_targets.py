@@ -127,7 +127,8 @@ class GenerationGraph:
 async def _validate_reference_params(
     deps: AgentDeps, scope: ExecutionScope, items: list[tuple[dict[str, Any], CanvasNode]]
 ) -> None:
-    if not (scope.text_references_only or scope.excluded):
+    blocked_ids = scope.excluded | scope.descriptive
+    if not (scope.text_references_only or blocked_ids):
         return
     refs = []
     for raw, node in items:
@@ -148,10 +149,10 @@ async def _validate_reference_params(
                 yield from strings(element)
 
     tokens = set(strings(refs))
-    if tokens.intersection(scope.excluded):
+    if tokens.intersection(blocked_ids):
         raise ValueError("生成参数仍引用已排除的对象，请先清除对应输入。")
     blocked = await deps.db.scalars(
-        select(CanvasNode).where(CanvasNode.canvas_id == deps.canvas_id, CanvasNode.id.in_(scope.excluded))
+        select(CanvasNode).where(CanvasNode.canvas_id == deps.canvas_id, CanvasNode.id.in_(blocked_ids))
     )
     for node in blocked:
         out = node.output or {}
@@ -188,6 +189,8 @@ async def generation_graph(
             if nid:
                 planned[node.id].add(nid)
     sources = set().union(*planned.values())
+    if sources.intersection(scope.descriptive):
+        raise ValueError("只能借用文字描述，请移除对应的图片输入。")
     if sources.intersection(scope.excluded):
         raise ValueError("实际引用包含用户已排除的对象，请先清除对应输入或改用新草稿。")
     nodes = dict(nodes_by_id)
@@ -223,7 +226,7 @@ async def prepare_generation_receipts(
         deps.db,
         deps.canvas_id,
         tasks,
-        scope.excluded,
+        scope.excluded | scope.descriptive,
         expected_keys=graph.keys,
         expected_edges=[*graph.edges, *created_edges],
         text_only=scope.text_references_only,

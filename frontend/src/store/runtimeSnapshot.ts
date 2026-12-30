@@ -1,3 +1,4 @@
+import { mergeStepSnapshot } from './agentSteps';
 import { pruneApprovalSelections } from './runtimeApprovalActions';
 import { liveProgress, taskStart } from '@/lib/taskProgress';
 import {
@@ -324,8 +325,8 @@ export function createRuntimeSnapshot(context: RuntimeActionContext): Actions {
                 ? prevStream.text
                 : snapText;
             const mergedSteps =
-              sameRun && prevStream && prevStream.steps.length > steps.length
-                ? prevStream.steps
+              sameRun && prevStream
+                ? mergeStepSnapshot(prevStream.steps, steps)
                 : steps;
             const nextWaitGen =
               ar.status === 'waiting_generation'
@@ -352,7 +353,7 @@ export function createRuntimeSnapshot(context: RuntimeActionContext): Actions {
               prevStream &&
               prevStream.thinking === mergedThinking &&
               prevStream.text === mergedText &&
-              prevStream.steps.length === mergedSteps.length &&
+              prevStream.steps === mergedSteps &&
               (prevStream.clientActions?.length ?? 0) === (nextClientActions?.length ?? 0) &&
               (prevStream.suggestions?.length ?? 0) === (nextSuggestions?.length ?? 0) &&
               Boolean(prevStream.waitingGeneration) === Boolean(nextWaitGen) &&
@@ -862,6 +863,9 @@ export function createRuntimeSnapshot(context: RuntimeActionContext): Actions {
                       latestMeaningful.changesetSummary.total > 0,
                   ),
                   reverted: latestMeaningful.reverted,
+                  revertSummary: latestMeaningful.revertSummary,
+                  involved: latestMeaningful.steps?.length
+                    ? new Set(latestMeaningful.steps.flatMap(s => s.nodeIds)).size : undefined,
                   changesetSummary: latestMeaningful.changesetSummary,
                   generationOutcomes: latestMeaningful.generationOutcomes,
                 };
@@ -951,7 +955,7 @@ export function createRuntimeSnapshot(context: RuntimeActionContext): Actions {
                 highlightedNodeId: null,
                 collaborators: [],
                 editingCollabLabelByNodeId: {},
-                followingUserId: null,
+                followingUserId: null, followPaused: false,
                 spotlightInvite: null,
                 activeComposerThreadId: '',
                 composerDraftByThread: {},
@@ -959,7 +963,7 @@ export function createRuntimeSnapshot(context: RuntimeActionContext): Actions {
                 composerDraft: '',
                 composerRefNodeIds: [],
                 composerMentionLinkedNodeIds: [],
-                composerStyleRefs: [],
+                composerStyleRefs: [], literalCharacterIds: [],
                 excludedSelectedIds: [],
                 refPickSession: null,
                 wireDragSession: null,

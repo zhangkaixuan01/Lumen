@@ -191,6 +191,8 @@ class RunRevertSkippedItem(BaseModel):
 
 
 class RunRevertResponse(BaseModel):
+    finished: bool | None = None
+    revert_summary: dict[str, Any] | None = None
     run_id: str
     reverted: int
     skipped: list[RunRevertSkippedItem] = Field(default_factory=list)
@@ -223,6 +225,7 @@ class ReceptionRunResponse(BaseModel):
 
 
 class NodeDirectExecuteRequest(BaseModel):
+    group_plan_id: str | None = Field(default=None, max_length=96, pattern=r"^grp_[a-zA-Z0-9_-]+$")
     parent_requests: dict[str, str] = Field(default_factory=dict, max_length=512)
     request_id: str | None = Field(default=None, min_length=1, max_length=96, pattern=r"^[a-zA-Z0-9_-]+$")
     prompt: str = Field(default="", max_length=50000)

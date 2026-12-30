@@ -1,3 +1,4 @@
+import { NodeActionBounds } from './shared/NodeActionBounds';
 import { downloadDocument } from '@/lib/textDownload';
 import { readNodeDocument } from '@/lib/mediaFileRules';
 import {
@@ -956,6 +957,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
           style={{ zIndex: 1020 }}
           className="lumen-node-hover-ui nodrag nopan"
         >
+          <NodeActionBounds>
         <div
           onPointerDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
@@ -1099,7 +1101,8 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
             }
           />
         </div>
-      </NodeToolbar>
+        </NodeActionBounds>
+        </NodeToolbar>
       )}
 
       {/* External Header Row Above Card */}

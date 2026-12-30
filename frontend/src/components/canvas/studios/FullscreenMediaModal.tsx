@@ -60,6 +60,7 @@ import {
   isAgentProviderConfigured,
   isVolcengineAgentModel,
 } from '@/config/agentPreferences';
+import { useDialogFocus } from '@/hooks/useDialogFocus';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { downloadMediaFile } from '@/api/library';
 import {
@@ -193,6 +194,7 @@ export function FullscreenMediaModal() {
 
   const currentIdx = node ? loupeMediaNodes.findIndex((n) => n.id === node.id) : -1;
   const isMediaLoupeOpen = Boolean(node && node.data.modality !== 'text');
+  useDialogFocus(loupeRootRef, isMediaLoupeOpen);
   const isModalOpen = Boolean(fullscreenNodeId && node);
   const nodeId = node?.id ?? null;
   const nodeVersions = node?.data.output?.versions ?? EMPTY_VERSIONS;
@@ -956,6 +958,7 @@ export function FullscreenMediaModal() {
   return createPortal(
     <div
       ref={loupeRootRef}
+      tabIndex={-1}
       role="dialog"
       aria-modal="true"
       aria-label={`${node.data.title || '媒体节点'} 全屏审片视图`}

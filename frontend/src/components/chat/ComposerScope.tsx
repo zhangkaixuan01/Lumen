@@ -1,3 +1,4 @@
+import { captureTurn, imageUseHint, pendingExclusion } from './turnBinding';
 import { useMemo, useState } from 'react';
 import type { CharacterCardItem, LumenNode } from '@/types/canvas';
 import { useCanvasStore } from '@/store/useCanvasStore';
@@ -56,9 +57,9 @@ function availability(n: LumenNode | undefined) {
   return versionLabel(n) + (out?.url || out?.text ? '' : n.data.prompt ? '（仅提示词）' : '（暂无内容）');
 }
 
-export function ComposerScope({ text, nodes, refs, ambient, cards, characterIds }: {
+export function ComposerScope({ text, nodes, refs, ambient, cards, picked }: {
   text: string; nodes: LumenNode[]; refs: string[]; ambient: string[];
-  cards: CharacterCardItem[]; characterIds: string[];
+  cards: CharacterCardItem[]; picked: string[];
 }) {
   const [search, setSearch] = useState<string | null>(null);
   const [query, setQuery] = useState('');
@@ -69,7 +70,17 @@ export function ComposerScope({ text, nodes, refs, ambient, cards, characterIds 
   const tone = [bible?.default_ratio, bible?.visual_style, bible?.color_palette, bible?.lighting,
     bible?.camera_language, bible?.audio_pacing, bible?.negative_constraints, bible?.safe_zones,
     bible?.preset_style_id && '风格预设', bible?.preset_format_id && '格式预设'].filter(Boolean).join(' · ');
-  const visible = Boolean(refs.length || ambient.length || styles.length || characterIds.length || text.includes('@') || (tone && text.trim()));
+  const ignored = useRuntimeStore(s => s.literalCharacterIds);
+  // The mention catalog deliberately ignores drag updates. Subscribe to the
+  // horizontal order only when the current instruction actually uses it.
+  const spatial = /[左右](?:边|图|侧)/.test(text) && (refs.length + ambient.length >= 2);
+  const spatialIds = useMemo(() => new Set(spatial ? [...refs, ...ambient] : []), [spatial, refs, ambient]);
+  const positions = useCanvasStore(s => spatial ? s.nodes.filter(n => spatialIds.has(n.id))
+    .map(n => n.id + ':' + n.position.x).join('|') : '');
+  const { characterIds, matches, pair, tied } = captureTurn(
+    text, positions ? useCanvasStore.getState().nodes : nodes, refs, ambient, cards, picked, ignored,
+  );
+  const visible = Boolean(/不要使用|不要参考|不使用|排除掉|忽略/.test(text) || refs.length || ambient.length || styles.length || matches.length || text.includes('@') || (tone && text.trim()));
   const { byId, titles, disambiguate, groupName } = useMemo(() => {
     const byId = new Map<string, LumenNode>();
     const counts = new Map<string, number>();
@@ -97,9 +108,10 @@ export function ComposerScope({ text, nodes, refs, ambient, cards, characterIds 
     return { byId, titles, disambiguate, groupName };
   }, [nodes, visible]);
   if (!visible) return null;
+  const exclusion = pendingExclusion(text, titles);
   const roles = cards.filter(c => characterIds.includes(c.id));
   const bound = [...refs.map(id => ({ id, title: byId.get(id)?.data.title?.replace(/^@+/, '').trim() || '' })),
-    ...roles.flatMap(c => [c.name, ...(c.aliases ?? [])].map(name => ({ id: c.id, title: name.replace(/^@+/, '') })))];
+    ...cards.filter(c => matches.includes(c.id)).flatMap(c => [c.name, ...(c.aliases ?? [])].map(name => ({ id: c.id, title: name.replace(/^@+/, '') })))];
   const missing = text.includes('@') ? unresolvedMentions(text, bound, titles) : [];
   const issue = literal !== text && missing[0];
   const name = (id: string) => {
@@ -120,6 +132,9 @@ export function ComposerScope({ text, nodes, refs, ambient, cards, characterIds 
   const editing = target && refs.includes(target.nodeId) ? target : undefined;
   const others = refs.filter(id => id !== editing?.nodeId);
   const summary = [
+    tied ? '左右位置重合，请明确目标' : pair.length ? pair.map((n, i) =>
+      imageUseHint(text, i ? '右' : '左') + (i ? '右图 ' : '左图 ') + name(n.id)).join(' · ') : '',
+    matches.some(id => ignored.includes(id)) && '保留角色名原文',
     editing && `精剪目标 ${name(editing.nodeId)} · ${editing.detail}`,
     others.length ? `引用 ${others.map(name).join('、')}` : '',
     ambient.length ? `选区提示 ${ambient.map(name).join('、')}` : '',
@@ -127,7 +142,7 @@ export function ComposerScope({ text, nodes, refs, ambient, cards, characterIds 
     styles.length ? '风格 ' + styles.map(s => s.title).join('、') : '',
     tone && '基调 ' + tone,
   ].filter(Boolean).join(' ｜ ');
-  if (!summary && !issue && !missing.length) return null;
+  if (!summary && !issue && !missing.length && !exclusion) return null;
   const bind = (id: string, title: string) => {
     if (!issue || !id) return;
     const rt = useRuntimeStore.getState();
@@ -138,21 +153,45 @@ export function ComposerScope({ text, nodes, refs, ambient, cards, characterIds 
   };
   return <div className="max-h-36 overflow-y-auto px-3 pt-2 pr-8 text-[11px] leading-5 text-fg-muted"
     onClick={e => e.stopPropagation()}>
+    {exclusion && <div role="status" className="flex flex-wrap items-center gap-x-2 text-warn">
+      <span>“{exclusion.token}”待核对，确认前暂停读取相关素材</span>
+      {exclusion.candidates.map(({ id, title }) => {
+        const n = byId.get(id);
+        const thumbnail = n?.type === 'mediaNode' && n.data.modality === 'image' &&
+          (n.data.output?.thumbnail_url || n.data.output?.url);
+        const duplicate = disambiguate.has(id);
+        return <button key={id} type="button" className="inline-flex items-center gap-1 text-accent"
+          onClick={() => {
+            const rt = useRuntimeStore.getState();
+            if (duplicate) rt.requestViewportFocus({ nodeIds: [id], highlight: true, ts: Date.now(), agent: 'requested' });
+            else rt.setComposerDraft(text.slice(0, exclusion.start) + title +
+              text.slice(exclusion.start + exclusion.token.length));
+          }}>
+          {thumbnail && <img alt="" src={thumbnail} loading="lazy" className="h-5 w-5 rounded object-contain" />}
+          {duplicate ? '定位' : '排除'} {name(id)}
+        </button>;
+      })}
+    </div>}
     {summary && <details>
       <summary className="cursor-pointer truncate text-accent" title={summary}>本轮范围 · {summary}</summary>
       <div className="break-words">{summary}</div>
-      {[...refs, ...ambient].slice(0, 12).map(id => {
+      {[...new Set([...refs, ...ambient])].slice(0, 12).map(id => {
         const n = byId.get(id);
         if (!n) return null;
         const thumb = n.type === 'mediaNode' && ['video', 'image'].includes(n.data.modality) &&
           (n.data.modality === 'image' ? n.data.output?.thumbnail_url || n.data.output?.url :
             n.data.output?.thumbnail_url !== n.data.output?.url && n.data.output?.thumbnail_url);
         return <button type="button" key={id} className="mr-2 inline-flex max-w-full items-center gap-1 text-accent"
-          onClick={() => useRuntimeStore.getState().requestViewportFocus({ nodeIds: [id], highlight: true, ts: Date.now() })}>
+          onClick={() => useRuntimeStore.getState().requestViewportFocus({ nodeIds: [id], highlight: true, ts: Date.now(), agent: 'requested' })}>
           {thumb && <img alt="" src={thumb} loading="lazy" className="h-5 w-5 rounded object-contain" />}
           <span className="truncate">定位 {n.data.title}{disambiguate.get(id)}</span>
         </button>;
       })}
+      {cards.filter(c => matches.includes(c.id) && (characterIds.includes(c.id) || ignored.includes(c.id))).map(c =>
+        <button key={c.id} type="button" className="mr-2 text-accent"
+          onClick={() => useRuntimeStore.setState({
+            literalCharacterIds: ignored.includes(c.id) ? ignored.filter(id => id !== c.id) : [...ignored, c.id],
+          })}>{c.name} · {ignored.includes(c.id) ? '恢复角色引用' : '仅保留文字'}</button>)}
       <div>引用会随指令发送，选区只提示关注范围。修改对象以指令和执行计划为准。</div>
     </details>}
     {issue ? <div className="flex flex-wrap items-center gap-x-2">

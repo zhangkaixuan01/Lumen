@@ -1,3 +1,4 @@
+import { useDialogFocus } from '@/hooks/useDialogFocus';
 import { shortcut } from '@/lib/canvasShortcuts';
 import type { TextBaseline } from '../studios/saveFullscreenText';
 import {
@@ -728,6 +729,8 @@ export function FullscreenTextEditor({
   onSave: (markdown: string, baseline: TextBaseline) => Promise<TextBaseline | void>;
   onClose: () => void;
 }) {
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useDialogFocus(dialogRef, true);
   const editorRef = useRef<HTMLDivElement | null>(null);
   const saveTimerRef = useRef<number | null>(null);
   const closeTimerRef = useRef<number | null>(null);
@@ -978,6 +981,8 @@ export function FullscreenTextEditor({
 
   return createPortal(
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       role="dialog"
       aria-modal="true"
       aria-label={resolvedTitle}
@@ -1136,6 +1141,7 @@ export function FullscreenTextEditor({
           )}
           <div
             ref={editorRef}
+            tabIndex={readOnly ? 0 : undefined}
             contentEditable={!readOnly && phase !== 'closing'}
             suppressContentEditableWarning
             onCompositionStart={() => {

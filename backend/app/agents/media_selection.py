@@ -171,7 +171,7 @@ def select_referenced_media_nodes(
                 selected.add(target)
                 direct.append(target)
 
-    scope = bind_scope(prompt_text, all_nodes, selected, eff_anns or ())
+    scope = bind_scope(prompt_text, all_nodes, selected, eff_anns or (), getattr(deps, "turn_binding", None))
     if deps is not None:
         scope.excluded.update(current_scope(deps).excluded)
     if scope.text_references_only or (deps is not None and current_scope(deps).text_references_only):

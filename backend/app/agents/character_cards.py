@@ -760,6 +760,14 @@ def classify_image_studio_char_card_policy(
     return False, require_at_prefix
 
 
+def exclude_literal_characters(cards: list[dict[str, Any]], literal_ids: Sequence[str] | None) -> list[dict[str, Any]]:
+    """Keep the author's text-only decision across refreshed catalogs and delayed approval."""
+    if not literal_ids:
+        return cards
+    ignored = set(literal_ids)
+    return [card for card in cards if card.get("id") not in ignored]
+
+
 def match_character_cards_in_prompt(
     prompt: str,
     cards: Sequence[dict[str, Any]] | None,

@@ -279,6 +279,7 @@ export interface TriggerCanvasReceptionRunOptions {
   commentIds?: string[];
   viewportRect?: { x: number; y: number; w: number; h: number; zoom?: number } | null;
   characterIds?: string[];
+  turnBinding?: import('@/types/canvas').TurnBinding;
   styleCardIds?: string[];
   clientId?: string;
 }
@@ -318,7 +319,13 @@ export async function triggerReceptionRun(
   options?.beforeSend?.();
   const prefs = getAgentRunDefaults();
   const selectedIds = options?.selectedNodeIds ?? [];
-  const focusedIds = resolveRunFocus(selectedIds, options?.focusedNodeIds, prefs);
+  // History deliberately omits ambient selections. Replaying a bound pair
+  // must retain both subjects without turning them into media attachments.
+  const binding = options?.turnBinding;
+  const pair = binding?.ambiguous_pair ? Object.keys(binding.image_versions ?? {}) : binding?.image_order;
+  const focusedIds = resolveRunFocus(selectedIds, pair?.length
+    ? [...pair.filter(id => !selectedIds.includes(id)), ...(options?.focusedNodeIds ?? [])]
+    : options?.focusedNodeIds, prefs);
   const cleanStyleCardIds = Array.from(
     new Set((options?.styleCardIds ?? []).map((id) => id.trim()).filter(Boolean)),
   ).slice(0, 3);
@@ -342,6 +349,7 @@ export async function triggerReceptionRun(
       comment_ids: options?.commentIds ?? [],
       viewport_rect: options?.viewportRect ?? null,
       character_ids: options?.characterIds ?? [],
+      ...(options?.turnBinding ? { turn_binding: options.turnBinding } : {}),
       ...(cleanStyleCardIds.length > 0 ? { style_card_ids: cleanStyleCardIds } : {}),
       client_id: options?.clientId ?? getClientId(),
     }),
@@ -477,6 +485,8 @@ export async function revertReceptionRunApi(
 ): Promise<{
   run_id: string;
   reverted: number;
+  finished?: boolean;
+  revert_summary?: import('@/types/canvas').RevertSummary;
   skipped: { node_id: string; title: string; reason: string }[];
 }> {
   const res = await fetch(`${API_BASE}/canvases/${canvasId}/runs/${runId}/revert`, {
@@ -672,7 +682,7 @@ function compareSseStreamIds(a: string, b: string): number {
 
 export function subscribeCanvasEvents(
   canvasId: string,
-  onEvent: (event: CanvasEventPayload) => void,
+  onEvent: (event: CanvasEventPayload, streamId?: string) => void,
   initialLastEventId?: string | null,
   onEventId?: (eventId: string) => void,
   lifecycle?: CanvasStreamLifecycleCallbacks,
@@ -932,6 +942,7 @@ export function subscribeCanvasEvents(
             parsed.type
               ? parsed
               : ({ ...parsed, type: resolvedType } as CanvasEventPayload),
+            isConcreteSseStreamId(frameEventId) ? frameEventId : undefined,
           );
         } catch {
           // Ignore malformed frames

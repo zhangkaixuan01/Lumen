@@ -9,6 +9,8 @@ from app.agents.deps import AgentDeps, normalize_generation_mode
 def steer_preferences(items: Iterable[dict[str, Any]]) -> dict[str, Any]:
     values: dict[str, Any] = {}
     for item in items:
+        if isinstance(item.get("turn_binding"), dict):
+            values["turn_binding"] = item["turn_binding"]
         for key in ("thinking_effort", "media_tier"):
             if value := str(item.get(key) or "").strip():
                 values[key] = value

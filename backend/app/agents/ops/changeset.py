@@ -82,13 +82,21 @@ def summarize_changeset(changeset: list[dict[str, Any]]) -> dict[str, int]:
         "generated": 0,
         "total": 0,
     }
+    created_ids = {entry.get("node_id") for entry in changeset if entry.get("kind") == "create_node"}
+    content_ids: set[str] = set()
+    moved: set[str] = set()
     for entry in changeset:
         kind = str(entry.get("kind") or "")
+        node_id = entry.get("node_id")
+        if kind in ("update_node", "set_version") and node_id and node_id not in created_ids:
+            content_ids.add(node_id)
         if kind == "create_node":
             counts["created"] += 1
+        elif kind == "move_node":
+            if node_id and node_id not in created_ids:
+                moved.add(node_id)
         elif kind in (
             "update_node",
-            "move_node",
             "set_version",
             "node_flag",
             "rename_canvas",
@@ -119,6 +127,8 @@ def summarize_changeset(changeset: list[dict[str, Any]]) -> dict[str, int]:
             counts["generated"] += 1
         if kind:
             counts["total"] += 1
+    counts["content"] = len(content_ids)
+    counts["moved"] = len(moved)
     return counts
 
 
@@ -1242,7 +1252,11 @@ async def _commit_revert(db: AsyncSession, run: AgentRun, *, mark_reverted: bool
             .execution_options(populate_existing=True)
         )
         for message in messages:
-            message.metadata_json = {**message.metadata_json, "reverted": True}
+            message.metadata_json = {
+                **message.metadata_json,
+                "reverted": True,
+                "revert_summary": (run.state or {}).get("revert_summary"),
+            }
     cost = await sync_cancelled_run(db, run) if cancelled else None
     await db.commit()
     await flush_pending_user_revocations(db)
@@ -1272,7 +1286,15 @@ async def revert_run_changeset(
 
     state = dict(locked_run.state or {})
     if state.get("reverted"):
-        return {"run_id": locked_run.id, "reverted": 0, "skipped": []}
+        # A retry may be the client's first acknowledgement. No extra undo
+        # took place, but return the original outcome, including any conflicts.
+        return {
+            "run_id": locked_run.id,
+            "reverted": 0,
+            "skipped": [],
+            "finished": True,
+            "revert_summary": state.get("revert_summary"),
+        }
 
     run_cfg_rev = state.get("run_config") if isinstance(state.get("run_config"), dict) else {}
     run_uid_rev = str(run_cfg_rev.get("requester_user_id") or state.get("requester_user_id") or "").strip()
@@ -1546,6 +1568,13 @@ async def revert_run_changeset(
         state["reverted_entry_ids"] = reverted_entry_ids_list
     if should_mark_reverted:
         state["reverted"] = True
+        state["revert_summary"] = {
+            "restored": len(reverted_entry_ids_list),
+            "skipped": len(batch.skipped),
+            "retained": [
+                {k: str(item.get(k) or "")[:200] for k in ("node_id", "title", "reason")} for item in batch.skipped[:20]
+            ],
+        }
     if should_mark_reverted or batch.reverted_ids_changed or cancelled_confirmations:
         locked_run.state = state
         flag_modified(locked_run, "state")
@@ -1865,7 +1894,14 @@ async def revert_run_changeset(
                     "thread_id": locked_run.thread_id,
                     "reverted": batch.reverted_count,
                     "skipped": batch.skipped,
+                    "revert_summary": state["revert_summary"],
                 },
             ),
         )
-    return {"run_id": locked_run.id, "reverted": batch.reverted_count, "skipped": batch.skipped}
+    return {
+        "run_id": locked_run.id,
+        "reverted": batch.reverted_count,
+        "skipped": batch.skipped,
+        "finished": should_mark_reverted,
+        "revert_summary": state.get("revert_summary"),
+    }

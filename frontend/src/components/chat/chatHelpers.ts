@@ -226,11 +226,31 @@ export function generationOutcomeParts(counts?: GenerationOutcomes): string[] {
   return parts;
 }
 
+export function revertLabel(summary?: import('@/types/canvas').RevertSummary) {
+  if (!summary) return '已执行撤销，详情待核';
+  if (!summary.skipped) return `已撤销 ${summary.restored} 项`;
+  return `${summary.restored ? '部分撤销' : '未撤销'} · 已恢复 ${summary.restored} · 保留 ${summary.skipped}`;
+}
+
+export function activityParts(summary?: AgentChangesetSummary, involved?: number) {
+  const parts = involved ? [`涉及 ${involved}`] : [];
+  if (summary?.content !== undefined && (summary.content || involved)) parts.push(`更新 ${summary.content}`);
+  if (summary?.created) parts.push(`新增 ${summary.created}`);
+  if (summary?.moved) parts.push(`移动 ${summary.moved}`);
+  if (summary?.connected) parts.push(`连线 ${summary.connected}`);
+  if (summary?.deleted) parts.push(`删除 ${summary.deleted}`);
+  if (summary?.layout) parts.push(`排版 ${summary.layout}`);
+  if (summary?.grouped) parts.push(`分组 ${summary.grouped}`);
+  return parts;
+}
+
 export function buildChangesetSummaryParts(summary?: AgentChangesetSummary, hasOutcomes = false): string[] {
   if (!summary) return [];
   const parts: string[] = [];
   if (summary.created > 0) parts.push(`新建 ${summary.created}`);
-  if (summary.updated > 0) parts.push(`修改 ${summary.updated}`);
+  if (summary.moved) parts.push(`移动 ${summary.moved}`);
+  if (summary.content) parts.push('内容更新 ' + summary.content);
+  else if (summary.updated > 0) parts.push(`修改 ${summary.updated}`);
   if (summary.deleted > 0) parts.push(`删除 ${summary.deleted}`);
   if (summary.connected > 0) parts.push(`连线 ${summary.connected}`);
   if (summary.grouped > 0) parts.push(`打组 ${summary.grouped}`);

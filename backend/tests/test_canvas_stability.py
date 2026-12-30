@@ -2718,7 +2718,8 @@ async def test_creative_specs_preserve_project_inheritance_and_refuse_stale_undo
     assert (await c.get(base)).json()["settings"]["production_bible"]["default_ratio"] == "9:16"
 
 
-async def test_retry_is_bound_to_one_failed_run_in_the_same_conversation(graph, monkeypatch):
+@pytest.mark.parametrize("bound_pair", [False, True])
+async def test_retry_is_bound_to_one_failed_run_in_the_same_conversation(graph, monkeypatch, bound_pair):
     from unittest.mock import AsyncMock, Mock
 
     from app.api.v1 import runs
@@ -2735,13 +2736,21 @@ async def test_retry_is_bound_to_one_failed_run_in_the_same_conversation(graph, 
         (await c.post(base + "/threads", json={"title": title})).raise_for_status().json()["id"]
         for title in ("first", "other")
     ]
+    config = {"requester_user_id": user}
+    if bound_pair:
+        pair = []
+        for _ in range(2):
+            response = await c.post(base + "/nodes", json={"node_type": "image", "title": "新芽"})
+            pair.append(response.raise_for_status().json()["id"])
+        config["focused_node_ids"] = pair
+        config["turn_binding"] = {"image_order": pair, "literal_character_ids": ["role"]}
     async with factory() as db:
         previous = AgentRun(
             canvas_id=base.split("/")[-1],
             thread_id=first,
             status="failed",
             goal="test",
-            state={"run_config": {"requester_user_id": user}},
+            state={"run_config": config},
         )
         db.add(previous)
         await db.commit()
@@ -2769,5 +2778,45 @@ async def test_retry_is_bound_to_one_failed_run_in_the_same_conversation(graph, 
     async with factory() as db:
         msg = await db.get(Message, retry.json()["message_id"])
         assert msg.metadata_json["retry_of_run_id"] == previous.id
+        if bound_pair:
+            assert not msg.metadata_json["selected_node_ids"] and "focused_node_ids" not in msg.metadata_json
+            current = await db.get(AgentRun, retry.json()["run_id"])
+            assert current.state["run_config"]["focused_node_ids"] == pair
+            assert current.state["run_config"]["turn_binding"] == config["turn_binding"]
         assert retry.json()["run_id"] != previous.id
         assert (await db.get(AgentRun, previous.id)).status == "failed"
+
+
+@pytest.mark.skipif(os.getenv("LUMEN_TEST_POSTGRES") != "1", reason="requires disposable PostgreSQL and Redis")
+async def test_group_plan_racing_submissions_and_expiry_preserve_accepted_receipts(manual, monkeypatch):
+    from redis.asyncio import Redis
+
+    from app.core.config import get_settings
+    from app.services import group_plan
+
+    m = manual
+    members = [(await _node(m.c, m.base, config={"prompt": "rewrite"}))["id"] for _ in range(3)]
+    group = await _node(m.c, m.base, config={"is_group": True, "member_node_ids": members})
+    endpoint = f"nodes/{group['id']}/group-plan"
+    async with Redis.from_url(get_settings().redis_url) as cache:
+        monkeypatch.setattr(group_plan, "get_redis", lambda: cache)
+        preview = (await m.c.post(endpoint, json={})).raise_for_status().json()
+        reviewed = {"selected": preview["selected"], "confirm": preview["fingerprint"]}
+        plan = (await m.c.post(endpoint, json=reviewed)).raise_for_status().json()
+        key = "group-plan:" + plan["plan_id"]
+        assert 0 < await cache.ttl(key) <= 7200
+
+        async def submit(nid):
+            return await m.c.post(
+                f"nodes/{nid}/execute-direct",
+                json={"group_plan_id": plan["plan_id"], "request_id": plan["requests"][nid], "prompt": "rewrite"},
+            )
+
+        a, b, c = members
+        attempts = await asyncio.gather(submit(a), submit(b), submit(a), submit(b))
+        assert {r.status_code for r in attempts} == {202}
+        assert len({r.json()["job_id"] for r in attempts}) == m.pool.enqueue_job.await_count == 2
+        await cache.delete(key)
+        assert (await submit(c)).status_code == 409
+        assert (await submit(a)).json() == attempts[0].json()
+        assert m.pool.enqueue_job.await_count == 2

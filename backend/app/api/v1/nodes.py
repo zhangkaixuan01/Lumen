@@ -61,7 +61,7 @@ from app.schemas.execution import (
     NodePolishPromptResponse,
     NodeVideoClipRequest,
 )
-from app.services import direct_jobs
+from app.services import direct_jobs, group_plan
 from app.services.audio_clip import execute_node_audio_clip
 from app.services.usage_audit import audit_scope, begin_audit
 from app.services.video_breakdown import (
@@ -1849,6 +1849,17 @@ async def polish_node_prompt_endpoint(
     )
 
 
+@router.post("/{node_id}/group-plan")
+async def preview_group_plan(
+    node_id: str,
+    payload: group_plan.Preview,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    group = await get_editable_node(db, node_id, current_user.id)
+    return await group_plan.preview(db, group, current_user.id, payload)
+
+
 @router.post(
     "/{node_id}/execute-direct",
     response_model=NodeExecuteResponse,
@@ -1863,7 +1874,8 @@ async def execute_node_direct_endpoint(
     node = await _get_executable_node(db, node_id, current_user.id)
     uid = current_user.id
     validated_target = direct_jobs.target_key(node)
-    key = direct_jobs.digest(payload.model_dump(exclude={"request_id"}))
+    excluded = {"request_id"} if payload.group_plan_id else {"request_id", "group_plan_id"}
+    key = direct_jobs.digest(payload.model_dump(exclude=excluded))
 
     def receipt(job: DirectJob) -> NodeExecuteResponse:
         # An ambiguous enqueue can race deletion and undo. A detached
@@ -2082,6 +2094,8 @@ async def execute_node_direct_endpoint(
     require_user_credentials_for_generation(current_user, modality=node.node_type, model_spec=eff_model_for_cred)
 
     busy = await is_node_locked(node.id, default_on_error=False)
+    if payload.group_plan_id:
+        await group_plan.verify(db, uid, node_id, payload)
     job, created = await direct_jobs.reserve(
         db, node_id, uid, payload.request_id, key, payload.parent_requests, validated_target=validated_target, busy=busy
     )

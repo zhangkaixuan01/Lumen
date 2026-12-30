@@ -56,7 +56,7 @@ export function createRuntimeComposerActions(context: RuntimeActionContext): Act
             !existing.composerMentionLinkedNodeIds.length && !existing.composerStyleRefs.length ? {
             timelineTarget: saved.timelineTarget,
             composerDraft: saved.draft, composerRefNodeIds: saved.refNodeIds,
-            composerMentionLinkedNodeIds: saved.mentionLinkedNodeIds, composerStyleRefs: saved.styleRefs,
+            composerMentionLinkedNodeIds: saved.mentionLinkedNodeIds, composerStyleRefs: saved.styleRefs, literalCharacterIds: saved.literalCharacterIds,
           } : {}) });
         return;
       }
@@ -81,7 +81,7 @@ export function createRuntimeComposerActions(context: RuntimeActionContext): Act
             draft: state.composerDraft,
             refNodeIds: state.composerRefNodeIds,
             mentionLinkedNodeIds: state.composerMentionLinkedNodeIds,
-            styleRefs: state.composerStyleRefs,
+            styleRefs: state.composerStyleRefs, literalCharacterIds: state.literalCharacterIds,
           };
         } else {
           delete nextMap[prevTid];
@@ -94,7 +94,7 @@ export function createRuntimeComposerActions(context: RuntimeActionContext): Act
           composerDraft: restored?.draft ?? '',
           composerRefNodeIds: restored?.refNodeIds ?? [],
           composerMentionLinkedNodeIds: restored?.mentionLinkedNodeIds ?? [],
-          composerStyleRefs: restored?.styleRefs ?? [],
+          composerStyleRefs: restored?.styleRefs ?? [], literalCharacterIds: restored?.literalCharacterIds ?? [],
           agentCursor: null,
         };
       });
@@ -114,14 +114,14 @@ export function createRuntimeComposerActions(context: RuntimeActionContext): Act
             composerDraft: '',
             composerRefNodeIds: [],
             composerMentionLinkedNodeIds: [],
-            composerStyleRefs: [],
+            composerStyleRefs: [], literalCharacterIds: [],
           };
         }
         return { composerDraftByThread: nextMap };
       });
     },
 
-    setComposerDraft: (composerDraft) => set({ composerDraft }),
+    setComposerDraft: (composerDraft) => set(composerDraft ? { composerDraft } : { composerDraft, literalCharacterIds: [] }),
     addComposerRefNodes: (nodeIds) =>
       set((s) => {
         const addedSet = new Set(nodeIds);

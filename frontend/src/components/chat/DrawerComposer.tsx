@@ -1,5 +1,4 @@
 import { useAgentOptions } from '@/hooks/useAgentOptions';
-import { resolvePromptCharacterIds } from './drawerHelpers';
 import { ComposerScope } from '@/components/chat/ComposerScope';
 import {
   memo,
@@ -648,6 +647,7 @@ export const DrawerComposer = memo(function DrawerComposer({
       const { nextText, nextCaret } = spliceAtMention(input, atMatch, item.card.name || '角色');
       setInput(nextText);
       if (item.card.id) {
+        useRuntimeStore.setState(s => ({ literalCharacterIds: s.literalCharacterIds.filter(id => id !== item.card.id) }));
         setComposerCharacterIds((prev) =>
           prev.includes(item.card.id) ? prev : [...prev, item.card.id],
         );
@@ -1369,7 +1369,7 @@ export const DrawerComposer = memo(function DrawerComposer({
 
           <ComposerScope text={input} nodes={allMentionableNodes} refs={effectiveComposerRefIds}
             ambient={ambientSelectedIds} cards={mergedCharacterCards}
-            characterIds={resolvePromptCharacterIds(input, mergedCharacterCards, composerCharacterIds)} />
+            picked={composerCharacterIds} />
           {ambientSelectedIds.length > 0 && (
             <div className="pointer-events-none absolute -top-2.5 right-9 left-3.5 z-10 flex items-center">
               <div className="pointer-events-auto inline-flex h-5 max-w-full items-center gap-1 rounded-full border border-line-strong bg-elevated px-2 text-[11px] text-fg-muted shadow-2xs">

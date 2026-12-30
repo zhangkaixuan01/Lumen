@@ -621,7 +621,18 @@ export interface SearchSourceItem {
   snippet?: string;
 }
 
+export interface TurnBinding {
+  ambiguous_pair?: boolean;
+  image_order: string[];
+  image_versions: Record<string, string>;
+  literal_character_ids: string[];
+}
+
 export interface AgentStepItem {
+  attempt?: number;
+  eventId?: string;
+  unnumbered?: boolean;
+  at?: number;
   step: number;
   tool?: string;
   summary: string;
@@ -687,6 +698,7 @@ export interface AgentCostState {
   costBasis?: AgentCostBasis;
   reconciled?: boolean;
   replyId?: string;
+  settledNodeIds?: string[];
   generationOutcomes?: GenerationOutcomes;
   spentCny: number;
   reservedCny?: number;
@@ -695,7 +707,15 @@ export interface AgentCostState {
   hasUnpriced?: boolean;
 }
 
+export interface RevertSummary {
+  restored: number;
+  skipped: number;
+  retained: { node_id: string; title: string; reason: string }[];
+}
+
 export interface AgentChangesetSummary {
+  moved?: number;
+  content?: number;
   created: number;
   updated: number;
   deleted: number;
@@ -766,6 +786,8 @@ export interface ThreadContextUsage {
 }
 
 export interface ViewportSuggestion {
+  runId?: string;
+  threadId?: string;
   nodeIds: string[];
   label?: string;
   highlight?: boolean;
@@ -773,6 +795,7 @@ export interface ViewportSuggestion {
 }
 
 export interface AgentCursorState {
+  nodeId?: string;
   x: number;
   y: number;
   label: string;
@@ -819,6 +842,7 @@ export interface ReceptionMessage {
   selectedNodeIds?: string[];
   focusedNodeIds?: string[];
   characterIds?: string[];
+  turnBinding?: TurnBinding;
   styleRefs?: SelectedStyleRef[];
   styleCardIds?: string[];
   styleTitles?: string[];
@@ -836,6 +860,7 @@ export interface ReceptionMessage {
   changesetSummary?: AgentChangesetSummary;
   generationOutcomes?: GenerationOutcomes;
   reverted?: boolean;
+  revertSummary?: RevertSummary;
   costCny?: number;
   costBasis?: AgentCostBasis;
   costBreakdown?: AgentCostBreakdown;
@@ -869,6 +894,7 @@ export interface TaskBoardItem {
 }
 
 export interface FloatingAgentReplyState {
+  involved?: number;
   runId?: string;
   threadId: string;
   content: string;
@@ -878,6 +904,7 @@ export interface FloatingAgentReplyState {
   lastNodeId?: string;
   canRevert?: boolean;
   reverted?: boolean;
+  revertSummary?: RevertSummary;
   changesetSummary?: AgentChangesetSummary;
   generationOutcomes?: GenerationOutcomes;
 }

@@ -305,3 +305,16 @@ it('keeps the original surrounding focus for annotation and comment retries', ()
   expect(resolveRunFocus(['bound'], focused)).toEqual(['original']);
   expect(resolveRunFocus(['bound'], [])).toEqual([]);
 });
+
+it.each([false, true])('replays a historical pair without attaching ambient images or adopting a new selection (%j)', async (attached: boolean) => {
+  const selected = attached ? ['left'] : [];
+  const request = vi.mocked(fetch);
+  request.mockResolvedValueOnce(Response.json({ run_id: 'replay', status: 'queued' }));
+  await triggerReceptionRun('c', '只改右图', {
+    selectedNodeIds: selected, focusedNodeIds: [],
+    turnBinding: { image_order: ['left', 'right'], image_versions: {}, literal_character_ids: [] },
+  });
+  const body = JSON.parse(String(request.mock.calls.at(-1)?.[1]?.body));
+  expect(body.selected_node_ids).toEqual(selected);
+  expect(body.focused_node_ids).toEqual(attached ? ['right'] : ['left', 'right']);
+});

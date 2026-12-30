@@ -350,6 +350,9 @@ async def cancel_agent_run_in_tx(
         else:
             parts.append("没有记录到已写入的画布改动")
         if done := st["generation_outcomes"].get("completed"):
+            from app.services.run_costs import stopped_targets
+
+            targets = await stopped_targets(db, run.id, targets)
             parts.append(f"已完成生成 {done} 项")
         if landing_tasks:
             payloads = [t.result_payload or {} for t in landing_tasks.values()]

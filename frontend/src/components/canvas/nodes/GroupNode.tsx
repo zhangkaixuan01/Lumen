@@ -1,6 +1,6 @@
 import { getCanvasEpoch } from '@/store/canvasSession';
 import { getSessionGeneration } from '@/store/useNavigationStore';
-import { UnconfirmedSubmission } from '@/api/canvasElements';
+import { GroupSubmissionConflict, UnconfirmedSubmission } from '@/api/canvasElements';
 import { watchGroupWrites, groupInputs, groupNodeBusy, groupParentRequests, waitForWaveSettlement } from './groupExecution';
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { NodeResizer, NodeToolbar, Position, useStore, type NodeProps } from '@xyflow/react';
@@ -16,7 +16,8 @@ import {
 } from 'lucide-react';
 import { ConfirmDialogModal } from '@/components/common/ConfirmDialogModal';
 import { Button } from '@/components/ui';
-import { isSeedAudio15Model } from '@/config/models';
+import { GroupRunDialog } from './GroupRunDialog';
+import type { GroupPlan } from '@/api/canvasElements';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { createTemplateApi, executeNodeDirect } from '@/lib/api';
 import { nodeSize } from '@/lib/flowGeometry';
@@ -146,86 +147,6 @@ function collectGroupMediaNodes(groupId: string): LumenMediaNode[] {
   }
   for (const rem of byId.values()) result.push(rem);
   return result;
-}
-
-function isNonExecutableReferenceNode(node: LumenMediaNode): boolean {
-  if (node.data.locked) return true;
-  if (Boolean(node.data.params?.is_uploaded) && !node.data.prompt?.trim()) return true;
-  // Static authored text cards (manual script/notes with no generation prompt) act as upstream text references
-  if (
-    node.data.modality === 'text' &&
-    !node.data.prompt?.trim() &&
-    Boolean(node.data.output?.text?.trim())
-  ) {
-    return true;
-  }
-  return false;
-}
-
-/**
- * Partition executable group media nodes into topological waves (L0, L1, ...)
- * so upstream waves finish before downstream dependent nodes execute, while nodes in the same wave run in parallel.
- */
-function collectGroupTopologicalWaves(groupId: string): LumenMediaNode[][] {
-  const allInside = collectGroupMediaNodes(groupId).filter((n) => !isNonExecutableReferenceNode(n));
-  if (allInside.length === 0) return [];
-  if (allInside.length === 1) return [allInside];
-
-  const { edges: allEdges } = useCanvasStore.getState();
-  const idSet = new Set(allInside.map((n) => n.id));
-  const byId = new Map(allInside.map((n) => [n.id, n]));
-  const inDeg = new Map<string, number>();
-  const adj = new Map<string, string[]>();
-
-  for (const n of allInside) {
-    inDeg.set(n.id, 0);
-    adj.set(n.id, []);
-  }
-  for (const e of allEdges) {
-    if (idSet.has(e.source) && idSet.has(e.target) && e.source !== e.target) {
-      adj.get(e.source)?.push(e.target);
-      inDeg.set(e.target, (inDeg.get(e.target) ?? 0) + 1);
-    }
-  }
-
-  let currentWaveIds = allInside
-    .filter((n) => (inDeg.get(n.id) ?? 0) === 0)
-    .map((n) => n.id);
-  const visited = new Set<string>();
-  const waves: LumenMediaNode[][] = [];
-
-  while (currentWaveIds.length > 0) {
-    const waveNodes: LumenMediaNode[] = [];
-    const nextWaveIds: string[] = [];
-
-    for (const nid of currentWaveIds) {
-      if (visited.has(nid)) continue;
-      visited.add(nid);
-      const item = byId.get(nid);
-      if (item) waveNodes.push(item);
-
-      for (const nxt of adj.get(nid) ?? []) {
-        const nextDeg = (inDeg.get(nxt) ?? 1) - 1;
-        inDeg.set(nxt, nextDeg);
-        if (nextDeg === 0 && !visited.has(nxt)) {
-          nextWaveIds.push(nxt);
-        }
-      }
-    }
-
-    if (waveNodes.length > 0) {
-      waves.push(waveNodes);
-    }
-    currentWaveIds = nextWaveIds;
-  }
-
-  // Fallback for any cycle-participating nodes
-  const remaining = allInside.filter((n) => !visited.has(n.id));
-  if (remaining.length > 0) {
-    waves.push(remaining);
-  }
-
-  return waves;
 }
 
 function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGroupNode>) {
@@ -381,9 +302,6 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
   const colorKey = data.color && data.color in GROUP_COLOR_THEMES ? data.color : 'slate';
   const theme = GROUP_COLOR_THEMES[colorKey];
 
-  const previewWaves = activePopover === 'run' ? collectGroupTopologicalWaves(id) : [];
-  const previewInsideCount = previewWaves.reduce((acc, w) => acc + w.length, 0);
-
   const cancelTitleEdit = () => {
     cancellingRef.current = true;
     editingRef.current = false;
@@ -410,37 +328,24 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
     }
   };
 
-  const handleConfirmRunGroup = async () => {
+  const handleConfirmRunGroup = async (plan: GroupPlan) => {
     const originCanvasId = useCanvasStore.getState().activeCanvasId || activeCanvasId || '';
     if (!originCanvasId || !useCanvasStore.getState().canEditActiveCanvas ||
         isGroupWaveRunning(originCanvasId, id)) return;
     const generation = getSessionGeneration();
     const epoch = getCanvasEpoch();
-    const waves = collectGroupTopologicalWaves(id);
-    const totalExecCount = waves.reduce((acc, w) => acc + w.length, 0);
+    const { plan_id: planId, requests: requestIds } = plan;
+    if (!planId || !requestIds) return;
+    const commands = new Map(plan.items.map(item => [item.id, item]));
+    const waves = plan.waves;
+    const execIdSet = new Set(waves.flat());
+    const totalExecCount = execIdSet.size;
     setActivePopover(null);
-    if (totalExecCount === 0) {
-      setComposerBanner({
-        kind: 'error',
-        text: '当前分组内没有可执行的生成节点（纯参考素材与已锁定节点已自动跳过）',
-      });
-      return;
-    }
-
-    const execIdSet = new Set(waves.flat().map((n) => n.id));
-    const parentsByNodeId = new Map<string, string[]>();
-    for (const e of useCanvasStore.getState().edges) {
-      if (execIdSet.has(e.source) && execIdSet.has(e.target) && e.source !== e.target) {
-        const list = parentsByNodeId.get(e.target) ?? [];
-        list.push(e.source);
-        parentsByNodeId.set(e.target, list);
-      }
-    }
 
     const abortCtrl = startGroupWave(originCanvasId, id);
-    const cancelled = () => abortCtrl.signal.aborted || epoch !== getCanvasEpoch() ||
-      generation !== getSessionGeneration() ||
-      useCanvasStore.getState().activeCanvasId !== originCanvasId;
+    const sameCanvas = () => epoch === getCanvasEpoch() && generation === getSessionGeneration() &&
+      useCanvasStore.getState().activeCanvasId === originCanvasId;
+    const cancelled = () => abortCtrl.signal.aborted || !sameCanvas();
     const inputs = groupInputs(execIdSet, useCanvasStore.getState().edges);
 
     setComposerBanner({
@@ -452,6 +357,8 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
     let failedCount = 0;
     let skippedCount = 0;
     let unconfirmedCount = 0;
+    let acceptedCount = 0;
+    let needsReview = false;
     const successfulRequests = new Map<string, string>();
     let lastDoneNodeId: string | undefined;
 
@@ -463,7 +370,7 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
           break;
         }
         const wave = waves[wi];
-        const waveIds = new Set(wave.map((node) => node.id));
+        const waveIds = new Set(wave);
         if (wi > 0) await writes.wait(waveIds);
         if (cancelled()) return;
         const canvas = useCanvasStore.getState();
@@ -478,17 +385,18 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
 
         const runnableNodes: { nd: LumenMediaNode; parents: Record<string, string> }[] = [];
         const runtimeBatch: Record<string, Partial<NodeRuntimeInfo>> = {};
-        for (const nd of wave) {
+        for (const nodeId of wave) {
+          const nd = commands.get(nodeId)!;
           const fresh = latestNodesById.get(nd.id);
           if (!writes.ready(nd.id, currentInputs.get(nd.id)!, allNodeIds, canvas.hasPendingNodeMutation)) {
             failedCount++;
             continue;
           }
-          if (!fresh || isNonExecutableReferenceNode(fresh) || groupNodeBusy(liveRuntime[nd.id])) {
+          if (!fresh || fresh.data.locked || groupNodeBusy(liveRuntime[nd.id])) {
             skippedCount += 1;
             continue;
           }
-          const parents = groupParentRequests(parentsByNodeId.get(fresh.id) ?? [], successfulRequests);
+          const parents = groupParentRequests(plan.parents[fresh.id] ?? [], successfulRequests);
           if (!parents) {
             skippedCount += 1;
             runtimeBatch[fresh.id] = {
@@ -517,33 +425,11 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
         const requests = new Map<string, string>();
         await Promise.all(
           runnableNodes.map(async ({ nd, parents }) => {
-            const cleanParams = { ...(nd.data.params ?? {}) };
-            delete cleanParams.is_uploaded;
-            delete cleanParams.confirm_overwrite;
-            const isAudio15Node =
-              nd.data.modality === 'audio' && isSeedAudio15Model(nd.data.model);
-            const rawAudioTask = String(cleanParams.audio_task_type ?? '').trim().toLowerCase();
-            const rawAudioPurpose = String(cleanParams.purpose ?? '').trim().toLowerCase();
-            const hasDubCfg = Boolean(
-              cleanParams.dubbing_config &&
-                typeof cleanParams.dubbing_config === 'object' &&
-                Object.keys(cleanParams.dubbing_config as Record<string, unknown>).length > 0,
-            );
-            const isAudio15Dubbing =
-              isAudio15Node &&
-              (['dubbing', 'dub', 'translate_dub'].includes(rawAudioTask) ||
-                (!rawAudioTask && ['dubbing', 'dub', 'translate_dub'].includes(rawAudioPurpose)) ||
-                (!rawAudioTask && !rawAudioPurpose && hasDubCfg));
-            const isAudio15Separate =
-              isAudio15Node &&
-              (['separate', 'split', 'stem', 'stems'].includes(rawAudioTask) ||
-                (!rawAudioTask && ['separate', 'split', 'stem', 'stems'].includes(rawAudioPurpose)));
-            if (isAudio15Separate) {
-              cleanParams.subtitles = false;
-            }
-            const promptToRun = isAudio15Dubbing ? '' : (nd.data.prompt || '').trim();
+            const cmd = commands.get(nd.id)!;
             try {
-              const receipt = await executeNodeDirect(nd.id, promptToRun, nd.data.model, cleanParams, parents);
+              const receipt = await executeNodeDirect(nd.id, cmd.prompt, cmd.model ?? undefined, cmd.params, parents, {
+                planId, requestId: requestIds[nd.id],
+              });
               requests.set(nd.id, receipt.request_id);
             } catch (err) {
               if (err instanceof UnconfirmedSubmission) {
@@ -551,18 +437,18 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
                 return;
               }
               const msg = err instanceof Error ? err.message : '节点执行失败';
+              if (err instanceof GroupSubmissionConflict) needsReview = true;
               failedCount += 1;
-              if (cancelled()) {
-                return;
-              }
-              if (useRuntimeStore.getState().nodeRuntime[nd.id] !== queued[nd.id]) return;
+              // Stop prevents later waves. A rejection of an in-flight POST
+              // still owns its optimistic lock until a newer event replaces it.
+              if (!sameCanvas() || useRuntimeStore.getState().nodeRuntime[nd.id] !== queued[nd.id]) return;
               setNodeRuntime(nd.id, {
                 status: 'failed',
                 progress: 0,
                 lockedByAgent: false,
                 message: msg,
               });
-              setComposerBanner({ kind: 'error', text: msg });
+              if (!abortCtrl.signal.aborted) setComposerBanner({ kind: 'error', text: msg });
             }
           }),
         );
@@ -575,6 +461,7 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
         if (cancelled()) return;
         const live = new Set(useCanvasStore.getState().nodes.filter((n) => !n.hidden).map((n) => n.id));
         for (const [nid, result] of results) {
+          if (result !== 'unconfirmed') acceptedCount++;
           if (live.has(nid) && result === 'done') {
             successfulRequests.set(nid, requests.get(nid)!);
             succeededCount += 1;
@@ -602,7 +489,13 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
         return;
       }
 
-      if (succeededCount > 0 && failedCount === 0 && skippedCount === 0) {
+      if (needsReview) {
+        setComposerBanner({
+          kind: 'error',
+          text: '计划或节点状态已变化，已受理 ' + acceptedCount + ' 项，未提交 ' +
+            (totalExecCount - acceptedCount) + ' 项。请重新核对剩余项，避免重复生成。',
+        });
+      } else if (succeededCount > 0 && failedCount === 0 && skippedCount === 0) {
         setComposerBanner({
           kind: 'completed',
           count: succeededCount,
@@ -767,28 +660,8 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
           )}
 
           {activePopover === 'run' && (
-            <div className="lumen-anim-popover-up absolute bottom-full left-1/2 z-40 mb-2 w-64 -translate-x-1/2 rounded-[12px] border border-line-strong bg-elevated p-3.5 text-[12px] text-fg shadow-lm-lg">
-              <div className="font-semibold text-fg">整组执行</div>
-              <p className="mt-1 text-[12px] leading-relaxed text-fg-muted">
-                {previewInsideCount > 0
-                  ? `将按拓扑分为 ${previewWaves.length} 层运行共 ${previewInsideCount} 个节点（同层并行，纯参考素材自动跳过）。`
-                  : '当前分组内暂无可执行的生成节点。'}
-              </p>
-              <div className="mt-3 flex justify-end gap-1.5">
-                <Button variant="ghost" size="sm" onClick={() => setActivePopover(null)}>
-                  取消
-                </Button>
-                <Button
-                  variant="primary"
-                  size="sm"
-                  loading={runningGroup}
-                  disabled={runningGroup || previewInsideCount === 0}
-                  onClick={() => void handleConfirmRunGroup()}
-                >
-                  确认执行
-                </Button>
-              </div>
-            </div>
+            <GroupRunDialog id={id} title={titleVal} onCancel={() => setActivePopover(null)}
+              onExecute={handleConfirmRunGroup} />
           )}
 
           {activePopover === 'template' && (
@@ -886,7 +759,8 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
               onClick={() => {
                 if (runningGroup) {
                   abortGroupWave(activeCanvasId, id);
-                  useRuntimeStore.getState().showToast('已停止整组执行', 'info');
+                  setComposerBanner({ kind: 'delivered', agentText: '已停止提交后续任务，已提交的请求可能继续生成并计费。' });
+                  useRuntimeStore.getState().showToast('已停止提交后续任务', 'info');
                   return;
                 }
                 setActivePopover((p) => (p === 'run' ? null : 'run'));

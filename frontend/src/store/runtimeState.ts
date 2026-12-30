@@ -92,6 +92,9 @@ export interface ToastMessage {
 }
 
 export interface ViewportFocusRequest {
+  agent?: 'auto' | 'requested';
+  runId?: string;
+  threadId?: string;
   nodeIds: string[];
   highlight?: boolean;
   ts: number;
@@ -130,6 +133,7 @@ export interface SubmittedPrompt {
   focusedNodeIds?: string[];
   pointAnchor?: { x: number; y: number } | null;
   characterIds?: string[];
+  turnBinding?: import('@/types/canvas').TurnBinding;
   styleRefs?: SelectedStyleRef[];
   styleCardIds?: string[];
   styleTitles?: string[];
@@ -168,6 +172,7 @@ export type ImageStudioTool =
   | 'outpaint';
 
 export interface ComposerThreadDraftEntry {
+  literalCharacterIds?: string[];
   timelineTarget?: TimelineTarget;
   draft: string;
   refNodeIds: string[];
@@ -272,6 +277,7 @@ export interface RuntimeStoreState {
   collaborators: CollaboratorPresence[];
   editingCollabLabelByNodeId: Record<string, string>;
   followingUserId: string | null;
+  followPaused: boolean;
   spotlightInvite: CollaboratorPresence | null;
 
   // Shared draft & explicit node refs across Bottom Command Bar and Right Agent Panel (isolated per thread)
@@ -282,6 +288,7 @@ export interface RuntimeStoreState {
   composerRefNodeIds: string[];
   composerMentionLinkedNodeIds: string[];
   composerStyleRefs: SelectedStyleRef[];
+  literalCharacterIds: string[];
   excludedSelectedIds: string[];
 
   // Interactive canvas reference-picking mode (multi-select eligible upstream nodes on canvas)
@@ -392,7 +399,7 @@ export interface RuntimeStoreState {
   clearThreadSuggestions: (threadId: string) => void;
   finalizeThreadStreamMessage: (threadId: string, msg: ReceptionMessage) => void;
   clearThreadStreaming: (threadId?: string, expectedRunId?: string) => void;
-  markRunMessagesReverted: (runId: string) => void;
+  markRunMessagesReverted: (runId: string, summary?: import('@/types/canvas').RevertSummary) => void;
   patchRunChangesetSummary: (runId: string, summary: AgentChangesetSummary) => void;
   bumpLibraryRefresh: (kind: 'assets' | 'templates' | 'styles' | 'all') => void;
   upsertPendingConfirmation: (item: AgentConfirmItem) => void;
@@ -475,6 +482,7 @@ export interface RuntimeStoreState {
 
   setCollaborators: (items: CollaboratorPresence[], currentUserId?: string | null) => void;
   upsertCollaborator: (item: CollaboratorPresence, currentUserId?: string | null) => void;
+  pauseFollowing: () => void;
   setFollowingUserId: (userId: string | null) => void;
   setSpotlightInvite: (invite: CollaboratorPresence | null) => void;
 

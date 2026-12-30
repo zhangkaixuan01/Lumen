@@ -15,7 +15,7 @@ export function groupInputs(ids: Set<string>, edges: Link[]) {
   for (const id of ids) inputs.set(id, { ids: new Set([id]), links: [] });
   for (const { target, source, data } of edges) {
     const input = inputs.get(target);
-    if (!input) continue;
+    if (!input || String(data?.relation ?? '').trim().toLowerCase() === 'derived') continue;
     input.ids.add(source);
     input.links.push({ source, slot: data?.slot, relation: data?.relation });
   }

@@ -158,6 +158,9 @@ export function useCanvasHotkeys(opts: {
       const canvas = useCanvasStore.getState();
       const mod = e.metaKey || e.ctrlKey;
 
+      if (document.querySelector('dialog[open]')) return;
+      if (runtime.fullscreenNodeId && e.key !== 'Escape' &&
+          (mod || e.altKey || e.key.toLowerCase() !== 'e')) return;
       // Allow '?' to toggle ShortcutsModal closed even when [aria-modal="true"] is mounted
       if (
         !mod &&

@@ -16,6 +16,7 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.canvas_ops import execute_confirmed_delete, revert_run_changeset
 from app.agents.character_cards import (
+    exclude_literal_characters,
     match_character_cards_in_prompt,
     merge_character_cards,
     normalize_ark_asset_id,
@@ -600,7 +601,15 @@ def _sanitize_focused_node_ids(raw: Any) -> list[str]:
     return cleaned
 
 
+class TurnBinding(BaseModel):
+    ambiguous_pair: bool = False
+    image_order: list[str] = Field(default_factory=list, max_length=2)
+    image_versions: dict[str, str] = Field(default_factory=dict, max_length=2)
+    literal_character_ids: list[str] = Field(default_factory=list, max_length=200)
+
+
 class TriggerRunRequest(ReceptionPromptRequest):
+    turn_binding: TurnBinding | None = None
     focused_node_ids: list[str] = Field(
         default_factory=list,
         max_length=24,
@@ -788,6 +797,8 @@ async def start_reception_run(
                 detail="当前对话有其他协作者的任务正在执行中，请等待其完成或新建独立对话标签页。",
             )
 
+    turn_binding = getattr(payload, "turn_binding", None)
+    binding = turn_binding.model_dump() if turn_binding else {}
     if payload.retry_of_run_id:
         previous = await db.get(AgentRun, payload.retry_of_run_id)
         if (
@@ -802,6 +813,25 @@ async def start_reception_run(
         prior_state = previous.state or {}
         if prior_state.get("changeset") or (prior_state.get("generation_outcomes") or {}).get("completed"):
             raise HTTPException(status_code=409, detail="原任务已留下画布变更或生成结果，请核对画布并单独重试失败节点")
+        prior_config = prior_state.get("run_config") or {}
+        binding = prior_config.get("turn_binding", binding)
+        if binding and (binding.get("image_order") or binding.get("ambiguous_pair")):
+            # A reload restores the message, which deliberately has no ambient
+            # selection chips. A retry still owns its original focus, never the
+            # current viewport selection, and must not promote it to an attachment.
+            clean_focused_node_ids = _sanitize_focused_node_ids(prior_config.get("focused_node_ids"))
+    if binding:
+        order = binding.get("image_order") or []
+        versions = binding.get("image_versions") or {}
+        candidates = set(effective_selected_node_ids + clean_focused_node_ids)
+        if (
+            (order and len(set(order)) != 2)
+            or not set(order).union(versions).issubset(candidates)
+            or any(len(k) > 64 or len(v) > 256 for k, v in versions.items())
+            or any(len(v) > 64 for v in binding.get("literal_character_ids", []))
+        ):
+            raise HTTPException(409, "指定的对象已变化，请重新核对本轮范围")
+        clean_character_ids = [i for i in clean_character_ids if i not in binding.get("literal_character_ids", [])]
     msg_now = datetime.now(UTC)
     user_msg = Message(
         thread_id=target_thread.id,
@@ -812,6 +842,7 @@ async def start_reception_run(
         metadata_json={
             **({"retry_of_run_id": payload.retry_of_run_id} if payload.retry_of_run_id else {}),
             "selected_node_ids": effective_selected_node_ids,
+            "turn_binding": binding,
             "selected_node_titles": selected_node_titles,
             "selected_group_ids": selected_group_ids,
             "character_ids": clean_character_ids,
@@ -940,6 +971,7 @@ async def start_reception_run(
             rcfg["focused_node_ids"] = clean_focused_node_ids
             st.pop("focused_node_ids", None)
             rcfg["character_ids"] = clean_character_ids
+            rcfg["turn_binding"] = binding
             if clean_style_card_ids:
                 rcfg["style_card_ids"] = clean_style_card_ids
                 st.pop("explicit_style_card_ids", None)
@@ -1116,6 +1148,7 @@ async def start_reception_run(
                 "content": payload.message,
                 "selected_node_ids": list(effective_selected_node_ids),
                 "focused_node_ids": list(clean_focused_node_ids),
+                "turn_binding": binding,
                 "selected_node_titles": selected_node_titles,
                 "selected_group_ids": selected_group_ids,
                 "character_ids": clean_character_ids,
@@ -1216,6 +1249,7 @@ async def start_reception_run(
                 "content": payload.message,
                 "selected_node_ids": list(effective_selected_node_ids),
                 "focused_node_ids": list(clean_focused_node_ids),
+                "turn_binding": binding,
                 "selected_node_titles": selected_node_titles,
                 "selected_group_ids": selected_group_ids,
                 "character_ids": clean_character_ids,
@@ -1331,6 +1365,7 @@ async def start_reception_run(
                 "selected_node_ids": effective_selected_node_ids,
                 "focused_node_ids": clean_focused_node_ids,
                 "character_ids": clean_character_ids,
+                "turn_binding": binding,
                 "style_card_ids": clean_style_card_ids,
                 "comment_ids": clean_comment_ids,
                 "point_anchor": payload.point_anchor,
@@ -2113,7 +2148,7 @@ async def approve_reception_run(
             approve_char_cards_loaded = False
             approve_char_cards: list[dict[str, Any]] = []
 
-            async def _get_approve_char_cards() -> list[dict[str, Any]]:
+            async def _get_approve_char_cards(task: TaskItem | None = None) -> list[dict[str, Any]]:
                 nonlocal approve_char_cards_loaded, approve_char_cards
                 if not approve_char_cards_loaded:
                     approve_char_cards_loaded = True
@@ -2132,7 +2167,8 @@ async def approve_reception_run(
                         if isinstance(c, dict)
                     ]
                     approve_char_cards = merge_character_cards(fld_cards_ov, cvs_cards_ov)
-                return approve_char_cards
+                literal = (task.result_payload or {}).get("literal_character_ids") if task else None
+                return exclude_literal_characters(approve_char_cards, literal)
 
             vcl_rows_by_id_ov: dict[str, UserVoiceClone | None] = {}
             if has_audio_media_check:
@@ -2400,7 +2436,7 @@ async def approve_reception_run(
                             )
                         )
                         if not has_img_refs_chk and "wan2.7-image" in norm_m.lower().replace("_", "-"):
-                            cards_im_ov = await _get_approve_char_cards()
+                            cards_im_ov = await _get_approve_char_cards(pt)
                             if cards_im_ov:
                                 pl_im_d = dict(pt.result_payload or {})
                                 exp_cids_im = list(
@@ -2468,7 +2504,7 @@ async def approve_reception_run(
                                 )
                             )
                             if not has_any_ff_kl:
-                                cards_kl = await _get_approve_char_cards()
+                                cards_kl = await _get_approve_char_cards(pt)
                                 if cards_kl:
                                     pl_kl_d = dict(pt.result_payload or {})
                                     exp_cids_kl = list(
@@ -2536,7 +2572,7 @@ async def approve_reception_run(
                             .startswith(("vcl_", "cosyvoice-", "qwen-tts-vc-", "qwen3-tts-vc-", "S_"))
                         )
                         if not has_direct_vc_param:
-                            cards_ov = await _get_approve_char_cards()
+                            cards_ov = await _get_approve_char_cards(pt)
                             if cards_ov:
                                 pl_ov_d = dict(pt.result_payload or {})
                                 exp_cids_ov = list(

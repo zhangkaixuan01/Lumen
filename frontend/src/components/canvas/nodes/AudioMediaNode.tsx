@@ -1,3 +1,4 @@
+import { NodeActionBounds } from './shared/NodeActionBounds';
 import { markPreviewInView } from '@/lib/generationTiming';
 import { mediaSoundRole, resultSource, soundNames } from '@/lib/mediaFacts';
 import { switchAudioDraft } from './audioDrafts';
@@ -1819,6 +1820,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           style={{ zIndex: 1020 }}
           className="lumen-node-hover-ui nodrag nopan"
         >
+          <NodeActionBounds>
         <div
           onPointerDown={(e) => e.stopPropagation()}
           onClick={(e) => e.stopPropagation()}
@@ -1883,7 +1885,8 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
             fullscreenLabel="全屏播放"
           />
         </div>
-      </NodeToolbar>
+        </NodeActionBounds>
+        </NodeToolbar>
       )}
 
       {/* External Header Row Above Card */}

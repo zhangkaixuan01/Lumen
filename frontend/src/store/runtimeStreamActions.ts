@@ -415,7 +415,7 @@ export function createRuntimeStreamActions(context: RuntimeActionContext): Actio
       }
     },
 
-    markRunMessagesReverted: (runId) =>
+    markRunMessagesReverted: (runId, summary) =>
       set((state) => {
         if (!runId) return state;
         let anyChanged = false;
@@ -423,10 +423,10 @@ export function createRuntimeStreamActions(context: RuntimeActionContext): Actio
         for (const [tid, list] of Object.entries(state.messagesByThread)) {
           let listChanged = false;
           const nextList = list.map((m) => {
-            if (m.runId === runId && !m.reverted) {
+            if (m.runId === runId && (!m.reverted || (summary && !m.revertSummary))) {
               listChanged = true;
               anyChanged = true;
-              return { ...m, reverted: true };
+              return { ...m, reverted: true, revertSummary: summary ?? m.revertSummary };
             }
             return m;
           });
@@ -441,13 +441,13 @@ export function createRuntimeStreamActions(context: RuntimeActionContext): Actio
           return c;
         });
         const cardMatch =
-          state.floatingAgentCard?.runId === runId && !state.floatingAgentCard.reverted;
+          state.floatingAgentCard?.runId === runId && (!state.floatingAgentCard.reverted || !!summary);
         if (!anyChanged && !cardMatch && !confirmsChanged) return state;
         return {
           ...(anyChanged ? { messagesByThread: nextByThread } : {}),
           ...(confirmsChanged ? { pendingConfirmations: nextConfirms } : {}),
           ...(cardMatch && state.floatingAgentCard
-            ? { floatingAgentCard: { ...state.floatingAgentCard, reverted: true } }
+            ? { floatingAgentCard: { ...state.floatingAgentCard, reverted: true, revertSummary: summary ?? state.floatingAgentCard.revertSummary } }
             : {}),
         };
       }),

@@ -1,3 +1,4 @@
+import { canAutoFocus, observeGestures } from './canvasStream/viewport';
 import { recordFailedReply } from '@/store/runtimeMessageActions';
 import { hasAcceptedRetry } from '@/store/runtimeSubmissions';
 import { clearTabDrafts } from '@/store/tabDrafts';
@@ -34,11 +35,13 @@ import {
   getLastCanvasInteractionAt,
   getLatestStreamId,
   isRunTerminated,
+  markCanvasInteraction,
   markRunTerminated,
   type NodeRuntimeInfo,
   normalizePairedStyleIdsAndTitles,
   parseAgentStep,
   parseChangesetSummary,
+  parseRevertSummary,
   parseClientAction,
   parseConfirmItem,
   parseCostBreakdown,
@@ -379,6 +382,7 @@ export function useCanvasStream(canvasId: string) {
     let streamDisconnected = false;
     let lastSseActivityAt = Date.now();
     const lifetime = new AbortController();
+    const interacting = observeGestures(lifetime.signal, markCanvasInteraction);
     let permissionSeq = 0;
     const isCurrentRun = (threadId: string, runId: string) =>
       isCanvasStillActive() && !isRunTerminated(runId) &&
@@ -416,7 +420,7 @@ export function useCanvasStream(canvasId: string) {
       const initialLastEventId = getLatestStreamId();
       unsubscribe = subscribeCanvasEvents(
       originCanvasId,
-      (evt) => {
+      (evt, streamId) => {
         if (!isCanvasStillActive() || (evt.canvas_id && evt.canvas_id !== originCanvasId) ||
             !evt.data || typeof evt.data !== 'object') return;
         const graphEdit = evt.type === 'canvas.patch' || evt.type === 'canvas.remove';
@@ -661,17 +665,21 @@ export function useCanvasStream(canvasId: string) {
           const stepItem = parseAgentStep(
             {
               ...evt.data,
+              event_id: evt.data.event_id ?? streamId,
               status: evt.data.status ?? 'done',
               timestamp: evt.timestamp ?? evt.data.timestamp,
             },
             prevStepCount + 1,
           );
           if (threadId && stepItem) {
+            const stream = useChatStreamStore.getState();
+            const before = stream.streamingByThread[threadId];
+            stream.upsertStreamingStep(threadId, runId, stepItem);
+            if (useChatStreamStore.getState().streamingByThread[threadId] === before) return;
             if (stepItem.summary?.trim()) markGeneration('first-feedback', runId);
             if (stepItem.tool === 'perceive' && stepItem.status === 'done') {
               markGeneration('perceive', runId, stepItem.nodeIds[0]);
             }
-            useChatStreamStore.getState().upsertStreamingStep(threadId, runId, stepItem);
           }
           wakeUpFromWaitingGeneration(
             runtime,
@@ -680,6 +688,7 @@ export function useCanvasStream(canvasId: string) {
             isEventForCurrentUser(evt.data, currentUserId),
           );
 
+          if (canvasStore.activeThreadId && threadId !== canvasStore.activeThreadId) return;
           const nodeIds = stepItem?.nodeIds ?? [];
           if (nodeIds.length > 0) {
             runtime.pulseFlashingNodes(nodeIds);
@@ -701,8 +710,11 @@ export function useCanvasStream(canvasId: string) {
               cursorY = firstNode.position.y - 34;
             }
           }
-          if (cursorX !== null && cursorY !== null) {
+          if (cursorX === null || cursorY === null) {
+            runtime.setAgentCursor(null);
+          } else {
             runtime.setAgentCursor({
+              nodeId: nodeIds[0],
               x: cursorX,
               y: cursorY,
               label: stepItem?.summary || String(evt.data.tool ?? 'Lumen Agent'),
@@ -720,6 +732,10 @@ export function useCanvasStream(canvasId: string) {
           const tabMatches = !reqClientId || reqClientId === getClientId();
           const nodeIds = Array.isArray(evt.data.node_ids) ? evt.data.node_ids.map(String) : [];
 
+          const threadId = resolveEventThreadId(evt.thread_id, canvasStore, evt.run_id, runtime);
+          const runId = resolveEventRunId(evt, threadId, runtime);
+          if (threadId && canvasStore.activeThreadId && canvasStore.activeThreadId !== threadId) return;
+          if (runId && !isCurrentRun(threadId, runId)) return;
           if (userMatches && tabMatches && nodeIds.length > 0) {
             const highlight = evt.data.highlight !== false;
             const label = typeof evt.data.label === 'string' ? evt.data.label : undefined;
@@ -727,20 +743,14 @@ export function useCanvasStream(canvasId: string) {
               runtime.pulseFlashingNodes(nodeIds);
             }
             const idleMs = Date.now() - getLastCanvasInteractionAt();
-            if (
-              idleMs >= 3000 &&
-              !runtime.localEditingNodeId &&
-              runtime.canvasToolMode === 'select'
-            ) {
+            const active = runtime.activeRunsByThread[threadId]?.runId;
+            if (reqUserId && reqClientId && evt.thread_id && evt.thread_id === canvasStore.activeThreadId &&
+                evt.run_id && active === evt.run_id &&
+                canAutoFocus(runtime, idleMs, interacting())) {
               runtime.setViewportSuggestion(null);
-              runtime.requestViewportFocus({ nodeIds, highlight, ts: Date.now() });
+              runtime.requestViewportFocus({ nodeIds, highlight, ts: Date.now(), agent: 'auto', threadId, runId });
             } else {
-              runtime.setViewportSuggestion({
-                nodeIds,
-                label,
-                highlight,
-                createdAt: Date.now(),
-              });
+              runtime.setViewportSuggestion({ nodeIds, label, highlight, createdAt: Date.now(), threadId, runId });
             }
           }
         } else if (evt.type === 'agent.client_action') {
@@ -1126,6 +1136,7 @@ export function useCanvasStream(canvasId: string) {
                 runId,
                 threadId,
                 content: reply,
+                involved: steps?.length ? new Set(steps.flatMap(s => s.nodeIds)).size : undefined,
                 suggestions: mergedSuggestions,
                 clientActions: mergedClientActions,
                 canRevert: isInterim
@@ -1700,7 +1711,7 @@ export function useCanvasStream(canvasId: string) {
         } else if (evt.type === 'run.reverted') {
           const revertedRunId = String(evt.data.run_id || evt.run_id || '');
           if (revertedRunId) {
-            runtime.markRunMessagesReverted(revertedRunId);
+            runtime.markRunMessagesReverted(revertedRunId, parseRevertSummary(evt.data.revert_summary));
           }
         } else if (evt.type === 'memory.saved') {
           const scope: MemoryScope =

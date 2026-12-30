@@ -56,13 +56,10 @@ async def _emit_step(
     if step_id is None:
         deps.step_counter += 1
         step_id = deps.step_counter
-    if tool_call_id:
-        if status == "running":
-            deps.active_tool_step_ids[tool_call_id] = step_id
-        elif isinstance(completed_map, dict):
-            completed_map[tool_call_id] = step_id
+    attempt = str(getattr(deps, "lease_epoch", None) or "")
     item = {
         "step": step_id,
+        **({"attempt": int(attempt)} if attempt.isdecimal() else {}),
         "tool": tool,
         "summary": summary,
         "node_ids": list(node_ids or []),
@@ -71,10 +68,21 @@ async def _emit_step(
     }
     for idx, existing in enumerate(deps.steps):
         if int(existing.get("step") or -1) == step_id:
+            if (
+                existing.get("status") in ("done", "error")
+                and status == "running"
+                and existing.get("attempt") == item.get("attempt")
+            ):
+                return step_id
             deps.steps[idx] = item
             break
     else:
         deps.steps.append(item)
+    if tool_call_id:
+        if status == "running":
+            deps.active_tool_step_ids[tool_call_id] = step_id
+        elif isinstance(completed_map, dict):
+            completed_map[tool_call_id] = step_id
     event_data = {"run_id": deps.run_id, **item, "cursor_pos": cursor_pos}
     await _safe_publish(
         deps.canvas_id,

@@ -348,3 +348,191 @@ def test_exact_last_frame_reads_the_last_sample_even_when_it_lasts_40ms(tmp_path
     with Image.open(io.BytesIO(png)) as image:
         red, _, blue = image.convert("RGB").getpixel((20, 20))
         assert blue > red + 120
+
+
+def test_bound_pair_ignores_later_drag_and_protects_uncertain_exclusions():
+    from app.agents.execution_scope import bind_scope
+
+    a, b, c = media("a", "新芽", 900), media("b", "新芽", -20), media("c", "排除 · 旧稿", 3)
+    a.output = {"url": "a.png", "active_version": 2}
+    b.output = {"url": "b.png", "active_version_id": "b1"}
+    binding = {"image_order": ["a", "b"], "image_versions": {"a": "2", "b": "b1"}}
+    request = "左边只借色温，改右边背包为绿色。不要使用排除图，不要增加连线。先确认范围。"
+    scope = bind_scope(request, [c, b, a], ["b", "a"], binding=binding)
+    assert scope.clarify and scope.excluded == {"c"}
+    assert scope.descriptive == scope.references == {"a"} and scope.edit_base == "b"
+    assert c not in select_referenced_media_nodes(
+        all_nodes=[a, b, c], selected_node_ids=["a", "b"], prompt_text=request
+    )
+    exact = bind_scope(request.replace("排除图", c.title), [b, a, c], binding=binding)
+    assert not exact.clarify and exact.edit_base == "b" and exact.excluded == {"c"}
+    assert bind_scope("只改右图", [a, b], ["a", "b"]).edit_base == "a"
+    assert not bind_scope("不要修改右图", [a, b], binding=binding).edit_base
+    assert bind_scope("只改右图", [a], binding=binding).clarify
+    assert bind_scope("只改右图", [a, b], ["a", "b"], binding={"ambiguous_pair": True}).clarify
+    b.output = {"url": "b.png", "active_version_id": "b2"}
+    changed = bind_scope("只改右图", [a, b], binding=binding)
+    assert "版本" in changed.clarify and "b" in changed.excluded
+
+
+def test_literal_role_choice_is_scoped_to_instruction_and_replayed_after_claim():
+    from types import SimpleNamespace
+
+    from app.agents.execution_scope import filter_turn_cards
+    from app.agents.steer_state import apply_steer_preferences, claim_steers
+
+    cards = [{"id": "same", "name": "新芽"}, {"id": "independent", "name": "雨站"}]
+    binding = {"literal_character_ids": ["same"]}
+    state = {"queued_steers": [{"message_id": "u", "turn_binding": binding}]}
+    deps = SimpleNamespace()
+    apply_steer_preferences(deps, claim_steers(state, recover=False))
+    assert state["run_config"]["turn_binding"] == binding
+    assert filter_turn_cards(deps, cards) == [cards[1]]
+    apply_steer_preferences(deps, [{"turn_binding": {}}])
+    assert filter_turn_cards(deps, cards) == cards
+
+
+async def test_replayed_live_step_cannot_reopen_completed_tool(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app.agents import canvas_agent
+
+    publish = AsyncMock()
+    monkeypatch.setattr(canvas_agent, "_safe_publish", publish)
+    deps = SimpleNamespace(
+        steps=[],
+        active_tool_step_ids={},
+        completed_tool_step_ids={},
+        run_id="r",
+        canvas_id="c",
+        thread_id="th",
+        lease_epoch="4",
+        step_counter=0,
+    )
+    for status in ["running", "done", "running"]:
+        await canvas_agent._emit_step(deps, tool="read", summary="same", status=status, tool_call_id="tool")
+    assert not deps.active_tool_step_ids
+    assert deps.steps[0]["status"] == "done" and deps.steps[0]["attempt"] == 4
+    assert publish.await_count == 2
+    deps.lease_epoch = 5
+    await canvas_agent._emit_step(deps, tool="read", summary="same", status="running", tool_call_id="tool")
+    assert deps.steps[0]["attempt"] == 5 and publish.await_count == 3
+
+
+def test_changeset_separates_actual_content_from_relayout():
+    from app.agents.ops.changeset import summarize_changeset
+
+    result = summarize_changeset(
+        [
+            {"kind": kind, "node_id": nid}
+            for kind, nid in [
+                ("create_node", "a"),
+                ("move_node", "a"),
+                ("move_node", "b"),
+                ("move_node", "b"),
+                ("update_node", "c"),
+                ("update_node", "c"),
+                ("create_edge", "d"),
+            ]
+        ]
+    )
+    assert result["total"] == 7
+    assert result["created"] == result["moved"] == result["content"] == result["connected"] == 1
+    assert result["updated"] == 2
+
+
+async def test_literal_role_does_not_reappear_in_approval_or_generation_contract(tmp_path):
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from app.models import Base, Canvas, TaskItem
+    from app.orchestration.generation_contract import bind_generation_inputs, verify_generation_inputs
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'literal.db'}")
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        async with async_sessionmaker(engine, expire_on_commit=False)() as db:
+            card = {"id": "role", "name": "夜班 站长", "description": "初稿", "source_node_ids": ["c"]}
+            canvas = Canvas(id="canvas", settings={"character_cards": [card]})
+            db.add(canvas)
+            await db.flush()
+            target = media("b", "雨站")
+            target.canvas_id = canvas.id
+            target.config = {"prompt": "请照录 @夜班 站长。"}
+            db.add(target)
+            task = TaskItem(id="t", target_node_id="b", assigned_agent="image_agent", result_payload={})
+            with pytest.raises(ValueError, match="角色卡含已排除"):
+                await bind_generation_inputs(db, "canvas", [task], {"c"})
+            task.result_payload = {"literal_character_ids": ["role"]}
+            await bind_generation_inputs(db, "canvas", [task], {"c"})
+            canvas.settings = {"character_cards": [{**card, "description": "新稿"}]}
+            await db.flush()
+            await verify_generation_inputs(db, "canvas", [task])
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.parametrize("verb", ["不使用", "排除掉", "不要参考", "忽略"])
+def test_negative_pair_binding_keeps_forbidden_source_out_of_selection(verb):
+    from app.agents.execution_scope import bind_scope
+    from app.agents.model_hints import append_user_turn_text
+
+    a, b = media("a", "雨站", 500), media("b", "雨站", 10)
+    text = f"{verb}左图，只改右图"
+    order = {"image_order": ["a", "b"]}
+    bound = bind_scope(text, [b, a], binding=order)
+    assert bound.excluded == {"a"} and bound.edit_base == "b" and not bound.clarify
+    assert select_referenced_media_nodes(all_nodes=[a, b], selected_node_ids=["a", "b"], prompt_text=text) == [a]
+    named = bind_scope(append_user_turn_text("请核对画布", f"{verb}雨站"), [a, b])
+    assert named.excluded == {"a", "b"}
+
+
+def test_exclusion_accepts_case_insensitive_title_and_does_not_treat_a_substring_as_exact():
+    from app.agents.execution_scope import bind_scope
+
+    a, b = media("a", "Night图"), media("b", "Night · 新稿")
+    scope = bind_scope("不使用night图，继续写作", [a, b])
+    assert not scope.clarify and scope.excluded == {"a"}
+    a.title = "Night"
+    scope = bind_scope("不要使用Night图", [a, b])
+    assert scope.clarify and scope.excluded == {"a", "b"}
+
+
+def test_batch_checks_real_changes_to_protected_sources_and_their_inputs():
+    from types import SimpleNamespace
+
+    from app.agents.execution_scope import bind_scope
+    from app.agents.ops.batch_context import BatchContext
+    from app.models.canvas import Canvas, CanvasEdge
+
+    a, b = media("a", "雨站"), media("b", "雨站", 500)
+    source = CanvasEdge(id="s", source_node_id="a", target_node_id="b")
+    inbound = CanvasEdge(id="t", source_node_id="b", target_node_id="a")
+    batch = BatchContext(
+        deps=SimpleNamespace(),
+        canvas=Canvas(id="c"),
+        all_nodes=[a, b],
+        all_edges=[inbound],
+        by_id={"a": a, "b": b},
+        edge_by_id={"t": inbound},
+        is_pg=False,
+        stage_b_uploaded_keys=[],
+        preflight_remote_urls={},
+        staged_media={},
+    )
+    scope = bind_scope("左边只借色温，只改右边", [a, b], ["a", "b"])
+    batch.upserted_nodes[b.id] = b
+    batch.validate_scope(scope)
+    batch.upserted_edges["s"] = source
+    with pytest.raises(ValueError, match="仅借用描述"):
+        batch.validate_scope(scope)
+    ordinary = bind_scope("左边只参考，只改右边", [a, b], ["a", "b"])
+    batch.validate_scope(ordinary)
+    batch.removed_edge_ids.add("t")
+    with pytest.raises(ValueError, match="输入连线"):
+        batch.validate_scope(ordinary)
+    batch.removed_edge_ids.clear()
+    batch.removed_node_ids.add(a.id)
+    with pytest.raises(ValueError, match="被排除"):
+        batch.validate_scope(ordinary)

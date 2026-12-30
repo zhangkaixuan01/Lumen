@@ -16,7 +16,7 @@ from app.agents.character_cards import (
     match_character_cards_in_prompt,
 )
 from app.agents.deps import AgentDeps
-from app.agents.execution_scope import current_scope
+from app.agents.execution_scope import ExecutionScope, current_scope, filter_turn_cards
 from app.agents.ops.batch_rules import _resolve_split_grid_refs
 from app.agents.ops.event_snapshots import _node_snapshot
 from app.agents.ops.serializers import VALID_MODALITIES, _check_node_writable
@@ -79,6 +79,23 @@ class BatchContext:
     def db(self) -> AsyncSession:
         return self.deps.db
 
+    def validate_scope(self, scope: ExecutionScope) -> None:
+        """Check actual graph changes, including implicit edges created by operations."""
+        protected = scope.excluded | scope.references
+        if protected:
+            # A reference may feed another node, but its own inputs are read-only.
+            changed_edges = [
+                *self.upserted_edges.values(),
+                *(self.edge_by_id[eid] for eid in self.removed_edge_ids if eid in self.edge_by_id),
+            ]
+            if any(edge.target_node_id in protected for edge in changed_edges):
+                raise ValueError("不能修改只读参考或排除对象的输入连线。")
+        blocked_sources = scope.excluded | scope.descriptive
+        if any(e.source_node_id in blocked_sources for e in self.upserted_edges.values()):
+            raise ValueError("不能将排除对象或仅借用描述的素材连接为输入。")
+        if protected.intersection(self.upserted_nodes.keys() | self.removed_node_ids):
+            raise ValueError("本批改变了仅供参考或被排除的对象，请只提交已授权的修改。")
+
     def record_op_node(self, op_idx: int, nid: str) -> None:
         if nid not in self.created_ids_by_op[op_idx]:
             self.created_ids_by_op[op_idx].append(nid)
@@ -110,8 +127,8 @@ class BatchContext:
             and "character_cards" not in (self.canvas.settings or {})
             and not self.folder_char_cards_cache
         ):
-            return fallback_cc
-        return merged_cc
+            return filter_turn_cards(self.deps, fallback_cc)
+        return filter_turn_cards(self.deps, merged_cc)
 
     def normalize_explicit_character_ids_tokens(
         self,

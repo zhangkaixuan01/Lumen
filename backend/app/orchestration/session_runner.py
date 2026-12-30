@@ -808,6 +808,7 @@ async def run_canvas_agent_session(
             allow_sandbox=allow_sandbox,
             learn_from_generations=learn_from_generations,
             latest_user_text=latest_user_text,
+            turn_binding=dict(run_cfg.get("turn_binding") or {}),
             goal=run.goal,
             selected_node_ids=selected_node_ids,
             focused_node_ids=focused_node_ids,
@@ -1075,6 +1076,9 @@ async def run_canvas_agent_session(
             list(canvas_settings.get("character_cards") or []),
             include_scope=True,
         )
+        from app.agents.execution_scope import filter_turn_cards
+
+        merged_char_cards = filter_turn_cards(deps, merged_char_cards)
         deps.character_cards = merged_char_cards
         current_cards = [] if resume_reason == "user_steer" else list(msg_meta.get("character_ids") or [])
         if not resume_reason:

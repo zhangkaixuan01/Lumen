@@ -20,6 +20,7 @@ from sqlalchemy.orm.exc import StaleDataError
 
 from app.agents.character_cards import (
     classify_image_studio_char_card_policy,
+    exclude_literal_characters,
     match_character_cards_in_prompt,
     merge_character_cards,
     merge_production_bible,
@@ -577,6 +578,7 @@ async def execute_node_directly(
     allow_sandbox: bool = False,
     inject_upstream_text: bool = True,
     ephemeral_inpaint: dict[str, Any] | None = None,
+    literal_character_ids: list[str] | None = None,
     run_id: str | None = None,
     task_id: str | None = None,
     direct_job_id: str | None = None,
@@ -847,6 +849,7 @@ async def execute_node_directly(
             list((folder.settings or {}).get("character_cards") or []) if folder is not None else [],
             list((canvas.settings or {}).get("character_cards") or []) if canvas is not None else [],
         )
+        all_cards = exclude_literal_characters(all_cards, literal_character_ids)
         inline_budget: _InlinePayloadBudget | None = None
         if not use_sandbox and not draft_task_id_param:
             if node.node_type == "audio" and is_ark_audio_15:

@@ -1,3 +1,8 @@
+import {
+  AgentViewportNavigation,
+  computePureCanvasBottomClearancePx,
+  willSingleNodeOpenBottomParamDock,
+} from './AgentViewportNavigation';
 import { creationKeys, shortcut } from '@/lib/canvasShortcuts';
 import { FrameCandidates } from './FrameCandidates';
 import { draggedPositions, flowNodes, VIRTUALIZE_ABOVE } from '@/lib/flowGeometry';
@@ -101,7 +106,6 @@ import { validateMediaUploadFile } from '@/lib/mediaTools';
 import { normalizeCanvasShiftWheel } from '@/lib/viewportGeometry';
 import { useAuthStore } from '@/store/useAuthStore';
 import { runWithoutTemporalHistory, useCanvasStore } from '@/store/useCanvasStore';
-import { useChatStreamStore } from '@/store/useChatStreamStore';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 import {
   markCanvasInteraction,
@@ -609,6 +613,7 @@ export const ZoomVarSync = memo(function ZoomVarSync({
  */
 const CollaboratorPresenceOverlay = memo(function CollaboratorPresenceOverlay() {
   const collaborators = useRuntimeStore((s) => s.collaborators);
+  const paused = useRuntimeStore((s) => s.followPaused);
   const followingUserId = useRuntimeStore((s) => s.followingUserId);
   const setFollowingUserId = useRuntimeStore((s) => s.setFollowingUserId);
   const spotlightInvite = useRuntimeStore((s) => s.spotlightInvite);
@@ -655,7 +660,8 @@ const CollaboratorPresenceOverlay = memo(function CollaboratorPresenceOverlay() 
       clearFollowAbsentTimer();
       followedSeenOnlineRef.current = followingUserId;
       followedLastNameRef.current = target.nickname || target.username || '';
-      void setViewport({ x: target.x, y: target.y, zoom: target.zoom }, { duration: 300 });
+      if (!paused && !useRuntimeStore.getState().followPaused)
+        void setViewport({ x: target.x, y: target.y, zoom: target.zoom }, { duration: 0 });
       return;
     }
     if (followedSeenOnlineRef.current === followingUserId) {
@@ -688,7 +694,7 @@ const CollaboratorPresenceOverlay = memo(function CollaboratorPresenceOverlay() 
         useRuntimeStore.getState().showToast('未检测到该协作者在线，已停止跟随', 'info');
       }
     }, 5000);
-  }, [collaborators, followingUserId, setFollowingUserId, setViewport, clearFollowAbsentTimer]);
+  }, [collaborators, followingUserId, paused, setFollowingUserId, setViewport, clearFollowAbsentTimer]);
 
   if (!followingUserId && !spotlightInvite) return null;
 
@@ -714,12 +720,13 @@ const CollaboratorPresenceOverlay = memo(function CollaboratorPresenceOverlay() 
             <Eye className="h-2.5 w-2.5" />
           </span>
           <span>
-            {followedMember
+            {paused ? '已暂停跟随' : followedMember
               ? `正在跟随 ${followedMember.nickname || followedMember.username} 的视角`
               : followedSeenOnlineRef.current === followingUserId && followedLastNameRef.current
                 ? `正在等待 ${followedLastNameRef.current} 的视角同步…`
                 : '正在等待协作者视角同步…'}
           </span>
+          {paused && <Button size="sm" onClick={() => setFollowingUserId(followingUserId)}>继续跟随</Button>}
           <Button
             size="sm"
             variant="secondary"
@@ -981,79 +988,6 @@ const AnnotationGhostOverlay = memo(function AnnotationGhostOverlay() {
   );
 });
 
-function computePureCanvasBottomClearancePx(stageEl: HTMLElement | null): number {
-  if (useCanvasStore.getState().receptionOpen) return 0;
-  const rt = useRuntimeStore.getState();
-  const hasWaitingApproval =
-    rt.activeRunStatus === 'waiting_approval' ||
-    rt.composerBanner?.kind === 'waiting_approval' ||
-    Object.values(rt.activeRunsByThread).some((r) => r.status === 'waiting_approval');
-  const hasLivePill =
-    Object.keys(useChatStreamStore.getState().streamingByThread).length > 0 ||
-    Object.values(rt.activeRunsByThread).some(
-      (r) =>
-        r.status === 'running' ||
-        r.status === 'planning' ||
-        r.status === 'waiting_generation',
-    );
-  const hasPendingDeletes = rt.pendingConfirmations.some(
-    (c) => c.status === 'pending' || c.status === 'executing',
-  );
-  const hasTallFloatingCard =
-    Boolean(rt.floatingAgentCard) ||
-    (hasWaitingApproval && !rt.waitingApprovalMinimized) ||
-    hasPendingDeletes;
-  if (!hasTallFloatingCard && !hasLivePill) return 0;
-
-  const stageH = stageEl?.getBoundingClientRect().height || window.innerHeight;
-  const stackEl =
-    typeof document !== 'undefined'
-      ? document.querySelector<HTMLElement>('[data-bottom-composer-stack="true"]')
-      : null;
-  const measuredStackH = stackEl ? Math.round(stackEl.getBoundingClientRect().height) : 0;
-  const targetPx =
-    measuredStackH > 0 ? measuredStackH + 96 : hasTallFloatingCard ? 280 : 156;
-  return Math.min(Math.round(stageH * 0.56), Math.max(140, targetPx));
-}
-
-function willSingleNodeOpenBottomParamDock(
-  target: LumenNode | undefined,
-  allNodes: readonly LumenNode[],
-): boolean {
-  if (!target || target.type !== 'mediaNode' || target.hidden) return false;
-  const cs = useCanvasStore.getState();
-  if (!cs.canEditActiveCanvas || target.data.locked) return false;
-  const rt = useRuntimeStore.getState();
-  if (rt.nodeRuntime[target.id]?.lockedByAgent) return false;
-  const rawOut = target.data.output as Record<string, unknown> | undefined;
-  const isUploaded = Boolean(
-    target.data.params?.is_uploaded ||
-      target.data.params?.source === 'upload' ||
-      rawOut?.source === 'upload' ||
-      rawOut?.is_uploaded,
-  );
-  if (isUploaded && target.data.modality !== 'text') return false;
-  const hasTimelineSpec = Boolean(
-    target.data.modality === 'video' &&
-      ((target.data.timelineSpec && typeof target.data.timelineSpec === 'object') ||
-        (target.data.params?.timeline_spec &&
-          typeof target.data.params.timeline_spec === 'object')),
-  );
-  if (hasTimelineSpec) return false;
-
-  let selectedMediaCount = 0;
-  let selectedId = '';
-  for (let i = 0; i < allNodes.length; i += 1) {
-    const n = allNodes[i];
-    if (n.selected && !n.hidden && n.type === 'mediaNode') {
-      selectedMediaCount += 1;
-      selectedId = n.id;
-      if (selectedMediaCount > 1) return false;
-    }
-  }
-  return selectedMediaCount === 0 || selectedId === target.id;
-}
-
 /**
  * Subtle Agent Cursor rendered in ReactFlow flow coordinates and glided smoothly
  * over 280ms in flow space while staying zero-lag during viewport pan/zoom.
@@ -1071,32 +1005,7 @@ const AgentCursorOverlay = memo(function AgentCursorOverlay() {
     void graphMetaVersion;
     if (!agentCursor) return undefined;
     const curNodes = useCanvasStore.getState().nodes;
-    const rawNodeId = (agentCursor as unknown as { nodeId?: string }).nodeId;
-    let targetNode: LumenNode | undefined;
-    if (typeof rawNodeId === 'string' && rawNodeId.trim()) {
-      targetNode = curNodes.find(
-        (n) => !n.hidden && n.type === 'mediaNode' && n.id === rawNodeId.trim(),
-      );
-    }
-    if (!targetNode) {
-      let bestAbsOffset = Infinity;
-      for (let i = 0; i < curNodes.length; i += 1) {
-        const n = curNodes[i];
-        if (n.hidden || n.type !== 'mediaNode') continue;
-        const nw = n.measured?.width ?? n.data.cardWidth ?? 336;
-        if (agentCursor.x < n.position.x - 48 || agentCursor.x > n.position.x + nw + 48) {
-          continue;
-        }
-        const cursorFromTopPx = (agentCursor.y - n.position.y) * effectiveZoom;
-        if (cursorFromTopPx >= -44 && cursorFromTopPx <= 36) {
-          const absOffset = Math.abs(cursorFromTopPx);
-          if (absOffset < bestAbsOffset) {
-            bestAbsOffset = absOffset;
-            targetNode = n;
-          }
-        }
-      }
-    }
+    const targetNode = curNodes.find(n => !n.hidden && n.id === agentCursor.nodeId);
     if (!targetNode || targetNode.type !== 'mediaNode') return undefined;
     const nh = targetNode.measured?.height ?? targetNode.data.cardHeight ?? 200;
     const cardScreenH = nh * effectiveZoom;
@@ -1301,7 +1210,7 @@ const FlowStage = memo(function FlowStage({
         onNodeClick={onNodeClick}
         onMoveStart={(e) => {
           // Only record genuine user pan/zoom gestures, never programmatic fitView/setViewport
-          if (e) markCanvasInteraction();
+          if (e) useRuntimeStore.getState().pauseFollowing();
         }}
         onNodeDragStart={onNodeDragStart}
         onNodeDragStop={onNodeDragStop}
@@ -1415,7 +1324,6 @@ function CanvasInner() {
   const fullscreenStartEdit = useRuntimeStore((s) => s.fullscreenStartEdit);
   const refPickSession = useRuntimeStore((s) => s.refPickSession);
   const cancelRefPickSession = useRuntimeStore((s) => s.cancelRefPickSession);
-  const viewportFocusRequest = useRuntimeStore((s) => s.viewportFocusRequest);
   const requestViewportFocus = useRuntimeStore((s) => s.requestViewportFocus);
   const viewportSuggestion = useRuntimeStore((s) => s.viewportSuggestion);
   const setViewportSuggestion = useRuntimeStore((s) => s.setViewportSuggestion);
@@ -1888,69 +1796,6 @@ function CanvasInner() {
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }, [activeCanvasId, activeSpaceType, sendTeamPresenceHeartbeat, setCollaborators]);
-
-  // Smoothly execute programmatic viewport focus requests (from agent.viewport auto-jump or panel chips)
-  useEffect(() => {
-    if (!viewportFocusRequest) return;
-    const targetIds = viewportFocusRequest.nodeIds;
-    let raf2 = 0;
-
-    const raf1 = window.requestAnimationFrame(() => {
-      raf2 = window.requestAnimationFrame(() => {
-        if (targetIds && targetIds.length > 0) {
-          const curNodes = useCanvasStore.getState().nodes;
-          const existingIds = targetIds.filter((id) => curNodes.some((n) => n.id === id));
-          if (existingIds.length > 0) {
-            const bottomPadPx = computePureCanvasBottomClearancePx(stageRef.current);
-            let dockBottomPadPx = 0;
-            if (existingIds.length === 1) {
-              const focusedNode = curNodes.find((n) => n.id === existingIds[0]);
-              if (willSingleNodeOpenBottomParamDock(focusedNode, curNodes)) {
-                const stageH =
-                  stageRef.current?.getBoundingClientRect().height || window.innerHeight;
-                const topPadPx = Math.round(stageH * 0.12);
-                // Asymmetric bottom padding yielding a +90px upward screen-space Y shift for ~220px parameter dock
-                dockBottomPadPx = Math.min(
-                  Math.round(stageH * 0.54),
-                  Math.max(220, topPadPx + 180),
-                );
-              }
-            }
-            const effectiveBottomPadPx = Math.max(bottomPadPx, dockBottomPadPx);
-            void fitView({
-              nodes: existingIds.map((id) => ({ id })),
-              includeHiddenNodes: true,
-              padding:
-                effectiveBottomPadPx > 0
-                  ? { top: '12%', right: '14%', left: '14%', bottom: `${effectiveBottomPadPx}px` }
-                  : 0.28,
-              maxZoom: DEFAULT_CANVAS_ZOOM,
-              duration: 420,
-            });
-          }
-        }
-        if (useRuntimeStore.getState().viewportFocusRequest === viewportFocusRequest) {
-          requestViewportFocus(null);
-        }
-      });
-    });
-    return () => {
-      window.cancelAnimationFrame(raf1);
-      if (raf2) window.cancelAnimationFrame(raf2);
-    };
-  }, [viewportFocusRequest, requestViewportFocus, fitView]);
-
-  // Auto-dismiss ignored viewport suggestion pill after 16s
-  useEffect(() => {
-    if (!viewportSuggestion) return;
-    const stamped = viewportSuggestion.createdAt;
-    const timer = window.setTimeout(() => {
-      if (useRuntimeStore.getState().viewportSuggestion?.createdAt === stamped) {
-        setViewportSuggestion(null);
-      }
-    }, 16000);
-    return () => window.clearTimeout(timer);
-  }, [viewportSuggestion, setViewportSuggestion]);
 
   const handleSpotlightMe = useCallback(() => {
     if (!activeCanvasId) return;
@@ -2669,6 +2514,7 @@ function CanvasInner() {
   return (
     <main
       data-canvas-stage
+      tabIndex={-1}
       ref={stageRef}
       onDragOver={(e) => {
         if (canEditActiveCanvas && e.dataTransfer.types.includes('Files')) e.preventDefault();
@@ -2698,6 +2544,7 @@ function CanvasInner() {
         <MultiSelectToolbar isDragging={isDragging} />
       </Suspense>}
 
+      <AgentViewportNavigation stageRef={stageRef} maxZoom={DEFAULT_CANVAS_ZOOM} />
       {/* Team Viewport Following / Spotlight Banners (isolated presence subscriber) */}
       <CollaboratorPresenceOverlay />
 
@@ -3268,7 +3115,7 @@ function CanvasInner() {
                 const doHighlight = viewportSuggestion.highlight !== false;
                 setViewportSuggestion(null);
                 if (doHighlight) pulseFlashingNodes(ids);
-                requestViewportFocus({ nodeIds: ids, highlight: doHighlight, ts: Date.now() });
+                requestViewportFocus({ nodeIds: ids, highlight: doHighlight, ts: Date.now(), agent: 'requested', threadId: viewportSuggestion.threadId, runId: viewportSuggestion.runId });
               }}
               className="!h-6 !px-2.5 !text-[11px]"
             >

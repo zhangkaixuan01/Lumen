@@ -137,7 +137,7 @@ export const CanvasBottomRightControls = memo(function CanvasBottomRightControls
       {/* Zoom Controls */}
       <IconButton
         size="sm"
-        onClick={() => void zoomOut({ duration: 160 })}
+        onClick={() => { useRuntimeStore.getState().pauseFollowing(); void zoomOut({ duration: 160 }); }}
         title="缩小画布"
         aria-label="缩小画布"
       >
@@ -146,7 +146,7 @@ export const CanvasBottomRightControls = memo(function CanvasBottomRightControls
 
       <button
         type="button"
-        onClick={() => void zoomTo(0.82, { duration: 200 })}
+        onClick={() => { useRuntimeStore.getState().pauseFollowing(); void zoomTo(0.82, { duration: 200 }); }}
         title="点击重置缩放至 82%"
         className="inline-flex @max-[248px]/stage:hidden h-7 min-w-[44px] items-center justify-center rounded-full px-1.5 text-center text-[12px] font-medium text-fg-muted tabular-nums transition-colors hover:bg-control hover:text-fg cursor-pointer"
       >
@@ -155,7 +155,7 @@ export const CanvasBottomRightControls = memo(function CanvasBottomRightControls
 
       <IconButton
         size="sm"
-        onClick={() => void zoomIn({ duration: 160 })}
+        onClick={() => { useRuntimeStore.getState().pauseFollowing(); void zoomIn({ duration: 160 }); }}
         title="放大画布"
         aria-label="放大画布"
       >
@@ -164,7 +164,7 @@ export const CanvasBottomRightControls = memo(function CanvasBottomRightControls
 
       <IconButton
         size="sm"
-        onClick={() => void fitView({ duration: 260, padding: 0.24 })}
+        onClick={() => { useRuntimeStore.getState().pauseFollowing(); void fitView({ duration: 260, padding: 0.24 }); }}
         title="适应画布"
         aria-label="适应画布"
       >

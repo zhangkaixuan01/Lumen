@@ -495,7 +495,7 @@ test('fullscreen text retains a rejected draft and waits for the latest committe
   await expect(card).toContainText('latest draft');
 });
 
-test('group waits for its exact upstream receipt even with a previous output and lost acknowledgement', async ({ page, request }) => {
+async function createReceiptGroup(page: Page, request: APIRequestContext) {
   const { headers } = await login(page, request);
   const canvas = await request.post('/api/v1/canvases', { headers, data: { title: 'Receipt group' } });
   const { id } = await canvas.json();
@@ -515,6 +515,11 @@ test('group waits for its exact upstream receipt even with a previous output and
   });
   const edge = await request.post(base + '/edges', { headers, data: { source_node_id: parent, target_node_id: child } });
   expect(edge.ok()).toBeTruthy();
+  return { id, parent, child };
+}
+
+test('group waits for its exact upstream receipt even with a previous output and lost acknowledgement', async ({ page, request }) => {
+  const { id, parent, child } = await createReceiptGroup(page, request);
   const submitted: string[] = [];
   const keys = new Map<string, string>();
   let reads = 0;
@@ -544,6 +549,36 @@ test('group waits for its exact upstream receipt even with a previous output and
   await expect.poll(() => submitted).toEqual([parent, child]);
   expect(reads).toBeGreaterThan(1);
   expect(dependency).toBe(keys.get(parent));
+});
+
+test('stopping a group during submission does not leave a rejected parent permanently busy', async ({ page, request }) => {
+  const { id, parent } = await createReceiptGroup(page, request);
+  let release!: () => void;
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  const sent: string[] = [];
+  await page.route('**/api/v1/nodes/*/execute-direct', async route => {
+    sent.push(route.request().url().split('/').at(-2)!);
+    await hold;
+    await route.fulfill({ status: 400, json: { detail: '本次生成未受理' } });
+  });
+  await page.goto('/#canvas/' + id);
+  const group = page.getByText('Run test group', { exact: true }).first();
+  const start = async () => {
+    await group.hover();
+    await page.getByRole('button', { name: '整组执行', exact: true }).click();
+    await page.getByRole('button', { name: '确认执行' }).click();
+  };
+  await start();
+  try {
+    await expect.poll(() => sent).toEqual([parent]);
+    await group.hover();
+    await page.getByRole('button', { name: '停止整组执行', exact: true }).click();
+  } finally {
+    release();
+  }
+  await expect(page.getByText('本次生成未受理', { exact: false }).first()).toBeVisible();
+  await start();
+  await expect.poll(() => sent).toEqual([parent, parent]);
 });
 
 test('home style warmup and repeated keyboard selection share the current list', async ({ page, request }) => {

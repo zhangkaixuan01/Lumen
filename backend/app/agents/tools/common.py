@@ -713,7 +713,13 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
     if hasattr(deps, "pending_spec_confirmation"):
         deps.pending_spec_confirmation = False
     if hasattr(deps, "execution_scope"):
-        from app.agents.execution_scope import bind_scope
+        from app.agents.execution_scope import bind_scope, filter_turn_cards
+
+        if hasattr(deps, "character_cards"):
+            deps.character_cards = filter_turn_cards(deps, deps.character_cards or [])
+        ignored = (getattr(deps, "turn_binding", None) or {}).get("literal_character_ids")
+        if ignored and hasattr(deps, "explicit_character_ids"):
+            deps.explicit_character_ids = [i for i in deps.explicit_character_ids if i not in ignored]
 
         latest = next((s["selected_node_ids"] for s in reversed(steers) if s.get("selected_node_ids")), None)
         focus_ids = latest or deps.selected_node_ids or deps.focused_node_ids
@@ -726,14 +732,28 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
                 )
             )
         ).all()
-        updated_scope = bind_scope(deps.latest_user_text, live, focus_ids, deps.spatial_annotations)
+        binding = getattr(deps, "turn_binding", None) or {}
+        # Position-only rows have no output identity. Fetch both bound images
+        # before comparing versions, including on a mid-run instruction.
+        if pair_ids := binding.get("image_order"):
+            full = {
+                n.id: n
+                for n in await deps.db.scalars(
+                    select(CanvasNode)
+                    .where(CanvasNode.canvas_id == deps.canvas_id, CanvasNode.id.in_(pair_ids))
+                    .execution_options(populate_existing=True)
+                )
+            }
+            live = [full.get(n.id, n) for n in live]
+        updated_scope = bind_scope(deps.latest_user_text, live, focus_ids, deps.spatial_annotations, binding)
         if updated_scope.versions:
             for nd in await deps.db.scalars(
                 select(CanvasNode)
                 .where(CanvasNode.canvas_id == deps.canvas_id, CanvasNode.id.in_(updated_scope.versions))
                 .execution_options(populate_existing=True)
             ):
-                updated_scope.versions[nd.id] = updated_scope.identity(nd)
+                if nd.id not in (binding.get("image_order") or ()):
+                    updated_scope.versions[nd.id] = updated_scope.identity(nd)
         if updated_scope.frame_only and deps.execution_scope:
             updated_scope.frames_created = deps.execution_scope[1].frames_created
         deps.execution_scope = (deps.latest_user_text, updated_scope)

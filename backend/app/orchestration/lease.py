@@ -343,6 +343,7 @@ def _build_folded_action_log(
     for k, label in (
         ("created", "新建"),
         ("updated", "修改"),
+        ("moved", "移动"),
         ("deleted", "删除"),
         ("connected", "连线"),
         ("grouped", "分组"),

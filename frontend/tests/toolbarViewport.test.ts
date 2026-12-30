@@ -45,6 +45,18 @@ it('clamps the toolbar to the latest viewport when two measurements precede a Re
     expect(toolbar.getBoundingClientRect()).toMatchObject({ left: 16, top: 52 });
     act(() => measure(30, 100));
     expect(toolbar.getBoundingClientRect()).toMatchObject({ left: 30, top: 100 });
+    host.dataset.canvasStage = '';
+    host.getBoundingClientRect = () => new DOMRect(200, 0, 740, 720);
+    const rail = document.createElement('aside');
+    rail.dataset.creationRail = '';
+    rail.getBoundingClientRect = () => new DOMRect(218, 199, 60, 323);
+    host.appendChild(rail);
+    toolbar.dataset.nodeActions = '';
+    act(() => measure(181, 267));
+    expect(toolbar.getBoundingClientRect().left).toBe(284);
+    expect(toolbar.style.maxWidth).toBe('640px');
+    act(() => measure(181, 12));
+    expect(toolbar.getBoundingClientRect().left).toBeLessThan(284);
   } finally {
     act(() => root.unmount());
     vi.unstubAllGlobals();

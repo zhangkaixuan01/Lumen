@@ -1,3 +1,4 @@
+import { mergeStep } from './agentSteps';
 import { create, type StoreApi, type UseBoundStore } from 'zustand';
 import { getOrCreateDevSingleton } from '@/store/devSingleton';
 import type { AgentClientAction, AgentStepItem } from '@/types/canvas';
@@ -252,26 +253,8 @@ export const useChatStreamStore: UseBoundStore<StoreApi<ChatStreamStoreState>> =
               startedAt: Date.now(),
               waitingGeneration: null,
             };
-      const idx = base.steps.findIndex((s) => s.step === stepItem.step);
-      let nextSteps: AgentStepItem[];
-      if (idx >= 0) {
-        nextSteps = base.steps.map((s, i) =>
-          i === idx
-            ? {
-                ...s,
-                ...stepItem,
-                nodeIds: stepItem.nodeIds.length > 0 ? stepItem.nodeIds : s.nodeIds,
-              }
-            : s,
-        );
-      } else {
-        const finalizedPrev = base.steps.map((s) =>
-          s.status === 'running' && s.step < stepItem.step
-            ? { ...s, status: 'done' as const }
-            : s,
-        );
-        nextSteps = [...finalizedPrev, stepItem];
-      }
+      const nextSteps = mergeStep(base.steps, stepItem);
+      if (nextSteps === base.steps) return state;
       return {
         streamingByThread: {
           ...state.streamingByThread,

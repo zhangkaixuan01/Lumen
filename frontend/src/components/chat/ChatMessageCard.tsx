@@ -1,3 +1,5 @@
+import { revertLabel } from './chatHelpers';
+import type { RevertSummary } from '@/types/canvas';
 import { agentErrorText, hasRetainedWork } from '@/lib/agentFeedback';
 import { historicalStepSummary, recordedSpend } from './chatHelpers';
 import { useCopy } from '@/lib/localeText';
@@ -65,6 +67,15 @@ import type {
   SelectedStyleRef,
 } from '@/types/canvas';
 
+function RevertNotice({ summary }: { summary?: RevertSummary }) {
+  if (!summary?.skipped) return <span>{revertLabel(summary)}</span>;
+  return <details className="max-w-full break-words text-xs text-fg-muted">
+    <summary className="cursor-pointer text-warn">{revertLabel(summary)}</summary>
+    {summary.retained.map((r, i) => <p key={i}>{r.title || r.node_id} · {r.reason}</p>)}
+    {summary.skipped > summary.retained.length && <p>另有 {summary.skipped - summary.retained.length} 项保留</p>}
+  </details>;
+}
+
 export interface SendPromptOptions {
   retryOf?: string;
   retryOfRunId?: string;
@@ -73,6 +84,7 @@ export interface SendPromptOptions {
   pointAnchor?: { x: number; y: number } | null;
   rawAnnotations?: Record<string, unknown>[];
   characterIds?: string[];
+  turnBinding?: import('@/types/canvas').TurnBinding;
   styleRefs?: SelectedStyleRef[];
   styleCardIds?: string[];
   styleTitles?: string[];
@@ -204,18 +216,18 @@ export const ChatMessageCard = memo(function ChatMessageCard({
   const hm = formatHm(m.createdAt);
 
   if (m.role === 'system_stopped') {
-    if (m.changesetSummary?.total || m.costCny != null) {
+    if (m.changesetSummary?.total || m.costCny != null || m.generationOutcomes || m.reverted) {
       const retained = (m.selectedNodeIds ?? []).filter((id) => nodesById.has(id));
       return (
         <section className="my-2 rounded-xl border border-line bg-panel p-3 text-xs leading-5 text-fg-muted">
-          <p>{m.content}</p>
+          <p>停止时 · {m.content}</p>
           <p>{buildChangesetSummaryParts(m.changesetSummary, false).join(' · ')}</p>
-          {m.generationOutcomes && <p>{generationOutcomeParts(m.generationOutcomes).join(' · ')}</p>}
+          {m.generationOutcomes && <p>最新结果 · {generationOutcomeParts(m.generationOutcomes).join(' · ')}</p>}
           <RunSpend message={m} />
           <div className="mt-1 flex flex-wrap items-center gap-2">
             {retained.map((id) => <button key={id} type="button" className="text-accent"
               onClick={() => onFocusNode(id)}>{nodesById.get(id)?.data.title || '查看节点'}</button>)}
-            {m.reverted ? <span>已撤销</span> : !readOnly && m.runId && Boolean(m.changesetSummary?.total) && (
+            {m.reverted ? <RevertNotice summary={m.revertSummary} /> : !readOnly && m.runId && Boolean(m.changesetSummary?.total) && (
               <button type="button" className="text-accent disabled:opacity-50"
                 disabled={isReverting || isRunBusy || isThisRunActive}
                 onClick={() => onRevertRun(m.runId!)}>撤销本轮改动</button>
@@ -637,7 +649,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                       attachments: prevUserMsg.attachments,
                       pointAnchor: prevUserMsg.pointAnchor,
                       rawAnnotations: prevUserMsg.rawAnnotations,
-                      characterIds: prevUserMsg.characterIds,
+                      characterIds: prevUserMsg.characterIds ?? [], turnBinding: prevUserMsg.turnBinding,
                       styleCardIds: prevUserMsg.styleCardIds,
                       styleTitles: prevUserMsg.styleTitles,
                       commentIds: prevUserMsg.commentIds,
@@ -656,34 +668,8 @@ export const ChatMessageCard = memo(function ChatMessageCard({
     );
   }
 
-  const displaySteps = (() => {
-    const raw = m.steps ?? [];
-    if (raw.length <= 1) return raw;
-    const deduped: typeof raw = [];
-    for (const st of raw) {
-      const prev = deduped[deduped.length - 1];
-      const curSummary = (st.summary ?? '').trim();
-      const prevSummary = prev ? (prev.summary ?? '').trim() : '';
-      if (
-        prev &&
-        curSummary === '正在准备界面快捷操作' &&
-        prevSummary === '正在准备界面快捷操作'
-      ) {
-        const mergedNodeIds = Array.from(
-          new Set([...(prev.nodeIds ?? []), ...(st.nodeIds ?? [])].filter(Boolean)),
-        );
-        deduped[deduped.length - 1] = {
-          ...st,
-          ...(mergedNodeIds.length > 0 ? { nodeIds: mergedNodeIds } : {}),
-          nodeTitles: { ...prev.nodeTitles, ...st.nodeTitles },
-        };
-      } else {
-        deduped.push(st);
-      }
-    }
-    return deduped;
-  })();
-
+  const displaySteps = m.steps ?? [];
+  const involved = new Set(displaySteps.flatMap(step => step.nodeIds).filter(Boolean)).size;
   const stepCount = displaySteps.length;
   const hasReasoning = Boolean(m.reasoning && m.reasoning.trim());
   const outcomes = generationOutcomeParts(m.generationOutcomes);
@@ -698,11 +684,13 @@ export const ChatMessageCard = memo(function ChatMessageCard({
       m.costCny! / m.budgetCny >= 0.8,
   );
   const hasThinkingDuration = typeof m.thinkingSeconds === 'number';
-  const hasFactualSummaryBar = stepCount > 0 || hasChangeset || hasCost || outcomes.length > 0;
-  const canRevert = Boolean(hasChangeset && m.runId);
+  const hasFactualSummaryBar = m.reverted || stepCount > 0 || hasChangeset || hasCost || outcomes.length > 0;
+  const canRevert = Boolean(m.reverted || (hasChangeset && m.runId));
   const isRevertingThis = isReverting;
 
   const factualSegments = [...outcomes];
+  if (involved) factualSegments.push('涉及 ' + involved);
+  if (involved && m.changesetSummary?.content === 0) factualSegments.push('内容更新 0');
   if (stepCount > 0) factualSegments.push(`执行 ${stepCount} 步`);
   factualSegments.push(...changesetParts);
 
@@ -819,9 +807,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
 
             {canRevert &&
               (m.reverted ? (
-                <span className="shrink-0 rounded-[6px] border border-line bg-control px-2 py-0.5 text-[11px] font-medium text-fg-faint">
-                  已撤销
-                </span>
+                <RevertNotice summary={m.revertSummary} />
               ) : !readOnly ? (
                 <button
                   type="button"
@@ -931,7 +917,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                                   if (!nd) return (
                                     <span className="text-fg-faint" key={nid}>
                                       {st.nodeTitles?.[nid] && <>{st.nodeTitles[nid]} · </>}
-                                      {m.reverted ? '已撤销' : '节点已移除'}
+                                      {m.reverted ? '撤销后不可用' : '节点已移除'}
                                     </span>
                                   );
                                   const chipTitle = nd.data.title?.trim() || '定位节点';
@@ -1244,7 +1230,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                         attachments: prevMessage.attachments,
                         pointAnchor: prevMessage.pointAnchor,
                         rawAnnotations: prevMessage.rawAnnotations,
-                        characterIds: prevMessage.characterIds,
+                        characterIds: prevMessage.characterIds ?? [], turnBinding: prevMessage.turnBinding,
                         styleCardIds: prevMessage.styleCardIds,
                         styleTitles: prevMessage.styleTitles,
                         commentIds: prevMessage.commentIds,

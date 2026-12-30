@@ -233,6 +233,7 @@ export function isReceptionMessageStructurallySame(
     prev.content !== next.content ||
     prev.displayText !== next.displayText ||
     prev.reverted !== next.reverted ||
+    !deepValueEqual(prev.revertSummary, next.revertSummary) ||
     prev.isError !== next.isError ||
     prev.errorCode !== next.errorCode ||
     prev.streaming !== next.streaming ||
@@ -259,6 +260,7 @@ export function isReceptionMessageStructurallySame(
   if (!deepValueEqual(prev.entityLinks ?? [], next.entityLinks ?? [])) return false;
   if (!deepValueEqual(prev.selectedNodeIds ?? [], next.selectedNodeIds ?? [])) return false;
   if (!deepValueEqual(prev.focusedNodeIds ?? [], next.focusedNodeIds ?? [])) return false;
+  if (!deepValueEqual(prev.turnBinding, next.turnBinding)) return false;
   if (!deepValueEqual(prev.characterIds ?? [], next.characterIds ?? [])) return false;
   if (!deepValueEqual(prev.styleRefs ?? [], next.styleRefs ?? [])) return false;
   if (!deepValueEqual(prev.styleCardIds ?? [], next.styleCardIds ?? [])) return false;

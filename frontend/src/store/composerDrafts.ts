@@ -20,6 +20,7 @@ export function restoreComposer(threadId: string, inMemory?: ComposerThreadDraft
   return {
     timelineTarget: activeTarget(saved.timelineTarget, refs),
     draft: saved.draft,
+    literalCharacterIds: Array.isArray(saved.literalCharacterIds) ? saved.literalCharacterIds.filter(x => typeof x === 'string') : [],
     refNodeIds: refs,
     mentionLinkedNodeIds: linked,
     styleRefs: saved.styleRefs.filter((s) => typeof s?.style_id === 'string' && typeof s.title === 'string'),
@@ -33,11 +34,11 @@ export function persistComposer(state: RuntimeStoreState, prev: RuntimeStoreStat
   if (!tid || (tid === prev.activeComposerThreadId &&
     state.timelineTarget === prev.timelineTarget && state.composerDraft === prev.composerDraft && state.composerRefNodeIds === prev.composerRefNodeIds &&
     state.composerMentionLinkedNodeIds === prev.composerMentionLinkedNodeIds &&
-    state.composerStyleRefs === prev.composerStyleRefs)) return;
+    state.literalCharacterIds === prev.literalCharacterIds && state.composerStyleRefs === prev.composerStyleRefs)) return;
   const key = composerKey(tid);
   if (!key) return;
   const entry: ComposerThreadDraftEntry = {
-    timelineTarget: state.timelineTarget,
+    timelineTarget: state.timelineTarget, literalCharacterIds: state.literalCharacterIds,
     draft: state.composerDraft, refNodeIds: state.composerRefNodeIds,
     mentionLinkedNodeIds: state.composerMentionLinkedNodeIds, styleRefs: state.composerStyleRefs,
   };

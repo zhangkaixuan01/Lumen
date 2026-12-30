@@ -70,6 +70,7 @@ async def _visual_context(
     """Include implicit character references and effective project style, not unrelated canvas state."""
     from app.agents.character_cards import (
         classify_image_studio_char_card_policy,
+        exclude_literal_characters,
         match_character_cards_in_prompt,
         merge_character_cards,
         merge_production_bible,
@@ -107,7 +108,10 @@ async def _visual_context(
             []
             if skip
             else match_character_cards_in_prompt(
-                prompt, cards, None if require_at else pl.get("character_ids"), require_at_prefix=require_at
+                prompt,
+                exclude_literal_characters(cards, pl.get("literal_character_ids")),
+                None if require_at else pl.get("character_ids"),
+                require_at_prefix=require_at,
             )
         )
         ids = {str(s) for c in matched for s in c.get("source_node_ids") or []}

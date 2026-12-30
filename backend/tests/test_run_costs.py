@@ -339,7 +339,8 @@ async def test_reconcile_repair_stale_reply_without_rewriting_later_interim(ledg
         assert reply["cost_cny"] == 0.01 and reply["cost_basis"] == "exact_usage"
 
 
-async def test_background_completion_replaces_pending_counts_in_reply_and_live_event(ledger, monkeypatch):
+@pytest.mark.parametrize("stopped", [False, True])
+async def test_background_completion_replaces_pending_counts_in_reply_and_live_event(ledger, monkeypatch, stopped):
     from app.orchestration import task_executor
 
     send = AsyncMock()
@@ -351,18 +352,23 @@ async def test_background_completion_replaces_pending_counts_in_reply_and_live_e
                 canvas_id="c",
                 thread_id="th",
                 goal="test",
-                status="completed",
+                status="cancelled" if stopped else "completed",
                 state={"generation_outcomes": {"pending": 1}},
             )
         )
         await db.flush()
         item = task("r", "t", "running", 0.48)
+        from app.models.canvas import CanvasNode
+
+        db.add(CanvasNode(id="late", node_type="image", title="晚到图片", canvas_id="c"))
+        await db.flush()
+        item.target_node_id = "late"
         db.add(item)
         db.add(
             Message(
                 id="m",
                 thread_id="th",
-                sender_role="assistant",
+                sender_role="system_stopped" if stopped else "assistant",
                 metadata_json={"run_id": "r", "generation_outcomes": {"pending": 1}, "folded_action_log": "未结束 1"},
             )
         )
@@ -382,6 +388,8 @@ async def test_background_completion_replaces_pending_counts_in_reply_and_live_e
             == event["generation_outcomes"]
             == {"completed": 1}
         )
+        if stopped:
+            assert event["settled_node_ids"] == meta["selected_node_ids"] == ["late"]
         assert "生成成功 1" in meta["folded_action_log"] and "未结束" not in meta["folded_action_log"]
 
 
@@ -411,3 +419,31 @@ async def test_long_run_projects_only_billing_fields_and_skips_one_reservation(l
         assert len(queries) == 2
         assert queries[1].upper().count("JSON_EXTRACT") == 2
         assert "result_payload AS" not in queries[1]
+
+
+async def test_stop_preserves_previously_completed_targets_and_repairs_older_receipts(ledger):
+    from app.models.canvas import CanvasNode
+    from app.services.run_cancellation import cancel_agent_run_in_tx
+    from app.services.run_costs import sync_run_reply_cost
+
+    async with ledger() as db:
+        run = AgentRun(id="r", canvas_id="c", thread_id="th", goal="test", status="running", state={})
+        db.add_all([run, CanvasNode(id="done", node_type="image", canvas_id="c")])
+        await db.flush()
+        job = task("r", "t", "completed", 0.5)
+        job.target_node_id = "done"
+        db.add(job)
+        await db.flush()
+        events = await cancel_agent_run_in_tx(db, run, reason="manual_stop", defer_run_cancel_redis=True)
+        await db.flush()
+        event = next(e for e in events if e.type == "run.stopped")
+        assert event.data["selected_node_ids"] == ["done"]
+        msg = await db.get(Message, "msg_stop_r")
+        assert msg.metadata_json["selected_node_ids"] == ["done"]
+        msg.metadata_json = {**msg.metadata_json, "selected_node_ids": ["written"]}
+        await db.flush()
+        targets = []
+        _, changed = await sync_run_reply_cost(db, run, run.state["cost"], targets=targets)
+        assert changed and targets == msg.metadata_json["selected_node_ids"] == ["written", "done"]
+        await db.flush()
+        assert not (await sync_run_reply_cost(db, run, run.state["cost"]))[1]

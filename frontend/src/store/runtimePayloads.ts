@@ -43,6 +43,16 @@ export function parseCostBasis(raw: unknown): AgentCostBasis | undefined {
     ? raw : undefined;
 }
 
+export function parseRevertSummary(raw: unknown): import('@/types/canvas').RevertSummary | undefined {
+  if (!raw || typeof raw !== 'object') return;
+  const item = raw as Record<string, unknown>;
+  if (typeof item.restored !== 'number' || typeof item.skipped !== 'number' || !Array.isArray(item.retained)) return;
+  return {
+    restored: item.restored, skipped: item.skipped,
+    retained: item.retained.filter(v => v && typeof v.title === 'string' && typeof v.reason === 'string'),
+  };
+}
+
 export function parseChangesetSummary(raw: unknown): AgentChangesetSummary | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const r = raw as Record<string, unknown>;
@@ -53,9 +63,11 @@ export function parseChangesetSummary(raw: unknown): AgentChangesetSummary | und
   const grouped = Number(r.grouped ?? 0) || 0;
   const layout = Number(r.layout ?? 0) || 0;
   const generated = Number(r.generated ?? 0) || 0;
-  const computedTotal = created + updated + deleted + connected + grouped + layout + generated;
+  const computedTotal = created + updated + deleted + connected + grouped + layout + generated + (Number(r.moved) || 0);
   const total = typeof r.total === 'number' ? r.total : computedTotal;
   return {
+    ...(typeof r.moved === 'number' ? { moved: r.moved } : {}),
+    ...(typeof r.content === 'number' ? { content: r.content } : {}),
     created,
     updated,
     deleted,
@@ -80,7 +92,12 @@ export function parseAgentStep(raw: unknown, fallbackStep = 1): AgentStepItem | 
     rawStatus === 'running' || rawStatus === 'done' || rawStatus === 'error' ? rawStatus : 'done';
   const rawTool = typeof r.tool === 'string' && r.tool.trim() ? r.tool.trim() : undefined;
   return {
-    step: typeof r.step === 'number' ? r.step : fallbackStep,
+    ...(typeof r.step === 'number' && Number.isSafeInteger(r.step)
+      ? { step: r.step } : { step: fallbackStep, unnumbered: true }),
+    ...(typeof r.attempt === 'number' ? { attempt: r.attempt } : {}),
+    ...(typeof r.event_id === 'string' ? { eventId: r.event_id } : {}),
+    ...(typeof r.timestamp === 'string' && Number.isFinite(Date.parse(r.timestamp))
+      ? { at: Date.parse(r.timestamp) } : {}),
     ...(rawTool ? { tool: rawTool } : {}),
     summary: String(r.summary ?? r.tool ?? '执行操作'),
     nodeIds: rawNodeIds.map(String),
@@ -314,6 +331,9 @@ export function withReconciledCost(message: ReceptionMessage, cost?: AgentCostSt
   return {
     ...message, costCny: cost.spentCny, costBreakdown: cost.breakdown, costBasis: cost.costBasis,
     generationOutcomes: cost.generationOutcomes ?? message.generationOutcomes,
+    ...(cost.settledNodeIds?.length ? { selectedNodeIds: [...new Set([
+      ...(message.selectedNodeIds ?? []), ...cost.settledNodeIds,
+    ])] } : {}),
     budgetCny: cost.budgetCny, hasUnpriced: cost.hasUnpriced,
   };
 }
@@ -340,6 +360,8 @@ export function parseCostState(raw: unknown): AgentCostState | null {
     costBasis: parseCostBasis(r.cost_basis ?? r.costBasis),
     ...(r.reconciled === true ? {
       reconciled: true,
+      settledNodeIds: Array.isArray(r.settled_node_ids)
+        ? r.settled_node_ids.filter((id): id is string => typeof id === 'string' && !!id) : undefined,
       replyId: typeof r.reply_id === 'string' ? r.reply_id : undefined,
       generationOutcomes: parseGenerationOutcomes(r.generation_outcomes),
     } : {}),
@@ -769,6 +791,8 @@ export function parseServerThreadMessage(
     pointAnchor,
     rawAnnotations:
       rawAnnotationItems && rawAnnotationItems.length > 0 ? rawAnnotationItems : undefined,
+    ...(meta.turn_binding && typeof meta.turn_binding === 'object'
+      ? { turnBinding: meta.turn_binding as import('@/types/canvas').TurnBinding } : {}),
     characterIds: characterIds && characterIds.length > 0 ? characterIds : undefined,
     styleCardIds: styleCardIds && styleCardIds.length > 0 ? styleCardIds : undefined,
     styleTitles: styleTitles && styleTitles.length > 0 ? styleTitles : undefined,
@@ -782,6 +806,7 @@ export function parseServerThreadMessage(
     steps: rawSteps && rawSteps.length > 0 ? rawSteps : undefined,
     changesetSummary,
     reverted: isReverted || undefined,
+    revertSummary: parseRevertSummary(meta.revert_summary),
     generationOutcomes: parseGenerationOutcomes(meta.generation_outcomes),
     costBasis: parseCostBasis(meta.cost_basis),
     costCny: typeof meta.cost_cny === 'number' ? meta.cost_cny : undefined,

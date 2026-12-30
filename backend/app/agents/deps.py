@@ -201,6 +201,7 @@ class AgentDeps:
     canvas_ops_idle_event: asyncio.Event = field(default_factory=asyncio.Event)
 
     execution_scope: tuple[str, ExecutionScope] | None = None
+    turn_binding: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.canvas_ops_idle_event.set()

@@ -34,6 +34,7 @@ from app.agents.character_cards import (
     merge_character_cards,
 )
 from app.agents.deps import AgentDeps, normalize_generation_mode
+from app.agents.execution_scope import filter_turn_cards
 from app.agents.generation_targets import (
     BUSY_TARGET_STATUSES,
     check_requested_outputs,
@@ -244,12 +245,12 @@ def _fuzzy_missing_target_hint(deps: AgentDeps, token: str) -> str:
 async def _load_effective_character_cards(deps: AgentDeps) -> list[dict[str, Any]]:
     fallback_cards = [dict(c) for c in list(getattr(deps, "character_cards", None) or []) if isinstance(c, dict)]
     if deps.db is None or not deps.canvas_id:
-        return fallback_cards
+        return filter_turn_cards(deps, fallback_cards)
     cvs = await deps.db.scalar(
         select(Canvas).where(Canvas.id == deps.canvas_id).execution_options(populate_existing=True)
     )
     if cvs is None:
-        return fallback_cards
+        return filter_turn_cards(deps, fallback_cards)
     canvas_cards = list((cvs.settings or {}).get("character_cards") or [])
     folder_cards: list[dict[str, Any]] = []
     if cvs.folder_id:
@@ -260,9 +261,9 @@ async def _load_effective_character_cards(deps: AgentDeps) -> list[dict[str, Any
             folder_cards = list((fld.settings or {}).get("character_cards") or [])
     fresh_cards = merge_character_cards(folder_cards, canvas_cards, include_scope=True)
     if not fresh_cards and fallback_cards and "character_cards" not in (cvs.settings or {}) and not folder_cards:
-        return fallback_cards
+        return filter_turn_cards(deps, fallback_cards)
     deps.character_cards = fresh_cards
-    return fresh_cards
+    return filter_turn_cards(deps, fresh_cards)
 
 
 def _term_in_prompt_safe(term_low: str, text_low: str) -> bool:
@@ -2463,6 +2464,9 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                     task_payload["counted_turn_audio_voice_dispatch"] = True
                 if ep_inpaint:
                     task_payload["ephemeral_inpaint"] = ep_inpaint
+                literal_ids = (getattr(deps, "turn_binding", None) or {}).get("literal_character_ids")
+                if literal_ids:
+                    task_payload["literal_character_ids"] = list(literal_ids)
                 if item_cids:
                     task_payload["character_ids"] = list(item_cids)
                 task = TaskItem(

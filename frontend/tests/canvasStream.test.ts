@@ -2,6 +2,7 @@
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { getClientId } from '@/lib/clientId';
 import { runtimeBag } from '@/store/runtimeSession';
 import { canvasOrigin } from '@/api/canvasElements';
 import { useCanvasStream } from '@/hooks/useCanvasStream';
@@ -673,4 +674,76 @@ it('applies changed frame targets on the same removal event', () => {
     { id: 'n', node_type: 'video', title: 'cleared', config: { params: { first_frame_url: null } } },
   ] });
   expect(node().data.title).toBe('cleared');
+});
+
+
+it('accepts camera movement only for this idle client, live thread and run, with explicit follow resume', async () => {
+  const me = useAuthStore.getState().user;
+  const rt = useRuntimeStore.getState();
+  const ids = { thread_id: 'viewport', run_id: 'live' };
+  const data = { requester_user_id: 'u', client_id: getClientId(), node_ids: ['n'] };
+  vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+  await act(async () => root.render(null));
+  useAuthStore.setState({ user: { id: 'u' } as NonNullable<typeof me> });
+  await act(async () => root.render(createElement(Listening)));
+  await vi.advanceTimersByTimeAsync(70);
+  send = subscribe.mock.calls.at(-1)![1];
+  useCanvasStore.setState({ activeThreadId: ids.thread_id });
+  useRuntimeStore.setState({
+    canvasToolMode: 'select', viewportSuggestion: null, viewportFocusRequest: null,
+    followingUserId: null, followPaused: false, refPickSession: null, fullscreenNodeId: null,
+    activeRunsByThread: { viewport: { runId: 'live', status: 'running' } },
+  });
+  try {
+    vi.advanceTimersByTime(5000);
+    emit('agent.viewport', { ...data, client_id: 'sibling' }, ids);
+    emit('agent.viewport', { ...data, requester_user_id: 'someone' }, ids);
+    emit('agent.viewport', data, { ...ids, run_id: 'older' });
+    emit('agent.viewport', data, { ...ids, thread_id: 'elsewhere' });
+    expect(useRuntimeStore.getState().viewportFocusRequest).toBeNull();
+    expect(useRuntimeStore.getState().viewportSuggestion).toBeNull();
+    useCanvasStore.setState({ activeThreadId: null });
+    emit('agent.viewport', data, ids);
+    expect(useRuntimeStore.getState().viewportFocusRequest).toBeNull();
+    useCanvasStore.setState({ activeThreadId: ids.thread_id });
+    emit('agent.viewport', data, ids);
+    expect(useRuntimeStore.getState().viewportFocusRequest).toMatchObject({ nodeIds: ['n'], agent: 'auto' });
+    rt.requestViewportFocus(null);
+    useRuntimeStore.setState({ localEditingNodeId: 'title' });
+    emit('agent.viewport', data, ids);
+    expect(useRuntimeStore.getState().viewportFocusRequest).toBeNull();
+    expect(useRuntimeStore.getState().viewportSuggestion).toMatchObject({ runId: 'live', threadId: 'viewport' });
+    useRuntimeStore.setState({ localEditingNodeId: null });
+    rt.setFollowingUserId('viewer');
+    rt.pauseFollowing();
+    vi.advanceTimersByTime(5000);
+    emit('agent.viewport', data, ids);
+    expect(useRuntimeStore.getState().viewportFocusRequest).toBeNull();
+    expect(useRuntimeStore.getState().followPaused).toBe(true);
+    rt.setFollowingUserId('viewer');
+    expect(useRuntimeStore.getState().followPaused).toBe(false);
+  } finally {
+    await act(async () => { useAuthStore.setState({ user: me }); });
+    useCanvasStore.setState({ activeThreadId: null });
+    rt.setFollowingUserId(null);
+    rt.setViewportSuggestion(null);
+    rt.requestViewportFocus(null);
+  }
+});
+
+it('rejects a replay before updating the cursor and never associates an untargeted step with the previous card', () => {
+  const ids = { thread_id: 'steps', run_id: 'this-run' };
+  const step = { step: 7, attempt: 2, summary: '同一操作', node_ids: ['n'] };
+  useCanvasStore.setState({ activeThreadId: 'steps' });
+  emit('agent.step', { ...step, status: 'done' }, ids);
+  const before = useRuntimeStore.getState().agentCursor;
+  expect(before).not.toBeNull();
+  emit('agent.step', { ...step, status: 'running', cursor_pos: { x: 50, y: 900 } }, ids);
+  expect(useRuntimeStore.getState().agentCursor).toBe(before);
+  const stream = useChatStreamStore.getState().streamingByThread.steps;
+  expect(stream.steps).toHaveLength(1);
+  expect(stream.steps[0].status).toBe('done');
+  emit('agent.step', { step: 8, summary: '准备', status: 'running' }, ids);
+  expect(useRuntimeStore.getState().agentCursor).toBeNull();
+  useCanvasStore.setState({ activeThreadId: null });
 });

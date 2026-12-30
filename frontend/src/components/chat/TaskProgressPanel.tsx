@@ -30,7 +30,7 @@ import {
   InlineWaitingApprovalBanner,
   type SelectiveApproveOptions,
 } from '@/components/chat/ApprovalCards';
-import { formatCostCny, generationOutcomeParts } from '@/components/chat/chatHelpers';
+import { activityParts, revertLabel, formatCostCny, generationOutcomeParts } from '@/components/chat/chatHelpers';
 import type { SendPromptOptions } from '@/components/chat/ChatMessageCard';
 import { CandidateComparisonCard } from '@/components/chat/CandidateComparisonCard';
 import { CreativeSpecsCard } from '@/components/chat/CreativeSpecsCard';
@@ -1347,7 +1347,7 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
           graphMetaVersion: s.graphMetaVersion + 1,
         }));
       });
-      rt.requestViewportFocus({ nodeIds: [nid], highlight: true, ts: Date.now() });
+      rt.requestViewportFocus({ nodeIds: [nid], highlight: true, ts: Date.now(), agent: 'requested' });
     },
     [activeTasks, onSelectTask],
   );
@@ -1734,6 +1734,7 @@ export const FloatingAgentReplyCard = memo(function FloatingAgentReplyCard({
     summary &&
       (summary.created > 0 ||
         summary.updated > 0 ||
+        Boolean(summary.moved) ||
         summary.deleted > 0 ||
         summary.connected > 0 ||
         summary.grouped > 0 ||
@@ -1742,7 +1743,8 @@ export const FloatingAgentReplyCard = memo(function FloatingAgentReplyCard({
   const hasChangesetTotal = Boolean(summary && summary.total > 0);
   const isPureGenerationRun = Boolean(summary && summary.generated > 0 && !hasNonGenChanges);
   const outcomes = generationOutcomeParts(card.generationOutcomes);
-  const headerTitle = outcomes.length ? outcomes.join(' · ') :
+  const activity = activityParts(summary, card.involved);
+  const headerTitle = outcomes.length || activity.length ? [...activity, ...outcomes].join(' · ') :
     (card.completedCount ?? 0) > 0
       ? isPureGenerationRun
         ? `提交 ${card.completedCount} 项生成请求`
@@ -1780,7 +1782,7 @@ export const FloatingAgentReplyCard = memo(function FloatingAgentReplyCard({
           ) : (
             <Sparkles className="h-4 w-4 shrink-0 text-accent" strokeWidth={1.75} />
           )}
-          <span className="truncate text-[13px] font-semibold text-fg tabular-nums">
+          <span title={headerTitle} className="truncate text-[13px] font-semibold text-fg tabular-nums">
             {headerTitle}
           </span>
           {card.lastNodeId && nodesById.has(card.lastNodeId) && (
@@ -1799,7 +1801,7 @@ export const FloatingAgentReplyCard = memo(function FloatingAgentReplyCard({
             card.runId &&
             (card.reverted ? (
               <span className="rounded-[6px] border border-line bg-control px-2 py-0.5 text-[11px] text-fg-faint">
-                已撤销
+                {revertLabel(card.revertSummary)}
               </span>
             ) : !readOnly ? (
               <button

@@ -616,8 +616,18 @@ async def test_revert_preserves_manual_job_and_reverses_other_edits_once(tmp_pat
                     "after_version": other.version,
                 },
             ]
-            run = AgentRun(canvas_id=canvas.id, status="completed", goal="test", state={"changeset": changes})
+            thread = Thread(canvas_id=canvas.id)
+            db.add(thread)
+            await db.flush()
+            run = AgentRun(
+                canvas_id=canvas.id, thread_id=thread.id, status="completed", goal="test", state={"changeset": changes}
+            )
             db.add(run)
+            await db.flush()
+            reply = Message(
+                thread_id=thread.id, sender_role="assistant", content="done", metadata_json={"run_id": run.id}
+            )
+            db.add(reply)
             await db.commit()
             job, _ = await direct_jobs.reserve(
                 db, owned.id, "usr", "req", "hash", {}, validated_target=direct_jobs.target_key(owned), busy=False
@@ -625,8 +635,19 @@ async def test_revert_preserves_manual_job_and_reverses_other_edits_once(tmp_pat
             result = await revert_run_changeset(db=db, run=run)
             assert result["reverted"] == 2
             assert [item["node_id"] for item in result["skipped"]] == [owned.id]
-            assert (await revert_run_changeset(db=db, run=run))["reverted"] == 0
+            replay = await revert_run_changeset(db=db, run=run)
+            assert replay["reverted"] == 0 and replay["finished"]
+            assert replay["revert_summary"] == result["revert_summary"]
             async with maker() as observer:
+                assert result["finished"]
+                summary = (await observer.get(Message, reply.id)).metadata_json["revert_summary"]
+                assert (
+                    summary
+                    == result["revert_summary"]
+                    == (await observer.get(AgentRun, run.id)).state["revert_summary"]
+                )
+                assert summary["restored"] == 2 and summary["skipped"] == 1
+                assert summary["retained"][0]["node_id"] == owned.id
                 assert (await observer.get(CanvasNode, other.id)).title == "before"
                 assert (await observer.get(CanvasNode, owned.id)).status == "queued"
                 assert (await observer.get(DirectJob, job.id)).status == "queued"

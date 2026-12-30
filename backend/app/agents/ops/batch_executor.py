@@ -10,7 +10,7 @@ from sqlalchemy import select
 
 from app.agents.comment_review import comment_tasks, remember_edits, verify_assignment_input
 from app.agents.deps import AgentDeps
-from app.agents.execution_scope import current_scope, verify_text_edit
+from app.agents.execution_scope import current_scope, filter_turn_cards, verify_text_edit
 from app.agents.ops.audio_edits import dispatch_audio_clip
 from app.agents.ops.batch_context import BatchContext
 from app.agents.ops.batch_rules import _NODE_HEADER_CLEARANCE_H as _NODE_HEADER_CLEARANCE_H
@@ -431,17 +431,7 @@ async def execute_canvas_ops_batch(
             except Exception:
                 refreshed_cards = None
 
-        protected = scope.excluded | scope.references
-        if protected:
-            # A reference may feed another node, but its own inputs are read-only.
-            changed_edges = [
-                *batch.upserted_edges.values(),
-                *(edge_by_id[eid] for eid in batch.removed_edge_ids if eid in edge_by_id),
-            ]
-            if any(edge.target_node_id in protected for edge in changed_edges):
-                raise ValueError("不能修改只读参考或排除对象的输入连线。")
-        if protected.intersection(batch.upserted_nodes.keys() | batch.removed_node_ids):
-            raise ValueError("本批改变了仅供参考或被排除的对象，请只提交已授权的修改。")
+        batch.validate_scope(scope)
         canvas.updated_at = datetime.now(UTC)
         pending = (
             reserve_sync(db, deps.canvas_id)
@@ -502,7 +492,7 @@ async def execute_canvas_ops_batch(
             pass
 
     if batch.touched_character_cards and refreshed_cards is not None:
-        deps.character_cards = refreshed_cards
+        deps.character_cards = filter_turn_cards(deps, refreshed_cards)
 
     if any(float((sm or {}).get("llm_cost_cny") or 0.0) > 0 for sm in staged_media.values()):
         from app.agents.tools.common import _emit_cost

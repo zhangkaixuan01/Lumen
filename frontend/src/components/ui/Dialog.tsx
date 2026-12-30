@@ -2,6 +2,7 @@ import { type ReactNode, useId, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 import { IconButton } from '@/components/ui/Button';
+import { useDialogFocus } from '@/hooks/useDialogFocus';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { usePresence } from '@/hooks/usePresence';
 import { LAYERS } from '@/lib/layers';
@@ -45,6 +46,8 @@ export function Dialog({
 }: DialogProps) {
   const { mounted, active } = usePresence(open, 200);
   const backdropPointerDownRef = useRef(false);
+  const panel = useRef<HTMLDivElement>(null);
+  useDialogFocus(panel, open && mounted && dataConfirmDialog);
   const titleId = useId();
   const hasVisibleTitle = !hideHeader && Boolean(title);
 
@@ -62,6 +65,9 @@ export function Dialog({
 
   return createPortal(
     <div
+      ref={panel}
+      tabIndex={-1}
+      inert={!open || undefined}
       role="dialog"
       aria-modal="true"
       aria-labelledby={hasVisibleTitle ? titleId : undefined}

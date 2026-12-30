@@ -120,7 +120,19 @@ async def refresh_run_cost(
     )
 
 
-async def sync_run_reply_cost(db: AsyncSession, run: AgentRun, snapshot: dict[str, Any]) -> tuple[str | None, bool]:
+async def stopped_targets(db: AsyncSession, run_id: str, written: list[str]) -> list[str]:
+    """Keep original writes in order and append only confirmed generation results."""
+    successful = await db.scalars(
+        select(TaskItem.target_node_id)
+        .where(TaskItem.run_id == run_id, TaskItem.status == "completed", TaskItem.target_node_id.is_not(None))
+        .order_by(TaskItem.created_at, TaskItem.id)
+    )
+    return list(dict.fromkeys([*written, *successful]))
+
+
+async def sync_run_reply_cost(
+    db: AsyncSession, run: AgentRun, snapshot: dict[str, Any], *, targets: list[str] | None = None
+) -> tuple[str | None, bool]:
     """Synchronize the reply under the caller's run lock, even after newer turns."""
     if not run.thread_id:
         return None, False
@@ -155,6 +167,11 @@ async def sync_run_reply_cost(db: AsyncSession, run: AgentRun, snapshot: dict[st
         metadata["folded_action_log"] = _build_folded_action_log(
             state.get("changeset") or [], metadata.get("steps") or [], state.get("pending_confirmations"), outcomes
         )
+    if reply.sender_role == "system_stopped" and not metadata.get("interim_steer_reply"):
+        if outcomes and outcomes.get("completed"):
+            metadata["selected_node_ids"] = await stopped_targets(db, run.id, metadata.get("selected_node_ids") or [])
+        if targets is not None:
+            targets.extend(metadata.get("selected_node_ids") or [])
     if metadata == reply.metadata_json:
         return reply.id, False
     flag_modified(reply, "updated_at")
@@ -182,7 +199,8 @@ async def reconcile_finished_run(factory: async_sessionmaker[AsyncSession], run_
         cost = RunCostTracker.from_dict(state.get("cost"))
         await refresh_run_cost(db, run_id, cost)
         snapshot = cost.to_dict()
-        reply_id, reply_changed = await sync_run_reply_cost(db, run, snapshot)
+        targets: list[str] = []
+        reply_id, reply_changed = await sync_run_reply_cost(db, run, snapshot, targets=targets)
         if state.get("cost") != snapshot:
             run.state = {**state, "cost": snapshot}
             # A delayed bill must not extend the measured runtime or reorder history.
@@ -199,6 +217,7 @@ async def reconcile_finished_run(factory: async_sessionmaker[AsyncSession], run_
                 "reconciled": True,
                 **snapshot,
                 "reply_id": reply_id,
+                "settled_node_ids": targets,
                 "generation_outcomes": state.get("generation_outcomes"),
             },
         )

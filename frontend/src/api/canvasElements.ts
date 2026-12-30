@@ -446,6 +446,8 @@ export async function deleteCanvasThreadApi(canvasId: string, threadId: string):
   if (!res.ok) throw new Error(await parseErrorMessage(res, '删除会话失败'));
 }
 
+export class GroupSubmissionConflict extends Error {}
+
 export class UnconfirmedSubmission extends Error {
   constructor(readonly requestId: string) {
     super('未收到生成确认，请先核对任务状态，避免重复提交');
@@ -478,6 +480,31 @@ const submitting = new Map<
   }
 >();
 
+export type GroupCommand = {
+  id: string; title: string; type: NodeModality; version: number | null;
+  inputs: { id: string; title: string; version: number | null; slot?: string }[];
+  reason: string; copy: boolean; blocked?: string; cost: number | null;
+  prompt: string; params: Record<string, unknown>; model: string | null;
+};
+export type GroupPlan = {
+  fingerprint: string; items: GroupCommand[]; waves: string[][]; selected: string[];
+  parents: Record<string, string[]>; plan_id?: string; requests?: Record<string, string>;
+};
+
+export async function previewGroupPlan(
+  id: string, selected?: string[], confirm?: string, signal?: AbortSignal,
+): Promise<GroupPlan> {
+  const guard = guardEditSession();
+  const response = await fetch(`${API_BASE}/nodes/${id}/group-plan`, {
+    method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ selected, confirm }), signal,
+  });
+  if (!response.ok) throw new Error(await parseErrorMessage(response, '无法核对整组执行范围'));
+  const plan = await response.json();
+  guard();
+  return plan;
+}
+
 // This POST only queues work. A lost acknowledgement is not evidence that the
 // provider was never called. Refresh the node instead of retrying the POST.
 export async function executeNodeDirect(
@@ -486,8 +513,9 @@ export async function executeNodeDirect(
   model?: string,
   params?: Record<string, unknown>,
   parentRequests?: Record<string, string>,
+  approval?: { planId: string; requestId: string },
 ): Promise<DirectSubmission> {
-  const payload = { prompt, model, params: params ?? {}, parent_requests: parentRequests };
+  const payload = { prompt, model, params: params ?? {}, parent_requests: parentRequests, group_plan_id: approval?.planId };
   const body = JSON.stringify(payload);
   const headers = authHeaders({ 'Content-Type': 'application/json' });
   const current = submitting.get(nodeId);
@@ -496,7 +524,7 @@ export async function executeNodeDirect(
     throw new Error('该节点正在提交生成任务，请稍后再试');
   }
   // getRandomValues is also available on the HTTP preview deployment.
-  const requestId = Array.from(crypto.getRandomValues(new Uint32Array(4)), (n) =>
+  const requestId = approval?.requestId ?? Array.from(crypto.getRandomValues(new Uint32Array(4)), (n) =>
     n.toString(16).padStart(8, '0')).join('');
   const reconcile = () => {
     if (typeof window !== 'undefined' && authHeaders().Authorization === headers.Authorization) {
@@ -519,7 +547,9 @@ export async function executeNodeDirect(
     }
     if (response.status === 409 || response.status === 408 || response.status >= 500) reconcile();
     if (response.status === 408 || response.status >= 500) throw new UnconfirmedSubmission(requestId);
-    throw new Error(await parseErrorMessage(response, '节点直接生成失败'));
+    const message = await parseErrorMessage(response, '节点直接生成失败');
+    if (approval && response.status === 409) throw new GroupSubmissionConflict(message);
+    throw new Error(message);
   })();
   submitting.set(nodeId, { session: headers.Authorization, body, result });
   try {
