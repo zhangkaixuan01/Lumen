@@ -213,6 +213,7 @@ function mapApiNodeToLumen(r: ApiNodeRecord): LumenNode {
       },
       data: {
         title: r.title || '新建组',
+        locked: Boolean(cfg.locked),
         color: (cfg.group_color as string | undefined) ?? 'slate',
         memberNodeIds: Array.isArray(cfg.member_node_ids)
           ? cfg.member_node_ids.map(String)

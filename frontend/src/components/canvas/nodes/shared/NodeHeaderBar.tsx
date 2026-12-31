@@ -1,3 +1,4 @@
+import { searchStatus } from '@/lib/nodeStatus';
 import { requestVersionChange } from '@/store/versionReview';
 import { type MouseEvent, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -17,13 +18,18 @@ import type { NodeModality, NodeStatus, NodeVersionItem, PinColor } from '@/type
 export function NodeLowDetailHeader({
   Icon,
   title,
-  defaultTitle,
+  defaultTitle, status, waiting, playing,
 }: {
   Icon: LucideIcon;
   modality?: NodeModality;
   title?: string;
   defaultTitle: string;
+  status: NodeStatus;
+  waiting: boolean;
+  playing?: boolean;
 }) {
+  const state = searchStatus(status, waiting);
+  const badge = state && { review: '待确认', failed: '失败', busy: '执行中' }[state];
   return (
     <div
       style={{
@@ -34,7 +40,9 @@ export function NodeLowDetailHeader({
       }}
       className="pointer-events-none absolute left-0.5 flex items-center gap-1.5 overflow-hidden whitespace-nowrap text-[12px] text-fg-muted/85 dark:text-fg-faint"
     >
-      <Icon className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+      {playing && <span className="shrink-0 rounded bg-accent px-1 text-[11px] font-medium text-white">播放中</span>}
+      {badge && <span className="shrink-0 rounded bg-panel px-1 text-[11px] font-medium text-fg">{badge}</span>}
+      {!playing && !badge && <Icon className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />}
       <span className="min-w-0 max-w-[160px] truncate font-medium select-none">
         {title || defaultTitle}
       </span>

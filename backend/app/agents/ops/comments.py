@@ -8,7 +8,7 @@ from typing import Any
 
 from sqlalchemy.orm.attributes import flag_modified
 
-from app.agents.comment_review import verify_resolution
+from app.agents.comment_review import discussion_changed, verify_resolution
 from app.agents.ops.batch_context import BatchContext
 from app.core.canvas_values import _safe_float
 from app.models.base import generate_id
@@ -69,6 +69,8 @@ def dispatch_resolve_comment(batch: BatchContext, idx: int, raw_op: dict[str, An
     for c in comments:
         if c.get("id") == cid:
             if want_resolved and (problem := verify_resolution(batch, c, raw_op)):
+                if discussion_changed(batch, c):
+                    batch.changed_discussions.add(cid)
                 batch.results_lines.append(f"#{idx + 1} 拒绝: 未关闭批注。{problem}。可回复进展。")
                 return
             before_res = bool(c.get("resolved", False))
@@ -123,6 +125,8 @@ def dispatch_reply_comment(batch: BatchContext, idx: int, raw_op: dict[str, Any]
         batch.results_lines.append(f"#{idx + 1} 未关闭批注。{problem}。已记录进展。")
         reply_text = f"待复核。{problem}。原批注保持打开。"
         resolve_flag = False
+    if discussion_changed(batch, target_cmt):
+        batch.changed_discussions.add(cid)
     before_resolved = bool(target_cmt.get("resolved", False))
     reply_id = generate_id("rpl")
     replies = [dict(r) for r in list(target_cmt.get("replies") or []) if isinstance(r, dict)]

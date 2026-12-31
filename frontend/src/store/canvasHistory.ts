@@ -3,7 +3,7 @@ import type { LumenEdge, LumenNode, MediaNodeData } from '@/types/canvas';
 type Graph = { nodes: LumenNode[]; edges: LumenEdge[] };
 // Zundo stores the pre-edit snapshot. Keep the matching post-edit references to distinguish
 // fields this operation touched from changes arriving via SSE while tracking was paused.
-const results = new WeakMap<object, Graph>();
+const results = new WeakMap<object, Graph & { layoutIds?: string[] }>();
 
 // A selection is optimistic. The server may omit null fields and increments
 // the timeline revision when it restores a version's private snapshot.
@@ -202,10 +202,52 @@ function creationContent(node: LumenNode) {
   };
 }
 
+// Preserve the read set on both sides of an arrangement. Normal drags and
+// unrelated edits retain their own field-by-field undo rules.
+export function rememberLayout(entry: Partial<Graph> | undefined, ids: string[]) {
+  const result = entry && results.get(entry);
+  if (result) result.layoutIds = ids;
+}
+
+export function layoutDependencies(entry: Partial<Graph>) {
+  return results.get(entry)?.layoutIds;
+}
+
+function sameLayout(ids: string[], written: LumenNode[], current: LumenNode[]) {
+  const expected = new Map(written.map((n) => [n.id, n]));
+  const live = new Map(current.map((n) => [n.id, n]));
+  return ids.every((id) => {
+    const a = expected.get(id),
+      b = live.get(id);
+    if (
+      !a ||
+      !b ||
+      a.type !== b.type ||
+      !!a.data.locked !== !!b.data.locked ||
+      !isJsonValueEqual(a.position, b.position)
+    )
+      return false;
+    if (a.type === 'groupNode' && b.type === 'groupNode') {
+      return (
+        a.style?.width === b.style?.width &&
+        a.style?.height === b.style?.height &&
+        isJsonValueEqual(a.data.memberNodeIds, b.data.memberNodeIds)
+      );
+    }
+    return (
+      a.type === 'mediaNode' &&
+      b.type === 'mediaNode' &&
+      a.data.cardWidth === b.data.cardWidth &&
+      a.data.cardHeight === b.data.cardHeight
+    );
+  });
+}
+
 export function prepareHistoryStep(entry: Partial<Graph> | undefined, live: Graph): boolean {
   if (!entry?.nodes || !entry.edges) return false;
   const written = results.get(entry);
   if (!written) return false;
+  if (written.layoutIds && !sameLayout(written.layoutIds, written.nodes, live.nodes)) return false;
   if (entry.nodes !== written.nodes) {
     const existing = new Set(entry.nodes.map((node) => node.id));
     const created = new Map(

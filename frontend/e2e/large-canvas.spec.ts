@@ -1,9 +1,9 @@
 import { execFileSync } from 'node:child_process';
-import { test, expect } from '@playwright/test';
+import { test, expect, type Page } from '@playwright/test';
 
 // Opt-in local benchmark. No external models or storage. Use a disposable DB as in playwright.config.
 test.skip(process.env.LUMEN_BENCH !== '1', 'Large canvas benchmark');
-for (const size of [500, 1000, 2000]) {
+for (const size of [120, 500, 1000, 2000]) {
   test('large canvas ' + size, async ({ page, request }) => {
     test.setTimeout(120_000);
     const signup = await request.post('/api/v1/auth/register', {
@@ -32,9 +32,11 @@ from app.models.canvas import CanvasNode, CanvasEdge
 async def seed():
     cid, count = sys.argv[1], int(sys.argv[2])
     async with get_session_factory()() as db:
-        nodes = [CanvasNode(canvas_id=cid, node_type="text", title="Bench"+str(i),
+        modes = ["image", "video", "audio", "text"] if count == 120 else ["text"]
+        nodes = [CanvasNode(canvas_id=cid, node_type=modes[i%len(modes)], title="Bench"+str(i),
                     position_x=(i%40)*420, position_y=(i//40)*380,
-                    config={"prompt":"demo"}, output={"text":"sample"}, status="done") for i in range(count)]
+                    config={"prompt":"demo"}, output={"text":"sample"} if modes[i%len(modes)] == "text" else {},
+                    status="failed" if i == count-1 else "done") for i in range(count)]
         db.add_all(nodes)
         await db.flush()
         db.add_all([CanvasEdge(canvas_id=cid, source_node_id=nodes[i-1].id,
@@ -68,6 +70,10 @@ asyncio.run(seed())
       errors.push(e.message);
       console.log(e.message.slice(0, 160));
     });
+    if (size === 120) {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.emulateMedia({ reducedMotion: 'reduce' });
+    }
     const start = Date.now();
     await page.goto('/#canvas/' + id);
     const cards = page.locator('.react-flow__node');
@@ -80,6 +86,20 @@ asyncio.run(seed())
       transform: document.querySelector<HTMLElement>('.react-flow__viewport')?.style.transform,
     }));
     console.log({ size, first, visible: await cards.count(), ...info });
+    const graphPaths = new Set(['/api/v1/canvases/' + id, '/api/v1/canvases/' + id + '/bootstrap']);
+    const graphRequests: string[] = [];
+    let switching = false;
+    page.on('request', (req) => {
+      if (!switching && req.method() === 'GET' && graphPaths.has(new URL(req.url()).pathname)) {
+        graphRequests.push(req.url());
+      }
+    });
+    if (size === 120) {
+      await verifySearch(page, size);
+      expect(graphRequests).toEqual([]);
+      expect(errors).toEqual([]);
+      return;
+    }
     expect(info.peak).toBeLessThan(size);
     await expect(page.locator('.react-flow__edge').first()).toBeAttached();
     const flow = page.locator('.react-flow').first();
@@ -163,7 +183,9 @@ asyncio.run(seed())
       .not.toBe(info.transform);
     console.log({ size, dragMs, undoMs, selectMs, zoomMs: Date.now() - zoomStart });
     expect(batches).toEqual([count, count]);
+    expect(graphRequests).toEqual([]);
     if (size === 2000) {
+      switching = true;
       const alternate = await request.post('/api/v1/canvases', { headers, data: { title: 'Alternate' } });
       const alternateId = (await alternate.json()).id;
       const other = await request.post('/api/v1/canvases/' + alternateId + '/nodes', {
@@ -197,8 +219,57 @@ asyncio.run(seed())
         console.log('canvas switches after GC', metrics);
       } finally {
         await cdp.detach();
+        switching = false;
       }
     }
+    await verifySearch(page, size);
+    expect(graphRequests).toEqual([]);
     expect(errors).toEqual([]);
   });
+}
+
+async function verifySearch(page: Page, size: number) {
+  await page.keyboard.press('ControlOrMeta+k');
+  const panel = page.getByRole('dialog', { name: '搜索画布节点' });
+  await expect(panel).toContainText(size + ' 项');
+  // Record order comes from the canvas snapshot, not the fixture's insertion order.
+  const current = panel.locator('button[aria-current="true"]');
+  await expect(current).toHaveAttribute('data-index', '0');
+  await expect(current).toBeInViewport();
+  expect(await panel.getByText(/^Bench/).count()).toBeLessThan(30);
+  const input = panel.getByRole('textbox');
+  await input.press('ArrowUp');
+  await expect(current).toHaveAttribute('data-index', String(size - 1));
+  await expect(current).toBeInViewport();
+  await input.press('ArrowDown');
+  await expect(current).toHaveAttribute('data-index', '0');
+  await expect(current).toBeInViewport();
+  if (size === 120) {
+    for (const name of ['音频', '视频', '图片', '文本']) {
+      await panel.getByRole('button', { name, exact: true }).click();
+      await expect(panel).toContainText('30 项');
+    }
+    await panel.getByRole('button', { name: '全部', exact: true }).click();
+    await expect(panel).toContainText('120 项');
+  }
+  await panel.getByRole('button', { name: '失败', exact: true }).click();
+  await expect(panel).toContainText('1 项');
+  await expect(current).toContainText('Bench' + (size - 1));
+  await input.fill('Bench' + (size - 1));
+  const viewport = page.locator('.react-flow__viewport');
+  const transform = () => viewport.evaluate((el) => (el as HTMLElement).style.transform);
+  const origin = await transform();
+  await page.evaluate(() => {
+    (window as any).peak = document.getElementsByClassName('react-flow__node').length;
+  });
+  await input.press('Enter');
+  await expect(page.locator('.react-flow__node.selected')).toContainText('Bench' + (size - 1));
+  await expect.poll(transform).not.toBe(origin);
+  // Sample the whole animation. A distant target can be selected before the camera settles.
+  await page.waitForTimeout(520);
+  await page.getByRole('button', { name: '返回刚才位置' }).click();
+  await expect.poll(transform).toBe(origin);
+  const peak = await page.evaluate(() => (window as any).peak as number);
+  console.log({ size, navigationPeak: peak });
+  expect(peak).toBeLessThan(Math.min(300, size));
 }

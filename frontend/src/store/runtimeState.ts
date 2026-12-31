@@ -267,6 +267,7 @@ export interface RuntimeStoreState {
   storyboardTimelineNodeId: string | null;
   storyboardFocus?: ProjectFocus;
   versionReview?: VersionReview;
+  layoutReview?: import('./canvasLayoutActions').LayoutReview;
   /** Timeline Studio render / bundle jobs keyed by job_id (SSE `timeline.render_progress` + polling) */
   timelineRenderJobs: Record<string, TimelineRenderJob>;
   timelineSubscriptions: Record<string, import('./timelineJobs').TimelineSubscription>;

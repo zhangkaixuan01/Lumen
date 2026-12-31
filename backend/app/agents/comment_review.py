@@ -129,6 +129,16 @@ def verify_assignment_input(batch: BatchContext, node: CanvasNode) -> None:
         raise ValueError("批注原件已变更，请重新核对后再修改")
 
 
+def discussion_changed(batch: BatchContext, comment: dict) -> bool:
+    cid = comment.get("id")
+    base = batch.deps.comment_baselines.get(cid)
+    if not base or cid not in batch.deps.assigned_comment_ids:
+        return False
+    changes = batch.deps.changeset[base["changes"] :] + batch.new_changeset_entries
+    own = {e["reply_id"] for e in changes if e.get("comment_id") == cid and e.get("reply_id")}
+    return _discussion(comment, own) != base["discussion"]
+
+
 def verify_resolution(batch: BatchContext, comment: dict, op: dict) -> str:
     deps = batch.deps
     if not deps.assigned_comment_ids:
@@ -140,8 +150,7 @@ def verify_resolution(batch: BatchContext, comment: dict, op: dict) -> str:
     if not base or comment.get("resolved"):
         return "未取得委派时的未解决批注，请重新确认"
     changes = deps.changeset[base["changes"] :] + batch.new_changeset_entries
-    own = {e["reply_id"] for e in changes if e.get("comment_id") == cid and e.get("reply_id")}
-    if _discussion(comment, own) != base["discussion"]:
+    if discussion_changed(batch, comment):
         return "批注或回复已变化，请重新确认处理范围"
     source = batch.by_id.get(comment.get("node_id"))
     if comment.get("node_id") and (

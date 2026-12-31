@@ -71,7 +71,7 @@ def ensure_changeset_entry_id(entry: dict[str, Any]) -> dict[str, Any]:
     return entry
 
 
-def summarize_changeset(changeset: list[dict[str, Any]]) -> dict[str, int]:
+def summarize_changeset(changeset: list[dict[str, Any]]) -> dict[str, Any]:
     counts = {
         "created": 0,
         "updated": 0,
@@ -85,9 +85,38 @@ def summarize_changeset(changeset: list[dict[str, Any]]) -> dict[str, int]:
     created_ids = {entry.get("node_id") for entry in changeset if entry.get("kind") == "create_node"}
     content_ids: set[str] = set()
     moved: set[str] = set()
+    changed: set[str] = set()
+    discussions: set[str] = set()
+    outside = 0
     for entry in changeset:
         kind = str(entry.get("kind") or "")
         node_id = entry.get("node_id")
+        if (
+            kind
+            in (
+                "create_node",
+                "update_node",
+                "move_node",
+                "node_flag",
+                "set_version",
+                "create_group",
+                "update_group",
+            )
+            and node_id
+        ):
+            changed.add(node_id)
+        elif kind == "generate" and entry.get("completed") and node_id:
+            changed.add(node_id)
+        elif kind == "layout":
+            changed.update(
+                p["node_id"] for p in entry.get("before_positions") or [] if p.get("node_id") and not p.get("unchanged")
+            )
+        elif kind in ("delete_node", "delete_group"):
+            changed.discard(node_id)
+        elif kind == "comment" and entry.get("action") == "reply" and entry.get("discussion_changed"):
+            discussions.add(entry["comment_id"])
+        if kind == "create_node" and entry.get("outside_group"):
+            outside += 1
         if kind in ("update_node", "set_version") and node_id and node_id not in created_ids:
             content_ids.add(node_id)
         if kind == "create_node":
@@ -129,7 +158,12 @@ def summarize_changeset(changeset: list[dict[str, Any]]) -> dict[str, int]:
             counts["total"] += 1
     counts["content"] = len(content_ids)
     counts["moved"] = len(moved)
-    return counts
+    return {
+        **counts,
+        "changed_node_ids": sorted(changed),
+        "outside_group": outside,
+        "discussion_updates": len(discussions),
+    }
 
 
 MCP_CONFIRM_EXECUTING_STALE_SEC = 45.0

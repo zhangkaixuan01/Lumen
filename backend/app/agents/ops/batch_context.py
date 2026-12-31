@@ -18,7 +18,8 @@ from app.agents.character_cards import (
 from app.agents.deps import AgentDeps
 from app.agents.execution_scope import ExecutionScope, current_scope, filter_turn_cards
 from app.agents.ops.batch_rules import _resolve_split_grid_refs
-from app.agents.ops.event_snapshots import _node_snapshot
+from app.agents.ops.event_snapshots import _edge_snapshot, _node_snapshot
+from app.agents.ops.insertion import reserve_derived_space
 from app.agents.ops.serializers import VALID_MODALITIES, _check_node_writable
 from app.agents.ops.source_urls import _extract_create_node_raw_url
 from app.agents.ops.spatial import (
@@ -72,12 +73,70 @@ class BatchContext:
     incoming_sources_by_target: dict[str, list[tuple[int, str]]] = field(default_factory=lambda: defaultdict(list))
     planned_modality_by_ref: dict[str, str] = field(default_factory=dict)
     explicitly_positioned_nids: set[str] = field(default_factory=set)
+    changed_discussions: set[str] = field(default_factory=set)
+    locked_group_ids: set[str] = field(default_factory=set)
+    outside_group_ids: set[str] = field(default_factory=set)
     created_node_ids: set[str] = field(default_factory=set)
     creates_video: bool = False
 
     @property
     def db(self) -> AsyncSession:
         return self.deps.db
+
+    async def read_group_locks(self) -> None:
+        # Synchronous placement handlers share one lock read across all derived cards.
+        group_ids = [n.id for n in self.all_nodes if is_group_node(n)]
+        if group_ids:
+            from app.core.redis import is_nodes_locked_batch
+
+            self.locked_group_ids = await is_nodes_locked_batch(group_ids, default_on_error=True)
+
+    def record_committed_changes(self, tool_call_id: str | None) -> None:
+        """Capture post-commit versions and discussion receipts only for durable edits."""
+        from app.agents.comment_review import remember_edits
+        from app.agents.ops.changeset import new_changeset_entry_id
+
+        deps, by_id = self.deps, self.by_id
+        # Record unique `entry_id` + post-commit `updated_at` & `version` on ALL touched changeset entries
+        for entry in self.new_changeset_entries:
+            if not entry.get("entry_id"):
+                entry["entry_id"] = new_changeset_entry_id()
+            edge = self.upserted_edges.get(entry.get("edge_id"))
+            if edge is not None and entry.get("kind") in ("create_edge", "update_edge"):
+                entry["after_edge"] = _edge_snapshot(edge)
+            nid = entry.get("node_id")
+            if entry.get("kind") == "create_node" and nid in self.outside_group_ids:
+                entry["outside_group"] = True
+            if nid and nid in by_id and nid not in self.removed_node_ids:
+                nd = by_id[nid]
+                entry["after_updated_at"] = nd.updated_at.isoformat() if nd.updated_at else ""
+                entry["after_version"] = int(nd.version or 1)
+                tl_after = (nd.config or {}).get("timeline_spec") if isinstance(nd.config, dict) else None
+                if (
+                    isinstance(tl_after, dict)
+                    and isinstance(tl_after.get("revision"), (int, float))
+                    and not isinstance(tl_after.get("revision"), bool)
+                ):
+                    entry["after_timeline_revision"] = int(tl_after["revision"])
+            elif entry.get("kind") == "layout":
+                for pos in list(entry.get("before_positions") or []):
+                    lnid = str(pos.get("node_id") or "")
+                    if lnid and lnid in by_id and lnid not in self.removed_node_ids:
+                        nd = by_id[lnid]
+                        if (nd.position_x, nd.position_y) == (pos.get("x"), pos.get("y")):
+                            pos["unchanged"] = True
+                        pos["after_updated_at"] = nd.updated_at.isoformat() if nd.updated_at else ""
+                        pos["after_version"] = int(nd.version or 1)
+            if tool_call_id:
+                entry["tool_call_id"] = tool_call_id
+        remember_edits(self)
+        deps.changeset.extend(self.new_changeset_entries)
+        # Reply and resolve can arrive in separate tool calls. Annotate only an actual committed reply.
+        for cid in self.changed_discussions:
+            for change in reversed(deps.changeset[deps.comment_baselines[cid]["changes"] :]):
+                if change.get("comment_id") == cid and change.get("action") == "reply":
+                    change["discussion_changed"] = True
+                    break
 
     def validate_scope(self, scope: ExecutionScope) -> None:
         """Check actual graph changes, including implicit edges created by operations."""
@@ -261,18 +320,11 @@ class BatchContext:
                 }
             )
 
-    def sync_group_bounds(self, grp: CanvasNode, *, push_apart: bool = True) -> None:
+    def sync_group_bounds(self, grp: CanvasNode) -> None:
+        # An implicit boundary refresh never grants permission to move other objects.
         self.record_group_before_once(grp)
-        pushed = _recompute_group_bounds(
-            grp,
-            self.by_id,
-            push_apart=push_apart,
-            removed_ids=self.removed_node_ids,
-            on_before_push=self.record_pushed_entity_before_once,
-        )
+        _recompute_group_bounds(grp, self.by_id, push_apart=False, removed_ids=self.removed_node_ids)
         self.upserted_nodes[grp.id] = grp
-        for pnd in pushed:
-            self.upserted_nodes[pnd.id] = pnd
 
     def auto_enroll_derived_node(
         self,
@@ -292,17 +344,32 @@ class BatchContext:
             parent_grp = _find_containing_group(anchor_src.id, self.all_nodes, self.removed_node_ids)
 
         if parent_grp is not None and parent_grp.id not in self.removed_node_ids:
-            if (parent_grp.config or {}).get("locked"):
+            scope = current_scope(self.deps)
+            cfg = dict(parent_grp.config or {})
+            members = list(cfg.get("member_node_ids") or [])
+            if derived_nd.id in members:
+                return
+            bounds = reserve_derived_space(
+                parent_grp,
+                derived_nd,
+                [n for n in self.all_nodes if n.id not in self.removed_node_ids],
+                allow_join=not cfg.get("locked")
+                and parent_grp.status not in ("queued", "planning", "generating")
+                and parent_grp.id not in self.locked_group_ids
+                and parent_grp.id not in self.deps.active_node_ids
+                and parent_grp.id not in scope.excluded | scope.references,
+            )
+            if bounds is None:
+                self.outside_group_ids.add(derived_nd.id)
+                self.results_lines.append(
+                    f"分组受保护或附近空间不足，「{derived_nd.title}」已在组外就近放置，可手动整理。"
+                )
                 return
             self.record_group_before_once(parent_grp)
-            gcfg = dict(parent_grp.config or {})
-            mids = list(gcfg.get("member_node_ids") or [])
-            if derived_nd.id not in mids:
-                mids.append(derived_nd.id)
-                gcfg["member_node_ids"] = mids
-                parent_grp.config = gcfg
-                flag_modified(parent_grp, "config")
-                self.sync_group_bounds(parent_grp, push_apart=True)
+            parent_grp.config = {**cfg, "member_node_ids": [*members, derived_nd.id]}
+            flag_modified(parent_grp, "config")
+            parent_grp.position_x, parent_grp.position_y, parent_grp.width, parent_grp.height = bounds
+            self.upserted_nodes[parent_grp.id] = parent_grp
 
     def enqueue_comments_sse(self, comments: list[dict[str, Any]]) -> None:
         self.deferred_sse_events = [

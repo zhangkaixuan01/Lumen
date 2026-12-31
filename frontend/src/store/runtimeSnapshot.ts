@@ -944,7 +944,7 @@ export function createRuntimeSnapshot(context: RuntimeActionContext): Actions {
                 commentsTargetNodeId: null,
                 storyboardOpen: false,
                 storyboardInitialNodeIds: [],
-                storyboardTimelineNodeId: null, storyboardFocus: undefined, versionReview: undefined,
+                storyboardTimelineNodeId: null, storyboardFocus: undefined, versionReview: undefined, layoutReview: undefined,
                 timelineRenderJobs: {},
                 characterModalOpen: false,
                 characterModalDraftFromNodeId: null,

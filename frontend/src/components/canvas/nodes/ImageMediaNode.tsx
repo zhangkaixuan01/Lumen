@@ -959,6 +959,8 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         <NodeFlowHandles />
         <NodeRefPickOverlay state={refPick} />
         <NodeLowDetailHeader
+          status={status}
+          waiting={isWaitingApproval}
           Icon={ImageIcon}
           modality="image"
           title={data.title}

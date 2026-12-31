@@ -1,3 +1,4 @@
+import { createCanvasLayoutActions } from './canvasLayoutActions';
 import { localeText } from '@/lib/localeText';
 import { queueNodeWrites } from './canvasMutationQueue';
 import { resetEditBaselines } from '@/api/editBaselines';
@@ -1352,45 +1353,7 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
 
             ...createCanvasClipboardActions(context),
 
-            setGraph: (nodes, edges) => {
-              if (!get().canEditActiveCanvas) return;
-              set((state) => {
-                state.nodes = nodes;
-                state.edges = edges;
-              });
-              const canvasId = get().activeCanvasId;
-              if (canvasId) {
-                const rtMap = useRuntimeStore.getState().nodeRuntime;
-                const geometryUpdates: Array<{
-                  id: string;
-                  position_x?: number;
-                  position_y?: number;
-                  width?: number;
-                  height?: number;
-                }> = [];
-                for (const n of nodes) {
-                  if (
-                    n.type === 'mediaNode' &&
-                    (n.data.locked || Boolean(rtMap[n.id]?.lockedByAgent))
-                  ) {
-                    continue;
-                  }
-                  geometryUpdates.push({
-                    id: n.id,
-                    position_x: n.position.x,
-                    position_y: n.position.y,
-                    ...(n.type === 'groupNode' &&
-                    typeof n.style?.width === 'number' &&
-                    typeof n.style?.height === 'number'
-                      ? { width: n.style.width, height: n.style.height }
-                      : {}),
-                  });
-                }
-                if (geometryUpdates.length > 0) {
-                  get().batchPersistNodeGeometry(geometryUpdates);
-                }
-              }
-            },
+            ...createCanvasLayoutActions(context),
           };
         }),
         {

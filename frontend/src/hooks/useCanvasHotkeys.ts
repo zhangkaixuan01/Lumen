@@ -2,7 +2,17 @@ import { creationModality } from '@/lib/canvasShortcuts';
 import { afterFrameCascade, cascadeFrameChanges, deletionBaseline, deletionQueueIds } from '@/store/canvasDeletion';
 import { placeEmptyNode } from '@/lib/viewportGeometry';
 import { stripEdgeMetaForApi } from '@/lib/edgeMetadata';
-import { prepareHistoryStep, confirmVersionSelection, changedConfig, groupFrameEdits, historyOutputBaseline, isJsonValueEqual } from '@/store/canvasHistory';
+import {
+  prepareHistoryStep,
+  layoutDependencies,
+  rememberLayout,
+  confirmVersionSelection,
+  changedConfig,
+  groupFrameEdits,
+  historyOutputBaseline,
+  isJsonValueEqual,
+} from '@/store/canvasHistory';
+import { layoutBaselines } from '@/api/editBaselines';
 import { restoreCanvasNodes } from '@/api/canvasElements';
 import { useEffect } from 'react';
 import { buildUploadedNodeOutput } from '@/api/library';
@@ -248,16 +258,18 @@ export function useCanvasHotkeys(opts: {
 
         const temporalState = useCanvasStore.temporal.getState();
         const history = mode === 'redo' ? temporalState.futureStates : temporalState.pastStates;
-        if (!history.length) return;
-        if (!prepareHistoryStep(history.at(-1), beforeCanvas)) {
+        const entry = history.at(-1);
+        if (!entry) return;
+        if (!prepareHistoryStep(entry, beforeCanvas)) {
           temporalState.clear();
           runtime.showToast('节点已有新内容，已保留当前画布并清空冲突的撤销记录', 'warning');
           return;
         }
-        if (mode === 'redo') {
-          temporalState.redo();
-        } else {
-          temporalState.undo();
+        const layoutIds = layoutDependencies(entry);
+        temporalState[mode]();
+        if (layoutIds) {
+          const inverse = useCanvasStore.temporal.getState();
+          rememberLayout((mode === 'redo' ? inverse.pastStates : inverse.futureStates).at(-1), layoutIds);
         }
 
         const afterState = useCanvasStore.getState();
@@ -459,6 +471,7 @@ export function useCanvasHotkeys(opts: {
         }
 
         const affectedNodeIds: string[] = [
+          ...(layoutIds ?? []),
           ...(removal ? deletionQueueIds(removal) : []),
           ...createdNodesSnapshot.map((n) => n.id),
           ...modifiedNodePatches.map((m) => m.id),
@@ -537,10 +550,11 @@ export function useCanvasHotkeys(opts: {
             // predates them, so a refresh may legitimately show more versions.
             if (edits.nodes.length && !(await runSyncStep(async () => {
               const [one] = edits.nodes;
-              const updated = edits.nodes.length === 1
+              const updated = edits.nodes.length === 1 && !layoutIds
                 ? [await updateCanvasNodeApi(cid, one.id, one.payload)]
                 : (await batchUpdateCanvasNodesApi(
                     cid, edits.nodes.map((m) => ({ id: m.id, ...m.payload })),
+                    layoutIds ? layoutBaselines(cid, layoutIds, prevNodes) : undefined,
                   )).updated;
               for (const item of updated) {
                 const optimistic = switchedOutputs.get(item.id);

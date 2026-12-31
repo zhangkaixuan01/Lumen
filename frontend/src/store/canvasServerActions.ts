@@ -96,17 +96,18 @@ export function createCanvasServerActions(context: CanvasActionContext): Actions
                     }
                     const nextTitle = hasTitle ? String(rn.title) || '新建组' : prev.data.title;
                     const nextColor = hasColor ? String(cfg.group_color) : prev.data.color;
+                    const locked = Boolean(cfg.locked);
                     const nextGroupMembers =
                       nextMembers !== undefined ? nextMembers : prev.data.memberNodeIds;
                     if (
                       nextTitle !== prev.data.title ||
-                      nextColor !== prev.data.color ||
+                      nextColor !== prev.data.color || locked !== Boolean(prev.data.locked) ||
                       !areStringArraysEqual(prev.data.memberNodeIds, nextGroupMembers)
                     ) {
                       prev.data = {
                         ...prev.data,
                         title: nextTitle,
-                        color: nextColor,
+                        color: nextColor, locked,
                         memberNodeIds: nextGroupMembers,
                       };
                     }
@@ -128,7 +129,7 @@ export function createCanvasServerActions(context: CanvasActionContext): Actions
                     data: {
                       title: hasTitle && String(rn.title) ? String(rn.title) : '新建组',
                       color: hasColor ? String(cfg.group_color) : 'slate',
-                      memberNodeIds: nextMembers ?? [],
+                      locked: Boolean(cfg.locked), memberNodeIds: nextMembers ?? [],
                     },
                   };
                 }
@@ -149,7 +150,7 @@ export function createCanvasServerActions(context: CanvasActionContext): Actions
                   data: {
                     title: hasTitle && String(rn.title) ? String(rn.title) : '新建组',
                     color: hasColor ? String(cfg.group_color) : 'slate',
-                    memberNodeIds: nextMembers ?? [],
+                    locked: Boolean(cfg.locked), memberNodeIds: nextMembers ?? [],
                   },
                 };
                 // Put new group nodes at front so they render behind media nodes

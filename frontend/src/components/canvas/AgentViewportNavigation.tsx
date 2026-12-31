@@ -1,6 +1,7 @@
 import { memo, useEffect, useState, type RefObject } from 'react';
 import { useReactFlow } from '@xyflow/react';
 import { Button } from '@/components/ui';
+import { VIRTUALIZE_ABOVE } from '@/lib/flowGeometry';
 import { LAYERS } from '@/lib/layers';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import { useChatStreamStore } from '@/store/useChatStreamStore';
@@ -132,10 +133,10 @@ export const AgentViewportNavigation = memo(function AgentViewportNavigation({ s
           const curNodes = useCanvasStore.getState().nodes;
           const existingIds = targetIds.filter((id) => curNodes.some((n) => n.id === id));
           if (existingIds.length > 0) {
+            if (agent !== 'auto') rt.pauseFollowing();
             if (agent) {
               const initial = getViewport();
               setReturnView(old => old ?? initial);
-              if (agent === 'requested') rt.pauseFollowing();
             }
             const bottomPadPx = computePureCanvasBottomClearancePx(stageRef.current);
             let dockBottomPadPx = 0;
@@ -161,6 +162,9 @@ export const AgentViewportNavigation = memo(function AgentViewportNavigation({ s
                   ? { top: '12%', right: '14%', left: '14%', bottom: `${effectiveBottomPadPx}px` }
                   : 0.28,
               maxZoom,
+              // A smooth long-distance flight zooms out beyond both endpoints,
+              // briefly mounting hundreds of otherwise virtualized cards.
+              interpolate: curNodes.length > VIRTUALIZE_ABOVE ? 'linear' : 'smooth',
               duration: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 420,
             });
           }

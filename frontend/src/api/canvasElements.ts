@@ -177,11 +177,12 @@ export interface BatchNodeUpdateResponse {
 export async function batchUpdateCanvasNodesApi(
   canvasId: string,
   nodes: BatchNodeUpdateItem[],
+  layoutExpected?: Record<string, Record<string, unknown>>,
 ): Promise<BatchNodeUpdateResponse> {
   if (!canvasId || nodes.length === 0) {
     return { updated: [] };
   }
-  const MAX_BATCH = 500;
+  const MAX_BATCH = layoutExpected ? nodes.length : 500;
   const checkSession = guardEditSession();
   const allUpdated: ApiNodeRecord[] = [];
   for (let i = 0; i < nodes.length; i += MAX_BATCH) {
@@ -189,7 +190,12 @@ export async function batchUpdateCanvasNodesApi(
     const res = await fetch(`${API_BASE}/canvases/${encodeURIComponent(canvasId)}/nodes/batch`, {
       method: 'PATCH',
       headers: authHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ nodes: chunk.map((item) => guardNode(canvasId, item.id, item)) }),
+      body: JSON.stringify({
+        // Preserve per-item guards on rolling upgrades. Older servers accept up to 500
+        // items and may not know about the additional stationary layout dependencies.
+        nodes: chunk.length > 500 ? chunk : chunk.map((item) => guardNode(canvasId, item.id, item)),
+        layout_expected: layoutExpected,
+      }),
     });
     checkSession();
     if (!res.ok) await throwHttpStatusError(res, '批量更新节点失败');

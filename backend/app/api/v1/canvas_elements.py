@@ -905,7 +905,7 @@ async def batch_update_nodes(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> BatchNodePatchResponse:
-    """Batch-patch up to 500 canvas nodes in a single transaction + single SSE `canvas.patch`."""
+    """Ordinary batches and guarded layouts each commit in a single transaction."""
 
     canvas = await get_editable_canvas(
         db, canvas_id, current_user.id, for_update=True, not_found_detail="Canvas not found"
@@ -914,13 +914,16 @@ async def batch_update_nodes(
     if not req_ids:
         return BatchNodePatchResponse(updated=[])
 
+    expected = payload.layout_expected or {}
+    # Stationary members and unchanged frames are read dependencies, never patch targets.
+    lookup_ids = sorted(set(req_ids) | expected.keys())
     existing_rows = list(
         (
             await db.scalars(
                 select(CanvasNode)
                 .where(
                     CanvasNode.canvas_id == canvas_id,
-                    CanvasNode.id.in_(req_ids),
+                    CanvasNode.id.in_(lookup_ids),
                 )
                 .order_by(CanvasNode.id)
                 .with_for_update()
@@ -928,6 +931,25 @@ async def batch_update_nodes(
         ).all()
     )
     by_id = {nd.id: nd for nd in existing_rows}
+
+    if expected:
+        from app.core.redis import is_nodes_locked_batch
+
+        protected = set(req_ids)
+        for nid, fields in expected.items():
+            if nid not in by_id:
+                raise HTTPException(409, "布局对象已被删除，请同步最新画布")
+            assert_expected_fields(by_id[nid], fields)
+            # A frame may stay put even though its members move. Its lock protects
+            # them as well. Unrelated stationary cards remain valid obstacles.
+            config = by_id[nid].config or {}
+            if config.get("is_group") and not protected.isdisjoint(config.get("member_node_ids") or []):
+                protected.add(nid)
+        if any(
+            (by_id[nid].config or {}).get("locked") or by_id[nid].status in ("queued", "planning", "generating")
+            for nid in protected
+        ) or await is_nodes_locked_batch(sorted(protected), default_on_error=True):
+            raise HTTPException(409, "布局对象已锁定或正在执行，请重新整理")
 
     updated_nodes: list[CanvasNode] = []
     seen_updated: set[str] = set()

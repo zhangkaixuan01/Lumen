@@ -865,6 +865,7 @@ async def test_final_reply_preserves_attempts_for_undo_but_reports_actual_outcom
             await db.refresh(run)
             assert run.summary == message.content
         assert meta["changeset_summary"]["generated"] == 2
+        assert meta["changeset_summary"]["changed_node_ids"] == []
         assert "生成失败 2" in meta["folded_action_log"]
         assert "生成成功" not in meta["folded_action_log"]
         assert meta["cost_basis"] == event.data["cost_basis"]

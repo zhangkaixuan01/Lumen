@@ -232,6 +232,14 @@ export function revertLabel(summary?: import('@/types/canvas').RevertSummary) {
   return `${summary.restored ? '部分撤销' : '未撤销'} · 已恢复 ${summary.restored} · 保留 ${summary.skipped}`;
 }
 
+function reviewNotes(summary?: AgentChangesetSummary) {
+  const notes: string[] = [];
+  if (summary?.outside_group) notes.push(`组外就近放置 ${summary.outside_group}，可手动整理`);
+  if (summary?.discussion_updates) notes.push(summary.discussion_updates === 1
+    ? '已回复，讨论有更新，待复核' : `${summary.discussion_updates} 条已回复的讨论有更新，待复核`);
+  return notes;
+}
+
 export function activityParts(summary?: AgentChangesetSummary, involved?: number) {
   const parts = involved ? [`涉及 ${involved}`] : [];
   if (summary?.content !== undefined && (summary.content || involved)) parts.push(`更新 ${summary.content}`);
@@ -241,7 +249,7 @@ export function activityParts(summary?: AgentChangesetSummary, involved?: number
   if (summary?.deleted) parts.push(`删除 ${summary.deleted}`);
   if (summary?.layout) parts.push(`排版 ${summary.layout}`);
   if (summary?.grouped) parts.push(`分组 ${summary.grouped}`);
-  return parts;
+  return [...parts, ...reviewNotes(summary)];
 }
 
 export function buildChangesetSummaryParts(summary?: AgentChangesetSummary, hasOutcomes = false): string[] {
@@ -256,7 +264,7 @@ export function buildChangesetSummaryParts(summary?: AgentChangesetSummary, hasO
   if (summary.grouped > 0) parts.push(`打组 ${summary.grouped}`);
   if (summary.layout > 0) parts.push(`排版 ${summary.layout}`);
   if (!hasOutcomes && summary.generated > 0) parts.push(`生成请求 ${summary.generated}`);
-  return parts;
+  return [...parts, ...reviewNotes(summary)];
 }
 
 export function stripAnnotationBreakdown(msg: ReceptionMessage): {

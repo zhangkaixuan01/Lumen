@@ -10,6 +10,7 @@ from app.agents.aliases import is_group_node
 from app.agents.ops.batch_context import BatchContext
 from app.agents.ops.batch_rules import _delete_or_expunge, _format_missing_node_hint
 from app.agents.ops.event_snapshots import _node_snapshot
+from app.agents.ops.insertion import place_new_block
 from app.agents.ops.serializers import VALID_GROUP_COLORS, _check_node_writable
 from app.agents.ops.spatial import (
     GROUP_PAD_TOP,
@@ -128,17 +129,10 @@ async def dispatch_group(batch: BatchContext, idx: int, raw_op: dict[str, Any]) 
     batch.by_id[grp.id] = grp
     batch.created_node_ids.add(grp.id)
     alias = batch.deps.aliases.register_node(grp, ref=ref)
-    pushed_from_grp = _recompute_group_bounds(
-        grp,
-        batch.by_id,
-        push_apart=True,
-        removed_ids=batch.removed_node_ids,
-        on_before_push=batch.record_pushed_entity_before_once,
-        is_new_group=True,
-    )
+    _recompute_group_bounds(grp, batch.by_id, push_apart=False, removed_ids=batch.removed_node_ids)
+    if all(m.id in batch.created_node_ids for m in member_nodes):
+        place_new_block([grp, *member_nodes], [n for n in batch.all_nodes if n.id not in batch.removed_node_ids])
     batch.upserted_nodes[grp.id] = grp
-    for pnd in pushed_from_grp:
-        batch.upserted_nodes[pnd.id] = pnd
     batch.touch(grp.id)
     batch.new_changeset_entries.append({"kind": "create_group", "node_id": grp.id, "title": g_title})
     batch.results_lines.append(f"#{idx + 1} 已创建分组 {alias}「{g_title}」（含 {len(member_nodes)} 个节点）")
@@ -294,7 +288,7 @@ async def dispatch_update_group(batch: BatchContext, idx: int, raw_op: dict[str,
     gcfg["member_node_ids"] = members
     grp.config = gcfg
     flag_modified(grp, "config")
-    batch.sync_group_bounds(grp, push_apart=True)
+    batch.sync_group_bounds(grp)
     batch.deps.aliases.register_node(grp)
     batch.touch(grp.id)
     skip_warn = (
@@ -369,9 +363,31 @@ async def dispatch_auto_layout(batch: BatchContext, idx: int, raw_op: dict[str, 
             origin_x = min(n.position_x for n in target_nodes)
             origin_y = min(n.position_y for n in target_nodes)
 
+    # An explicit group/target selection must never authorize moving a neighbouring group.
+    protected_members: set[str] = set()
+    grouped: set[str] = set()
+    for group in batch.all_nodes:
+        if group.id not in batch.removed_node_ids and is_group_node(group):
+            members = set((group.config or {}).get("member_node_ids") or [])
+            targets = members & seen_lt
+            if not targets:
+                continue
+            # Moving a legacy shared card would also resize the unrequested group.
+            protected_members.update(grouped & targets)
+            grouped.update(targets)
+            if (
+                group.id in batch.locked_group_ids
+                or group.status == "planning"
+                or await _check_node_writable(group, batch.deps)
+            ):
+                protected_members.update(targets)
     movable: list[CanvasNode] = []
     for nd in target_nodes:
-        if await _check_node_writable(nd, batch.deps) is None:
+        if (
+            nd.id not in protected_members
+            and nd.status != "planning"
+            and await _check_node_writable(nd, batch.deps) is None
+        ):
             movable.append(nd)
 
     if not movable:
@@ -425,7 +441,8 @@ async def dispatch_auto_layout(batch: BatchContext, idx: int, raw_op: dict[str, 
         pushed_lt = _recompute_group_bounds(
             g,
             batch.by_id,
-            push_apart=not use_scenes_macro,
+            push_apart=not (use_scenes_macro or grp_tok or raw_targets),
+            movable_ids=m_set | affected_group_ids,
             removed_ids=batch.removed_node_ids,
             on_before_push=batch.record_pushed_entity_before_once,
         )

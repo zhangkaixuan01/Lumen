@@ -15,7 +15,9 @@ async def generation_outcomes(db: AsyncSession, run_id: str) -> dict[str, int]:
     return counts
 
 
-async def generation_summary(db: AsyncSession, run_id: str) -> tuple[dict[str, int], dict[str, int]]:
+async def generation_summary(
+    db: AsyncSession, run_id: str, *, completed_ids: set[str] | None = None
+) -> tuple[dict[str, int], dict[str, int]]:
     """Read statuses and modalities in one snapshot without loading media payloads."""
     rows = await db.execute(
         select(
@@ -23,12 +25,15 @@ async def generation_summary(db: AsyncSession, run_id: str) -> tuple[dict[str, i
             TaskItem.result_payload["approval_skipped"].as_boolean(),
             TaskItem.result_payload["modality"].as_string(),
             TaskItem.assigned_agent,
+            TaskItem.id,
         ).where(TaskItem.run_id == run_id)
     )
     counts: Counter[str] = Counter()
     completed: Counter[str] = Counter()
-    for status, skipped, modality, agent in rows:
+    for status, skipped, modality, agent, task_id in rows:
         if status == "completed":
+            if completed_ids is not None:
+                completed_ids.add(task_id)
             kind = modality or agent.removesuffix("_agent")
             completed[kind if kind in ("text", "video", "image", "audio") else "unknown"] += 1
         if status == "cancelled" and skipped:

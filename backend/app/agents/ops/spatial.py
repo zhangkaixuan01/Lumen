@@ -306,7 +306,8 @@ def _find_non_overlapping_pos(
         for cx, cy in candidates:
             if not _boxes_overlap_tuples(cx, cy, w, h, obs_boxes):
                 return round(cx, 1), round(cy, 1)
-    return round(x + step_x, 1), round(y + step_y, 1)
+    # Dense canvases can exhaust the local spiral. Never return a known collision.
+    return round(max(bx + bw for bx, _, bw, _ in obs_boxes) + GAP_X, 1), y
 
 
 def _parse_finite_viewport_num(val: Any) -> tuple[float | None, bool]:
@@ -789,6 +790,7 @@ def _recompute_group_bounds(
     push_apart: bool = True,
     removed_ids: set[str] | None = None,
     on_before_push: Callable[[CanvasNode], None] | None = None,
+    movable_ids: set[str] | None = None,
     is_new_group: bool | None = None,
 ) -> list[CanvasNode]:
     """Recompute `group` bounding box from its `member_node_ids` and push apart overlapping neighbors.
@@ -838,6 +840,11 @@ def _recompute_group_bounds(
     exp_l = 0.0 if was_uninitialized else max(0.0, old_gx - gx)
     exp_t = 0.0 if was_uninitialized else max(0.0, old_gy - gy)
 
+    def fixed(node: CanvasNode) -> bool:
+        return (movable_ids is not None and _safe_node_id(node) not in movable_ids) or bool(
+            (_safe_loaded_attr(node, "config") or {}).get("locked")
+        )
+
     # Build macro-units: external movable groups/nodes + immovable locked obstacles
     group_id = _safe_loaded_attr(group, "id", "")
     group_members_map: dict[str, list[CanvasNode]] = {}
@@ -863,14 +870,12 @@ def _recompute_group_bounds(
             continue
         if is_group_node(nd):
             gm_list = group_members_map.get(nd_id, [])
-            if dict(_safe_loaded_attr(nd, "config") or {}).get("locked") or any(
-                dict(_safe_loaded_attr(m, "config") or {}).get("locked") for m in gm_list
-            ):
+            if fixed(nd) or any(fixed(m) for m in gm_list):
                 locked_obstacles.append(nd)
                 continue
             macro_units[nd_id] = (nd, gm_list)
         elif nd_id not in claimed_member_ids:
-            if dict(_safe_loaded_attr(nd, "config") or {}).get("locked"):
+            if fixed(nd):
                 locked_obstacles.append(nd)
                 continue
             macro_units[nd_id] = (nd, [])
@@ -892,9 +897,7 @@ def _recompute_group_bounds(
 
     # Phase 1: If the expanding `group` hits any immovable locked obstacle, shift `group` & its
     # members away in the opposite direction (never moving locked nodes!).
-    group_is_movable = not dict(_safe_loaded_attr(group, "config") or {}).get("locked") and not any(
-        dict(_safe_loaded_attr(m, "config") or {}).get("locked") for m in members
-    )
+    group_is_movable = not fixed(group) and not any(fixed(m) for m in members)
     if group_is_movable and locked_obstacles:
         locked_boxes = [_node_box(lk) for lk in locked_obstacles]
         for _ in range(16):

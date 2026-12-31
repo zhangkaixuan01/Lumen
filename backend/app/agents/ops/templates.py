@@ -19,6 +19,7 @@ from app.agents.ops.batch_context import BatchContext
 from app.agents.ops.batch_rules import EPHEMERAL_TEMPLATE_PARAM_KEYS
 from app.agents.ops.edge_rules import normalize_edge_slot
 from app.agents.ops.frame_slots import template_edges_error
+from app.agents.ops.insertion import place_new_block
 from app.agents.ops.library_handlers import (
     _authorize_media_url,
     _enqueue_library_event,
@@ -845,16 +846,7 @@ async def dispatch_apply_template(batch: BatchContext, idx: int, raw_op: dict[st
         gcfg["member_node_ids"] = [tpl_id_map[m].id for m in old_mids if m in tpl_id_map]
         grp_nd.config = gcfg
         flag_modified(grp_nd, "config")
-        pushed_tpl = _recompute_group_bounds(
-            grp_nd,
-            batch.by_id,
-            push_apart=True,
-            removed_ids=batch.removed_node_ids,
-            on_before_push=batch.record_pushed_entity_before_once,
-            is_new_group=True,
-        )
-        for pnd in pushed_tpl:
-            batch.upserted_nodes[pnd.id] = pnd
+        _recompute_group_bounds(grp_nd, batch.by_id, push_apart=False, removed_ids=batch.removed_node_ids)
 
     raw_grp_title = (
         str(gdata.get("group_title") or tpl.name or "新建组").strip()[:120]
@@ -891,20 +883,16 @@ async def dispatch_apply_template(batch: BatchContext, idx: int, raw_op: dict[st
         batch.by_id[wrap_grp.id] = wrap_grp
         batch.created_node_ids.add(wrap_grp.id)
         w_al = batch.deps.aliases.register_node(wrap_grp)
-        pushed_w = _recompute_group_bounds(
-            wrap_grp,
-            batch.by_id,
-            push_apart=True,
-            removed_ids=batch.removed_node_ids,
-            on_before_push=batch.record_pushed_entity_before_once,
-            is_new_group=True,
-        )
+        _recompute_group_bounds(wrap_grp, batch.by_id, push_apart=False, removed_ids=batch.removed_node_ids)
         batch.upserted_nodes[wrap_grp.id] = wrap_grp
-        for pnd in pushed_w:
-            batch.upserted_nodes[pnd.id] = pnd
         batch.touch(wrap_grp.id)
         created_alias_pairs.insert(0, f"{w_al} ->「{wrap_grp.title}」(分组)")
         batch.new_changeset_entries.append({"kind": "create_group", "node_id": wrap_grp.id, "title": wrap_grp.title})
+
+    place_new_block(
+        [*created_nodes, wrap_grp] if wrap_grp else created_nodes,
+        [n for n in batch.all_nodes if n.id not in batch.removed_node_ids],
+    )
 
     for te in list(gdata.get("edges") or []):
         if not isinstance(te, dict):

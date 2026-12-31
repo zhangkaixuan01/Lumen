@@ -249,7 +249,8 @@ export interface CanvasStoreState {
   copySelectedNodes: (opts?: { clearOsClipboard?: boolean }) => number;
   copyNodes: (nodeIds: string[], opts?: { clearOsClipboard?: boolean }) => number;
   pasteClipboardNodes: (position?: { x: number; y: number }) => string[];
-  setGraph: (nodes: LumenNode[], edges: LumenEdge[]) => void;
+  reviewCanvasLayout: (nodes: LumenNode[]) => boolean;
+  confirmLayout: (review: import('./canvasLayoutActions').LayoutReview) => boolean;
 }
 
 export interface EnqueueMutationOptions {

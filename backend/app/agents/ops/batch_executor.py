@@ -8,7 +8,7 @@ from typing import Any
 
 from sqlalchemy import select
 
-from app.agents.comment_review import comment_tasks, remember_edits, verify_assignment_input
+from app.agents.comment_review import comment_tasks, verify_assignment_input
 from app.agents.deps import AgentDeps
 from app.agents.execution_scope import current_scope, filter_turn_cards, verify_text_edit
 from app.agents.ops.audio_edits import dispatch_audio_clip
@@ -26,10 +26,9 @@ from app.agents.ops.canvas_settings import (
     dispatch_upsert_character_card,
     dispatch_upsert_production_bible,
 )
-from app.agents.ops.changeset import new_changeset_entry_id
 from app.agents.ops.comments import dispatch_add_comment, dispatch_reply_comment, dispatch_resolve_comment
 from app.agents.ops.edge_edits import dispatch_connect, dispatch_disconnect
-from app.agents.ops.event_snapshots import _edge_snapshot, serialize_edge_for_sse, serialize_node_for_sse
+from app.agents.ops.event_snapshots import serialize_edge_for_sse, serialize_node_for_sse
 from app.agents.ops.groups import dispatch_auto_layout, dispatch_group, dispatch_ungroup, dispatch_update_group
 from app.agents.ops.image_edits import dispatch_image_process, dispatch_image_studio_prompt
 from app.agents.ops.library_handlers import (
@@ -267,6 +266,7 @@ async def execute_canvas_ops_batch(
             preflight_remote_urls=preflight_remote_urls,
             staged_media=staged_media,
         )
+        await batch.read_group_locks()
         if deps.assigned_comment_ids:
             batch.comment_tasks = await comment_tasks(deps)
         batch.plan_references(executable_ops)
@@ -502,36 +502,7 @@ async def execute_canvas_ops_batch(
     for sse_cid, sse_ev in dedupe_deferred_sse_events(batch.deferred_sse_events):
         await _safe_publish(sse_cid, sse_ev)
 
-    # Record unique `entry_id` + post-commit `updated_at` & `version` on ALL touched changeset entries
-    for entry in batch.new_changeset_entries:
-        if not entry.get("entry_id"):
-            entry["entry_id"] = new_changeset_entry_id()
-        edge = batch.upserted_edges.get(entry.get("edge_id"))
-        if edge is not None and entry.get("kind") in ("create_edge", "update_edge"):
-            entry["after_edge"] = _edge_snapshot(edge)
-        nid = entry.get("node_id")
-        if nid and nid in by_id and nid not in batch.removed_node_ids:
-            nd = by_id[nid]
-            entry["after_updated_at"] = nd.updated_at.isoformat() if nd.updated_at else ""
-            entry["after_version"] = int(nd.version or 1)
-            tl_after = (nd.config or {}).get("timeline_spec") if isinstance(nd.config, dict) else None
-            if (
-                isinstance(tl_after, dict)
-                and isinstance(tl_after.get("revision"), (int, float))
-                and not isinstance(tl_after.get("revision"), bool)
-            ):
-                entry["after_timeline_revision"] = int(tl_after["revision"])
-        elif entry.get("kind") == "layout":
-            for pos in list(entry.get("before_positions") or []):
-                lnid = str(pos.get("node_id") or "")
-                if lnid and lnid in by_id and lnid not in batch.removed_node_ids:
-                    nd = by_id[lnid]
-                    pos["after_updated_at"] = nd.updated_at.isoformat() if nd.updated_at else ""
-                    pos["after_version"] = int(nd.version or 1)
-        if tool_call_id:
-            entry["tool_call_id"] = tool_call_id
-    remember_edits(batch)
-    deps.changeset.extend(batch.new_changeset_entries)
+    batch.record_committed_changes(tool_call_id)
 
     if batch.new_confirmations:
         deps.pending_confirmations.extend(batch.new_confirmations)

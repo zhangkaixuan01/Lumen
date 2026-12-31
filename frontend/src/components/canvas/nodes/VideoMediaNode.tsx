@@ -2058,6 +2058,8 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         <NodeFlowHandles />
         <NodeRefPickOverlay state={refPick} />
         <NodeLowDetailHeader
+          status={status}
+          waiting={isWaitingApproval}
           Icon={Video}
           modality="video"
           title={data.title}

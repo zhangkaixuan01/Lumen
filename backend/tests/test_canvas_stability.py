@@ -274,7 +274,13 @@ async def test_slim_events_legacy_defaults_and_deleted_batch_guard(graph):
             },
         )
     ).raise_for_status()
-    output = events[-1].data["nodes"][0]["output"]
+    event_node = events[-1].data["nodes"][0]
+    async with factory() as db:
+        saved = await db.get(CanvasNode, nid)
+        assert datetime.fromisoformat(event_node["updated_at"]).replace(tzinfo=UTC) == saved.updated_at.replace(
+            tzinfo=UTC
+        )
+    output = event_node["output"]
     assert output["versions"] == [versions[3]] and output["versions_count"] == 7
     assert output["versions_trimmed"] and output["versions_max_version"] == 7
     assert (await client.get(path + "/versions")).json()["total"] == 7
@@ -2942,3 +2948,90 @@ async def test_compare_choice_requires_the_same_live_content_before_and_after_qu
         for nodes in ([], [node]):
             stale = bind_scope("调整配色", nodes, [node.id], binding=binding)
             assert stale.read_only and stale.clarify and node.id in stale.excluded
+
+
+@pytest.mark.parametrize(
+    "change", ["member", "boundary", "fixed", "busy", "locked", "group_busy", "group_lease", "fixed_busy", "valid"]
+)
+async def test_layout_commit_checks_preview_before_any_move(graph, change, monkeypatch):
+    c, base, factory, events, _ = graph
+    a, b, f = [(await _node(c, base, position_x=x, position_y=30))["id"] for x in (10, 240, 510)]
+    g = (await _node(c, base, width=800, height=500, config={"is_group": True, "member_node_ids": [a, b, f]}))["id"]
+    payload = {
+        "nodes": [{"id": a, "position_x": 101}, {"id": b, "position_x": 311}],
+        "layout_expected": {
+            g: {"width": 800, "config": {"member_node_ids": [a, b, f]}},
+            a: {"position_x": 10},
+            b: {"position_x": 240},
+            f: {"position_x": 510},
+        },
+    }
+    async with factory() as db:
+        n = await db.get(
+            CanvasNode, {"member": g, "boundary": g, "fixed": f, "fixed_busy": f, "group_busy": g}.get(change, b)
+        )
+        if change == "member":
+            n.config = {**n.config, "member_node_ids": [a, f]}
+        if change == "boundary":
+            n.width = 850
+        if change == "fixed":
+            n.position_x = 500
+        if change == "group_lease":
+
+            async def locks(ids, **kwargs):
+                return {g} & set(ids)
+
+            monkeypatch.setattr("app.core.redis.is_nodes_locked_batch", locks)
+        if change in ("group_busy", "busy", "fixed_busy"):
+            n.status = "generating"
+        if change == "locked":
+            n.config = {"locked": True}
+        await db.commit()
+    events.clear()
+    result = await c.patch(base + "/nodes/batch", json=payload)
+    ok = change in ("valid", "fixed_busy")
+    assert result.status_code == (200 if ok else 409), result.text
+    assert len(events) == int(ok)
+    async with factory() as db:
+        assert (await db.get(CanvasNode, a)).position_x == (101 if ok else 10)
+        assert (await db.get(CanvasNode, b)).position_x == (311 if ok else 240)
+
+
+def test_only_guarded_geometry_can_cross_the_normal_batch_limit():
+    from pydantic import ValidationError
+
+    from app.schemas.canvas import BatchNodePatchRequest
+
+    rows = [{"id": f"node{i}", "position_x": i} for i in range(501)]
+    expected = {r["id"]: {"position_x": 0} for r in rows}
+    assert len(BatchNodePatchRequest(nodes=rows, layout_expected=expected).nodes) == 501
+    for bad in [None, {}, {**expected, "node500": {}}]:
+        with pytest.raises(ValidationError):
+            BatchNodePatchRequest(nodes=rows, layout_expected=bad)
+    for altered in [{"title": "unexpected"}, {"config": {"member_node_ids": []}}, {"id": "node0"}]:
+        with pytest.raises(ValidationError):
+            BatchNodePatchRequest(nodes=[*rows[:-1], {**rows[-1], **altered}], layout_expected=expected)
+
+
+async def test_large_layout_conflict_in_last_row_does_not_commit_first_five_hundred(graph):
+    c, base, factory, events, _ = graph
+    cid = base.split("/")[-1]
+    async with factory() as db:
+        rows = [CanvasNode(canvas_id=cid, node_type="text", title="sample", position_x=i) for i in range(501)]
+        db.add_all(rows)
+        await db.commit()
+    payload = {
+        "nodes": [{"id": n.id, "position_x": -1} for n in rows],
+        "layout_expected": {n.id: {"position_x": i} for i, n in enumerate(rows)},
+    }
+    last = payload["layout_expected"][rows[-1].id]
+    last["position_x"] = 1234
+    events.clear()
+    assert (await c.patch(base + "/nodes/batch", json=payload)).status_code == 409
+    assert not events
+    async with factory() as db:
+        assert (await db.get(CanvasNode, rows[0].id)).position_x == 0
+    last["position_x"] = 500
+    result = await c.patch(base + "/nodes/batch", json=payload)
+    assert result.status_code == 200 and len(result.json()["updated"]) == 501
+    assert len(events) == 1

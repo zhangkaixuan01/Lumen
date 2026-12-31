@@ -2108,3 +2108,354 @@ test('canvas 3D an older proxy stays closed after editing while the package comp
   await expect(editor.getByText('下载 ZIP', { exact: true })).toBeVisible();
   expect(reads).toEqual(['small', 'package']);
 });
+
+for (const [width, height] of [
+  [390, 844],
+  [768, 1024],
+  [1280, 720],
+  [1440, 900],
+]) {
+  test(
+    'canvas 3E preview and search keep focus, cancel without writes and undo one batch at ' + width,
+    async ({ page, request }) => {
+      await page.setViewportSize({ width, height });
+      await page.emulateMedia({ reducedMotion: 'reduce' });
+      const { go, create, card, route, headers } = await seed(page, request);
+      const fixed = await create({
+        title: '保留位置',
+        position_x: 32,
+        position_y: 46,
+        config: { locked: true },
+      });
+      const a = await create({ title: '整理甲', position_x: 350, position_y: 110 });
+      const b = await create({ title: '整理乙', position_x: 665, position_y: 110 });
+      const group = await create({
+        title: '手摆对照',
+        position_x: 10,
+        position_y: 10,
+        width: 990,
+        height: 460,
+        config: { is_group: true, member_node_ids: [fixed.id, a.id, b.id] },
+      });
+      await go();
+      // The top-left corner overlaps a member at narrow fit-to-view zoom.
+      const rect = (await card(group.id).boundingBox())!;
+      await card(group.id).click({ position: { x: rect.width - 15, y: rect.height - 10 } });
+      const arrange = page.getByRole('button', { name: '整理布局' });
+      await expect(arrange).toBeVisible();
+      const batches: { nodes: { id: string }[]; layout_expected?: Record<string, unknown> }[] = [];
+      page.on('request', (r) => {
+        if (r.url().endsWith('/nodes/batch') && r.method() === 'PATCH') batches.push(r.postDataJSON());
+      });
+      const patch = () =>
+        page.waitForResponse((r) => r.url().endsWith('/nodes/batch') && r.request().method() === 'PATCH');
+      await arrange.click();
+      const preview = page.getByRole('dialog', { name: '整理预览' });
+      await expect(preview).toContainText('已避开占用的位置');
+      await expect(preview).toContainText('1 张保持原位');
+      for (const key of ['Tab', 'Tab', 'Tab', 'Shift+Tab']) {
+        await page.keyboard.press(key);
+        await expect.poll(() => preview.evaluate((el) => el.contains(document.activeElement))).toBe(true);
+      }
+      await page.keyboard.press('Escape');
+      await expect(preview).toHaveCount(0);
+      await expect(arrange).toBeFocused();
+      await page.keyboard.press('ControlOrMeta+k');
+      const search = page.getByRole('dialog', { name: '搜索画布节点' });
+      await expect(search.getByRole('textbox')).toBeFocused();
+      for (const key of ['Shift+Tab', 'Tab', 'Tab', 'Shift+Tab']) {
+        await page.keyboard.press(key);
+        await expect.poll(() => search.evaluate((el) => el.contains(document.activeElement))).toBe(true);
+      }
+      await page.keyboard.press('Escape');
+      await expect(search).toHaveCount(0);
+      await expect(arrange).toBeFocused();
+      expect(batches).toEqual([]);
+      await arrange.click();
+      const applied = patch();
+      await preview.getByRole('button', { name: '确认整理' }).click();
+      expect((await applied).status()).toBe(200);
+      expect(batches[0].nodes.map((n) => n.id).sort()).toEqual([a.id, b.id, group.id].sort());
+      expect(Object.keys(batches[0].layout_expected!).sort()).toEqual(
+        [a.id, b.id, fixed.id, group.id].sort(),
+      );
+      const undo = patch();
+      await page.keyboard.press('ControlOrMeta+z');
+      expect((await undo).status()).toBe(200);
+      expect(Object.keys(batches[1].layout_expected!).sort()).toEqual(
+        [a.id, b.id, fixed.id, group.id].sort(),
+      );
+      const redo = patch();
+      await page.keyboard.press('ControlOrMeta+Shift+z');
+      expect((await redo).status()).toBe(200);
+      expect(batches[2].layout_expected).toHaveProperty(fixed.id);
+      const restore = patch();
+      await page.keyboard.press('ControlOrMeta+z');
+      expect((await restore).status()).toBe(200);
+      await page.reload();
+      await expect(card(a.id)).toBeVisible();
+      const data = await (await request.get(route, { headers })).json();
+      for (const original of [a, b, group, fixed]) {
+        expect(data.nodes.find((n: { id: string }) => n.id === original.id)).toMatchObject({
+          position_x: original.position_x,
+          position_y: original.position_y,
+          width: original.width,
+          height: original.height,
+        });
+      }
+      expect(batches).toHaveLength(4);
+    },
+  );
+}
+
+test('canvas 3E separates review, failure and this-turn receipts, and returns to the previous viewport', async ({
+  page,
+  request,
+}) => {
+  const { go, create, card, route } = await seed(page, request);
+  await create({ title: '失败', status: 'done' });
+  const bad = await create({ title: '同名', status: 'failed', position_x: 600 });
+  const pending = await create({ title: '同名', status: 'needs_review', position_x: 1300 });
+  execFileSync(
+    '.venv/bin/python',
+    [
+      '-c',
+      `
+import asyncio,sys
+from sqlalchemy import select
+from app.core.database import get_session_factory
+from app.models.thread import Thread, Message
+async def fill():
+    async with get_session_factory()() as db:
+        thread = await db.scalar(select(Thread).where(Thread.canvas_id==sys.argv[1]))
+        db.add(Message(thread_id=thread.id,sender_role="assistant",content="已反馈",
+          metadata_json={"run_id":"review-turn","changeset_summary":{"total":1,"updated":1,
+          "discussion_updates":1,"changed_node_ids":[sys.argv[2]]}}))
+        await db.commit()
+asyncio.run(fill())
+`,
+      route.split('/').at(-1)!,
+      pending.id,
+    ],
+    { cwd: '../backend' },
+  );
+  await go();
+  await expect(card(bad.id)).toBeVisible();
+  const transform = () =>
+    page.locator('.react-flow__viewport').evaluate((el) => (el as HTMLElement).style.transform);
+  await page.getByRole('button', { name: '缩小画布' }).click();
+  await page.waitForTimeout(290);
+  const initial = await transform();
+  await page
+    .getByTitle(/搜索节点/)
+    .first()
+    .click();
+  const panel = page.getByRole('dialog', { name: '搜索画布节点' });
+  const input = panel.getByRole('textbox');
+  await expect(input).toBeFocused();
+  const filter = (name: string) => panel.getByRole('button', { name, exact: true }).click();
+  await filter('失败');
+  await expect(panel.getByText('同名', { exact: true })).toHaveCount(1);
+  await input.fill('失败');
+  await expect(panel.getByText('未找到匹配的节点')).toBeVisible();
+  await input.press('Escape');
+  await filter('待确认');
+  await expect(panel.getByText('同名', { exact: true })).toHaveCount(1);
+  await filter('本轮变更');
+  await expect(panel.getByText('同名', { exact: true })).toHaveCount(1);
+  await panel.getByText('最近操作优先').click();
+  await expect(panel).toContainText('包含移动');
+  await input.press('Enter');
+  await expect(card(pending.id)).toHaveClass(/selected/);
+  await expect.poll(transform).not.toEqual(initial);
+  await page.waitForTimeout(520);
+  await page.getByRole('button', { name: '返回刚才位置' }).click();
+  await expect.poll(transform).toEqual(initial);
+});
+
+test('canvas 3E shows one active audio at distant zoom without starting a second clock', async ({
+  page,
+  request,
+}) => {
+  const { go, create, card } = await seed(page, request);
+  const wav = execFileSync(
+    '.venv/bin/python',
+    [
+      '-c',
+      'import io,wave,sys; b=io.BytesIO(); w=wave.open(b,"wb"); w.setparams((1,2,8000,0,"NONE","")); w.writeframes(bytes(320000)); w.close(); sys.stdout.buffer.write(b.getvalue())',
+    ],
+    { cwd: '../backend' },
+  );
+  await page.route('**/lod-*.wav', (r) => r.fulfill({ body: wav, contentType: 'audio/wav' }));
+  const ids = [];
+  for (let i = 0; i < 2; i++) {
+    const n = await create({
+      node_type: 'audio',
+      title: '对白' + i,
+      position_x: 140 + i * 470,
+      output: { url: '/lod-' + i + '.wav', duration: 20, mime_type: 'audio/wav' },
+    });
+    ids.push(n.id);
+  }
+  await page.addInitScript(() => {
+    const playing = new Set<HTMLMediaElement>();
+    const play = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = function () {
+      playing.add(this);
+      return play.call(this);
+    };
+    Object.assign(window, {
+      runningAudio: () =>
+        Array.from(playing)
+          .filter((el) => !el.paused)
+          .map((el) => el.currentTime),
+    });
+  });
+  await go();
+  const clocks = () =>
+    page.evaluate(() => (window as unknown as Window & { runningAudio: () => number[] }).runningAudio());
+  const original = card(ids[0]);
+  await original.getByRole('button', { name: '播放', exact: true }).click();
+  await expect.poll(async () => (await clocks())[0]).toBeGreaterThan(0.2);
+  const started = (await clocks())[0];
+  for (let i = 0; i < 6; i++) {
+    await page.getByRole('button', { name: '缩小画布' }).click();
+    await page.waitForTimeout(190);
+  }
+  await expect(original.getByText('播放中', { exact: true })).toBeVisible();
+  await expect(card(ids[1]).getByText('播放中')).toHaveCount(0);
+  expect(await clocks()).toHaveLength(1);
+  expect((await clocks())[0]).toBeGreaterThan(started + 0.8);
+  await page.getByTitle('点击重置缩放至 82%').click();
+  await original.getByRole('button', { name: '暂停', exact: true }).click();
+  await expect.poll(clocks).toEqual([]);
+});
+
+test('canvas 3E follows a teammate until local navigation, resumes explicitly and isolates tabs', async ({
+  page,
+  context,
+  request,
+}) => {
+  const { headers, newUser } = await seed(page, request);
+  const other = await newUser('Fellow');
+  const team = await (await request.post('/api/v1/teams', { headers, data: { name: '视角测试' } })).json();
+  expect(
+    (
+      await request.post('/api/v1/teams/' + team.id + '/members', {
+        headers,
+        data: { identifier: other.user.username },
+      })
+    ).ok(),
+  ).toBe(true);
+  const { id } = await (
+    await request.post('/api/v1/canvases', {
+      headers,
+      data: { title: '视角同步', space_type: 'team', team_id: team.id },
+    })
+  ).json();
+  const base = '/api/v1/canvases/' + id;
+  const result = await request.post(base + '/nodes', {
+    headers,
+    data: { node_type: 'text', title: '查看远景', position_x: 400, position_y: 500 },
+  });
+  expect(result.ok()).toBe(true);
+  const send = async (x: number) => {
+    const r = await request.post(base + '/presence', {
+      headers: { Authorization: 'Bearer ' + other.access_token },
+      data: { x, y: 76, zoom: 0.75, client_id: 'fellow' },
+    });
+    expect(r.ok()).toBe(true);
+  };
+  const tab = await context.newPage();
+  const transform = (target: Page = page) =>
+    target.locator('.react-flow__viewport').evaluate((el) => (el as HTMLElement).style.transform);
+  await send(111);
+  for (const target of [tab, page]) {
+    await target.goto('/?view=editor#canvas/' + id);
+    await expect(target.locator('.react-flow__node').first()).toBeVisible();
+  }
+  const untouched = await transform(tab);
+  await page.getByTitle('在线协作者与编辑权限管理').click();
+  await page.getByRole('button', { name: '跟随', exact: true }).click();
+  await page.keyboard.press('Escape');
+  await expect.poll(() => transform()).toContain('111px');
+  await send(221);
+  await expect.poll(() => transform()).toContain('221px');
+  await page
+    .getByTitle(/搜索节点/)
+    .first()
+    .click();
+  const input = page.getByPlaceholder('搜索节点标题、提示词或文本内容...');
+  await input.fill('查看远景');
+  await input.press('Enter');
+  const resume = page.getByRole('button', { name: '继续跟随', exact: true });
+  await expect(resume).toBeVisible();
+  await page.waitForTimeout(550);
+  const chosen = await transform();
+  expect(chosen).not.toContain('221px');
+  await send(331);
+  await send(441);
+  await page.waitForTimeout(200);
+  expect(await transform()).toBe(chosen);
+  await resume.click();
+  await expect.poll(() => transform()).toContain('441px');
+  await page.getByRole('button', { name: '缩小画布' }).click();
+  await expect(resume).toBeVisible();
+  await send(551);
+  expect(await transform(tab)).toEqual(untouched);
+  await tab.close();
+});
+
+test('canvas 3E rejects a stale preview when a fixed member moves without a stream event', async ({
+  page,
+  request,
+}) => {
+  const { go, create, card, route, headers } = await seed(page, request);
+  const fixed = await create({ title: '固定项', position_x: 32, position_y: 46, config: { locked: true } });
+  const a = await create({ title: '旧排版', position_x: 522, position_y: 120 });
+  const g = await create({
+    title: '预览后移卡',
+    position_x: 10,
+    position_y: 10,
+    width: 920,
+    height: 470,
+    config: { is_group: true, member_node_ids: [a.id, fixed.id] },
+  });
+  await go();
+  await card(g.id).click({ position: { x: 12, y: 24 } });
+  await page.getByRole('button', { name: '整理布局' }).click();
+  const confirm = page.getByRole('button', { name: '确认整理' });
+  await expect(confirm).toBeVisible();
+  execFileSync(
+    '.venv/bin/python',
+    [
+      '-c',
+      `
+import asyncio,sys
+from app.core.database import get_session_factory
+from app.models.canvas import CanvasNode
+async def move():
+    async with get_session_factory()() as db:
+        node=await db.get(CanvasNode,sys.argv[1])
+        node.position_x=111
+        await db.commit()
+asyncio.run(move())
+`,
+      fixed.id,
+    ],
+    { cwd: '../backend' },
+  );
+  const patch = page.waitForResponse(
+    (r) => r.url().endsWith('/nodes/batch') && r.request().method() === 'PATCH',
+  );
+  await confirm.click();
+  expect((await patch).status()).toBe(409);
+  await expect
+    .poll(() => card(fixed.id).evaluate((el) => (el as HTMLElement).style.transform))
+    .toContain('111px');
+  await expect
+    .poll(() => card(a.id).evaluate((el) => (el as HTMLElement).style.transform))
+    .toContain('522px');
+  const data = await (await request.get(route, { headers })).json();
+  expect(data.nodes.find((n: { id: string }) => n.id === a.id).position_x).toBe(522);
+});

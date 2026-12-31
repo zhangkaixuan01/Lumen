@@ -91,3 +91,33 @@ it('keeps the original return point across requests, pauses following and clears
   act(() => useCanvasStore.setState({ activeThreadId: 'different' }));
   expect(stage.textContent).toBe('');
 });
+
+it('maintains a live follow on a background request, then pauses for a manual local jump', () => {
+  act(() => runtime.setFollowingUserId('peer'));
+  request('auto');
+  finish();
+  expect(flow.fitView).not.toHaveBeenCalled();
+  expect(useRuntimeStore.getState().followPaused).toBe(false);
+  expect(useRuntimeStore.getState().viewportSuggestion?.nodeIds).toEqual(['n']);
+  act(() => runtime.requestViewportFocus({ nodeIds: ['n'], ts: 3 }));
+  finish();
+  expect(flow.fitView).toHaveBeenCalledOnce();
+  expect(useRuntimeStore.getState().followPaused).toBe(true);
+  act(() => runtime.setFollowingUserId('peer'));
+  expect(useRuntimeStore.getState().followPaused).toBe(false);
+});
+
+it('bounds long-distance zoom on virtualized canvases while retaining motion preferences', () => {
+  vi.stubGlobal('matchMedia', () => ({ matches: false }));
+  const first = useCanvasStore.getState().nodes[0];
+  useCanvasStore.setState({
+    nodes: [first, ...Array.from({ length: 70 }, (_, i) => ({ ...first, id: 'other' + i }))],
+  });
+  request('requested');
+  finish();
+  expect(flow.fitView).toHaveBeenCalledWith(expect.objectContaining({ interpolate: 'linear', duration: 420 }));
+  act(() => useCanvasStore.setState({ nodes: [first] }));
+  request('requested');
+  finish();
+  expect(flow.fitView).toHaveBeenLastCalledWith(expect.objectContaining({ interpolate: 'smooth' }));
+});

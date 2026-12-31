@@ -907,12 +907,14 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
           if (refPick.active) return;
           setCtxMenuPos({ x: e.clientX, y: e.clientY });
         }}
-        className={`lumen-node-card relative flex flex-col justify-between overflow-hidden rounded-[12px] border border-line-strong/80 p-4 text-left shadow-lm-sm ${surface.card} ${
+        className={`lumen-node-card relative flex flex-col justify-between rounded-[12px] border border-line-strong/80 p-4 text-left shadow-lm-sm ${surface.card} ${
           refPick.isIneligible ? 'opacity-30 grayscale-[35%]' : ''
         }`}
       >
         <NodeFlowHandles />
         <NodeLowDetailHeader
+          status={status}
+          waiting={isWaitingApproval}
           Icon={AlignLeft}
           modality="text"
           title={data.title}

@@ -10,8 +10,10 @@ from app.services.timeline_spec import strip_timeline_snapshots
 
 
 def serialize_node_for_sse(n: CanvasNode, *, output: dict[str, Any] | None = None) -> dict[str, Any]:
+    updated_at = getattr(n, "updated_at", None)
     return {
         "id": n.id,
+        **({"updated_at": updated_at.isoformat()} if updated_at is not None else {}),
         "node_type": n.node_type,
         "title": n.title,
         "status": n.status,

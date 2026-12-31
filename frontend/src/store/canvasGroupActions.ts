@@ -3,7 +3,6 @@ import {
   updateCanvasNodeApi,
 } from '@/lib/api';
 import { nodeSize } from '@/lib/flowGeometry';
-import { useRuntimeStore } from '@/store/useRuntimeStore';
 import { resolveUniqueDefaultTitle, makeId } from './canvasMapping';
 import { type CanvasStoreState, type CanvasActionContext } from './canvasState';
 
@@ -11,7 +10,6 @@ type Actions = Pick<CanvasStoreState,
   | 'groupSelectedNodes'
   | 'ungroupNode'
   | 'deleteGroupWithMembers'
-  | 'arrangeGroupNodes'
   | 'detachNodeFromGroup'
   | 'persistGroupBounds'
 >;
@@ -109,125 +107,6 @@ export function createCanvasGroupActions(context: CanvasActionContext): Actions 
     deleteGroupWithMembers: (groupId) => {
       if (get().nodes.some((n) => n.id === groupId && n.type === 'groupNode')) {
         void get().removeNodes([groupId], 'confirmed');
-      }
-    },
-
-    arrangeGroupNodes: (groupId) => {
-      if (!get().canEditActiveCanvas) return;
-      const curNodes = get().nodes;
-      const grp = curNodes.find((n) => n.id === groupId);
-      if (!grp || grp.type !== 'groupNode') return;
-      const rtMap = useRuntimeStore.getState().nodeRuntime;
-      const memberSet = new Set(grp.data.memberNodeIds ?? []);
-      const members = curNodes
-        .filter((n) => memberSet.has(n.id) && !n.hidden && n.type !== 'groupNode')
-        .sort((a, b) =>
-          Math.abs(a.position.y - b.position.y) > 80
-            ? a.position.y - b.position.y
-            : a.position.x - b.position.x,
-        );
-      if (members.length === 0) return;
-
-      const movableMembers = members.filter(
-        (m) => !(m.type === 'mediaNode' && (m.data.locked || Boolean(rtMap[m.id]?.lockedByAgent))),
-      );
-      if (movableMembers.length === 0) return;
-
-      const cols = Math.max(1, Math.ceil(Math.sqrt(movableMembers.length)));
-      const GAP_X = 36;
-      const GAP_Y = 36;
-      const PAD_X = 22;
-      const PAD_TOP = 36;
-      const PAD_BOTTOM = 20;
-
-      const colWidths = new Array<number>(cols).fill(0);
-      const rows = Math.ceil(movableMembers.length / cols);
-      const rowHeights = new Array<number>(rows).fill(0);
-
-      movableMembers.forEach((m, idx) => {
-        const c = idx % cols;
-        const r = Math.floor(idx / cols);
-        const { width: mw, height: mh } = nodeSize(m);
-        if (mw > colWidths[c]) colWidths[c] = mw;
-        if (mh > rowHeights[r]) rowHeights[r] = mh;
-      });
-
-      const nextPosById = new Map<string, { x: number; y: number }>();
-      movableMembers.forEach((m, idx) => {
-        const c = idx % cols;
-        const r = Math.floor(idx / cols);
-        let offsetX = grp.position.x + PAD_X;
-        for (let i = 0; i < c; i += 1) offsetX += colWidths[i] + GAP_X;
-        let offsetY = grp.position.y + PAD_TOP;
-        for (let j = 0; j < r; j += 1) offsetY += rowHeights[j] + GAP_Y;
-        nextPosById.set(m.id, { x: Math.round(offsetX), y: Math.round(offsetY) });
-      });
-
-      let newGrpX = grp.position.x;
-      let newGrpY = grp.position.y;
-      let maxRight =
-        grp.position.x +
-        PAD_X * 2 +
-        colWidths.reduce((s, w) => s + w, 0) +
-        Math.max(0, cols - 1) * GAP_X;
-      let maxBottom =
-        grp.position.y +
-        PAD_TOP +
-        PAD_BOTTOM +
-        rowHeights.reduce((s, h) => s + h, 0) +
-        Math.max(0, rows - 1) * GAP_Y;
-
-      for (const m of members) {
-        const finalPos = nextPosById.get(m.id) ?? m.position;
-        const { width: mw, height: mh } = nodeSize(m);
-        newGrpX = Math.min(newGrpX, finalPos.x - PAD_X);
-        newGrpY = Math.min(newGrpY, finalPos.y - PAD_TOP);
-        maxRight = Math.max(maxRight, finalPos.x + mw + PAD_X);
-        maxBottom = Math.max(maxBottom, finalPos.y + mh + PAD_BOTTOM);
-      }
-
-      const totalW = Math.max(360, Math.round(maxRight - newGrpX));
-      const totalH = Math.max(290, Math.round(maxBottom - newGrpY));
-
-      set((state) => {
-        for (const nd of state.nodes) {
-          if (nd.id === groupId && nd.type === 'groupNode') {
-            nd.position = { x: Math.round(newGrpX), y: Math.round(newGrpY) };
-            nd.style = { ...nd.style, width: totalW, height: totalH };
-          } else {
-            const p = nextPosById.get(nd.id);
-            if (p) nd.position = p;
-          }
-        }
-      });
-
-      const canvasId = get().activeCanvasId;
-      if (canvasId) {
-        const roundedGrpX = Math.round(newGrpX);
-        const roundedGrpY = Math.round(newGrpY);
-        const geometryBatch: Array<{
-          id: string;
-          position_x?: number;
-          position_y?: number;
-          width?: number;
-          height?: number;
-        }> = [
-          {
-            id: groupId,
-            position_x: roundedGrpX,
-            position_y: roundedGrpY,
-            width: totalW,
-            height: totalH,
-          },
-        ];
-        for (const [mid, pos] of nextPosById.entries()) {
-          geometryBatch.push({
-            id: mid,
-            position_x: pos.x,
-            position_y: pos.y,
-          });
-        }
-        get().batchPersistNodeGeometry(geometryBatch);
       }
     },
 

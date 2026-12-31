@@ -279,6 +279,9 @@ async def test_only_assigned_verified_result_may_close_comment(scene, state, mon
     first, other = s.canvas.settings["comments"]
     assert not other["resolved"] and not other["replies"]
     assert first["resolved"] is (state == "success"), result
+    from app.agents.ops.changeset import summarize_changeset
+
+    assert summarize_changeset(s.deps.changeset).get("discussion_updates", 0) == int(state == "new_reply")
     if state == "success":
         assert first["replies"][-1]["text"] == "已改好"
     elif first["replies"] and state != "new_reply":
@@ -869,7 +872,9 @@ async def test_mixed_tasks_are_not_all_videos_and_local_cuts_are_not_generation(
     s.tasks[0].assigned_agent = "video_agent"
     s.tasks[1].result_payload = {**s.tasks[1].result_payload, "modality": "audio"}
     await s.db.commit()
-    totals, completed = await generation_summary(s.db, s.run.id)
+    ids: set[str] = set()
+    totals, completed = await generation_summary(s.db, s.run.id, completed_ids=ids)
+    assert ids == {t.id for t in s.tasks}
     assert totals == {"completed": 2} and completed == {"video": 1, "audio": 1}
     assert "视频 1 项" in grounded_status("已生成两个短片。", totals, completed)
     for text in ["已完成 4 个短片。", "已生成 2 项生成任务。", "已生成 1 个短片。"]:
@@ -925,3 +930,178 @@ async def test_live_steer_binds_the_selected_candidate_before_tools_resume(scene
     assert bool(scope.clarify) == switched
     assert (n.id in scope.excluded) == switched
     assert scope.versions[n.id][0] == (3 if switched else 2)
+
+
+@pytest.mark.parametrize("neighbor", ["locked", "movable", "clear", "boxed", "editing", "planning", "leased"])
+async def test_derived_layout_preserves_previous_groups(scene, monkeypatch, neighbor):
+    from app.agents.ops import batch_executor
+    from app.agents.ops.changeset import summarize_changeset
+    from app.agents.ops.spatial import _boxes_overlap_tuples, _node_box
+
+    monkeypatch.setattr(batch_executor, "_safe_publish", AsyncMock())
+    s = scene
+    a, b, g, h = s.nodes
+    a.output = {"active_version": 1, "versions": [{"version": 1, "url": "cover.png"}]}
+    g.config = {"is_group": True, "member_node_ids": [a.id, b.id]}
+    if neighbor == "editing":
+        s.deps.active_node_ids.add(g.id)
+    if neighbor == "planning":
+        g.status = "planning"
+    if neighbor == "leased":
+        monkeypatch.setattr("app.core.redis.is_nodes_locked_batch", AsyncMock(return_value={g.id}))
+    h.config = {"is_group": True, "locked": neighbor != "movable", "member_node_ids": []}
+    for n, box in zip(
+        s.nodes,
+        [
+            (100, 160, 280, 250),
+            (445, 170, 280, 250),
+            (76, 116, 673, 328),
+            (25, 2500 if neighbor == "clear" else 450, 1650, 300),
+        ],
+        strict=True,
+    ):
+        n.position_x, n.position_y, n.width, n.height = box
+
+    if neighbor == "boxed":
+        for x, y, w, height in [(749, 100, 800, 350), (-600, 100, 676, 350), (-600, -300, 2150, 416)]:
+            s.db.add(
+                CanvasNode(
+                    canvas_id=s.canvas.id,
+                    node_type="text",
+                    title="墙",
+                    position_x=x,
+                    position_y=y,
+                    width=w,
+                    height=height,
+                    config={"locked": True},
+                )
+            )
+    await s.db.commit()
+    before = [_node_box(n) for n in [a, b, h]]
+    result = await batch_executor.execute_canvas_ops_batch(
+        deps=s.deps,
+        ops=[
+            {
+                "op": "split_version",
+                "target": s.deps.aliases.alias_of(a.id),
+                "version": 1,
+                "title": title,
+                "placement": "right_of",
+            }
+            for title in ["一", "二"]
+        ],
+    )
+    assert result["ok"], result
+    assert before == [_node_box(n) for n in [a, b, h]]
+    assert len(result["node_ids"]) == 2
+    obstacles = list(before)
+    for nid in result["node_ids"]:
+        card = await s.db.get(CanvasNode, nid)
+        assert not _boxes_overlap_tuples(*_node_box(card), obstacles, pad=0)
+        obstacles.append(_node_box(card))
+        if neighbor in ("boxed", "editing", "planning", "leased"):
+            assert nid not in g.config["member_node_ids"]
+        else:
+            assert nid in g.config["member_node_ids"]
+    assert not _boxes_overlap_tuples(*_node_box(g), [_node_box(h)], pad=0)
+    summary = summarize_changeset(s.deps.changeset)
+    assert summary["created"] == 2 and not summary["moved"]
+    assert set(result["node_ids"]).issubset(summary["changed_node_ids"])
+    if neighbor in ("boxed", "editing", "planning", "leased"):
+        assert "组外" in result["results_text"] and summary["outside_group"] == 2
+        assert summary["grouped"] == 0
+
+
+@pytest.mark.parametrize("together", [True, False])
+async def test_changing_discussion_preserves_reply_and_reports_review(scene, monkeypatch, together):
+    from app.agents.ops import batch_executor
+    from app.agents.ops.changeset import summarize_changeset
+
+    monkeypatch.setattr(batch_executor, "_safe_publish", AsyncMock())
+    s = scene
+    await assign(s)
+    comment, other = s.canvas.settings["comments"]
+    s.canvas.settings = {"comments": [{**comment, "replies": [{"id": "extra", "text": "等一下"}]}, other]}
+    await s.db.commit()
+    ops = [{"op": "reply_comment", "comment_id": "one", "text": "正在检查"}]
+    close = {"op": "resolve_comment", "comment_id": "one"}
+    await batch_executor.execute_canvas_ops_batch(deps=s.deps, ops=[*ops, close] if together else ops)
+    if not together:
+        await batch_executor.execute_canvas_ops_batch(deps=s.deps, ops=[close])
+    await s.db.refresh(s.canvas)
+    first, second = s.canvas.settings["comments"]
+    assert not first["resolved"] and len(first["replies"]) == 2 and second == other
+    summary = summarize_changeset(s.deps.changeset)
+    assert summary["discussion_updates"] == 1 and summary["total"] == 1
+
+
+@pytest.mark.parametrize("protected", ["busy", "shared"])
+async def test_scoped_layout_does_not_push_neighbours_or_busy_members(scene, monkeypatch, protected):
+    from app.agents.ops import batch_executor
+    from app.agents.ops.spatial import _node_box
+
+    monkeypatch.setattr(batch_executor, "_safe_publish", AsyncMock())
+    s = scene
+    a, b, g, h = s.nodes
+    g.config = {"is_group": True, "member_node_ids": [a.id, b.id]}
+    if protected == "busy":
+        b.status = "generating"
+    else:
+        h.config = {"is_group": True, "member_node_ids": [b.id]}
+    for n, box in zip(
+        s.nodes, [(290, 80, 270, 250), (670, 90, 270, 250), (0, 0, 970, 380), (10, 5, 120, 150)], strict=True
+    ):
+        n.position_x, n.position_y, n.width, n.height = box
+    await s.db.commit()
+    before = [_node_box(n) for n in [a, b, h]]
+    result = await batch_executor.execute_canvas_ops_batch(
+        deps=s.deps, ops=[{"op": "auto_layout", "mode": "grid", "group": s.deps.aliases.alias_of(g.id)}]
+    )
+    assert result["ok"], result
+    assert _node_box(a) != before[0]
+    assert [_node_box(b), _node_box(h)] == before[1:]
+    assert not {b.id, h.id} & {e.get("node_id") for e in s.deps.changeset}
+
+
+def test_this_turn_changes_omit_unfinished_requests_and_deleted_nodes():
+    from app.agents.ops.changeset import summarize_changeset
+
+    summary = summarize_changeset(
+        [
+            {"kind": "generate", "node_id": "pending"},
+            {"kind": "generate", "node_id": "skipped", "completed": False},
+            {"kind": "generate", "node_id": "done", "completed": True},
+            {"kind": "create_node", "node_id": "deleted"},
+            {"kind": "delete_node", "node_id": "deleted"},
+            {"kind": "layout", "before_positions": [{"node_id": "moved"}, {"node_id": "still", "unchanged": True}]},
+        ]
+    )
+    assert summary["generated"] == 3 and summary["changed_node_ids"] == ["done", "moved"]
+
+
+def test_new_groups_reserve_padding_as_a_unit_and_leave_originals_untouched():
+    from app.agents.ops.insertion import place_new_block, reserve_derived_space
+    from app.agents.ops.spatial import _boxes_overlap_tuples, _find_non_overlapping_pos, _node_box
+
+    def node(nid, x, y, width, height, **config):
+        return CanvasNode(
+            id=nid, node_type="image", position_x=x, position_y=y, width=width, height=height, config=config
+        )
+
+    obstacle = node("old", 0, 0, 360, 300)
+    frame = node("frame", -30, -20, 700, 350, is_group=True, member_node_ids=["a", "b"])
+    a = node("a", 0, 30, 240, 250)
+    b = node("b", 380, 30, 240, 250)
+    place_new_block([frame, a, b], [frame, a, b, obstacle])
+    assert _node_box(obstacle) == (0, 0, 360, 300)
+    assert not _boxes_overlap_tuples(*_node_box(frame), [_node_box(obstacle)])
+    assert b.position_x - a.position_x == 380 and b.position_y == a.position_y
+    assert a.position_x - frame.position_x == 30 and a.position_y - frame.position_y == 50
+    card = node("new", a.position_x, a.position_y, 220, 200)
+    before = _node_box(frame)
+    assert reserve_derived_space(frame, card, [a, b, frame, card, obstacle], allow_join=False) is None
+    assert not _boxes_overlap_tuples(*_node_box(card), [before, _node_box(obstacle)])
+    assert _node_box(frame) == before
+    wall = node("wall", -50000, -50000, 100000, 100000)
+    pos = _find_non_overlapping_pos(0, 0, [wall])
+    assert not _boxes_overlap_tuples(*pos, 280, 260, [_node_box(wall)])

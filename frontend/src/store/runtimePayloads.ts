@@ -66,6 +66,11 @@ export function parseChangesetSummary(raw: unknown): AgentChangesetSummary | und
   const computedTotal = created + updated + deleted + connected + grouped + layout + generated + (Number(r.moved) || 0);
   const total = typeof r.total === 'number' ? r.total : computedTotal;
   return {
+    ...(Array.isArray(r.changed_node_ids) ? {
+      changed_node_ids: [...new Set(r.changed_node_ids.filter((id): id is string => typeof id === 'string' && !!id))],
+    } : {}),
+    ...(typeof r.discussion_updates === 'number' && r.discussion_updates > 0 ? { discussion_updates: r.discussion_updates } : {}),
+    ...(typeof r.outside_group === 'number' && r.outside_group > 0 ? { outside_group: r.outside_group } : {}),
     ...(typeof r.moved === 'number' ? { moved: r.moved } : {}),
     ...(typeof r.content === 'number' ? { content: r.content } : {}),
     created,
@@ -329,12 +334,28 @@ export function parseCostBreakdown(raw: unknown): AgentCostBreakdown {
 export function withReconciledCost(message: ReceptionMessage, cost?: AgentCostState): ReceptionMessage {
   if (!cost?.reconciled || (cost.replyId && cost.replyId !== message.id)) return message;
   return {
-    ...message, costCny: cost.spentCny, costBreakdown: cost.breakdown, costBasis: cost.costBasis,
+    ...message,
+    costCny: cost.spentCny,
+    costBreakdown: cost.breakdown,
+    costBasis: cost.costBasis,
     generationOutcomes: cost.generationOutcomes ?? message.generationOutcomes,
-    ...(cost.settledNodeIds?.length ? { selectedNodeIds: [...new Set([
-      ...(message.selectedNodeIds ?? []), ...cost.settledNodeIds,
-    ])] } : {}),
-    budgetCny: cost.budgetCny, hasUnpriced: cost.hasUnpriced,
+    ...(cost.settledNodeIds?.length
+      ? {
+          ...(message.role === 'system_stopped' && {
+            selectedNodeIds: [...new Set([...(message.selectedNodeIds ?? []), ...cost.settledNodeIds])],
+          }),
+          ...(message.changesetSummary && {
+            changesetSummary: {
+              ...message.changesetSummary,
+              changed_node_ids: [
+                ...new Set([...(message.changesetSummary.changed_node_ids ?? []), ...cost.settledNodeIds]),
+              ],
+            },
+          }),
+        }
+      : {}),
+    budgetCny: cost.budgetCny,
+    hasUnpriced: cost.hasUnpriced,
   };
 }
 

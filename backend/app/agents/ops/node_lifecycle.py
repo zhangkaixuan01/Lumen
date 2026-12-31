@@ -247,7 +247,7 @@ async def dispatch_move_nodes(batch: BatchContext, idx: int, raw_op: dict[str, A
     for gid in affected_groups:
         grp = batch.by_id.get(gid)
         if grp is not None and grp.id not in batch.removed_node_ids:
-            batch.sync_group_bounds(grp, push_apart=True)
+            batch.sync_group_bounds(grp)
     batch.results_lines.append(f"#{idx + 1} 已移动 {moved_count} 个节点")
     batch.summary_tags.append("移动节点")
 

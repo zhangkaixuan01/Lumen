@@ -55,6 +55,11 @@ test('two independent editors see rename, undo and full version recovery', async
       },
     })
   ).json();
+  const newer = await request.post(base + '/nodes', {
+    headers,
+    data: { node_type: 'text', title: '稍后创建', position_x: 460, position_y: 130 },
+  });
+  expect(newer.ok()).toBeTruthy();
   const contexts = await Promise.all([browser.newContext(), browser.newContext()]);
   try {
     const [a, b] = await Promise.all(
@@ -70,11 +75,19 @@ test('two independent editors see rename, undo and full version recovery', async
     );
     const selector = '.react-flow__node[data-id="' + nodeId + '"]';
     const card = a.locator(selector);
+    await b.keyboard.press('ControlOrMeta+k');
+    const search = b.getByRole('dialog', { name: '搜索画布节点' });
+    await search.getByRole('checkbox', { name: '最近操作优先' }).check();
+    const firstHit = search.locator('button[data-index="0"]');
+    await expect(firstHit).toContainText('稍后创建');
     await card.getByText('初始标题', { exact: true }).dblclick();
     const editor = card.locator('input:focus');
     await editor.fill('已改名');
     await editor.press('Enter');
     await expect(b.locator(selector)).toContainText('已改名');
+    await expect(firstHit).toContainText('已改名');
+    await b.keyboard.press('Escape');
+    await expect(search).toHaveCount(0);
     await a.keyboard.press('Control+z');
     await expect(b.locator(selector)).toContainText('初始标题');
     await card.getByText('初始标题', { exact: true }).click();

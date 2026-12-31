@@ -369,7 +369,12 @@ async def test_background_completion_replaces_pending_counts_in_reply_and_live_e
                 id="m",
                 thread_id="th",
                 sender_role="system_stopped" if stopped else "assistant",
-                metadata_json={"run_id": "r", "generation_outcomes": {"pending": 1}, "folded_action_log": "未结束 1"},
+                metadata_json={
+                    "run_id": "r",
+                    "changeset_summary": {"total": 1, "changed_node_ids": []},
+                    "generation_outcomes": {"pending": 1},
+                    "folded_action_log": "未结束 1",
+                },
             )
         )
         await db.commit()
@@ -388,6 +393,7 @@ async def test_background_completion_replaces_pending_counts_in_reply_and_live_e
             == event["generation_outcomes"]
             == {"completed": 1}
         )
+        assert event["settled_node_ids"] == meta["changeset_summary"]["changed_node_ids"] == ["late"]
         if stopped:
             assert event["settled_node_ids"] == meta["selected_node_ids"] == ["late"]
         assert "生成成功 1" in meta["folded_action_log"] and "未结束" not in meta["folded_action_log"]
@@ -438,6 +444,7 @@ async def test_stop_preserves_previously_completed_targets_and_repairs_older_rec
         await db.flush()
         event = next(e for e in events if e.type == "run.stopped")
         assert event.data["selected_node_ids"] == ["done"]
+        assert event.data["changeset_summary"]["changed_node_ids"] == ["done"]
         msg = await db.get(Message, "msg_stop_r")
         assert msg.metadata_json["selected_node_ids"] == ["done"]
         msg.metadata_json = {**msg.metadata_json, "selected_node_ids": ["written"]}

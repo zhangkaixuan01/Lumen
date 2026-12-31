@@ -19,6 +19,7 @@ from app.agents.ops.batch_rules import (
     _stamp_upload_provenance,
 )
 from app.agents.ops.event_snapshots import _node_snapshot
+from app.agents.ops.insertion import place_new_block
 from app.agents.ops.ops_catalog import (
     IMAGE_STUDIO_PROMPT_MODES,
 )
@@ -396,17 +397,9 @@ async def dispatch_image_process(batch: BatchContext, idx: int, raw_op: dict[str
         al_sg_grp = batch.deps.aliases.register_node(sg_grp, ref=eff_group_ref_c)
         if eff_group_ref_c:
             batch.deps.aliases.bind_ref(eff_group_ref_c, sg_grp.id)
-        pushed_sg = _recompute_group_bounds(
-            sg_grp,
-            batch.by_id,
-            push_apart=True,
-            removed_ids=batch.removed_node_ids,
-            on_before_push=batch.record_pushed_entity_before_once,
-            is_new_group=True,
-        )
+        _recompute_group_bounds(sg_grp, batch.by_id, push_apart=False, removed_ids=batch.removed_node_ids)
+        place_new_block([sg_grp, *tile_nodes], [n for n in batch.all_nodes if n.id not in batch.removed_node_ids])
         batch.upserted_nodes[sg_grp.id] = sg_grp
-        for pnd in pushed_sg:
-            batch.upserted_nodes[pnd.id] = pnd
         batch.new_changeset_entries.append({"kind": "create_group", "node_id": sg_grp.id, "title": sg_grp.title})
         batch.results_lines.append(
             f"#{idx + 1} 已按 {s_res['grid']} 宫格切分为 {len(tile_nodes)} 个图片节点"
@@ -492,7 +485,7 @@ async def dispatch_image_process(batch: BatchContext, idx: int, raw_op: dict[str
             batch.touch(target.id)
             parent_g = _find_containing_group(target.id, batch.all_nodes, batch.removed_node_ids)
             if parent_g is not None:
-                batch.sync_group_bounds(parent_g, push_apart=True)
+                batch.sync_group_bounds(parent_g)
             batch.new_changeset_entries.append(
                 {
                     "kind": "create_asset",

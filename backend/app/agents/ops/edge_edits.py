@@ -475,7 +475,7 @@ async def dispatch_connect(batch: BatchContext, idx: int, raw_op: dict[str, Any]
                         dst.position_x, dst.position_y = nx_dst, ny_dst
                         batch.upserted_nodes[dst.id] = dst
                         if dst_grp is not None:
-                            batch.sync_group_bounds(dst_grp, push_apart=True)
+                            batch.sync_group_bounds(dst_grp)
                         reposition_note = f"（下游节点已自动右移对齐 @({int(nx_dst)},{int(ny_dst)})）"
 
     slot_suffix = f" [slot={eff_slot}]" if eff_slot else ""

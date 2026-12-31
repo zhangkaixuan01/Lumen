@@ -100,6 +100,8 @@ import {
   validateCanvasConnection,
 } from '@/lib/connectionValidator';
 import { useReviewDispatch } from '@/components/common/useReviewDispatch';
+import { immovable } from '@/lib/canvasLayout';
+import { getCanvasEpoch } from '@/store/canvasSession';
 import { layoutGraphWithElk } from '@/lib/elkLayout';
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
@@ -165,6 +167,9 @@ const CanvasCommentsModal = lazy(() =>
     default: m.CanvasCommentsModal,
   })),
 );
+const LayoutReviewDialog = lazy(() =>
+  import('./LayoutReviewDialog').then(m => ({ default: m.LayoutReviewDialog })),
+);
 const VersionReviewDialog = lazy(() =>
   import('./studios/VersionReviewDialog').then(m => ({ default: m.VersionReviewDialog })),
 );
@@ -204,7 +209,7 @@ function useEverOpened(open: boolean): boolean {
 
 function closeAllCanvasModals(): void {
   const rt = useRuntimeStore.getState();
-  useRuntimeStore.setState({ versionReview: undefined });
+  useRuntimeStore.setState({ versionReview: undefined, layoutReview: undefined });
   if (rt.canvasToolMode === 'annotate') rt.setCanvasToolMode('select');
   rt.setAssetDrawerOpen(false);
   rt.setShareModalOpen(false);
@@ -237,6 +242,7 @@ const DeferredCanvasModals = memo(function DeferredCanvasModals({
     Boolean(s.saveTemplateModalNodeIds && s.saveTemplateModalNodeIds.length > 0),
   );
   const commentsModalOpen = useRuntimeStore((s) => s.commentsModalOpen);
+  const layoutReview = useRuntimeStore(s => s.layoutReview);
   const versionReview = useRuntimeStore(s => s.versionReview);
   const fullscreenOpen = useRuntimeStore((s) => Boolean(s.fullscreenNodeId));
   const imageStudioOpen = useRuntimeStore((s) => Boolean(s.imageStudioNodeId));
@@ -278,7 +284,12 @@ const DeferredCanvasModals = memo(function DeferredCanvasModals({
       )}
       {mountSearch && (
         <Suspense fallback={null}>
-          <NodeSearchModal onFocusNode={onFocusNode} />
+          <NodeSearchModal onFocusNode={nodeId => {
+            const rt = useRuntimeStore.getState();
+            rt.pulseHighlightNode(nodeId);
+            rt.requestViewportFocus({ nodeIds: [nodeId], ts: Date.now(), agent: 'requested',
+              threadId: useCanvasStore.getState().activeThreadId });
+          }} />
         </Suspense>
       )}
       {mountShortcuts && (
@@ -299,6 +310,11 @@ const DeferredCanvasModals = memo(function DeferredCanvasModals({
       {mountComments && (
         <Suspense fallback={null}>
           <CanvasCommentsModal onFocusNode={onFocusNode} />
+        </Suspense>
+      )}
+      {layoutReview && (
+        <Suspense fallback={null}>
+          <LayoutReviewDialog review={layoutReview} />
         </Suspense>
       )}
       {versionReview && (
@@ -1303,7 +1319,6 @@ function CanvasInner() {
   const batchPersistNodeGeometry = useCanvasStore((s) => s.batchPersistNodeGeometry);
   const addNode = useCanvasStore((s) => s.addNode);
   const pasteClipboardNodes = useCanvasStore((s) => s.pasteClipboardNodes);
-  const setGraph = useCanvasStore((s) => s.setGraph);
   const isCanvasEmpty = useCanvasStore((s) => s.nodes.length === 0);
   const graphMetaVersion = useCanvasStore((s) => s.graphMetaVersion);
   const nodesSelectionActive = useStore((s) => s.nodesSelectionActive);
@@ -1605,6 +1620,7 @@ function CanvasInner() {
         (target.type === 'groupNode'
           ? Number(target.style?.height ?? 340)
           : (target.data.cardHeight ?? 240));
+      useRuntimeStore.getState().pauseFollowing();
       useRuntimeStore.getState().pulseHighlightNode(nodeId);
       const bottomPadPx = computePureCanvasBottomClearancePx(stageRef.current);
       const dockShiftScreenPx = willSingleNodeOpenBottomParamDock(target, curNodes) ? 90 : 0;
@@ -1840,6 +1856,7 @@ function CanvasInner() {
       layoutTask.current
     )
       return;
+    const epoch = getCanvasEpoch();
     const controller = new AbortController();
     layoutTask.current = controller;
     const runtime = useRuntimeStore.getState();
@@ -1853,7 +1870,7 @@ function CanvasInner() {
       const current = useCanvasStore.getState();
       if (
         controller.signal.aborted ||
-        current.activeCanvasId !== before.activeCanvasId ||
+        current.activeCanvasId !== before.activeCanvasId || epoch !== getCanvasEpoch() ||
         !current.canEditActiveCanvas
       )
         return;
@@ -1864,15 +1881,16 @@ function CanvasInner() {
         current.nodes.some(
           (n) =>
             n.dragging ||
-            !!runtime.nodeRuntime[n.id]?.lockedByAgent !== !!rt.nodeRuntime[n.id]?.lockedByAgent,
+            immovable(n, runtime.nodeRuntime) !== immovable(n, rt.nodeRuntime),
         )
       ) {
         rt.showToast('排版期间画布发生变化，已保留最新编辑，请重新整理', 'info');
         return;
       }
-      setGraph(laidOut, before.edges);
+      if (!current.reviewCanvasLayout(laidOut)) return;
+      rt.pauseFollowing();
       requestAnimationFrame(() => {
-        if (useCanvasStore.getState().activeCanvasId === before.activeCanvasId) {
+        if (epoch === getCanvasEpoch() && useCanvasStore.getState().activeCanvasId === before.activeCanvasId) {
           void fitView({ padding: 0.26, maxZoom: DEFAULT_CANVAS_ZOOM, duration: 300 });
         }
       });
@@ -1881,7 +1899,7 @@ function CanvasInner() {
     } finally {
       if (layoutTask.current === controller) layoutTask.current = null;
     }
-  }, [setGraph, fitView]);
+  }, [fitView]);
 
   const isValidCanvasConnection: IsValidConnection<LumenEdge> = useCallback((edgeOrConn) => {
     const srcId = edgeOrConn.source;
@@ -2185,7 +2203,7 @@ function CanvasInner() {
   const handleNodeDragStart: OnNodeDrag<LumenNode> = useCallback(
     (_e, draggedNode, draggedNodes) => {
       if (!draggedNode && !draggedNodes.length) return;
-      markCanvasInteraction();
+      useRuntimeStore.getState().pauseFollowing();
       setIsDragging(true);
       const ids = (draggedNodes.length ? draggedNodes : [draggedNode]).map((n) => n.id);
       draggingNodeIdsRef.current = ids;
@@ -2646,6 +2664,7 @@ function CanvasInner() {
               key={cmt.id}
               onClick={() => {
                 if (cmt.x !== 0 || cmt.y !== 0) {
+                  useRuntimeStore.getState().pauseFollowing();
                   void setCenter(cmt.x, cmt.y, { zoom: 1.05, duration: 280 });
                 }
                 setActiveCommentId((cur) => (cur === cmt.id ? null : cmt.id));

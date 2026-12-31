@@ -902,7 +902,14 @@ async def _persist_run_state(
                 state["turn_intent"] = {**prev_ti_dict, **mid_guard_ti}
             state["heartbeat_at"] = datetime.now(UTC).isoformat()
             if make_reply is not None:
-                state["generation_outcomes"], completed = await generation_summary(sdb, run_id)
+                completed_ids: set[str] = set()
+                state["generation_outcomes"], completed = await generation_summary(
+                    sdb, run_id, completed_ids=completed_ids
+                )
+                # Submission alone is not evidence of an output on the canvas.
+                for entry in deps.changeset:
+                    if entry.get("kind") == "generate":
+                        entry["completed"] = entry.get("task_id") in completed_ids
 
             fresh.state = state
             if new_status is not None:

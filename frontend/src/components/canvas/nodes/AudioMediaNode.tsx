@@ -1628,12 +1628,15 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
           if (refPick.active) return;
           setCtxMenuPos({ x: e.clientX, y: e.clientY });
         }}
-        className={`lumen-node-card relative flex flex-col justify-between overflow-hidden rounded-[12px] border bg-panel shadow-lm-sm ${lodTheme.borderCls} ${
+        className={`lumen-node-card relative flex flex-col justify-between rounded-[12px] border bg-panel shadow-lm-sm ${lodTheme.borderCls} ${
           refPick.isIneligible ? 'opacity-30 grayscale-[35%]' : ''
         }`}
       >
         <NodeFlowHandles />
         <NodeLowDetailHeader
+          status={status}
+          waiting={isWaitingApproval}
+          playing={activeAuditionId === id}
           Icon={LodPurposeIcon}
           modality="audio"
           title={data.title}

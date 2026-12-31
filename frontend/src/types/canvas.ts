@@ -134,6 +134,7 @@ export interface MediaNodeData extends Record<string, unknown> {
 }
 
 export interface GroupNodeData extends Record<string, unknown> {
+  locked?: boolean;
   title: string;
   color?: string;
   memberNodeIds?: string[];
@@ -734,6 +735,9 @@ export interface RevertSummary {
 }
 
 export interface AgentChangesetSummary {
+  changed_node_ids?: string[];
+  discussion_updates?: number;
+  outside_group?: number;
   moved?: number;
   content?: number;
   created: number;

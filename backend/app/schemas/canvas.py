@@ -134,7 +134,25 @@ class BatchNodePatchItem(NodeUpdate):
 class BatchNodePatchRequest(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False)
 
-    nodes: list[BatchNodePatchItem] = Field(..., min_length=1, max_length=500)
+    nodes: list[BatchNodePatchItem] = Field(..., min_length=1, max_length=5000)
+    layout_expected: dict[str, dict[str, Any]] | None = Field(default=None, max_length=5000)
+
+    @model_validator(mode="after")
+    def check_batch(self) -> BatchNodePatchRequest:
+        if self.layout_expected is None:
+            if len(self.nodes) > 500:
+                raise ValueError("A normal batch is limited to 500 nodes")
+            return self
+        # Large layouts must be atomic. Keep the larger limit exclusive to geometry.
+        allowed = {"id", "position_x", "position_y", "width", "height", "expected"}
+        if len({n.id for n in self.nodes}) != len(self.nodes) or any(
+            not self.layout_expected.get(item.id)
+            or not item.model_fields_set <= allowed
+            or not (item.model_fields_set & {"position_x", "position_y", "width", "height"})
+            for item in self.nodes
+        ):
+            raise ValueError("Layout updates require a baseline and geometry fields only")
+        return self
 
 
 class BatchNodePatchResponse(BaseModel):

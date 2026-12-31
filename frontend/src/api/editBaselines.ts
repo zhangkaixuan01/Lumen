@@ -1,4 +1,4 @@
-import type { ApiNodeRecord } from '@/types/canvas';
+import type { ApiNodeRecord, LumenNode } from '@/types/canvas';
 import { tryNormalizeNodeModel } from '@/config/models/normalization';
 
 // Drag and resize handlers run after React Flow has mutated the local coordinates.
@@ -9,6 +9,7 @@ type Snapshot = Partial<Record<Axis, number | null>> & {
   model?: unknown;
   node_type?: ApiNodeRecord['node_type'];
   missingGroupMembers?: boolean;
+  updatedAt?: number;
 };
 type Patch = Partial<Record<Axis, number | null>> & {
   expected?: Record<string, unknown>;
@@ -27,6 +28,12 @@ export function observeNode(canvasId: string, node: Partial<ApiNodeRecord>, writ
   const next = { ...confirmed.get(id) };
   for (const field of axes) {
     if (field in node && (!written || field in written)) next[field] = node[field] ?? null;
+  }
+  if (node.updated_at) {
+    const timestamp = Date.parse(
+      /(Z|[+-]\d\d:\d\d)$/i.test(node.updated_at) ? node.updated_at : node.updated_at + 'Z',
+    );
+    if (Number.isFinite(timestamp)) next.updatedAt = timestamp;
   }
   if (node.config && (!written || (written.config && 'model' in written.config))) {
     next.model = node.config.model ?? null;
@@ -60,4 +67,32 @@ export function guardNode<T extends Patch>(canvasId: string, nodeId: string, pay
     expected.config = { ...(expected.config as Record<string, unknown>), model: prev.model };
   }
   return Object.keys(expected).length ? { ...payload, expected } : payload;
+}
+
+export function lastNodeOperation(canvasId: string, nodeId: string) {
+  return confirmed.get(key(canvasId, nodeId))?.updatedAt;
+}
+
+// Freeze read dependencies before showing a preview. DOM measurements are not persisted dimensions.
+export function layoutBaseline(canvasId: string, node: LumenNode): Record<string, unknown> {
+  const prev = confirmed.get(key(canvasId, node.id));
+  return {
+    position_x: node.position.x,
+    position_y: node.position.y,
+    ...(prev && 'width' in prev ? { width: prev.width } : {}),
+    ...(prev && 'height' in prev ? { height: prev.height } : {}),
+    config: {
+      locked: Boolean(node.data.locked),
+      ...(node.type === 'groupNode'
+        ? {
+            is_group: true,
+            member_node_ids: prev?.missingGroupMembers ? [] : (node.data.memberNodeIds ?? []),
+          }
+        : {}),
+    },
+  };
+}
+
+export function layoutBaselines(canvasId: string, ids: string[], nodes: ReadonlyMap<string, LumenNode>) {
+  return Object.fromEntries(ids.map((id) => [id, layoutBaseline(canvasId, nodes.get(id)!)]));
 }

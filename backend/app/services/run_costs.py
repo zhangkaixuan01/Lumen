@@ -167,10 +167,25 @@ async def sync_run_reply_cost(
         metadata["folded_action_log"] = _build_folded_action_log(
             state.get("changeset") or [], metadata.get("steps") or [], state.get("pending_confirmations"), outcomes
         )
-    if reply.sender_role == "system_stopped" and not metadata.get("interim_steer_reply"):
-        if outcomes and outcomes.get("completed"):
-            metadata["selected_node_ids"] = await stopped_targets(db, run.id, metadata.get("selected_node_ids") or [])
-        if targets is not None:
+    if not metadata.get("interim_steer_reply"):
+        stopped = reply.sender_role == "system_stopped"
+        if (
+            outcomes
+            and outcomes.get("completed")
+            and (stopped or outcomes != reply.metadata_json.get("generation_outcomes"))
+        ):
+            completed = await stopped_targets(db, run.id, [])
+            if stopped:
+                metadata["selected_node_ids"] = list(
+                    dict.fromkeys([*(metadata.get("selected_node_ids") or []), *completed])
+                )
+            summary = metadata.get("changeset_summary")
+            if isinstance(summary, dict):
+                ids = sorted(set(summary.get("changed_node_ids") or []) | set(completed))
+                metadata["changeset_summary"] = {**summary, "changed_node_ids": ids}
+            if targets is not None and not stopped:
+                targets.extend(completed)
+        if stopped and targets is not None:
             targets.extend(metadata.get("selected_node_ids") or [])
     if metadata == reply.metadata_json:
         return reply.id, False
