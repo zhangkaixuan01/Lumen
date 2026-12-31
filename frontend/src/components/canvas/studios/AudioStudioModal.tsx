@@ -473,8 +473,6 @@ export function AudioStudioModal() {
   return createPortal(
     <div
       {...modal}
-      role="dialog"
-      aria-modal="true"
       aria-label="音频剪辑与字幕提取工坊"
       style={{ zIndex: LAYERS.STUDIO }}
       onPointerDown={(e) => {

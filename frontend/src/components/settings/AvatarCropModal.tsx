@@ -154,8 +154,6 @@ export function AvatarCropModal({
   return createPortal(
     <div
       {...modal}
-      role="dialog"
-      aria-modal="true"
       aria-label="调整头像"
       style={{ zIndex: LAYERS.SETTINGS + 2 }}
       onClick={(e) => {

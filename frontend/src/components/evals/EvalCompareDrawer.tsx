@@ -42,6 +42,7 @@ import {
 } from '@/components/common/MarkdownBlocks';
 import { Badge, Button, IconButton, Input, SegmentedControl, Skeleton } from '@/components/ui';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
+import { modalDialogProps } from '@/hooks/useDialogFocus';
 import { usePresence } from '@/hooks/usePresence';
 import { LAYERS } from '@/lib/layers';
 import { useAuthStore } from '@/store/useAuthStore';
@@ -1053,8 +1054,7 @@ export function EvalCompareDrawer({
 
   return createPortal(
     <div
-      role="dialog"
-      aria-modal="true"
+      {...modalDialogProps(isOpen)}
       aria-label="用例轨迹对比详情"
       style={{ zIndex: LAYERS.MODAL }}
       onPointerDown={(e) => {

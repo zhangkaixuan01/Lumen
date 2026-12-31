@@ -61,8 +61,14 @@ export function useDialogFocus(ref: RefObject<HTMLElement | null>, open: boolean
   }, [open, ref, restoreSelector]);
 }
 
+// A fading dialog can stay mounted for the transition. Release canvas shortcuts
+// and remove its controls from the tab order as soon as it closes.
+export function modalDialogProps(open: boolean) {
+  return { role: 'dialog', 'aria-modal': open, inert: !open || undefined } as const;
+}
+
 export function useModalFocus(open: boolean, restoreSelector?: string) {
   const ref = useRef<HTMLDivElement>(null);
   useDialogFocus(ref, open, restoreSelector);
-  return { ref, tabIndex: -1, inert: !open || undefined };
+  return { ref, tabIndex: -1, ...modalDialogProps(open) };
 }

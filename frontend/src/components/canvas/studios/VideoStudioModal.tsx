@@ -1316,8 +1316,6 @@ export function VideoStudioModal() {
   return createPortal(
     <div
       {...modal}
-      role="dialog"
-      aria-modal="true"
       aria-label="视频剪辑与制作工坊"
       style={{ zIndex: LAYERS.STUDIO }}
       onPointerDown={(e) => {

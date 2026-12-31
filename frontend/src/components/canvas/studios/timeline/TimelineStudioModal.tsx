@@ -36,6 +36,7 @@ import {
 } from '@/api/timeline';
 import { Badge, Button, IconButton, Tooltip } from '@/components/ui';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
+import { modalDialogProps } from '@/hooks/useDialogFocus';
 import { usePresence } from '@/hooks/usePresence';
 import { LAYERS } from '@/lib/layers';
 import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
@@ -1033,8 +1034,7 @@ export function TimelineStudioModal() {
   return createPortal(
     <div
       ref={dialogRef}
-      role="dialog"
-      aria-modal="true"
+      {...modalDialogProps(storyboardOpen)}
       aria-label="分镜剪辑台 · Timeline Studio"
       style={{ zIndex: LAYERS.MODAL }}
       onPointerDown={(e) => {

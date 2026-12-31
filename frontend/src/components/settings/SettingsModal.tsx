@@ -223,8 +223,6 @@ export function SettingsModal() {
     <>
       <div
         {...modal}
-        role="dialog"
-        aria-modal="true"
         aria-label={labelFor("设置")}
         style={{ zIndex: LAYERS.SETTINGS }}
         onClick={(e) => e.stopPropagation()}

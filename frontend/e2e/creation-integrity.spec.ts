@@ -2159,8 +2159,22 @@ for (const [width, height] of [
       page.on('request', (r) => {
         if (r.url().endsWith('/nodes/batch') && r.method() === 'PATCH') batches.push(r.postDataJSON());
       });
-      const patch = () =>
-        page.waitForResponse((r) => r.url().endsWith('/nodes/batch') && r.request().method() === 'PATCH');
+      const position = () => card(a.id).evaluate((el) => (el as HTMLElement).style.transform);
+      const initial = await position();
+      const saveBatch = (name: string, action: () => Promise<void>) =>
+        test.step(name, async () => {
+          const count = batches.length;
+          const [response] = await Promise.all([
+            page.waitForResponse(
+              (r) => r.url().endsWith('/nodes/batch') && r.request().method() === 'PATCH',
+              { timeout: 12_000 },
+            ),
+            action(),
+          ]);
+          expect(response.status()).toBe(200);
+          expect(await response.finished()).toBeNull();
+          expect(batches).toHaveLength(count + 1);
+        });
       await arrange.click();
       const preview = page.getByRole('dialog', { name: '整理预览' });
       await expect(preview).toContainText('已避开占用的位置');
@@ -2184,26 +2198,25 @@ for (const [width, height] of [
       await expect(arrange).toBeFocused();
       expect(batches).toEqual([]);
       await arrange.click();
-      const applied = patch();
-      await preview.getByRole('button', { name: '确认整理' }).click();
-      expect((await applied).status()).toBe(200);
+      await saveBatch('apply layout', () => preview.getByRole('button', { name: '确认整理' }).click());
+      await expect(preview).toHaveCount(0);
+      await expect(arrange).toBeFocused();
+      await expect.poll(position).not.toBe(initial);
+      const arranged = await position();
       expect(batches[0].nodes.map((n) => n.id).sort()).toEqual([a.id, b.id, group.id].sort());
       expect(Object.keys(batches[0].layout_expected!).sort()).toEqual(
         [a.id, b.id, fixed.id, group.id].sort(),
       );
-      const undo = patch();
-      await page.keyboard.press('ControlOrMeta+z');
-      expect((await undo).status()).toBe(200);
+      await saveBatch('undo layout', () => page.keyboard.press('ControlOrMeta+z'));
+      await expect.poll(position).toBe(initial);
       expect(Object.keys(batches[1].layout_expected!).sort()).toEqual(
         [a.id, b.id, fixed.id, group.id].sort(),
       );
-      const redo = patch();
-      await page.keyboard.press('ControlOrMeta+Shift+z');
-      expect((await redo).status()).toBe(200);
+      await saveBatch('redo layout', () => page.keyboard.press('ControlOrMeta+Shift+z'));
+      await expect.poll(position).toBe(arranged);
       expect(batches[2].layout_expected).toHaveProperty(fixed.id);
-      const restore = patch();
-      await page.keyboard.press('ControlOrMeta+z');
-      expect((await restore).status()).toBe(200);
+      await saveBatch('restore original positions', () => page.keyboard.press('ControlOrMeta+z'));
+      await expect.poll(position).toBe(initial);
       await page.reload();
       await expect(card(a.id)).toBeVisible();
       const data = await (await request.get(route, { headers })).json();

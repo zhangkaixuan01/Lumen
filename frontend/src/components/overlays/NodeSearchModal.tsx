@@ -1,7 +1,7 @@
 import { labelFor } from '@/lib/collaborationLabels';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { lastNodeOperation } from '@/api/editBaselines';
-import { useDialogFocus } from '@/hooks/useDialogFocus';
+import { modalDialogProps, useDialogFocus } from '@/hooks/useDialogFocus';
 import { findNodeText, searchResults, turnChanges, type SearchFilter } from '@/lib/nodeSearch';
 import { useCopy } from '@/lib/localeText';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -219,9 +219,7 @@ export function NodeSearchModal({ onFocusNode }: { onFocusNode: (nodeId: string)
     <div
       ref={dialog}
       tabIndex={-1}
-      inert={!open || undefined}
-      role="dialog"
-      aria-modal="true"
+      {...modalDialogProps(open)}
       aria-label={labelFor('搜索画布节点')}
       style={{ zIndex: LAYERS.MODAL }}
       onPointerDown={(e) => {

@@ -65,6 +65,24 @@ test('settings contains focus, previews tabs without saving and restores the ope
   await expect(account).toBeFocused();
 });
 
+test('closing search immediately returns shortcuts to the canvas during the fade', async ({ page, request }) => {
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  const { go, create } = await seed(page, request);
+  await create({ title: '搜索焦点' });
+  await go();
+  const stage = page.locator('[data-canvas-stage]');
+  const search = page.getByRole('dialog', { name: '搜索画布节点' });
+  await stage.focus();
+  await page.keyboard.press('ControlOrMeta+k');
+  await expect(search.getByRole('textbox')).toBeFocused();
+  await expect(search).toHaveAttribute('aria-modal', 'true');
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('ControlOrMeta+k');
+  await expect(search.getByRole('textbox')).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(stage).toBeFocused();
+});
+
 test('rail modes report state and a persistent hand survives Space', async ({ page, request }) => {
   const { go } = await seed(page, request);
   await go();

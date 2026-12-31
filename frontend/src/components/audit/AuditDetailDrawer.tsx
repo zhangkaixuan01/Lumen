@@ -29,6 +29,7 @@ import {
 import { type MediaLightboxItem } from '@/components/common/MediaLightboxModal';
 import { Badge, Button, IconButton, Skeleton } from '@/components/ui';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
+import { modalDialogProps } from '@/hooks/useDialogFocus';
 import { usePresence } from '@/hooks/usePresence';
 import {
   type AuditLogDetail,
@@ -320,8 +321,7 @@ export function AuditDetailDrawer({
   return createPortal(
     <>
       <div
-        role="dialog"
-        aria-modal="true"
+        {...modalDialogProps(isOpen)}
         aria-label={labelFor("调用审计详情")}
         style={{ zIndex: LAYERS.MODAL }}
         onPointerDown={(e) => {

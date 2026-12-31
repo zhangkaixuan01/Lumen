@@ -3,6 +3,7 @@ import { act, createElement, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, expect, it, vi } from 'vitest';
 import { SegmentedControl } from '@/components/ui/Controls';
+import { useModalFocus } from '@/hooks/useDialogFocus';
 import { motionDuration, scrollBehavior } from '@/lib/motion';
 import {
   clearTabDrafts, getHomeFiles, guestHomeKey, readGuestDraft, saveGuestDraft, setHomeFiles,
@@ -71,6 +72,43 @@ it('samples motion preference for every new navigation', () => {
   expect(scrollBehavior()).toBe('instant');
   reduce = false;
   expect(motionDuration(240)).toBe(240);
+});
+
+it('returns focus and releases modal ownership before the closing panel unmounts', () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const trigger = document.body.appendChild(document.createElement('button'));
+  const container = document.body.appendChild(document.createElement('div'));
+  const root = createRoot(container);
+  function Panel({ open }: { open: boolean }) {
+    return createElement('div', useModalFocus(open));
+  }
+  const render = (open: boolean) => act(() => root.render(createElement(Panel, { open })));
+  try {
+    trigger.focus();
+    render(true);
+    const panel = container.querySelector<HTMLElement>('[role="dialog"]')!;
+    expect(document.activeElement).toBe(panel);
+    expect(panel.getAttribute('aria-modal')).toBe('true');
+    // jsdom accepts React's attempt to refocus an inert element after a commit.
+    // Match the browser's focus behavior for this panel during its exit.
+    const focus = panel.focus.bind(panel);
+    vi.spyOn(panel, 'focus').mockImplementation((opts) => {
+      if (!panel.hasAttribute('inert')) focus(opts);
+    });
+    render(false);
+    expect(panel.isConnected).toBe(true);
+    expect(panel.hasAttribute('inert')).toBe(true);
+    expect(panel.matches('[aria-modal="true"]')).toBe(false);
+    expect(document.activeElement).toBe(trigger);
+    render(true);
+    expect(panel.hasAttribute('inert')).toBe(false);
+    expect(panel.getAttribute('aria-modal')).toBe('true');
+    expect(document.activeElement).toBe(panel);
+  } finally {
+    act(() => root.unmount());
+    container.remove();
+    trigger.remove();
+  }
 });
 
 it.each(['tabs', 'radio'] as const)('skips disabled %s and never changes choices while composing', kind => {

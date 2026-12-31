@@ -1671,8 +1671,6 @@ export function ImageStudioModal() {
   return createPortal(
     <div
       {...modal}
-      role="dialog"
-      aria-modal="true"
       aria-label="图像编辑与创作工坊"
       style={{ zIndex: LAYERS.STUDIO }}
       onPointerDown={(e) => {

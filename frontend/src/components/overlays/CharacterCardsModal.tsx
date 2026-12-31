@@ -56,6 +56,7 @@ import {
   resolveCanonicalNodeModel,
 } from '@/config/models';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
+import { modalDialogProps } from '@/hooks/useDialogFocus';
 import { usePresence } from '@/hooks/usePresence';
 import { LAYERS } from '@/lib/layers';
 import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
@@ -894,8 +895,7 @@ export function CharacterCardsModal() {
     <>
       {createPortal(
         <div
-          role="dialog"
-          aria-modal="true"
+          {...modalDialogProps(open)}
           aria-label="角色资产卡管理"
           style={{ zIndex: LAYERS.CHARACTER_MODAL }}
           onPointerDown={(e) => {
