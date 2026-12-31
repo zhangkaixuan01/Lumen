@@ -134,12 +134,15 @@ export interface TimelineMediaInfo {
   url: string;
   posterUrl: string;
   durationSec: number | null;
+  /** A requested model duration is a layout hint, never a safe trim bound. */
+  estimatedDuration?: boolean;
+  sourceKey?: string;
   activeVersion: number | null;
   ratio: string | null;
   modality: 'video' | 'audio' | 'text' | 'image';
 }
 
-export type MediaRefStatus = 'ok' | 'offline' | 'updated';
+export type MediaRefStatus = 'ok' | 'offline' | 'updated' | 'unknown';
 
 export interface ClipLayout {
   clip_id: string;

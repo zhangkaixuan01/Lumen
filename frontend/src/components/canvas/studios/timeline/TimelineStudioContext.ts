@@ -20,6 +20,7 @@ export interface TimelineStudioContextValue {
   state: TimelineStateApi;
   playback: TimelinePlaybackApi;
   resolveMedia: (nodeId: string) => TimelineMediaInfo | null;
+  requestAlignment: (clipKey?: string) => void;
   mediaStatus: Record<string, MediaRefStatus>;
   markers: TimelineAnchorMarker[];
   anchorsByNode: Record<string, MediaAnchors | undefined>;

@@ -1,3 +1,4 @@
+import { requestVersionChange } from '@/store/versionReview';
 import { type MouseEvent, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useStore, useStoreApi } from '@xyflow/react';
@@ -98,7 +99,6 @@ export function NodeHeaderBar({
   onContextMenu,
 }: NodeHeaderBarProps) {
   const updateNodeData = useCanvasStore((s) => s.updateNodeData);
-  const switchNodeActiveVersion = useCanvasStore((s) => s.switchNodeActiveVersion);
   const splitVersionToNewNode = useCanvasStore((s) => s.splitVersionToNewNode);
   const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
   const unresolvedCommentCount = useCanvasStore((s) =>
@@ -396,7 +396,7 @@ export function NodeHeaderBar({
                             if (!canEditActiveCanvas || locked || lockedByAgent) {
                               useRuntimeStore.getState().openFullscreenNode(nodeId, false, v.version);
                             } else {
-                              void switchNodeActiveVersion(nodeId, v.version);
+                              if (!isCurr) requestVersionChange(nodeId, v.version, 'header');
                             }
                             setVersionMenuOpen(false);
                           }}

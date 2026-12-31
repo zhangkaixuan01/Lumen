@@ -1,3 +1,7 @@
+import { useTimelineDurations } from './useTimelineDurations';
+import { useAlignmentReview } from './useAlignmentReview';
+import { extractRawTimelineSpec, sourceVersion } from '@/lib/timelineReferences';
+import { locateProjectUse } from './projectFocus';
 import { shortcut } from '@/lib/canvasShortcuts';
 import { describeShot } from './describeShot';
 import { originalClips, TimelineIntake, type Intake } from './TimelineIntake';
@@ -47,7 +51,6 @@ import {
   isPlayableCanvasImageNode,
   isPlayableCanvasVideoNode,
   orderVideoNodesTopologically,
-  probeMediaDurationSec,
   sortNodesByPosition,
 } from './canvasMedia';
 import { ClipInspectorPanel, type InspectorTab } from './ClipInspectorPanel';
@@ -65,7 +68,6 @@ import {
   normalizeSpecClient,
   planInitialTimeline,
   round2,
-  round3,
   computeTimelineLayout,
   validateSpecForRender,
 } from './timelineMath';
@@ -78,18 +80,6 @@ import { useTimelineState } from './useTimelineState';
 
 const EMPTY_NODES: LumenNode[] = [];
 const EMPTY_EDGES: LumenEdge[] = [];
-
-function extractRawTimelineSpec(node: LumenNode | undefined): Record<string, unknown> | null {
-  if (!node || node.type !== 'mediaNode') return null;
-  if (node.data.timelineSpec && typeof node.data.timelineSpec === 'object') {
-    return node.data.timelineSpec;
-  }
-  const paramSpec = node.data.params?.timeline_spec;
-  if (paramSpec && typeof paramSpec === 'object') {
-    return paramSpec as Record<string, unknown>;
-  }
-  return null;
-}
 
 export function TimelineStudioModal() {
   const storyboardOpen = useRuntimeStore((s) => s.storyboardOpen);
@@ -132,8 +122,8 @@ export function TimelineStudioModal() {
   const [tracksHeight, setTracksHeight] = useState(288);
   const [isNarrowScreen, setIsNarrowScreen] = useState(false);
   const [narrowDismissed, setNarrowDismissed] = useState(false);
-  const [measuredDurations, setMeasuredDurations] = useState<Record<string, number>>({});
 
+  const dialogRef = useRef<HTMLDivElement>(null);
   const videoARef = useRef<HTMLVideoElement | null>(null);
   const videoBRef = useRef<HTMLVideoElement | null>(null);
   const imageARef = useRef<HTMLImageElement | null>(null);
@@ -142,9 +132,6 @@ export function TimelineStudioModal() {
   const backdropPointerDownRef = useRef(false);
   const latestNodeIdRef = useRef<string | null>(null);
   const measuredDurationsRef = useRef<Record<string, number>>({});
-  measuredDurationsRef.current = measuredDurations;
-  const probedUrlsRef = useRef(new Set<string>());
-  const unmountedRef = useRef(false);
   const wasOpenRef = useRef(false);
   const modalSessionEpochRef = useRef(0);
   const handledDoneJobIdRef = useRef<string | null>(null);
@@ -160,9 +147,7 @@ export function TimelineStudioModal() {
   } | null>(null);
 
   useEffect(() => {
-    unmountedRef.current = false;
     return () => {
-      unmountedRef.current = true;
       resizeCleanupRef.current?.();
       resizeCleanupRef.current = null;
     };
@@ -233,6 +218,8 @@ export function TimelineStudioModal() {
 
   /* -------------------------- Canvas Media Catalog -------------------------- */
 
+  const { measured: measuredDurations, probe } = useTimelineDurations(storyboardOpen, nodes, state);
+  measuredDurationsRef.current = measuredDurations;
   const selfNodeId = state.nodeId ?? trackedNodeId;
 
   const { videoNodes, audioNodes, textNodes, mediaById } = useMemo(() => {
@@ -263,160 +250,9 @@ export function TimelineStudioModal() {
     [mediaById],
   );
 
-  // Lazily probe metadata duration for nodes lacking `output.duration` (prioritizing spec-referenced nodes)
   useEffect(() => {
-    if (!storyboardOpen) return;
-    const specNodeIds = new Set<string>();
-    for (const c of state.spec.video_clips) if (c.node_id) specNodeIds.add(c.node_id);
-    for (const c of state.spec.voice_clips) if (c.node_id) specNodeIds.add(c.node_id);
-    for (const c of state.spec.sfx_clips) {
-      if (c.source_type === 'canvas_node' && c.node_id) specNodeIds.add(c.node_id);
-    }
-    if (state.spec.bgm?.source_type === 'canvas_node' && state.spec.bgm.node_id) {
-      specNodeIds.add(state.spec.bgm.node_id);
-    }
-
-    const candidates = [...videoNodes, ...audioNodes];
-    const prioritized = [
-      ...candidates.filter((n) => specNodeIds.has(n.id)),
-      ...candidates.filter((n) => !specNodeIds.has(n.id)),
-    ];
-    const toProbe: { id: string; url: string; kind: 'video' | 'audio' }[] = [];
-    let extraCount = 0;
-    for (const n of prioritized) {
-      if (n.data.modality === 'image') continue;
-      const isReferenced = specNodeIds.has(n.id);
-      if (!isReferenced && extraCount >= 20) continue;
-      const url = n.data.output?.url || '';
-      if (!url || Number(n.data.output?.duration) > 0 || measuredDurationsRef.current[n.id]) continue;
-      const key = `${n.id}|${url}`;
-      if (probedUrlsRef.current.has(key)) continue;
-      probedUrlsRef.current.add(key);
-      if (!isReferenced) extraCount += 1;
-      toProbe.push({
-        id: n.id,
-        url,
-        kind: n.data.modality === 'video' ? 'video' : 'audio',
-      });
-    }
-    for (const item of toProbe) {
-      void probeMediaDurationSec(item.url, item.kind).then((dur) => {
-        if (unmountedRef.current || !dur) return;
-        setMeasuredDurations((prev) =>
-          prev[item.id] && Math.abs(prev[item.id] - dur) < 0.05 ? prev : { ...prev, [item.id]: dur },
-        );
-      });
-    }
-  }, [storyboardOpen, videoNodes, audioNodes, state.spec]);
-
-  // Backfill `source_duration_sec` once probed durations resolve for clips whose duration was initially unknown
-  useEffect(() => {
-    if (!storyboardOpen || !state.loaded) return;
-    if (Object.keys(measuredDurations).length === 0) return;
-    const expandUntouched = !state.dirty && !state.nodeId;
-    state.backfillDurations((cur) => {
-      let changed = false;
-      const nextVideos = cur.video_clips.map((c) => {
-        if (c.media_type === 'image' || c.source_duration_sec !== null || !c.node_id) return c;
-        const realDur = measuredDurations[c.node_id];
-        if (!Number.isFinite(realDur)) return c;
-        const roundedDur = round3(realDur);
-        if (roundedDur < 0.05) return c;
-        let nextIn = c.in_sec;
-        let nextOut = c.out_sec;
-        let nextHold = c.hold_sec;
-        if (expandUntouched && Math.abs(c.in_sec) < 0.001 && Math.abs(c.out_sec - 5) < 0.05) {
-          nextOut = roundedDur;
-          if (nextHold > 0 && roundedDur > 5) {
-            nextHold = round3(Math.max(0, nextHold - (roundedDur - 5)));
-          }
-        } else if (nextOut > roundedDur) {
-          nextOut = roundedDur;
-          if (nextIn > nextOut - 0.1) nextIn = Math.max(0, round3(nextOut - 0.1));
-        }
-        changed = true;
-        return {
-          ...c,
-          source_duration_sec: roundedDur,
-          in_sec: nextIn,
-          out_sec: Math.max(round3(nextIn + 0.1), nextOut),
-          hold_sec: nextHold,
-        };
-      });
-
-      const patchAudio = <
-        T extends {
-          node_id: string | null;
-          source_duration_sec: number | null;
-          in_sec: number;
-          out_sec: number;
-        },
-      >(
-        c: T,
-        fallbackDur: number,
-      ): T => {
-        if (c.source_duration_sec !== null || !c.node_id) return c;
-        const realDur = measuredDurations[c.node_id];
-        if (!Number.isFinite(realDur)) return c;
-        const roundedDur = round3(realDur);
-        if (roundedDur < 0.05) return c;
-        let nextIn = c.in_sec;
-        let nextOut = c.out_sec;
-        if (
-          expandUntouched &&
-          Math.abs(c.in_sec) < 0.001 &&
-          Math.abs(c.out_sec - fallbackDur) < 0.05
-        ) {
-          nextOut = roundedDur;
-        } else if (nextOut > roundedDur) {
-          nextOut = roundedDur;
-          if (nextIn > nextOut - 0.1) nextIn = Math.max(0, round3(nextOut - 0.1));
-        }
-        changed = true;
-        return {
-          ...c,
-          source_duration_sec: roundedDur,
-          in_sec: nextIn,
-          out_sec: Math.max(round3(nextIn + 0.1), nextOut),
-        };
-      };
-
-      const nextVoices = cur.voice_clips.map((c) => patchAudio(c, 3));
-      const nextSfx = cur.sfx_clips.map((c) =>
-        c.source_type === 'canvas_node' ? patchAudio(c, 1.5) : c,
-      );
-      let nextBgm = cur.bgm;
-      if (
-        nextBgm &&
-        nextBgm.source_type === 'canvas_node' &&
-        nextBgm.node_id &&
-        (nextBgm.source_duration_sec == null || nextBgm.source_duration_sec <= 0)
-      ) {
-        const realDur = measuredDurations[nextBgm.node_id];
-        const roundedDur = Number.isFinite(realDur) ? round3(realDur) : 0;
-        if (roundedDur >= 0.05) {
-          changed = true;
-          nextBgm = { ...nextBgm, source_duration_sec: roundedDur };
-        }
-      }
-      if (!changed) return cur;
-      return {
-        ...cur,
-        video_clips: nextVideos,
-        voice_clips: nextVoices,
-        sfx_clips: nextSfx,
-        bgm: nextBgm,
-      };
-    });
-  }, [
-    storyboardOpen,
-    state.loaded,
-    state.dirty,
-    state.nodeId,
-    state.backfillDurations,
-    state.spec,
-    measuredDurations,
-  ]);
+    if (storyboardOpen) probe([...videoNodes, ...audioNodes]);
+  }, [storyboardOpen, videoNodes, audioNodes, probe]);
 
   /* -------------------------- Playback, Anchors & Context -------------------------- */
 
@@ -435,6 +271,26 @@ export function TimelineStudioModal() {
   });
 
   state.playbackRef.current = playback;
+
+  useEffect(() => {
+    const rt = useRuntimeStore.getState();
+    const focus = rt.storyboardFocus;
+    if (!storyboardOpen || !focus || !state.loaded || (isNarrowScreen && !narrowDismissed)) return;
+    useRuntimeStore.setState({ storyboardFocus: undefined });
+    const match = state.nodeId === focus.projectId && sourceVersion(state.baseRevision) === focus.revision
+      ? locateProjectUse(state.spec, state.layout, focus) : null;
+    if (!match) {
+      showToast('工程或片段记录有变化，请在工程中核对。', 'warning');
+      return;
+    }
+    playback.pause();
+    state.setSelection(match.selection);
+    playback.seek(match.time);
+    const frame = requestAnimationFrame(() => {
+      dialogRef.current?.querySelector('[data-selected-clip]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [storyboardOpen, state.loaded, state.nodeId, isNarrowScreen, narrowDismissed, showToast]);
 
   const anchorRefs = useMemo(() => {
     const seen = new Set<string>();
@@ -560,6 +416,11 @@ export function TimelineStudioModal() {
     if (storyboardTimelineNodeId) {
       const found = cs.nodes.find((n) => n.id === storyboardTimelineNodeId);
       if (found && found.type === 'mediaNode') targetNode = found;
+      if (useRuntimeStore.getState().storyboardFocus && (!targetNode || targetNode.hidden || !extractRawTimelineSpec(targetNode))) {
+        showToast('目标工程已不可用。', 'warning');
+        closeStoryboardPlayer();
+        return;
+      }
     } else if (initialNodeIds.length === 1) {
       const found = cs.nodes.find((n) => n.id === initialNodeIds[0]);
       if (found && found.type === 'mediaNode' && extractRawTimelineSpec(found)) {
@@ -1036,6 +897,9 @@ export function TimelineStudioModal() {
     window.addEventListener('pointercancel', onUp, true);
   };
 
+  const alignment = useAlignmentReview(storyboardOpen, {
+    canvasId: activeCanvasId, canEdit, state, playback, resolveMedia, notify: showToast,
+  });
   const ctxValue = useMemo<TimelineStudioContextValue>(
     () => ({
       canvasId: activeCanvasId,
@@ -1055,7 +919,8 @@ export function TimelineStudioModal() {
       runAction,
       notify: showToast,
       previewRatio,
-      hotkeysBlocked: confirmCloseOpen || !!intake,
+      requestAlignment: alignment.requestAlignment,
+      hotkeysBlocked: confirmCloseOpen || !!intake || !!alignment.dialog,
     }),
     [
       activeCanvasId,
@@ -1076,6 +941,7 @@ export function TimelineStudioModal() {
       previewRatio,
       intake,
       confirmCloseOpen,
+      alignment,
     ],
   );
 
@@ -1161,6 +1027,7 @@ export function TimelineStudioModal() {
 
   return createPortal(
     <div
+      ref={dialogRef}
       role="dialog"
       aria-modal="true"
       aria-label="分镜剪辑台 · Timeline Studio"
@@ -1413,6 +1280,7 @@ export function TimelineStudioModal() {
         )}
 
         {/* Unsaved Changes Close Confirmation Overlay */}
+        {alignment.dialog}
         {confirmCloseOpen && (
           <div
             style={{ zIndex: LAYERS.CONFIRM_DIALOG }}

@@ -16,7 +16,7 @@ import tempfile
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.responses import JSONResponse
@@ -64,6 +64,9 @@ from app.services.timeline_jobs import (
     request_cancel_timeline_job,
 )
 from app.services.timeline_spec import (
+    MAX_SFX_CLIPS,
+    MAX_VIDEO_CLIPS,
+    MAX_VOICE_CLIPS,
     SUPPORTED_CANVAS_RATIOS,
     MediaRefInfo,
     TimelineSpec,
@@ -758,15 +761,40 @@ async def get_canvas_node_media_anchors(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+async def _alignment_sources(db: AsyncSession, canvas_id: str, ids: list[str]) -> dict[str, Any]:
+    """Read just the current file identities for one alignment, never the source histories."""
+    rows = await db.execute(
+        select(CanvasNode.id, CanvasNode.node_type, CanvasNode.output).where(
+            CanvasNode.canvas_id == canvas_id,
+            CanvasNode.id.in_(set(ids)),
+            CanvasNode.node_type.in_(("video", "image", "audio")),
+        )
+    )
+    fields = ("active_version", "active_version_id", "asset_id", "object_key", "url", "mime_type", "duration")
+    return {
+        row.id: {"node_type": row.node_type, "output": {k: row.output[k] for k in fields if k in row.output}}
+        for row in rows
+        if isinstance(row.output, dict)
+    }
+
+
 @router.get("/{canvas_id}/nodes/{node_id}/timeline")
 async def get_canvas_node_timeline_snapshot(
     canvas_id: str,
     node_id: str,
     version: int | None = Query(default=None, ge=1),
+    source_id: list[Annotated[str, Field(min_length=1, max_length=64)]] | None = Query(
+        default=None, max_length=MAX_VIDEO_CLIPS + MAX_VOICE_CLIPS + MAX_SFX_CLIPS + 1
+    ),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    await get_accessible_canvas(db, canvas_id, current_user.id)
+    if source_id:
+        if version is not None:
+            raise HTTPException(status_code=400, detail="对齐素材时只能核对当前工程")
+        await get_editable_canvas(db, canvas_id, current_user.id)
+    else:
+        await get_accessible_canvas(db, canvas_id, current_user.id)
     node = await db.get(CanvasNode, node_id)
     if node is None or node.canvas_id != canvas_id:
         raise HTTPException(status_code=404, detail="节点不存在")
@@ -778,9 +806,7 @@ async def get_canvas_node_timeline_snapshot(
 
     if version is None:
         cfg_spec = ncfg.get("timeline_spec")
-        if isinstance(cfg_spec, dict):
-            return {"title": node.title, "timeline_spec": cfg_spec, "version": active_ver}
-        if active_ver is not None:
+        if not isinstance(cfg_spec, dict) and active_ver is not None:
             matched = next(
                 (
                     v
@@ -791,9 +817,14 @@ async def get_canvas_node_timeline_snapshot(
                 ),
                 None,
             )
-            if matched is not None and isinstance(matched.get("timeline_spec"), dict):
-                return {"title": node.title, "timeline_spec": matched["timeline_spec"], "version": active_ver}
-        raise HTTPException(status_code=404, detail="该节点尚未包含时间轴工程数据")
+            if matched is not None:
+                cfg_spec = matched.get("timeline_spec")
+        if not isinstance(cfg_spec, dict):
+            raise HTTPException(status_code=404, detail="该节点尚未包含时间轴工程数据")
+        snapshot = {"title": node.title, "timeline_spec": cfg_spec, "version": active_ver}
+        if source_id:
+            snapshot["alignment_sources"] = await _alignment_sources(db, canvas_id, source_id)
+        return snapshot
 
     matched_ver = next(
         (

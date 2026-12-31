@@ -561,7 +561,7 @@ test('share dialog identifies the canvas, team, and actual edit permission befor
 });
 
 test('media review keeps a preview local until main-version confirmation', async ({ page, request }) => {
-  const { go, create, card } = await seed(page, request);
+  const { go, create, card, route, headers } = await seed(page, request);
   const img = await page.screenshot();
   await page.route('**/sample-*.png', r => r.fulfill({ body: img, contentType: 'image/png' }));
   const versions = [1, 2].map(version => ({ id: 'img' + version, version, url: '/sample-' + version + '.png',
@@ -585,12 +585,20 @@ test('media review keeps a preview local until main-version confirmation', async
   await expect(dialog.getByText('打开工坊', { exact: true })).toBeVisible();
   await dialog.getByText('预览 v1', { exact: true }).click({ timeout: 5000 });
   await expect(dialog.getByText('下载 v1', { exact: true })).toBeVisible();
-  page.once('dialog', d => d.dismiss());
+  const review = page.getByRole('dialog', { name: /设为主版本/ });
+  const activeVersion = async () => {
+    const canvas = await (await request.get(route, { headers })).json();
+    return canvas.nodes.find((n: { id: string }) => n.id === item.id).output.active_version;
+  };
   await dialog.getByText('将 v1 设为主版').click();
+  await expect(review).toContainText('画布出线 0 条');
+  await review.getByRole('button', { name: '取消' }).click();
   await expect(dialog.getByText('主版 v2')).toBeVisible();
-  page.once('dialog', d => d.accept());
+  expect(await activeVersion()).toBe(2);
   await dialog.getByText('将 v1 设为主版').click();
+  await review.getByRole('button', { name: '设为主版本' }).click();
   await expect(dialog.getByText('主版 v1')).toBeVisible();
+  await expect.poll(activeVersion).toBe(1);
   await page.reload();
   await card(item.id).click();
   await open.click();
@@ -1528,4 +1536,241 @@ test('six tabs share notifications, keep separate canvases responsive and hand o
   await expect(otherDraft).toHaveValue('第二个标签的本地草稿');
   await next.reload();
   await expect(otherDraft).toHaveValue('第二个标签的本地草稿');
+});
+
+test('canvas 3C counts wired and unwired uses and opens the exact cut without writing', async ({ page, request }) => {
+  const { go, create, card, route, headers } = await seed(page, request);
+  const img = await page.screenshot();
+  await page.route('**/station-*.png', r => r.fulfill({ body: img, contentType: 'image/png' }));
+  const versions = [1, 2].map(version => ({ id: 'i' + version, version, url: '/station-' + version + '.png',
+    width: 1440, height: 900, mime_type: 'image/png', prompt: '开场' }));
+  const src = await create({ node_type: 'image', title: '纸船',
+    output: { ...versions[0], active_version: 1, active_version_id: 'i1', versions } });
+  const projects = [];
+  for (const name of ['甲', '乙']) {
+    const clip = { node_id: src.id, media_type: 'image', source_version: 1, out_sec: 3 };
+    const project = await create({ node_type: 'video', position_x: 680, position_y: projects.length ? 520 : 100,
+      title: '纸船工程' + name, status: 'idle', config: { timeline_spec: {
+        revision: 4, video_clips: [{ ...clip, clip_id: 'first', title: '开场' },
+          { ...clip, clip_id: 'last', title: name + '片尾' }] } } });
+    projects.push(project.id);
+  }
+  expect((await request.post(route + '/edges', {
+    headers, data: { source_node_id: src.id, target_node_id: projects[0] },
+  })).ok()).toBeTruthy();
+  await go();
+  await card(src.id).click();
+  await page.getByRole('button', { name: '全屏查看', exact: true }).click();
+  const full = page.getByRole('dialog', { name: /全屏审片/ });
+  await full.getByText('预览 v2', { exact: true }).click();
+  const promote = full.getByText('将 v2 设为主版', { exact: true });
+  await promote.click();
+  const review = page.getByRole('dialog', { name: /设为主版本/ });
+  await expect(review).toContainText('使用于 2 个工程 · 4 处');
+  await expect(review).toContainText('画布出线 1 条');
+  await expect(review.getByText('记录 v1 · 待复核')).toHaveCount(4);
+  await page.keyboard.press('Escape');
+  await expect(review).toHaveCount(0);
+  await expect(promote).toBeFocused();
+  await promote.click();
+  await review.getByRole('button', { name: /V1 镜头 2 乙片尾/ }).click();
+  const editor = page.getByRole('dialog', { name: /Timeline Studio/ });
+  await expect(editor.getByPlaceholder(/成片工程/)).toHaveValue('纸船工程乙');
+  await expect(editor.locator('[data-selected-clip="last"]')).toBeVisible();
+  await expect(editor.getByText('00:03.00', { exact: true }).first()).toBeVisible();
+  await expect(editor.getByRole('button', { name: '撤销', exact: true })).toBeDisabled();
+  const nodes = async () => (await (await request.get(route, { headers })).json()).nodes;
+  expect((await nodes()).find((n: { id: string }) => n.id === src.id).output.active_version).toBe(1);
+
+  await page.keyboard.press('Escape');
+  await expect(editor).toBeHidden();
+  await card(src.id).getByTitle(/切换历史版本/).click();
+  await page.locator('[data-lumen-popover="version"]').getByText(/v2/).first().click();
+  await expect(review).toContainText('使用于 2 个工程 · 4 处');
+  await review.getByRole('button', { name: '设为主版本' }).click();
+  await expect.poll(async () => (await nodes()).find((n: { id: string }) => n.id === src.id).output.active_version).toBe(2);
+  for (const id of projects) {
+    const snapshot = (await nodes()).find((n: { id: string }) => n.id === id).config.timeline_spec;
+    expect(snapshot.revision).toBe(4);
+    expect(snapshot.video_clips.map((clip: { source_version: number }) => clip.source_version)).toEqual([1, 1]);
+  }
+  await card(src.id).getByTitle(/切换历史版本/).click();
+  await page.locator('[data-lumen-popover="version"]').getByText(/v1/).first().click();
+  await expect(review.getByText('记录 v1 · 切换后匹配')).toHaveCount(4);
+});
+
+test('canvas 3C verifies a reused image once and aligns both shots without changing timing', async ({ page, request }) => {
+  const { go, create, route, headers } = await seed(page, request);
+  const image = await create({ node_type: 'image', title: '窗外',
+    output: { url: '/window.png', active_version: 2, mime_type: 'image/png' } });
+  const clip = { node_id: image.id, media_type: 'image', source_version: 1, out_sec: 3 };
+  const cut = await create({ node_type: 'video', title: '两处引用', status: 'idle', position_x: 650,
+    config: { timeline_spec: { revision: 4, video_clips: [
+      { ...clip, clip_id: 'opener' }, { ...clip, clip_id: 'end', out_sec: 4 },
+    ] } } });
+  const path = route + '/nodes/' + cut.id + '/timeline';
+  const checks: string[][] = [];
+  page.on('request', req => {
+    const url = new URL(req.url());
+    if (url.pathname === path && url.searchParams.has('source_id')) checks.push(url.searchParams.getAll('source_id'));
+  });
+  await go();
+  await page.getByTitle(/分镜剪辑台 · 多轨/).click();
+  const editor = page.getByRole('dialog', { name: /Timeline Studio/ });
+  await editor.getByRole('button', { name: '全部对齐' }).click();
+  const read = async () => (await (await request.get(path, { headers })).json()).timeline_spec;
+  await expect.poll(async () => (await read()).revision).toBe(5);
+  expect(checks).toEqual([[image.id]]);
+  expect((await read()).video_clips).toMatchObject([{ source_version: 2, out_sec: 3 }, { source_version: 2, out_sec: 4 }]);
+  await expect(editor.getByRole('button', { name: '全部对齐' })).toHaveCount(0);
+});
+
+async function shortVoice(page: Page, request: APIRequestContext) {
+  const { go, create, route, headers } = await seed(page, request);
+  const voice = await create({ node_type: 'audio', title: '广播母带',
+    output: { url: '/voice.wav', duration: 3.63, active_version: 2, active_version_id: 'vo2', versions: [
+      { version: 2, id: 'vo2', url: '/voice.wav', duration: 3.63 },
+      { version: 3, id: 'vo3', url: '/replacement.wav', duration: 1.7 },
+    ] } });
+  const project = await create({ node_type: 'video', title: '待核工程', status: 'idle', position_x: 720,
+    config: { timeline_spec: { revision: 4, schema_version: 1,
+      video_clips: [{ node_id: 'offline', title: '车门', clip_id: 'v1', out_sec: 8, source_version: 1 }],
+      voice_clips: [{ node_id: voice.id, title: '广播母带', clip_id: 'vo1', out_sec: 6.43, start_sec: 0,
+        source_duration_sec: 6.43, source_version: 1, anchor_clip_id: 'v1' }],
+      sfx_clips: [{ source_type: 'builtin_sfx', sfx_id: 'sfx://whoosh_fast_01', clip_id: 'sfx', start_sec: 2, out_sec: 0.7 }],
+    } } });
+  const path = route + '/nodes/' + project.id + '/timeline';
+  const saves: Record<string, unknown>[] = [];
+  page.on('request', req => {
+    if (req.method() === 'PUT' && req.url().endsWith(path + '-draft')) saves.push(req.postDataJSON());
+  });
+  await go();
+  await page.getByTitle(/分镜剪辑台 · 多轨/).click();
+  const editor = page.getByRole('dialog', { name: /Timeline Studio/ });
+  const review = page.getByRole('dialog', { name: '核对素材对齐' });
+  await editor.getByRole('button', { name: '全部对齐' }).click();
+  await expect(review).toContainText('出点 6.43 → 3.63 秒，缩短 2.80 秒');
+  await expect(review).toContainText('车门 · 离线，保留片段');
+  await expect(review).not.toContainText('音效');
+  return { editor, review, saves, path, headers, voicePath: route + '/nodes/' + voice.id,
+    read: async () => (await (await request.get(path, { headers })).json()).timeline_spec };
+}
+
+test('canvas 3C previews short audio, cancels without edits and undoes a single saved alignment', async ({ page, request }) => {
+  const { editor, review, saves, read } = await shortVoice(page, request);
+  await page.keyboard.press('Escape');
+  await expect(review).toBeHidden();
+  await expect(editor.getByRole('button', { name: '撤销', exact: true })).toBeDisabled();
+  expect(saves).toEqual([]);
+  await editor.getByRole('button', { name: /素材已更新.*重新对齐/ }).click();
+  await review.getByRole('button', { name: '确认对齐' }).click();
+  await expect.poll(async () => (await read()).revision).toBe(5);
+  expect(saves).toHaveLength(1);
+  expect(saves[0].expected_revision).toBe(4);
+  const edited = await read();
+  expect(edited.voice_clips[0]).toMatchObject({ source_version: 2, out_sec: 3.63 });
+  expect(edited.video_clips[0].node_id).toBe('offline');
+  expect(edited.sfx_clips[0].sfx_id).toBe('sfx://whoosh_fast_01');
+  await editor.getByRole('button', { name: '撤销', exact: true }).click();
+  await expect.poll(async () => (await read()).revision).toBe(6);
+  expect((await read()).voice_clips[0]).toMatchObject({ source_version: 1, out_sec: 6.43 });
+});
+
+test('canvas 3C rechecks the server revision before applying an old trim preview', async ({ page, request }) => {
+  const { review, saves, path, headers, read } = await shortVoice(page, request);
+  const latest = await read();
+  const remote = await request.put(path + '-draft', { headers, data: {
+    expected_revision: 4, timeline_spec: { ...latest, voice_clips: [{ ...latest.voice_clips[0], out_sec: 5.72 }] },
+  } });
+  expect(remote.ok()).toBeTruthy();
+  await review.getByRole('button', { name: '确认对齐' }).click();
+  await expect(review.getByRole('alert')).toContainText('云端工程修订已变化');
+  expect(saves).toEqual([]);
+  await review.getByRole('button', { name: '取消' }).click();
+  expect((await read()).voice_clips[0]).toMatchObject({ out_sec: 5.72, source_version: 1 });
+});
+
+test('canvas 3C rejects a replaced source even when the remote project revision is unchanged', async ({ page, request }) => {
+  // The editor may be waiting for its event stream to reconnect during confirmation.
+  await page.route('**/canvases/*/events', route => route.abort('connectionfailed'));
+  const { editor, review, saves, voicePath, headers, read } = await shortVoice(page, request);
+  const remote = await request.patch(voicePath, { headers, data: {
+    output: { active_version: 3, active_version_id: 'vo3' },
+  } });
+  expect(remote.ok()).toBeTruthy();
+  expect((await remote.json()).output).toMatchObject({ url: '/replacement.wav', duration: 1.7, active_version: 3 });
+  await review.getByRole('button', { name: '确认对齐' }).click();
+  await expect(review.getByRole('alert')).toContainText('素材');
+  await review.getByRole('button', { name: '取消' }).click();
+  await expect(editor.getByRole('button', { name: '撤销', exact: true })).toBeDisabled();
+  expect((await read()).revision).toBe(4);
+  expect(saves).toEqual([]);
+});
+
+test('canvas 3C cancels single-clip alignment while its revision read is still in flight', async ({ page, request }) => {
+  const { editor, review, saves, read } = await shortVoice(page, request);
+  await review.getByRole('button', { name: '取消' }).click();
+  await editor.locator('div[class*="group/aclip"]').filter({ hasText: '广播母带' }).click();
+  await editor.getByRole('button', { name: '重新对齐', exact: true }).click();
+  const checking = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const replied = Promise.withResolvers<void>();
+  await page.route('**/nodes/*/timeline?source_id=*', async route => {
+    const response = await route.fetch();
+    checking.resolve();
+    await release.promise;
+    await route.fulfill({ response });
+    replied.resolve();
+  }, { times: 1 });
+  try {
+    await review.getByRole('button', { name: '确认对齐' }).click();
+    await checking.promise;
+    await review.getByRole('button', { name: '取消' }).click();
+  } finally {
+    release.resolve();
+  }
+  await replied.promise;
+  await expect(review).toBeHidden();
+  await expect(editor.getByRole('button', { name: '撤销', exact: true })).toBeDisabled();
+  expect((await read()).revision).toBe(4);
+  expect(saves).toEqual([]);
+});
+
+test('canvas 3C separates references, derived copies and conditional downstream work', async ({ page, request }) => {
+  const { go, create, card, route, headers } = await seed(page, request);
+  const versions = [1, 2].map(version => ({ id: 'i' + version, version, url: '/station-' + version + '.png',
+    width: 1440, height: 900, mime_type: 'image/png', prompt: '开场' }));
+  const src = await create({ node_type: 'image', title: '雨站',
+    output: { ...versions[1], active_version: 2, active_version_id: 'i2', versions } });
+  const input = await create({ node_type: 'image', title: '下一镜', position_x: 550 });
+  const child = await create({ node_type: 'image', title: '海报', position_x: 990 });
+  const copy = await create({ node_type: 'image', title: '裁剪', position_x: 580, position_y: 460,
+    output: { url: '/copy.png', origin_node_id: src.id, origin_version: 2 } });
+  await create({ node_type: 'image', title: '副本', position_x: 980, position_y: 460,
+    output: { url: '/export.png', origin_node_id: src.id, origin_version: 1 } });
+  for (const [a, b, meta] of [[src.id, input.id, { slot: 'reference' }], [input.id, child.id, {}],
+      [src.id, copy.id, { relation: 'derived' }]]) {
+    expect((await request.post(route + '/edges', {
+      headers, data: { source_node_id: a, target_node_id: b, edge_meta: meta },
+    })).ok()).toBeTruthy();
+  }
+  await go();
+  await card(src.id).click();
+  await card(src.id).getByTitle(/切换历史版本/).click();
+  await page.locator('[data-lumen-popover="version"]').getByText(/v1/).first().click();
+  const review = page.getByRole('dialog', { name: /设为主版本/ });
+  await expect(review).toContainText('后续参考 1');
+  await expect(review.getByRole('button', { name: 'Close' })).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(review.getByText('下一镜 · 1 个槽')).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(review.getByText('1. 参考')).toBeVisible();
+  await page.keyboard.press('Tab');
+  await expect(review.getByText(/历史派生 2/)).toBeFocused();
+  await page.keyboard.press('Space');
+  await expect(review.getByText('裁剪 · 来源 v2')).toBeVisible();
+  await expect(review.getByText('副本 · 来源 v1')).toBeVisible();
+  await review.getByRole('button', { name: '查看可能的间接影响' }).click();
+  await expect(review.getByText('「下一镜」更新后，可能影响「海报」')).toBeVisible();
+  await review.getByRole('button', { name: '取消' }).click();
 });

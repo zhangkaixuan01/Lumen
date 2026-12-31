@@ -80,7 +80,6 @@ import {
   formatVideoMeasurement,
   normalizeSpecClient,
   parseSrtToCues,
-  realignUpdatedRefs,
   round2,
   round3,
   serializeCuesToSrt,
@@ -589,18 +588,16 @@ export function ClipInspectorPanel({
         </div>
       );
     }
+    if (st === 'unknown') {
+      return <p className="text-[11px] text-warn">来源版本或片段标识待核，已保留工程记录。</p>;
+    }
     if (st === 'updated') {
       return (
         <div className="flex items-center justify-between gap-2 rounded-[8px] border border-warn/35 bg-warn/12 px-2.5 py-1.5 text-[11px] text-warn">
-          <span>源节点已生成新版本</span>
+          <span>素材版本与工程记录不同</span>
           <button
             type="button"
-            onClick={() =>
-              runAction((s) => ({
-                spec: realignUpdatedRefs(s, resolveMedia, statusKey),
-                message: '已刷新素材版本并对齐时长',
-              }))
-            }
+            onClick={() => studio.requestAlignment(statusKey)}
             className="inline-flex shrink-0 items-center gap-1 font-semibold underline cursor-pointer"
           >
             <RefreshCw className="h-3 w-3" />
@@ -1354,7 +1351,7 @@ export function ClipInspectorPanel({
           </Button>
         </div>
 
-        {renderStatusBanner(clip.clip_id)}
+        {(!('source_type' in clip) || clip.source_type === 'canvas_node') && renderStatusBanner(clip.clip_id)}
 
         <div>
           <FieldLabel label="片段名称" />
@@ -1531,7 +1528,7 @@ export function ClipInspectorPanel({
           </Button>
         </div>
 
-        {renderStatusBanner('bgm')}
+        {bgm.source_type === 'canvas_node' && renderStatusBanner('bgm')}
 
         <div>
           <FieldLabel label="配乐名称" />
@@ -1993,17 +1990,15 @@ export function ClipInspectorPanel({
           </div>
         )}
 
+        {Object.values(mediaStatus).includes('unknown') && (
+          <p className="text-[11px] text-warn">有素材版本或片段标识待核，全部对齐将保留这些记录。</p>
+        )}
         {updatedList.length > 0 && (
           <div className="flex items-center justify-between gap-2 rounded-[10px] border border-warn/35 bg-warn/10 px-2.5 py-2 text-[11px] text-warn">
             <span>{updatedList.length} 处源节点已更新版本</span>
             <button
               type="button"
-              onClick={() =>
-                runAction((s) => ({
-                  spec: realignUpdatedRefs(s, resolveMedia),
-                  message: '已对齐全部更新素材',
-                }))
-              }
+              onClick={() => studio.requestAlignment()}
               className="shrink-0 font-semibold underline cursor-pointer"
             >
               全部对齐

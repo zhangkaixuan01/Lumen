@@ -1,3 +1,4 @@
+import { studioSourceKey } from '@/lib/mediaIdentity';
 import { mediaSoundRole, type SoundRole } from '@/lib/mediaFacts';
 /**
  * Canvas-node helpers shared by the Timeline Studio (moved out of the legacy StoryboardPlayerModal).
@@ -85,15 +86,22 @@ export function resolveNodePosterUrl(node: LumenMediaNode): string {
   return '';
 }
 
-export function estimateNodeDurationSec(
+export function fileDurationSec(
   node: LumenMediaNode,
   measured?: Record<string, number>,
 ): number | null {
-  if (node.data.modality === 'image') return 3.0;
+  if (node.data.modality === 'image') return null;
   const m = measured?.[node.id];
   if (typeof m === 'number' && Number.isFinite(m) && m > 0) return m;
   const outDur = Number(node.data.output?.duration);
   if (Number.isFinite(outDur) && outDur > 0) return outDur;
+  return null;
+}
+
+export function estimateNodeDurationSec(node: LumenMediaNode, measured?: Record<string, number>): number | null {
+  if (node.data.modality === 'image') return 3.0;
+  const known = fileDurationSec(node, measured);
+  if (known != null) return known;
   const paramDur = Number(node.data.params?.duration);
   if (Number.isFinite(paramDur) && paramDur > 0) return paramDur;
   return null;
@@ -139,6 +147,12 @@ export function resolveShotAspectRatio(node: LumenMediaNode): string {
   return '16:9';
 }
 
+export function timelineSourceKey(modality: string, output: LumenMediaNode['data']['output']) {
+  return JSON.stringify([
+    modality, studioSourceKey(output), !!output?.url, output?.mime_type, output?.duration,
+  ]);
+}
+
 export function buildMediaInfo(
   node: LumenMediaNode,
   measured?: Record<string, number>,
@@ -168,7 +182,9 @@ export function buildMediaInfo(
         : modality === 'image'
           ? (node.data.output?.thumbnail_url || node.data.output?.url || '')
           : '',
-    durationSec: modality === 'image' ? 3.0 : estimateNodeDurationSec(node, measured),
+    durationSec: estimateNodeDurationSec(node, measured),
+    estimatedDuration: modality !== 'image' && fileDurationSec(node, measured) == null,
+    sourceKey: timelineSourceKey(modality, node.data.output),
     activeVersion:
       typeof node.data.output?.active_version === 'number' ? node.data.output.active_version : null,
     ratio: modality === 'video' || modality === 'image' ? resolveShotAspectRatio(node) : null,

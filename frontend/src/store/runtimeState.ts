@@ -1,3 +1,5 @@
+import type { ProjectFocus } from '@/lib/timelineReferences';
+import type { VersionReview } from './versionReview';
 import type { TimelineTarget } from '@/lib/timelineTarget';
 import type { RuntimeSnapshotResponse } from '@/lib/api';
 import type { TimelineRenderJob } from '@/api/timeline';
@@ -263,6 +265,8 @@ export interface RuntimeStoreState {
   storyboardInitialNodeIds: string[];
   /** Timeline Studio: video node carrying `config.timeline_spec` to edit (null = build from canvas nodes) */
   storyboardTimelineNodeId: string | null;
+  storyboardFocus?: ProjectFocus;
+  versionReview?: VersionReview;
   /** Timeline Studio render / bundle jobs keyed by job_id (SSE `timeline.render_progress` + polling) */
   timelineRenderJobs: Record<string, TimelineRenderJob>;
   characterModalOpen: boolean;
@@ -468,7 +472,7 @@ export interface RuntimeStoreState {
   openAudioStudio: (nodeId: string | null, tool?: AudioStudioTool) => void;
   openCommentsModal: (open: boolean, targetNodeId?: string | null) => void;
   openStoryboardPlayer: (
-    arg?: string[] | { nodeIds?: string[] | null; timelineNodeId?: string | null } | null,
+    arg?: string[] | { nodeIds?: string[] | null; timelineNodeId?: string | null; focus?: ProjectFocus } | null,
   ) => void;
   closeStoryboardPlayer: () => void;
   setStoryboardTimelineNodeId: (nodeId: string | null) => void;

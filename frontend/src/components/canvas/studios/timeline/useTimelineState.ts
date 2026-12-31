@@ -16,7 +16,7 @@ import {
   computeTimelineLayout,
   createEmptySpec,
   normalizeSpecClient,
-  resolveTimelineAnchors,
+  finalizeSpec,
 } from './timelineMath';
 import {
   DEFAULT_TRACK_MIX,
@@ -68,10 +68,6 @@ type HistoryAction =
   | { type: 'redo'; focus: EditFocus }
   | { type: 'reset'; spec: TimelineSpec; previousFocus: EditFocus | null; clean: boolean }
   | { type: 'markSaved'; seq: number };
-
-function finalizeSpec(next: TimelineSpec): TimelineSpec {
-  return resolveTimelineAnchors(normalizeSpecClient(next)).spec;
-}
 
 function specContentKey(s: TimelineSpec): string {
   const canonical = finalizeSpec(coerceTimelineSpec(s) ?? s);

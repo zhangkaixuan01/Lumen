@@ -1,3 +1,4 @@
+import { requestVersionChange } from '@/store/versionReview';
 import { studioSourceKey } from './studioSource';
 import { mediaExtension } from '@/lib/mediaFileRules';
 import { activeMediaVersion, versionOutput } from '@/lib/mediaNodeRules';
@@ -120,7 +121,6 @@ export function FullscreenMediaModal() {
   const previewVersion = useRuntimeStore((s) => s.fullscreenPreviewVersion);
   const nodes = useCanvasStore((s) => (fullscreenNodeId ? s.nodes : EMPTY_NODES));
   const addNode = useCanvasStore((s) => s.addNode);
-  const switchNodeActiveVersion = useCanvasStore((s) => s.switchNodeActiveVersion);
   const splitVersionToNewNode = useCanvasStore((s) => s.splitVersionToNewNode);
   const branchDownstreamNode = useCanvasStore((s) => s.branchDownstreamNode);
 
@@ -859,16 +859,10 @@ export function FullscreenMediaModal() {
     }
   };
 
-  const handleSetMainVersion = async (verNum: number) => {
+  const handleSetMainVersion = (verNum: number) => {
     if (!canPromote || verNum === primaryVersion) return;
-    const downstream = useCanvasStore.getState().edges.filter((edge) => edge.source === node.id).length;
-    if (!window.confirm(`将 v${verNum} 设为主版本？后续引用会使用该版本。当前有 ${downstream} 条下游连线，已有成品不会重新生成。`)) return;
     pendingSeekRestoreRef.current = null;
-    if (await switchNodeActiveVersion(node.id, verNum)) {
-      const rt = useRuntimeStore.getState();
-      if (rt.fullscreenNodeId === node.id && rt.fullscreenPreviewVersion === previewVersion) openFullscreenNode(node.id, false);
-      showToast(`已将 v${verNum} 设为当前节点主版本`, 'success');
-    }
+    requestVersionChange(node.id, verNum, 'fullscreen');
   };
 
   const handleApplyToCanvas = () => {

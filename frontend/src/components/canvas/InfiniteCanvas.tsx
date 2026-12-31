@@ -164,6 +164,9 @@ const CanvasCommentsModal = lazy(() =>
     default: m.CanvasCommentsModal,
   })),
 );
+const VersionReviewDialog = lazy(() =>
+  import('./studios/VersionReviewDialog').then(m => ({ default: m.VersionReviewDialog })),
+);
 const FullscreenMediaModal = lazy(() =>
   import('@/components/canvas/studios/FullscreenMediaModal').then((m) => ({
     default: m.FullscreenMediaModal,
@@ -200,6 +203,7 @@ function useEverOpened(open: boolean): boolean {
 
 function closeAllCanvasModals(): void {
   const rt = useRuntimeStore.getState();
+  useRuntimeStore.setState({ versionReview: undefined });
   if (rt.canvasToolMode === 'annotate') rt.setCanvasToolMode('select');
   rt.setAssetDrawerOpen(false);
   rt.setShareModalOpen(false);
@@ -232,6 +236,7 @@ const DeferredCanvasModals = memo(function DeferredCanvasModals({
     Boolean(s.saveTemplateModalNodeIds && s.saveTemplateModalNodeIds.length > 0),
   );
   const commentsModalOpen = useRuntimeStore((s) => s.commentsModalOpen);
+  const versionReview = useRuntimeStore(s => s.versionReview);
   const fullscreenOpen = useRuntimeStore((s) => Boolean(s.fullscreenNodeId));
   const imageStudioOpen = useRuntimeStore((s) => Boolean(s.imageStudioNodeId));
   const videoStudioOpen = useRuntimeStore((s) => Boolean(s.videoStudioNodeId));
@@ -292,6 +297,11 @@ const DeferredCanvasModals = memo(function DeferredCanvasModals({
       {mountComments && (
         <Suspense fallback={null}>
           <CanvasCommentsModal onFocusNode={onFocusNode} />
+        </Suspense>
+      )}
+      {versionReview && (
+        <Suspense fallback={null}>
+          <VersionReviewDialog review={versionReview} />
         </Suspense>
       )}
       {mountFullscreen && (

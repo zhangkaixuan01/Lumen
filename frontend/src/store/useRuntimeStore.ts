@@ -249,7 +249,7 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
       commentsTargetNodeId: null,
       storyboardOpen: false,
       storyboardInitialNodeIds: [],
-      storyboardTimelineNodeId: null,
+      storyboardTimelineNodeId: null, storyboardFocus: undefined,
       timelineRenderJobs: {},
       characterModalOpen: false,
       characterModalDraftFromNodeId: null,
@@ -635,8 +635,13 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
             saveTemplateDefaultName: nextSaveTemplateName,
             characterModalDraftFromNodeId: nextCharacterDraftFrom,
             storyboardInitialNodeIds: nextStoryboardInitialIds,
+            ...(state.versionReview && delSet.has(state.versionReview.nodeId) ? { versionReview: undefined } : {}),
             ...(state.storyboardTimelineNodeId && delSet.has(state.storyboardTimelineNodeId)
-              ? { storyboardTimelineNodeId: null }
+              ? {
+                  storyboardTimelineNodeId: null,
+                  // Do not fall back to another draft while the requested editor is loading.
+                  ...(state.storyboardFocus ? { storyboardOpen: false, storyboardFocus: undefined } : {}),
+                }
               : {}),
             ...(flashingChanged ? { flashingNodeIds: nextFlashing } : {}),
           };
@@ -844,13 +849,14 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
           set({
             storyboardOpen: true,
             storyboardInitialNodeIds: Array.isArray(arg) ? [...arg] : [],
-            storyboardTimelineNodeId: null,
+            storyboardTimelineNodeId: null, storyboardFocus: undefined,
           });
           return;
         }
         set({
           storyboardOpen: true,
           storyboardInitialNodeIds: Array.isArray(arg.nodeIds) ? [...arg.nodeIds] : [],
+          storyboardFocus: arg.focus,
           storyboardTimelineNodeId:
             typeof arg.timelineNodeId === 'string' && arg.timelineNodeId ? arg.timelineNodeId : null,
         });
@@ -860,7 +866,7 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
         set({
           storyboardOpen: false,
           storyboardInitialNodeIds: [],
-          storyboardTimelineNodeId: null,
+          storyboardTimelineNodeId: null, storyboardFocus: undefined,
         }),
 
       setStoryboardTimelineNodeId: (nodeId) => set({ storyboardTimelineNodeId: nodeId || null }),
@@ -1102,7 +1108,8 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
           wireDragSession: null,
           storyboardOpen: false,
           storyboardInitialNodeIds: [],
-          storyboardTimelineNodeId: null,
+          storyboardTimelineNodeId: null, storyboardFocus: undefined,
+          versionReview: undefined,
           timelineRenderJobs: {},
           commentsModalOpen: false,
           commentsTargetNodeId: null,
@@ -1150,7 +1157,8 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
           commentsTargetNodeId: null,
           storyboardOpen: false,
           storyboardInitialNodeIds: [],
-          storyboardTimelineNodeId: null,
+          storyboardTimelineNodeId: null, storyboardFocus: undefined,
+          versionReview: undefined,
           timelineRenderJobs: {},
           characterModalOpen: false,
           characterModalDraftFromNodeId: null,

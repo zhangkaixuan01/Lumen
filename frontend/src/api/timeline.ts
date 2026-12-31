@@ -3,6 +3,7 @@
  * All payload/response types mirror backend `app/services/timeline_spec.py` (snake_case).
  */
 import { API_BASE, authHeaders, parseErrorMessage } from './client';
+import type { MediaNodeData } from '@/types/canvas';
 
 /* ------------------------------------------------------------------ */
 /* TimelineSpec v1 (mirror of backend pydantic models)                 */
@@ -426,11 +427,20 @@ export async function fetchTimelineSnapshotApi(
   canvasId: string,
   nodeId: string,
   version?: number | null,
-): Promise<{ title?: string; timeline_spec: TimelineSpec; version: number | null }> {
-  const qs = typeof version === 'number' ? `?version=${encodeURIComponent(String(version))}` : '';
+  sourceIds?: Iterable<string>,
+): Promise<{
+  title?: string;
+  timeline_spec: TimelineSpec;
+  version: number | null;
+  alignment_sources?: Record<string, { node_type: MediaNodeData['modality']; output: MediaNodeData['output'] }>;
+}> {
+  const params = new URLSearchParams();
+  if (typeof version === 'number') params.set('version', String(version));
+  if (sourceIds) for (const id of sourceIds) params.append('source_id', id);
+  const qs = params.size ? '?' + params.toString() : '';
   const res = await fetch(
     `${canvasPath(canvasId)}/nodes/${encodeURIComponent(nodeId)}/timeline${qs}`,
-    { headers: authHeaders() },
+    { headers: authHeaders(), ...(sourceIds && { cache: 'no-store', signal: AbortSignal.timeout?.(15_000) }) },
   );
   if (!res.ok) await throwTimelineError(res, '读取时间轴失败');
   return res.json();

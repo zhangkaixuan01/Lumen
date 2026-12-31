@@ -59,7 +59,6 @@ import {
   formatSec,
   formatTimecode,
   isXfade,
-  realignUpdatedRefs,
   round2,
   round3,
   snapTime,
@@ -1217,6 +1216,7 @@ export function TimelineTracksPanel() {
     return (
       <div
         key={clip.clip_id}
+        data-selected-clip={isSelected ? clip.clip_id : undefined}
         style={{ left: leftPx, width: widthPx }}
         onClick={(e) => {
           e.stopPropagation();
@@ -1479,6 +1479,7 @@ export function TimelineTracksPanel() {
     return (
       <div
         key={clip.clip_id}
+        data-selected-clip={isSelected ? clip.clip_id : undefined}
         style={{
           left: leftPx,
           width: widthPx,
@@ -1776,6 +1777,7 @@ export function TimelineTracksPanel() {
 
     return (
       <div
+        data-selected-clip={isSelected ? 'bgm' : undefined}
         style={{ left: 0, width: widthPx }}
         onClick={(e) => {
           e.stopPropagation();
@@ -2047,13 +2049,8 @@ export function TimelineTracksPanel() {
           {updatedKeys.length > 0 && (
             <button
               type="button"
-              onClick={() =>
-                runAction((s) => ({
-                  spec: realignUpdatedRefs(s, resolveMedia),
-                  message: `已将 ${updatedKeys.length} 处更新素材重新对齐到最新时长`,
-                }))
-              }
-              title="源节点已生成新版本，点击刷新快照并按新时长钳制出点"
+              onClick={() => studio.requestAlignment()}
+              title="按当前素材版本对齐，出点缩短或锚点移动前先核对"
               className="inline-flex h-6 items-center gap-1 rounded-full border border-warn/40 bg-warn/12 px-2.5 text-[11px] font-medium text-warn hover:bg-warn/20 cursor-pointer"
             >
               <RefreshCw className="h-3 w-3" />

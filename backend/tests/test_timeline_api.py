@@ -822,6 +822,21 @@ async def test_timeline_draft_render_concurrency_conflict_fallback_proxy_and_can
             assert r_cur_tl.status_code == 200
             assert r_cur_tl.json()["timeline_spec"]["revision"] == 4
             assert len(r_cur_tl.json()["timeline_spec"]["video_clips"]) == 1
+            assert "alignment_sources" not in r_cur_tl.json()
+            snapshot_path = f"/api/v1/canvases/{cid}/nodes/{tl_nid}/timeline"
+            params = {"source_id": [vn1.id, vn1.id, tn_sub.id, tl_nid, "missing"]}
+            checked = await client.get(snapshot_path, headers=h_owner, params=params)
+            assert checked.status_code == 200
+            sources = checked.json()["alignment_sources"]
+            assert set(sources) == {vn1.id, tl_nid}
+            assert sources[vn1.id]["output"]["duration"] == 1.1
+            assert sources[vn1.id]["node_type"] == "video"
+            assert "versions" not in sources[tl_nid]["output"]
+            assert (await client.get(snapshot_path, headers=h_viewer, params=params)).status_code == 403
+            assert (await client.get(snapshot_path, headers=h_viewer)).status_code == 200
+            for invalid in (["x" * 65], [vn1.id] * 98):
+                rejected = await client.get(snapshot_path, headers=h_owner, params={"source_id": invalid})
+                assert rejected.status_code == 422
 
             r_v2_tl = await client.get(
                 f"/api/v1/canvases/{cid}/nodes/{tl_nid}/timeline",
@@ -1027,6 +1042,13 @@ async def test_timeline_draft_render_concurrency_conflict_fallback_proxy_and_can
                 assert vc["node_id"] in cloned_node_id_set
             assert cloned_cfg_spec["voice_clips"][0]["node_id"] in cloned_node_id_set
             assert cloned_cfg_spec["subtitle"]["source_node_id"] in cloned_node_id_set
+            cloned_voice_id = cloned_cfg_spec["voice_clips"][0]["node_id"]
+            checked_clone = await client.get(
+                f"/api/v1/canvases/{cloned_cid}/nodes/{cloned_tl_node['id']}/timeline",
+                params={"source_id": [cloned_voice_id, an_vo.id]},
+                headers=h_outsider,
+            )
+            assert set(checked_clone.json()["alignment_sources"]) == {cloned_voice_id}
 
             # Also verify cloned server-side version snapshot in DB was remapped!
             r_cloned_v1 = await client.get(

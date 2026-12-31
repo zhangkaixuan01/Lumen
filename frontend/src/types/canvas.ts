@@ -19,6 +19,7 @@ export type NodeStatus =
 export type ExecutionMode = 'manual' | 'agent';
 
 export interface MediaFacts {
+  object_key?: string;
   frame_sample?: { frame_index: number; pts: number; time_base: string; presentation_sec: number };
   frame_request?: { which: string; timestamp_sec?: number | null; exact: boolean };
   pause_edit?: { original_sec: number; new_sec: number; delta_sec: number; at_sec: number; threshold_db: number; minimum_sec: number };

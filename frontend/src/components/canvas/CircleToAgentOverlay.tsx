@@ -1,3 +1,4 @@
+import { requestVersionChange } from '@/store/versionReview';
 import { reviewContext, waitForReviewWrites } from '@/lib/reviewPlan';
 import { agentSetupHint } from '@/lib/agentSetup';
 import { ConfirmDialogModal } from '@/components/common/ConfirmDialogModal';
@@ -750,13 +751,13 @@ function MarkVersionComparison({ mark }: { mark: AnnotationMark }) {
         {liveUrl && <img alt="当前画面" src={liveUrl} className="h-12 w-16 rounded object-contain" />}
         {prior ? (
           <button type="button" className="underline" disabled={Boolean(node.data.locked)}
-            onClick={async () => {
-              const store = useCanvasStore.getState();
-              const current = store.nodes.find((n) => n.id === id);
-              if (current?.type !== 'mediaNode' || current.data.output !== output ||
-                  !(await store.switchNodeActiveVersion(id, version))) {
+            onClick={() => {
+              const current = useCanvasStore.getState().nodes.find((n) => n.id === id);
+              if (current?.type !== 'mediaNode' || current.data.output !== output) {
                 useRuntimeStore.getState().showToast('无法切换，请在画布上核对版本。', 'warning');
+                return;
               }
+              requestVersionChange(id, version, 'annotation');
             }}>将画布节点切回 v{version}</button>
         ) : <span>旧版本当前不可用</span>}
       </div>

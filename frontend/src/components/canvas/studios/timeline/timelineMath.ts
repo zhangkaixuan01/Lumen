@@ -1,3 +1,4 @@
+import { sourceVersion } from '@/lib/timelineReferences';
 /**
  * Pure timeline math — isomorphic to backend `timeline_spec.py`:
  * layout (xfade overlap / fade_black / hold), magnetic anchors, split, normalization, snapping,
@@ -7,6 +8,8 @@ import { invalidCaption, limitCaptions, parseSrtText, type ImportWarning } from 
 import type { TimelineVideoMeasurement } from '@/api/timeline';
 import type { LumenEdge, LumenMediaNode, LumenNode } from '@/types/canvas';
 import {
+  estimateNodeDurationSec,
+  fileDurationSec,
   getTextNodeBody,
   isCanvasTextNodeWithContent,
   isPlayableCanvasAudioNode,
@@ -787,6 +790,11 @@ export function normalizeSpecClient(spec: TimelineSpec): TimelineSpec {
   };
 }
 
+/** Canonical saved edit for history, remote reconciliation and alignment preview. */
+export function finalizeSpec(next: TimelineSpec): TimelineSpec {
+  return resolveTimelineAnchors(normalizeSpecClient(next)).spec;
+}
+
 /** Human readable validation issues that would make the backend reject the spec. */
 export function validateSpecForRender(spec: TimelineSpec, layout: TimelineLayout): string[] {
   const issues: string[] = [];
@@ -993,15 +1001,19 @@ export function computeMediaRefStatus(
   spec: TimelineSpec,
   lookup: (nodeId: string) => TimelineMediaInfo | null,
 ): Record<string, MediaRefStatus> {
-  const out: Record<string, MediaRefStatus> = {};
+  const out: Record<string, MediaRefStatus> = Object.create(null);
+  // Older cuts can reuse the same ID across tracks, including the reserved
+  // music slot. A catalog item has no canvas status but still occupies its ID.
+  const catalog = new Set(spec.sfx_clips.filter(c => c.source_type !== 'canvas_node').map(c => c.clip_id));
+  if (spec.bgm && spec.bgm.source_type !== 'canvas_node') catalog.add('bgm');
   const check = (
     key: string,
     nodeId: string | null,
     srcVersion: number | null,
     expectedModality: 'video' | 'audio',
   ) => {
-    if (!nodeId) return;
-    const info = lookup(nodeId);
+    if (!key.trim() || catalog.has(key) || Object.hasOwn(out, key)) { out[key] = 'unknown'; return; }
+    const info = nodeId ? lookup(nodeId) : null;
     const modalityOk =
       expectedModality === 'video'
         ? info?.modality === 'video' || info?.modality === 'image'
@@ -1010,7 +1022,11 @@ export function computeMediaRefStatus(
       out[key] = 'offline';
       return;
     }
-    if (srcVersion != null && info.activeVersion != null && srcVersion !== info.activeVersion) {
+    if (!sourceVersion(srcVersion) || !sourceVersion(info.activeVersion)) {
+      out[key] = 'unknown';
+      return;
+    }
+    if (srcVersion !== info.activeVersion) {
       out[key] = 'updated';
       return;
     }
@@ -1025,60 +1041,6 @@ export function computeMediaRefStatus(
     check('bgm', spec.bgm.node_id, spec.bgm.source_version, 'audio');
   }
   return out;
-}
-
-/** Refresh snapshot (source_version/duration) of items whose media was updated; clamps out_sec. */
-export function realignUpdatedRefs(
-  spec: TimelineSpec,
-  lookup: (nodeId: string) => TimelineMediaInfo | null,
-  onlyKey?: string,
-): TimelineSpec {
-  const refresh = <T extends { clip_id: string; node_id: string | null; source_version: number | null; source_duration_sec: number | null; in_sec: number; out_sec: number; media_type?: 'video' | 'image' }>(
-    c: T,
-  ): T => {
-    if (onlyKey && c.clip_id !== onlyKey) return c;
-    if (!c.node_id) return c;
-    const info = lookup(c.node_id);
-    if (!info || !info.url) return c;
-    if (c.media_type === 'image' || info.modality === 'image') {
-      return {
-        ...c,
-        source_version: info.activeVersion,
-        source_duration_sec: null,
-      };
-    }
-    const dur = info.durationSec ?? c.source_duration_sec;
-    let out = c.out_sec;
-    let inS = c.in_sec;
-    if (dur && out > dur) out = dur;
-    if (dur && inS > dur - TIMELINE_LIMITS.MIN_SOURCE_SPAN) inS = Math.max(0, dur - TIMELINE_LIMITS.MIN_SOURCE_SPAN);
-    if (out < inS + TIMELINE_LIMITS.MIN_SOURCE_SPAN) out = inS + TIMELINE_LIMITS.MIN_SOURCE_SPAN;
-    return {
-      ...c,
-      source_version: info.activeVersion,
-      source_duration_sec: dur ?? null,
-      in_sec: round3(inS),
-      out_sec: round3(out),
-    };
-  };
-  let bgm = spec.bgm;
-  if (bgm && bgm.node_id && bgm.source_type === 'canvas_node' && (!onlyKey || onlyKey === 'bgm')) {
-    const info = lookup(bgm.node_id);
-    if (info?.url) {
-      bgm = {
-        ...bgm,
-        source_version: info.activeVersion,
-        source_duration_sec: info.durationSec ?? bgm.source_duration_sec ?? null,
-      };
-    }
-  }
-  return {
-    ...spec,
-    video_clips: spec.video_clips.map(refresh),
-    voice_clips: spec.voice_clips.map(refresh),
-    sfx_clips: spec.sfx_clips.map((c) => (c.source_type === 'canvas_node' ? refresh(c) : c)),
-    bgm,
-  };
 }
 
 /* ------------------------------------------------------------------ */
@@ -1239,16 +1201,6 @@ export function planInitialTimeline(
   return { videos, perClipVoice, globalVoice, bgm, subtitleNode };
 }
 
-function knownNodeDuration(node: LumenMediaNode, durations: Record<string, number>): number | null {
-  const m = durations[node.id];
-  if (Number.isFinite(m) && m > 0) return m;
-  const o = Number(node.data.output?.duration);
-  if (Number.isFinite(o) && o > 0) return o;
-  const p = Number(node.data.params?.duration);
-  if (Number.isFinite(p) && p > 0) return p;
-  return null;
-}
-
 function activeVersionOf(node: LumenMediaNode): number | null {
   const v = node.data.output?.active_version;
   return typeof v === 'number' && Number.isFinite(v) ? v : null;
@@ -1268,7 +1220,7 @@ export function buildInitialTimelineSpec(
   spec.video_clips = plan.videos.slice(0, TIMELINE_LIMITS.MAX_VIDEO_CLIPS).map((v, i) => {
     const isImage = v.data.modality === 'image';
     const voice = plan.perClipVoice[i];
-    const voiceDur = voice ? (knownNodeDuration(voice, durations) ?? 0) : 0;
+    const voiceDur = voice ? (estimateNodeDurationSec(voice, durations) ?? 0) : 0;
     if (isImage) {
       const imgDur = clamp(
         voiceDur > TIMELINE_LIMITS.IMAGE_DEFAULT_SEC ? voiceDur : TIMELINE_LIMITS.IMAGE_DEFAULT_SEC,
@@ -1292,8 +1244,8 @@ export function buildInitialTimelineSpec(
         transition_in: { type: 'none' as const, duration_sec: 0 },
       };
     }
-    const knownDur = knownNodeDuration(v, durations);
-    const dur = knownDur ?? 5;
+    const knownDur = fileDurationSec(v, durations);
+    const dur = knownDur ?? estimateNodeDurationSec(v) ?? 5;
     return {
       clip_id: genId('v', taken),
       node_id: v.id,
@@ -1316,8 +1268,8 @@ export function buildInitialTimelineSpec(
   plan.perClipVoice.slice(0, spec.video_clips.length).forEach((a, i) => {
     if (!a) return;
     const clip = spec.video_clips[i];
-    const knownDur = knownNodeDuration(a, durations);
-    const dur = knownDur ?? 3;
+    const knownDur = fileDurationSec(a, durations);
+    const dur = knownDur ?? estimateNodeDurationSec(a) ?? 3;
     voices.push({
       clip_id: genId('vo', taken),
       node_id: a.id,
@@ -1337,8 +1289,8 @@ export function buildInitialTimelineSpec(
   });
   if (plan.globalVoice && spec.video_clips.length > 0) {
     const a = plan.globalVoice;
-    const knownDur = knownNodeDuration(a, durations);
-    const dur = knownDur ?? 3;
+    const knownDur = fileDurationSec(a, durations);
+    const dur = knownDur ?? estimateNodeDurationSec(a) ?? 3;
     const first = spec.video_clips[0];
     voices.push({
       clip_id: genId('vo', taken),
@@ -1369,7 +1321,7 @@ export function buildInitialTimelineSpec(
   if (voices.length > 0) spec.clip_audio_mode = 'duck';
 
   if (plan.bgm) {
-    const bgmDur = knownNodeDuration(plan.bgm, durations);
+    const bgmDur = fileDurationSec(plan.bgm, durations);
     spec.bgm = {
       source_type: 'canvas_node',
       node_id: plan.bgm.id,
@@ -1399,7 +1351,7 @@ export function buildInitialTimelineSpec(
       };
     }
   }
-  return resolveTimelineAnchors(normalizeSpecClient(spec)).spec;
+  return finalizeSpec(spec);
 }
 
 /* ------------------------------------------------------------------ */

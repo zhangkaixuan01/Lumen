@@ -1,6 +1,6 @@
 import { useLayoutEffect, type RefObject } from 'react';
 
-const selector = 'button, a[href], input, textarea, select, [tabindex], [contenteditable="true"], video[controls], audio[controls]';
+const selector = 'button, a[href], input, textarea, select, details > summary, [tabindex], [contenteditable="true"], video[controls], audio[controls]';
 
 export function nextTabIndex(index: number, count: number, reverse: boolean) {
   if (!count) return -1;

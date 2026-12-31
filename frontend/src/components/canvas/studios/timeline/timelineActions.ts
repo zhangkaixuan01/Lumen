@@ -45,6 +45,13 @@ export function splitAtPlayhead(spec: TimelineSpec, clipId: string, at: number):
   };
 }
 
+// Estimated durations are useful for positioning a new clip, but must not
+// become a persisted file bound that prevents a later metadata correction.
+function sourceDuration(info: TimelineMediaInfo) {
+  const d = info.durationSec;
+  return !info.estimatedDuration && d != null && Number.isFinite(d) && d > 0 ? round3(d) : null;
+}
+
 export function addVideoClip(
   spec: TimelineSpec,
   info: TimelineMediaInfo,
@@ -53,14 +60,13 @@ export function addVideoClip(
   if (spec.video_clips.length >= TIMELINE_LIMITS.MAX_VIDEO_CLIPS) {
     return { error: `视频片段最多 ${TIMELINE_LIMITS.MAX_VIDEO_CLIPS} 段` };
   }
-  const knownDur = info.durationSec != null && info.durationSec > 0 ? info.durationSec : null;
-  const dur = knownDur ?? 5;
+  const dur = info.durationSec && info.durationSec > 0 ? info.durationSec : 5;
   const id = genId('v', collectAllIds(spec));
   const clip: TimelineVideoClip = {
     clip_id: id,
     node_id: info.nodeId,
     source_version: info.activeVersion,
-    source_duration_sec: knownDur !== null ? round3(knownDur) : null,
+    source_duration_sec: sourceDuration(info),
     title: info.title || `镜头 ${spec.video_clips.length + 1}`,
     in_sec: 0,
     out_sec: round3(dur),
@@ -85,8 +91,7 @@ export function addVoiceAt(
   if (spec.voice_clips.length >= TIMELINE_LIMITS.MAX_VOICE_CLIPS) {
     return { error: `配音片段最多 ${TIMELINE_LIMITS.MAX_VOICE_CLIPS} 段` };
   }
-  const knownDur = info.durationSec != null && info.durationSec > 0 ? info.durationSec : null;
-  const dur = knownDur ?? 3;
+  const dur = info.durationSec && info.durationSec > 0 ? info.durationSec : 3;
   const start = round3(Math.max(0, at));
   const id = genId('vo', collectAllIds(spec));
   return {
@@ -98,7 +103,7 @@ export function addVoiceAt(
           clip_id: id,
           node_id: info.nodeId,
           source_version: info.activeVersion,
-          source_duration_sec: knownDur !== null ? round3(knownDur) : null,
+          source_duration_sec: sourceDuration(info),
           title: info.title || '配音',
           start_sec: start,
           ...autoAnchorAt(layout, start),
@@ -151,15 +156,14 @@ export function addSfxAt(
     };
   } else {
     const info = source.node;
-    const knownDur = info.durationSec != null && info.durationSec > 0 ? info.durationSec : null;
-    const dur = knownDur ?? 1.5;
+    const dur = info.durationSec && info.durationSec > 0 ? info.durationSec : 1.5;
     clip = {
       clip_id: id,
       source_type: 'canvas_node',
       sfx_id: null,
       node_id: info.nodeId,
       source_version: info.activeVersion,
-      source_duration_sec: knownDur !== null ? round3(knownDur) : null,
+      source_duration_sec: sourceDuration(info),
       title: info.title || '音效',
       lane: 0,
       start_sec: start,
@@ -189,7 +193,7 @@ export function setBgmFromNode(spec: TimelineSpec, info: TimelineMediaInfo): Act
         node_id: info.nodeId,
         sfx_id: null,
         source_version: info.activeVersion,
-        source_duration_sec: info.durationSec && info.durationSec > 0 ? round3(info.durationSec) : null,
+        source_duration_sec: sourceDuration(info),
         title: info.title || '配乐',
         in_sec: 0,
         volume_db: spec.bgm?.volume_db ?? (hasVoice ? -16 : -12),
@@ -382,7 +386,7 @@ export function removeOfflineItems(spec: TimelineSpec, offlineKeys: Set<string>)
     ...spec,
     video_clips: video.length > 0 ? video : spec.video_clips,
     voice_clips: spec.voice_clips.filter((c) => !offlineKeys.has(c.clip_id)),
-    sfx_clips: spec.sfx_clips.filter((c) => !offlineKeys.has(c.clip_id)),
-    bgm: offlineKeys.has('bgm') ? null : spec.bgm,
+    sfx_clips: spec.sfx_clips.filter((c) => c.source_type !== 'canvas_node' || !offlineKeys.has(c.clip_id)),
+    bgm: spec.bgm?.source_type === 'canvas_node' && offlineKeys.has('bgm') ? null : spec.bgm,
   };
 }
