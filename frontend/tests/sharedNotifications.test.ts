@@ -66,3 +66,48 @@ it('continues using a local stream if Web Locks are denied', async () => {
   expect(stop).toHaveBeenCalledOnce();
   expect(close).toHaveBeenCalled();
 });
+
+it('elects one fallback owner, expires crashed peers and cancels waiters without leaking tickets', async () => {
+  const { electStream } = await import('@/api/streamElection');
+  vi.useFakeTimers();
+  const live = new Set<Channel>();
+  const messages: unknown[] = [];
+  class Channel {
+    onmessage?: (event: { data: unknown }) => void;
+    constructor(public name: string) { live.add(this); }
+    close() { live.delete(this); }
+    postMessage(data: unknown) {
+      messages.push(data);
+      for (const ch of live) if (ch !== this && ch.name === this.name) ch.onmessage?.({ data });
+    }
+  }
+  vi.stubGlobal('BroadcastChannel', Channel);
+  const first = vi.fn(), other = vi.fn(), next = vi.fn(), rotate = vi.fn(), aborted = vi.fn();
+  try {
+    const leave = electStream('canvas', 1, first, rotate)!;
+    vi.advanceTimersByTime(100);
+    const stop = electStream('other', 1, other)!;
+    const close = electStream('canvas', 1, next)!;
+    electStream('canvas', 1, aborted)!();
+    vi.advanceTimersByTime(3600);
+    expect(first).toHaveBeenCalledWith(true, false);
+    expect(other).toHaveBeenCalledWith(true, false);
+    expect(rotate).toHaveBeenCalledOnce();
+    expect(next).not.toHaveBeenCalled();
+    expect(aborted).not.toHaveBeenCalled();
+    leave();
+    expect(next).toHaveBeenCalledWith(true, true);
+    const channel = [...live].find(c => c.name.endsWith(':canvas'))!;
+    channel.onmessage?.({ data: { ticket: '0000000000001-older', kind: 'live' } });
+    expect(next).toHaveBeenLastCalledWith(false, true);
+    vi.advanceTimersByTime(19_000);
+    expect(next).toHaveBeenLastCalledWith(true, true);
+    for (const msg of messages) expect(Object.keys(msg as object).sort()).toEqual(['kind', 'ticket']);
+    close();
+    stop();
+    expect(live.size).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+  }
+});

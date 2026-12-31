@@ -1,3 +1,4 @@
+import { electStream } from '@/api/streamElection';
 import { subscribeNotificationStream } from '@/lib/api';
 import type { NotificationStreamEvent } from '@/api/collaboration';
 
@@ -17,7 +18,7 @@ function readFrame(data: unknown): NotificationStreamEvent | null {
 // Keep one notification SSE per account across tabs. Canvas streams retain
 // their own cursors. No messages, access tokens or canvas data are relayed.
 export function shareNotifications(userId: string, receive: Receiver) {
-  if (typeof window === 'undefined' || !window.BroadcastChannel || !navigator.locks?.request) {
+  if (typeof window === 'undefined' || !window.BroadcastChannel) {
     return subscribeNotificationStream(receive);
   }
 
@@ -42,6 +43,7 @@ export function shareNotifications(userId: string, receive: Receiver) {
     const { signal } = controller;
     let stop: (() => void) | undefined;
     let release: (() => void) | undefined;
+    let resign: (() => void) | undefined;
     channel.onmessage = event => {
       const frame = readFrame(event.data);
       if (frame && !signal.aborted && !stop) receive(frame);
@@ -51,27 +53,41 @@ export function shareNotifications(userId: string, receive: Receiver) {
       channel.close();
       stop?.();
       release?.();
+      resign?.();
     };
     // Pending requests form the succession queue. Closing a follower cancels
     // its request. Closing the owner releases the lock after disconnecting.
-    const own = async () => {
-      if (signal.aborted) return;
-      const held = new Promise<void>(resolve => { release = resolve; });
+    const open = () => {
+      if (signal.aborted || stop) return;
       stop = subscribeNotificationStream(event => {
         if (signal.aborted) return;
         const frame = readFrame(event);
         if (frame) channel.postMessage(frame);
         receive(event);
       });
-      await held;
+    };
+    const own = async () => {
+      if (signal.aborted) return;
+      open();
+      await new Promise<void>(resolve => { release = resolve; });
     };
     const fallback = () => {
       if (signal.aborted || stop) return;
-      channel.close();
-      stop = subscribeNotificationStream(receive);
+      resign = electStream(name, 1, elected => {
+        if (elected) open();
+        else {
+          stop?.();
+          stop = undefined;
+        }
+      });
+      if (!resign) {
+        channel.close();
+        stop = subscribeNotificationStream(receive);
+      }
     };
     try {
-      void navigator.locks.request(name, { signal }, own).catch(fallback);
+      if (navigator.locks?.request) void navigator.locks.request(name, { signal }, own).catch(fallback);
+      else fallback();
     } catch {
       fallback();
     }

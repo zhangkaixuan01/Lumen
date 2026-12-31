@@ -1,3 +1,5 @@
+import { electStream } from './streamElection';
+
 // HTTP/1.1 browsers typically allow six connections per origin. Leave room for
 // the shared notification stream and at least one ordinary request. Streams
 // keep their own auth and cursors. No canvas payload crosses a tab boundary.
@@ -52,20 +54,37 @@ export function needsStreamLimit(
   return !protocol || protocol.startsWith('http/1.');
 }
 
+function reserveByElection(signal: AbortSignal, yieldStream: () => void): Promise<Lease | null> {
+  return new Promise(resolve => {
+    if (signal.aborted) return resolve(null);
+    const release = () => {
+      signal.removeEventListener('abort', release);
+      leave?.();
+      resolve(null); // also wake a cancelled waiter
+    };
+    const leave = electStream('canvas', 4, (own, queued) => {
+      if (own) resolve({ release, queued });
+      else yieldStream();
+    }, yieldStream);
+    if (!leave) return resolve(null);
+    signal.addEventListener('abort', release, { once: true });
+  });
+}
+
 export async function reserveCanvasStream(signal: AbortSignal, yieldStream: () => void) {
   if (typeof window === 'undefined') return null;
   try {
-    if (!navigator.locks?.request || !navigator.locks.query) return null;
     const [navigation] = performance.getEntriesByType('navigation') as PerformanceNavigationTiming[];
     const resources = performance.getEntriesByType('resource') as PerformanceResourceTiming[];
     if (!needsStreamLimit(location.origin, resources, navigation?.nextHopProtocol)) return null;
+    if (!navigator.locks?.request || !navigator.locks.query) return reserveByElection(signal, yieldStream);
     for (let i = 0; i < 4 && !signal.aborted; i++) {
       const lease = await takeSlot(i, signal, false, yieldStream);
       if (lease) return lease;
     }
     if (!signal.aborted) return await takeSlot(3, signal, true, yieldStream);
   } catch {
-    // Denied Web Locks or a cancelled navigation. The caller checks its signal.
+    return reserveByElection(signal, yieldStream);
   }
   return null;
 }

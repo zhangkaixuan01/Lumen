@@ -1501,9 +1501,10 @@ asyncio.run(seed_delivery())`, route.split('/').at(-1)!, note.id, old.id, edited
   expect(await file.failure()).toBeNull();
 });
 
-test('six tabs share notifications, keep separate canvases responsive and hand off when the owner closes', async ({ page, context, request }) => {
+for (const locks of [true, false]) test('six tabs share notifications, keep separate canvases responsive and hand off when the owner closes (locks=' + locks + ')', async ({ page, context, request }) => {
   test.skip(process.env.LUMEN_BENCH !== '1', 'Uses six real editor tabs');
   test.setTimeout(90_000);
+  if (!locks) await context.addInitScript(() => Object.defineProperty(navigator, 'locks', { value: undefined }));
   const { go } = await seed(page, request);
   const owners: Page[] = [];
   const events = new Set<Page>();
@@ -1524,7 +1525,7 @@ test('six tabs share notifications, keep separate canvases responsive and hand o
       await expect(tab.getByRole('main').getByRole('button', { name: 'Review', exact: true })).toBeVisible();
       await expect(tab.locator('textarea[data-reception-input]')).toHaveValue('');
     }
-    await expect.poll(() => events.size).toBe(size);
+    await expect.poll(() => events.size, { timeout: 15_000 }).toBe(size);
     const sample = await page.evaluate(async n => {
       const path = '/api/v1/health?tabs=' + n;
       const res = await fetch(path, { cache: 'no-store', signal: AbortSignal.timeout(8000) });
@@ -2143,6 +2144,16 @@ for (const [width, height] of [
       await card(group.id).click({ position: { x: rect.width - 15, y: rect.height - 10 } });
       const arrange = page.getByRole('button', { name: '整理布局' });
       await expect(arrange).toBeVisible();
+      const run = page.getByRole('button', { name: '整组执行', exact: true });
+      const dialog = page.getByRole('dialog', { name: '整组执行' });
+      for (const escape of [false, true]) {
+        await run.click();
+        await expect(dialog).toBeVisible();
+        if (escape) await page.keyboard.press('Escape');
+        else await dialog.getByRole('button', { name: '取消' }).click();
+        await expect(dialog).toBeHidden();
+        await expect(run).toBeFocused();
+      }
       const batches: { nodes: { id: string }[]; layout_expected?: Record<string, unknown> }[] = [];
       page.on('request', (r) => {
         if (r.url().endsWith('/nodes/batch') && r.method() === 'PATCH') batches.push(r.postDataJSON());
@@ -2458,4 +2469,49 @@ asyncio.run(move())
     .toContain('522px');
   const data = await (await request.get(route, { headers })).json();
   expect(data.nodes.find((n: { id: string }) => n.id === a.id).position_x).toBe(522);
+});
+
+test('canvas 3F resolves a quoted exclusion without attaching it and sends the vertical pair in screen order', async ({ page, request }) => {
+  const { go, card, create } = await seed(page, request);
+  const picture = await page.screenshot();
+  await page.route('**/scope-*.png', r => r.fulfill({ body: picture, contentType: 'image/png' }));
+  await page.route('**/settings/providers', r =>
+    r.fulfill({ json: { fields: {}, deepseek_enabled: true, ark_enabled: false } }));
+  const calls: Record<string, unknown>[] = [];
+  await page.route('**/canvases/*/runs', r => {
+    if (r.request().method() !== 'POST') return r.continue();
+    calls.push(r.request().postDataJSON());
+    return r.fulfill({ json: { run_id: 'scope', status: 'queued' } });
+  });
+  const image = (title: string, x: number, y: number, id: string) => {
+    const v = { id, version: 1, url: '/scope-' + id + '.png', width: 1440, height: 900, mime_type: 'image/png' };
+    return create({ node_type: 'image', title, position_x: x, position_y: y,
+      output: { ...v, active_version: 1, active_version_id: id, versions: [v] } });
+  };
+  const lower = await image('新芽', 120, 530, 'v-low');
+  const upper = await image('新芽', 120, 60, 'v-high');
+  await image('排除 · 旧稿', 560, 60, 'v-old');
+  await go();
+  for (const id of [lower.id, upper.id]) {
+    await card(id).click({ position: { x: 20, y: 20 } });
+    await page.getByRole('button', { name: '+ 引用', exact: true }).click();
+  }
+  const input = page.locator('textarea[data-reception-input]').last();
+  const prompt = '上图只作参考，只改下图的背包。忽略「旧稿」，保留主体。';
+  await input.fill(prompt);
+  const scope = page.locator('summary').filter({ hasText: '本轮范围' });
+  await expect(scope).toContainText('只参考上图');
+  await expect(scope).toContainText('修改下图');
+  const issue = page.getByRole('status').filter({ hasText: '待核对' });
+  await issue.getByRole('button', { name: /旧稿/ }).click();
+  const amended = prompt.replace('旧稿', '排除 · 旧稿');
+  await expect(input).toHaveValue(amended);
+  await expect(issue).toHaveCount(0);
+  expect(calls).toEqual([]);
+  await input.press('Enter');
+  await expect.poll(() => calls.length).toBe(1);
+  expect(calls[0]).toMatchObject({
+    message: amended, selected_node_ids: [lower.id, upper.id],
+    turn_binding: { image_order: [upper.id, lower.id], image_versions: { [upper.id]: 'v-high', [lower.id]: 'v-low' } },
+  });
 });

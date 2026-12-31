@@ -244,6 +244,9 @@ it('coalesces team and permission frames, reuses counts and cancels pending refr
   window.addEventListener('lumen:permissions-updated', listener);
   try {
     inbox.getState().startNotificationStream('a');
+    // No Web Locks in jsdom. Elect the owner before delivering the first frame.
+    vi.advanceTimersByTime(100);
+    expect(stream).toHaveBeenCalledOnce();
     const emit = stream.mock.calls[0][0];
     emit({ type: 'notification.sync', unread_count: 0 });
     for (const reason of ['team_member_removed', 'team_deleted', 'edit_permission_revoked']) {
@@ -296,6 +299,7 @@ it('reconciles authoritative stream frames during a resolution without decrement
     .mockResolvedValueOnce({ items: [{ ...n, is_read: true }], unread_count: 3 });
   inbox.getState().startNotificationStream('a');
   await vi.waitFor(() => expect(inbox.getState().unreadCount).toBe(4));
+  await vi.waitFor(() => expect(subscription).toHaveBeenCalledOnce());
   const approval = inbox.getState().resolveRequestInline('ask', 'req', 'approve');
   subscription.mock.calls[0][0]({ type: 'notification.updated', unread_count: 3, reason: 'request_approved' });
   pending.resolve({ request_id: 'req', status: 'approved', grant_scope: 'canvas' });

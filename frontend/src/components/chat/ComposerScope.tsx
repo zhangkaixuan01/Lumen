@@ -1,4 +1,4 @@
-import { captureTurn, imageUseHint, pendingExclusion } from './turnBinding';
+import { captureTurn, imageAxis, imageUseHint, pendingExclusion } from './turnBinding';
 import { useMemo, useState } from 'react';
 import type { CharacterCardItem, LumenNode } from '@/types/canvas';
 import { useCanvasStore } from '@/store/useCanvasStore';
@@ -72,15 +72,15 @@ export function ComposerScope({ text, nodes, refs, ambient, cards, picked }: {
     bible?.preset_style_id && '风格预设', bible?.preset_format_id && '格式预设'].filter(Boolean).join(' · ');
   const ignored = useRuntimeStore(s => s.literalCharacterIds);
   // The mention catalog deliberately ignores drag updates. Subscribe to the
-  // horizontal order only when the current instruction actually uses it.
-  const spatial = /[左右](?:边|图|侧)/.test(text) && (refs.length + ambient.length >= 2);
+  // spatial order only when the current instruction actually uses it.
+  const spatial = refs.length + ambient.length >= 2 && imageAxis(text);
   const spatialIds = useMemo(() => new Set(spatial ? [...refs, ...ambient] : []), [spatial, refs, ambient]);
   const positions = useCanvasStore(s => spatial ? s.nodes.filter(n => spatialIds.has(n.id))
-    .map(n => n.id + ':' + n.position.x).join('|') : '');
-  const { characterIds, matches, pair, tied } = captureTurn(
+    .map(n => n.id + ':' + n.position[spatial === 'y' ? 'y' : 'x']).join('|') : '');
+  const { characterIds, matches, pair, tied, axis, sides } = captureTurn(
     text, positions ? useCanvasStore.getState().nodes : nodes, refs, ambient, cards, picked, ignored,
   );
-  const visible = Boolean(/不要使用|不要参考|不使用|排除掉|忽略/.test(text) || refs.length || ambient.length || styles.length || matches.length || text.includes('@') || (tone && text.trim()));
+  const visible = Boolean(/不要使用|不要参考|不使用|排除|忽略/.test(text) || refs.length || ambient.length || styles.length || matches.length || text.includes('@') || (tone && text.trim()));
   const { byId, titles, disambiguate, groupName } = useMemo(() => {
     const byId = new Map<string, LumenNode>();
     const counts = new Map<string, number>();
@@ -132,8 +132,9 @@ export function ComposerScope({ text, nodes, refs, ambient, cards, picked }: {
   const editing = target && refs.includes(target.nodeId) ? target : undefined;
   const others = refs.filter(id => id !== editing?.nodeId);
   const summary = [
-    tied ? '左右位置重合，请明确目标' : pair.length ? pair.map((n, i) =>
-      imageUseHint(text, i ? '右' : '左') + (i ? '右图 ' : '左图 ') + name(n.id)).join(' · ') : '',
+    axis === 'mixed' ? '同时出现上下和左右，请明确目标' :
+      tied ? sides.join('') + '位置重合，请明确目标' : pair.length ? pair.map((n, i) =>
+      imageUseHint(text, sides[i]) + sides[i] + '图 ' + name(n.id)).join(' · ') : '',
     matches.some(id => ignored.includes(id)) && '保留角色名原文',
     editing && `精剪目标 ${name(editing.nodeId)} · ${editing.detail}`,
     others.length ? `引用 ${others.map(name).join('、')}` : '',

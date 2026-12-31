@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { previewGroupPlan, type GroupPlan } from '@/api/canvasElements';
 import { Button } from '@/components/ui';
 import { formatCostCny } from '@/components/chat/chatHelpers';
@@ -81,13 +81,14 @@ export function GroupRunDialog({ id, title, onCancel, onExecute }: Props) {
     }
   };
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const dialog = ref.current!;
     dialog.showModal();
     void load();
     return () => {
       pending.current?.abort();
       pending.current = null;
+      // Close while the modal is attached so native focus restoration can run.
       dialog.close();
     };
   }, [id]);

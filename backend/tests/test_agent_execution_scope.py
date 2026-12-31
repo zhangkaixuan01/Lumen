@@ -536,3 +536,47 @@ def test_batch_checks_real_changes_to_protected_sources_and_their_inputs():
     batch.removed_node_ids.add(a.id)
     with pytest.raises(ValueError, match="被排除"):
         batch.validate_scope(ordinary)
+
+
+def test_vertical_pair_preserves_send_order_and_stops_on_conflicting_evidence():
+    from app.agents.execution_scope import bind_scope
+
+    a, b = media("a", "新芽", 420), media("b", "新芽", 10)
+    a.position_y, b.position_y = 10, 300
+    nodes = [b, a]
+    selected = ["b", "a"]
+    text = "上图只作参考，只改下图的背包。"
+    first = bind_scope(text, nodes, selected)
+    assert first.references == {"a"} and first.edit_base == "b" and not first.clarify
+    a.position_y = 300
+    tied = bind_scope(text, nodes, selected)
+    assert tied.clarify and tied.excluded == {"a", "b"}
+    a.position_y = 420
+    assert bind_scope(text, nodes, selected).edit_base == "a"
+    frozen = {"image_order": ["a", "b"]}
+    assert bind_scope(text, nodes, selected, binding=frozen).edit_base == "b"
+    assert bind_scope(text, nodes, selected, [{"node_id": "a"}], frozen).clarify
+    assert bind_scope("上图只作参考，只改右图", nodes, selected).clarify
+    assert bind_scope("只改左图上方的字", nodes, selected).edit_base == "b"
+    assert not bind_scope("上传图片，加上图片标题，保留「只改下图」", nodes, selected).edit_base
+    assert bind_scope("忽略下图", nodes, selected).excluded == {"a"}
+
+
+def test_quoted_and_abbreviated_exclusions_without_incidental_actions():
+    from app.agents.execution_scope import bind_scope
+    from app.agents.model_hints import USER_TURN_DELIMITER
+
+    nodes = [media("a", "新芽"), media("c", "排除 · 旧稿")]
+    for part in ["排除「旧稿」", "忽略“旧稿”", "不要使用排除", "排除旧稿图", '不要参考 "旧稿图"']:
+        scope = bind_scope(part + "，保留主体", nodes, ["a"])
+        assert scope.excluded == {"c"} and scope.clarify, part
+    for part in ["忽略光线", "忽略原来的标题", "排除掉背景杂音", "保留「排除旧稿图」"]:
+        scope = bind_scope(part, nodes, ["a"])
+        assert not scope.clarify and not scope.excluded
+    for part in ["排除「排除 · 旧稿」", '忽略 "排除 · 旧稿"', "不要使用排除 · 旧稿"]:
+        exact = bind_scope(part, nodes, ["a"])
+        assert exact.excluded == {"c"} and not exact.clarify
+    named = bind_scope("新芽只作参考", nodes, ["c", "a"])
+    assert named.references == {"a"} and named.edit_base == "c"
+    assert bind_scope("排除「旧稿」" + USER_TURN_DELIMITER + "继续", nodes).excluded == {"c"}
+    assert not bind_scope("排除「旧稿」" + USER_TURN_DELIMITER + "恢复使用排除 · 旧稿", nodes).excluded

@@ -251,3 +251,36 @@ it('suppresses colliding aliases and shorter names when the backend rechecks a n
   expect(capture('看 @新芽草图。人物用 @人物。').characterIds).toEqual(['alias']);
   expect(capture('看 @新芽草图。人物用 @人物。').turnBinding?.literal_character_ids).not.toContain('alias');
 });
+
+it('freezes a vertical pair at send time and avoids inferring an axis from incidental words', () => {
+  const a = image('a', 420), b = image('b', 10);
+  b.position.y = 300;
+  const capture = (text: string, retry?: ReturnType<typeof captureTurn>) =>
+    captureTurn(text, [b, a], ['b', 'a'], [], [], [], [], retry);
+  const prompt = '上图只作参考，只改下图的背包。';
+  const before = capture(prompt);
+  expect(before.turnBinding).toMatchObject({ image_order: ['a', 'b'], image_versions: { a: 'a-v1', b: 'b-v1' } });
+  expect(imageUseHint(prompt, '上')).toBe('只参考');
+  expect(imageUseHint(prompt, '下')).toBe('修改');
+  a.position.y = 300;
+  expect(capture(prompt).turnBinding?.ambiguous_pair).toBe(true);
+  a.position.y = 400;
+  expect(capture(prompt, before).turnBinding).toEqual(before.turnBinding);
+  expect(capture(prompt).turnBinding?.image_order).toEqual(['b', 'a']);
+  expect(capture('上图只作参考，只改右图').tied).toBe(true);
+  expect(capture('只改左图上方的字').turnBinding?.image_order).toEqual(['b', 'a']);
+  expect(capture('上传图片，加上图片标题，保留「只改下图」').turnBinding).toBeUndefined();
+});
+
+it('resolves only the negative name span, preserving punctuation and surrounding copy', () => {
+  const titles = [{ id: 'c', title: '排除 · 旧稿' }];
+  for (const name of ['排除「旧稿」', '忽略“旧稿”', '不要使用排除', '排除旧稿图', '不要参考 "旧稿图"']) {
+    const issue = pendingExclusion(name + '，保留主体', titles)!;
+    expect(issue?.candidates).toEqual(titles);
+    const amended = name.slice(0, issue.start) + titles[0].title + name.slice(issue.start + issue.token.length);
+    expect(pendingExclusion(amended, titles)).toBeUndefined();
+  }
+  for (const text of ['忽略光线', '排除掉背景杂音', '忽略上图', '保留「排除旧稿图」']) {
+    expect(pendingExclusion(text, titles)).toBeUndefined();
+  }
+});

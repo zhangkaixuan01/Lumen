@@ -42,6 +42,7 @@ from app.services.canvas_clone import (
     remap_derived_links,
     remap_media_sources,
 )
+from app.services.canvas_projection import shared_config, shared_edge, shared_output, shared_settings, shared_viewport
 from app.services.timeline_spec import remap_timeline_node_ids, strip_timeline_snapshots
 from app.storage import StoredObject, get_storage_provider
 from app.storage.auth import (
@@ -129,6 +130,11 @@ async def get_shared_canvas_readonly(
             nd.output = strip_timeline_snapshots(nd.output)
             remap_media_sources(nd.output, visible)
         scrub_cross_user_private_bindings(nd, strip_personal_voice_clone_urls=True)
+        nd.config = shared_config(nd.config)
+        nd.output = shared_output(nd.output)
+    for edge in out.edges:
+        edge.edge_meta = shared_edge(edge.edge_meta)
+    out.viewport = shared_viewport(out.viewport)
     out.owner_id = canvas.user_id
     if canvas.user_id:
         owner = await db.get(User, canvas.user_id)
@@ -138,9 +144,7 @@ async def get_shared_canvas_readonly(
     out.pending_request_id = None
     out.threads = []
     # Strip private conversation summaries, memories, internal comments & user-bound asset/clone IDs
-    safe_settings = {
-        k: v for k, v in dict(out.settings or {}).items() if k not in ("thread_summaries", "memories", "comments")
-    }
+    safe_settings = shared_settings(out.settings)
     if isinstance(safe_settings.get("character_cards"), list):
         safe_settings["character_cards"] = scrub_cross_user_character_cards(
             safe_settings["character_cards"],
@@ -172,8 +176,7 @@ async def clone_canvas_to_personal(
     cloned_settings["shared_public"] = False
     cloned_settings.pop("thread_summaries", None)
     if src.user_id != current_user.id:
-        cloned_settings.pop("memories", None)
-        cloned_settings.pop("comments", None)
+        cloned_settings = shared_settings(cloned_settings)
 
     # Pre-allocate target canvas ID upfront so Pass 2 storage copies require ZERO open DB tx!
     new_canvas_id = generate_id("cvs")
@@ -292,6 +295,15 @@ async def clone_canvas_to_personal(
         if sk and sk not in candidate_media:
             candidate_media[sk] = (media_type, mime_hint, title)
 
+    def _register_derivatives(output: dict[str, Any], title: str) -> None:
+        for field, kind in _DERIVED_MEDIA.items():
+            if output.get(field):
+                _register_candidate(str(output[field]), media_type=kind, title=title or kind)
+        if isinstance(output.get("layers_manifest"), list):
+            for layer in output["layers_manifest"]:
+                if isinstance(layer, dict) and isinstance(layer.get("url"), str):
+                    _register_candidate(layer["url"], media_type="image", title=title or "图层")
+
     if src_cover_url:
         _register_candidate(src_cover_url, media_type="image", title=f"{src_title} 封面")
 
@@ -361,9 +373,7 @@ async def clone_canvas_to_personal(
                             _register_candidate(item_u, media_type=pl_mtype, title=sn.title or plkey)
 
         out_src = sn.output if isinstance(sn.output, dict) else {}
-        for field, kind in _DERIVED_MEDIA.items():
-            if out_src.get(field):
-                _register_candidate(str(out_src[field]), media_type=kind, title=sn.title or kind)
+        _register_derivatives(out_src, sn.title)
         raw_out_url = str(out_src.get("url") or "").strip()
         raw_out_key = str(out_src.get("object_key") or "").strip() or None
         raw_out_mime = str(out_src.get("mime_type") or "").strip() or None
@@ -397,9 +407,7 @@ async def clone_canvas_to_personal(
             for ver in out_src["versions"]:
                 if not isinstance(ver, dict):
                     continue
-                for field, kind in _DERIVED_MEDIA.items():
-                    if ver.get(field):
-                        _register_candidate(str(ver[field]), media_type=kind, title=sn.title or kind)
+                _register_derivatives(ver, sn.title)
                 v_url = str(ver.get("url") or "").strip()
                 v_key = str(ver.get("object_key") or "").strip() or None
                 v_mime = str(ver.get("mime_type") or raw_out_mime or "").strip() or None
@@ -566,6 +574,17 @@ async def clone_canvas_to_personal(
 
         def _remap_derivatives(output: dict[str, Any], *, version: bool = False) -> None:
             remap_derived_links(output, id_map, edge_map, include_sources=not version)
+            if isinstance(output.get("layers_manifest"), list):
+                layers = []
+                for layer in output["layers_manifest"]:
+                    if not isinstance(layer, dict):
+                        continue
+                    url = str(layer.get("url") or "").strip()
+                    if url and (media := _lookup_cloned(url)):
+                        layers.append({**layer, "url": media[0].public_url})
+                    elif not url or not (_should_strip_uncloned_internal_ref(url) or is_ark_asset_uri(url)):
+                        layers.append(dict(layer))
+                output["layers_manifest"] = layers
             for field in _DERIVED_MEDIA:
                 url = str(output.get(field) or "").strip()
                 if not url:
@@ -879,8 +898,8 @@ async def clone_canvas_to_personal(
                 position_y=sn.position_y,
                 width=sn.width,
                 height=sn.height,
-                config=cfg,
-                output=out_copy,
+                config=shared_config(cfg) if is_cross_user_clone else cfg,
+                output=shared_output(out_copy, clone=True) if is_cross_user_clone else out_copy,
                 summary=sn.summary,
                 version=sn.version,
             )
@@ -896,7 +915,7 @@ async def clone_canvas_to_personal(
                     target_node_id=id_map[se.target_node_id],
                     source_handle=se.source_handle,
                     target_handle=se.target_handle,
-                    edge_meta=dict(se.edge_meta or {}),
+                    edge_meta=shared_edge(se.edge_meta) if is_cross_user_clone else dict(se.edge_meta or {}),
                 )
                 new_edges.append(ne)
 
@@ -909,7 +928,7 @@ async def clone_canvas_to_personal(
             space_type="personal",
             folder_id=None,
             cover_url=new_cover_url,
-            viewport=src_viewport,
+            viewport=shared_viewport(src_viewport) if is_cross_user_clone else src_viewport,
             settings=cloned_settings,
         )
         db.add(new_canvas)

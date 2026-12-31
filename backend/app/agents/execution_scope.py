@@ -372,8 +372,8 @@ def _bind_titles(scope: ExecutionScope, titles: Mapping[str, str], direct: set[s
         ids = mentions[name]
         hits = list(re.finditer(re.escape(name), low))
         for match in hits:
-            left = low[: match.start()].rstrip("@[「“《 ")
-            right = low[match.end() :].lstrip("]」”》 ")
+            left = low[: match.start()].rstrip('@[「“『"《 ')
+            right = low[match.end() :].lstrip(']」”』"》 ')
             if re.search(
                 r"(?:不要|别|不用|勿|禁止|不再)(?:再)?(?:看|读|用|使用|选用|参考|带入|分析|检查)\s*$"
                 r"|(?:忽略|排除掉?|不使用|do not use|ignore)\s*$",
@@ -400,7 +400,7 @@ def _bind_titles(scope: ExecutionScope, titles: Mapping[str, str], direct: set[s
             and len(ids) > 1
             and len(direct.intersection(ids)) != 1
             and re.search(r"(?:那|这)(?:一)?(?:套|张|个|版|组)|上(?:次|一版)|昨天", low)
-            and not re.search(r"左边|右边|左图|右图|横屏|竖屏|两套|全部版本|两张都|所有同名", low)
+            and not re.search(r"左边|右边|左图|右图|上图|下图|横屏|竖屏|两套|全部版本|两张都|所有同名", low)
         ):
             scope.clarify = f"有 {len(ids)} 个同名候选。请列出各自规格和内容，询问要用哪一个，确认前不要写入或生成。"
         low = low.replace(name, "□" * len(name))
@@ -417,6 +417,7 @@ def _bind_turns(scope: ExecutionScope, titles: Mapping[str, str], selected: set[
                 scope.excluded.remove(nid)
         binding = scope if idx == len(turns) - 1 else ExecutionScope()
         _bind_titles(binding, titles, selected, part)
+        _unresolved_exclusions(binding, titles, part)
         scope.excluded.update(binding.excluded)
         scope.references.update(binding.references)
 
@@ -460,21 +461,31 @@ def filter_turn_cards(deps: Any, cards: list[dict[str, Any]]) -> list[dict[str, 
     return exclude_literal_characters(cards, (getattr(deps, "turn_binding", None) or {}).get("literal_character_ids"))
 
 
-def _unresolved_exclusions(scope: ExecutionScope, titles: Mapping[str, str]) -> None:
-    # Ambiguous negative references are not a license to inspect unselected images.
-    # A full title was already resolved above. Never guess a positive target.
-    pattern = (
-        r"(?:不要使用|不要参考|不使用|排除掉|忽略)"
-        r"([^，,。；、！?？]{1,32}(?:图|图片|素材|照片|卡片))(?=$|[，,。；、！?？])"
-    )
-    for match in re.finditer(pattern, scope.text):
-        name = match[1].strip()
-        if name in {"左图", "右图", "左边图", "右边图"} or any(
-            titles.get(i) and titles[i].strip().casefold() == name.lstrip("@").casefold() for i in scope.excluded
+_HORIZONTAL = r"(?:边|图|侧)"
+_VERTICAL = r"(?:图(?!片)|(?:方|边|侧)的?[那这]?张?图)"
+# Skip standalone quoted copy, but retain a quoted name immediately after a
+# prohibition. Keep these forms in sync with the composer in turnBinding.ts.
+_EXCLUSION = re.compile(
+    _QUOTED.pattern + r'|(?:不要使用|不要参考|不使用|排除掉?|忽略)\s*[@「“『"《\[]?\s*'
+    r'([^，,。；;、！!?？\n「“『"《\[」”』》\]]{1,48})[」”』"》\]]?\s*(?=$|[，,。；;、！!?？\n])'
+)
+
+
+def _unresolved_exclusions(scope: ExecutionScope, titles: Mapping[str, str], raw: str) -> None:
+    for match in _EXCLUSION.finditer(raw):
+        name = (match[1] or "").strip().casefold()
+        if (
+            not name
+            # An embedded verb can be part of a positive title like 参考[排除样本].
+            or re.search(r"(?:参考|使用|加入|恢复|用|@|不要|别|不)\s*\[?\s*$", raw[: match.start()])
+            or re.fullmatch(r"[左右上下](?:(?:边|方|侧)的?[那这]?张?)?图", name)
+            or any(titles.get(i) and titles[i].strip().casefold() == name for i in scope.excluded)
         ):
             continue
-        stem = re.sub(r"(?:图片|图|素材|照片|卡片)$", "", name).strip().casefold()
+        stem = re.sub(r"(?:图片|图|素材|照片|卡片)$", "", name).strip()
         possible = {i for i, title in titles.items() if title and stem and stem in title.casefold()}
+        if stem == name and (len(stem) < 2 or not possible):
+            continue
         scope.excluded.update(possible or titles)
         scope.clarify = "排除对象未能唯一对应画布卡片，请先确认名称或明确指定可用对象。"
 
@@ -494,7 +505,6 @@ def bind_scope(
     scope.focused = selected
     titles = {n.id: n.title for n in nodes}
     _bind_turns(scope, titles, selected, raw)
-    _unresolved_exclusions(scope, titles)
     scope.versions = {
         n.id: scope.identity(n)
         for n in nodes
@@ -518,8 +528,10 @@ def bind_scope(
             scope.restart_base = None
     _bind_numbered_series(scope, nodes)
     pair = [n for n in nodes if n.id in selected and n.node_type == "image"]
-    if binding.get("ambiguous_pair"):
-        scope.clarify = "发送时两张图片的横坐标重合，请重新指定。"
+    horizontal = re.search(r"[左右]" + _HORIZONTAL, scope.text)
+    vertical = re.search(r"(?<![加贴配带附填补传接拿标画写记])[上下]" + _VERTICAL, scope.text)
+    if binding.get("ambiguous_pair") or (len(pair) == 2 and horizontal and vertical):
+        scope.clarify = "发送时两张图片的位置重合或方向不明确，请重新指定。"
         scope.excluded.update(n.id for n in pair)
         return scope
     if order:
@@ -539,26 +551,29 @@ def bind_scope(
             return scope
     if len(pair) == 1 and pair[0].id not in scope.references | scope.excluded:
         scope.edit_base = pair[0].id
-    if len(pair) == 2 and not order and (pair[0].position_x or 0) == (pair[1].position_x or 0):
-        if re.search(r"(?:改|修改|只调整|只动|只把|把)[左右](?:图|边|侧)", scope.text):
-            scope.clarify = "两张图片的横坐标相同，请先明确要改的图片。"
-    elif len(pair) == 2:
-        left, right = pair if order else sorted(pair, key=lambda n: n.position_x or 0)
-        for side, nd in (("左", left), ("右", right)):
-            if re.search(
-                side + r"(?:边|图|侧)[^。；，,]{0,8}(?:只|仅)借(?:用)?(?:色温|色调|配色|光线|构图|氛围)", scope.text
-            ):
+    if len(pair) == 2 and (horizontal or vertical):
+        coord, sides, suffix = ("position_y", "上下", _VERTICAL) if vertical else ("position_x", "左右", _HORIZONTAL)
+        ids = {n.id for n in pair}
+        if not order:
+            pair.sort(key=lambda n: getattr(n, coord, None) or 0)
+            if (getattr(pair[0], coord, None) or 0) == (getattr(pair[1], coord, None) or 0):
+                scope.clarify = f"两张图片的{sides}位置重合，请先明确要改的图片。"
+                scope.excluded.update(ids)
+                return scope
+        for side, nd in zip(sides, pair, strict=True):
+            image = side + suffix
+            if re.search(image + r"[^。；，,]{0,8}(?:只|仅)借(?:用)?(?:色温|色调|配色|光线|构图|氛围)", scope.text):
                 scope.descriptive.add(nd.id)
                 scope.references.add(nd.id)
-            if re.search(side + r"(?:边|图|侧)[^。；，,]{0,15}(?:只|仅)(?:供|作|做|用于)?参考", scope.text):
+            if re.search(image + r"[^。；，,]{0,15}(?:只|仅)(?:供|作|做|用于)?参考", scope.text):
                 scope.references.add(nd.id)
-            if re.search(r"(?:去掉|忽略|不要使用|不要参考|不使用|排除掉)\s*" + side + r"(?:边|图|侧)", scope.text):
+            if re.search(r"(?:去掉|忽略|不要使用|不要参考|不使用|排除掉?)\s*" + image, scope.text):
                 scope.excluded.add(nd.id)
-            edit_side = r"(?<![不别要修])(?:改|修改|只改|只调整|只动|只把|把)" + side + r"(?:边|图|侧)"
+            edit_side = r"(?<![不别要修])(?:改|修改|只改|只调整|只动|只把|把)" + image
             if re.search(edit_side, scope.text):
                 scope.edit_base = nd.id
-                if re.search(r"只(?:改|调整|动|把)" + side + r"(?:边|图|侧)", scope.text):
-                    scope.references.update({left.id, right.id} - {nd.id})
+                if re.search(r"只(?:改|调整|动|把)" + image, scope.text):
+                    scope.references.update(ids - {nd.id})
                 if nd.id in scope.excluded | scope.references:
                     scope.clarify = "修改目标与只读参考或排除项冲突，请先确认具体对象。"
                 points = {
@@ -566,9 +581,11 @@ def bind_scope(
                     for a in annotations
                     if isinstance(a, dict)
                 }
-                if points.intersection({left.id, right.id} - {nd.id}):
-                    scope.clarify = "文字指定的左右图与标记位置不同，请先确认要改哪一张。"
-        remaining = {left.id, right.id} - scope.references - scope.excluded
+                if points.intersection(ids - {nd.id}):
+                    scope.clarify = f"文字指定的{sides}图与标记位置不同，请先确认要改哪一张。"
+    # A full title may already have narrowed the pair, even without a direction.
+    if len(pair) == 2:
+        remaining = {n.id for n in pair} - scope.references - scope.excluded
         if len(remaining) == 1:
             scope.edit_base = next(iter(remaining))
     return scope
@@ -585,7 +602,6 @@ def current_scope(deps: Any) -> ExecutionScope:
     scope.focused = set(getattr(deps, "selected_node_ids", ()) or getattr(deps, "focused_node_ids", ()) or ())
     titles = getattr(getattr(deps, "aliases", None), "id_to_title", {})
     _bind_turns(scope, titles, scope.focused, raw)
-    _unresolved_exclusions(scope, titles)
     if hasattr(deps, "execution_scope"):
         deps.execution_scope = (raw, scope)
     return scope

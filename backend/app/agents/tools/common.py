@@ -727,9 +727,9 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
         # and positions, then read full versions only for the actual targets.
         live = (
             await deps.db.execute(
-                select(CanvasNode.id, CanvasNode.title, CanvasNode.node_type, CanvasNode.position_x).where(
-                    CanvasNode.canvas_id == deps.canvas_id
-                )
+                select(
+                    CanvasNode.id, CanvasNode.title, CanvasNode.node_type, CanvasNode.position_x, CanvasNode.position_y
+                ).where(CanvasNode.canvas_id == deps.canvas_id)
             )
         ).all()
         binding = getattr(deps, "turn_binding", None) or {}

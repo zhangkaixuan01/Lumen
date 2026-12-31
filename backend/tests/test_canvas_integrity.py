@@ -304,7 +304,7 @@ async def test_clone_remaps_comments_derivatives_and_history(graph, tmp_path, mo
     c, base, factory, _, _ = graph
     cid = base.split("/")[-1]
     storage = LocalStorageProvider(
-        Settings(storage_local_root=str(tmp_path / "store"), storage_public_base_url="/static/storage")
+        Settings(storage_local_root=str(tmp_path / "assets"), storage_public_base_url="/static/storage")
     )
     monkeypatch.setattr(shares, "get_storage_provider", lambda: storage)
     source = await storage.put_bytes(b"mock mp4", object_key=f"canvas/{cid}/test.mp4", content_type="video/mp4")
@@ -572,3 +572,114 @@ async def test_public_team_media_prefetch_keeps_acl_and_batches_queries(graph):
         finally:
             event.remove(engine, "before_cursor_execute", record)
         assert len(statements) == 3
+
+
+async def test_public_and_cross_user_copy_publish_only_canvas_fields(graph, monkeypatch, tmp_path):
+    c, base, factory, _, _ = graph
+    monkeypatch.setattr(
+        shares, "get_storage_provider", lambda: LocalStorageProvider(Settings(storage_local_root=str(tmp_path)))
+    )
+    node = await _node(c, base)
+    async with factory() as db:
+        canvas = await db.get(Canvas, base.split("/")[-1])
+        canvas.settings = {
+            "shared_public": True,
+            "snap_to_grid": True,
+            "active_scope": "hidden",
+            "private_marker": "hidden",
+            "production_bible": {"color_palette": "暖色", "notes_local": "hidden"},
+        }
+        item = await db.get(CanvasNode, node["id"])
+        item.config = {"prompt": "夜航", "locked": True, "local_draft": "hidden"}
+        item.output = {
+            "text": "夜色",
+            "internal_note": "hidden",
+            "versions": [{"version": 1, "text": "夜色", "unpublished": "hidden"}],
+        }
+        await db.commit()
+    public = (await c.get(base + "/shared")).raise_for_status().json()
+    own = (await c.post(base + "/clone")).raise_for_status().json()
+    assert own["settings"]["private_marker"] == own["nodes"][0]["config"]["local_draft"] == "hidden"
+    await _canvas(c)
+    copy = (await c.post(base + "/clone")).raise_for_status().json()
+    persisted = (await c.get("canvases/" + copy["id"])).raise_for_status().json()
+    for view in (public, copy, persisted):
+        assert "hidden" not in str(view)
+        assert view["settings"]["snap_to_grid"] is True
+        assert view["settings"]["production_bible"]["color_palette"] == "暖色"
+        assert view["nodes"][0]["config"] == {"prompt": "夜航", "locked": True}
+        assert view["nodes"][0]["output"]["versions"][0]["text"] == "夜色"
+
+
+def test_projection_keeps_timeline_editable_without_forwarding_unknown_nested_fields():
+    from app.services.canvas_projection import (
+        shared_config,
+        shared_edge,
+        shared_output,
+        shared_settings,
+        shared_viewport,
+    )
+
+    private = {"unrecognized": "hidden"}
+    clip = {
+        "clip_id": "shot",
+        "node_id": "shot-1",
+        "out_sec": 3,
+        "transition_in": {"type": "none", **private},
+        **private,
+    }
+    cue = {"id": "c1", "text": "夜色", "anchor_clip_id": "shot", **private}
+    spec = {"revision": 3, "video_clips": [clip], "subtitle": {"cues": [cue], **private}, **private}
+    config = shared_config(
+        {
+            "params": {"duration": 3, "reference_images": ["a", private], **private},
+            "timeline_spec": spec,
+            "is_playlist": True,
+            "playlist_clips": [{"source_node_id": "shot-1", **private}],
+        }
+    )
+    assert config["is_playlist"] and config["playlist_clips"] == [{"source_node_id": "shot-1"}]
+    assert config["params"] == {"duration": 3, "reference_images": ["a"]}
+    assert config["timeline_spec"]["video_clips"][0]["transition_in"] == {"type": "none"}
+    assert config["timeline_spec"]["subtitle"]["cues"][0]["anchor_clip_id"] == "shot"
+    entry = {"version": 1, "object_key": "file", "timeline_spec": spec, **private}
+    output = {"versions": [entry], "active_version": 1, "reasoning": "hidden", "object_key": "main"}
+    assert shared_output(output) == {"versions": [{"version": 1}], "active_version": 1}
+    clone = shared_output(output, clone=True)
+    assert clone["versions"][0]["timeline_spec"] == config["timeline_spec"]
+    assert clone["versions"][0]["object_key"] == "file"
+    cards = shared_settings({"character_cards": [{"name": "阿宁", **private}, "hidden"]})
+    assert cards["character_cards"] == [{"name": "阿宁"}]
+    assert shared_edge({"slot": "reference", **private}) == {"slot": "reference"}
+    assert shared_viewport({"zoom": 1, **private}) == {"zoom": 1}
+    assert "hidden" not in str((clone, config)) and "hidden" in str(spec)
+    timing = {"text": "夜色", "start_time": 10, "end_time": 100}
+    assert shared_output({"subtitle": {"sentences": [{**timing, **private}]}}) == {"subtitle": {"sentences": [timing]}}
+
+
+async def test_cloned_layer_manifest_remaps_images_and_keeps_ocr_without_private_metadata(graph, tmp_path, monkeypatch):
+    c, base, factory, _, _ = graph
+    cid = base.split("/")[-1]
+    storage = LocalStorageProvider(
+        Settings(storage_local_root=str(tmp_path / "assets"), storage_public_base_url="/static/storage")
+    )
+    monkeypatch.setattr(shares, "get_storage_provider", lambda: storage)
+    layer = await storage.put_bytes(b"layer", object_key=f"canvas/{cid}/label.png", content_type="image/png")
+    item = await _node(c, base, node_type="image")
+    async with factory() as db:
+        canvas = await db.get(Canvas, cid)
+        canvas.settings = {"shared_public": True}
+        node = await db.get(CanvasNode, item["id"])
+        text = {"lines": [{"runs": [{"text": "夜色", "private": "hidden"}]}]}
+        manifest = [{"name": "文字", "url": layer.public_url, "text_recognition": text}]
+        node.output = {"layers_manifest": manifest, "versions": [{"version": 1, "layers_manifest": manifest}]}
+        await db.commit()
+    await _canvas(c)
+    payload = (await c.post(base + "/clone")).raise_for_status().json()
+    out = payload["nodes"][0]["output"]
+    assert "hidden" not in str(out)
+    assert out["layers_manifest"] == out["versions"][0]["layers_manifest"]
+    cloned = out["layers_manifest"][0]
+    assert cloned["text_recognition"]["lines"][0]["runs"] == [{"text": "夜色"}]
+    assert cloned["url"] != layer.public_url
+    assert await storage.get_bytes(cloned["url"].split("/static/storage/", 1)[1]) == b"layer"
