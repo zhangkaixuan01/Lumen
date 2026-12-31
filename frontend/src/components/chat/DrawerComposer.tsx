@@ -1,3 +1,4 @@
+import { nodeLabel } from '@/lib/nodeIdentity';
 import { useAgentOptions } from '@/hooks/useAgentOptions';
 import { TargetThumbnail, targetPreview } from './TargetThumbnail';
 import { ComposerScope } from '@/components/chat/ComposerScope';
@@ -877,9 +878,19 @@ export const DrawerComposer = memo(function DrawerComposer({
   }, [ambientSelectedIds, excludeSelectedNodeId]);
 
   const ambientNode = ambientSelectedIds.length === 1 ? nodesById.get(ambientSelectedIds[0]) : undefined;
-  const ambientVersion = ambientNode?.type === 'mediaNode' ? ambientNode.data.output?.active_version : undefined;
-  const firstAmbientTitle = [ambientNode?.data.title || copy('画布节点', '畫布節點', 'Canvas node'),
-    ambientVersion && 'v' + ambientVersion].filter(Boolean).join(' ');
+  const firstAmbientTitle = ambientNode ? nodeLabel(nodesById, ambientNode, copy) : '';
+  const uploadCount = attachedFiles.filter(f => f.status === 'uploading').length;
+  const readyCount = attachedFiles.filter(f => f.status === 'done').length;
+  const errorCount = attachedFiles.length - uploadCount - readyCount;
+  const delivery = [
+    uploadCount && copy(`上传中 ${uploadCount}`, `上傳中 ${uploadCount}`, `Uploading ${uploadCount}`),
+    readyCount && copy(`${readyCount} 个已上传，待发送`, `${readyCount} 個已上傳，待傳送`, `${readyCount} uploaded, not sent`),
+    errorCount && copy(`${errorCount} 个上传失败`, `${errorCount} 個上傳失敗`, `${errorCount} failed`),
+  ].filter(Boolean).join(' · ');
+  const policy = [
+    (isCollapsedToSettingsPill || isCompactGenMode) && currentGenMode !== 'smart' && activeGenModeOpt.shortLabel,
+    agentWebSearch && !showWebSearchLabel && copy('联网已开启','聯網已開啟','Web on'),
+  ].filter(Boolean).join(' · ');
 
   const ambientSummaryLabel = useMemo(() => {
     const total = ambientSelectedIds.length;
@@ -1428,6 +1439,7 @@ export const DrawerComposer = memo(function DrawerComposer({
             </div>
           )}
 
+          {delivery && <p role="status" className="pr-7 text-caption text-fg-muted">{delivery}</p>}
           <ComposerAttachmentStrip
             effectiveRefIds={effectiveComposerRefIds}
             selectedCanvasIds={selectedCanvasIds}
@@ -1449,6 +1461,9 @@ export const DrawerComposer = memo(function DrawerComposer({
 
           {isWaitingApproval && (
             <p id={warningId} className="text-caption font-medium text-warn">{replaceWarning}</p>
+          )}
+          {policy && (
+            <p className={`text-caption font-medium ${currentGenMode === 'auto' ? 'text-warn' : 'text-accent'}`}>{policy}</p>
           )}
           <span id={draftHint} className="sr-only">
             {copy('文字在本标签页保留 12 小时，退出清除。刷新后需重新添加附件。',
@@ -1807,7 +1822,7 @@ export const DrawerComposer = memo(function DrawerComposer({
                       className="flex w-full items-center gap-2.5 rounded-[8px] px-2.5 py-2 text-left font-medium transition-colors hover:bg-control cursor-pointer"
                     >
                       <Upload className="h-4 w-4 shrink-0 text-fg-muted" strokeWidth={1.75} />
-                      <span>上传本地图片/音视频</span>
+                      <span>{copy('选择文件并上传', '選擇檔案並上傳', 'Choose files to upload')}</span>
                     </button>
                     <div className="my-1 border-t border-line" />
                     <button
@@ -1958,6 +1973,7 @@ export const DrawerComposer = memo(function DrawerComposer({
                 <button
                   ref={compactSettingsBtnRef}
                   type="button"
+                  aria-label={copy('选项', '選項', 'Options')}
                   aria-expanded={compactSettingsOpen}
                   onClick={() => {
                     setCompactSettingsOpen((v) => !v);

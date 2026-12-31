@@ -102,6 +102,7 @@ import {
 } from '@/lib/connectionValidator';
 import { useReviewDispatch } from '@/components/common/useReviewDispatch';
 import { immovable } from '@/lib/canvasLayout';
+import { useInitialCanvasViewport } from './useInitialCanvasViewport';
 import { getCanvasEpoch } from '@/store/canvasSession';
 import { layoutGraphWithElk } from '@/lib/elkLayout';
 import { localeText } from '@/lib/localeText';
@@ -585,10 +586,6 @@ interface FlowStageProps {
 }
 
 const DEFAULT_CANVAS_ZOOM = 0.82;
-const DEFAULT_FIT_VIEW_OPTIONS = {
-  padding: 0.28,
-  maxZoom: DEFAULT_CANVAS_ZOOM,
-};
 const IDLE_TRANSFORM: [number, number, number] = [0, 0, 1];
 
 function isLightCursorFill(hexColor?: string | null): boolean {
@@ -1181,8 +1178,11 @@ const FlowStage = memo(function FlowStage({
         }
       }}
       onKeyDownCapture={(e) => {
-        if ((e.target as HTMLElement | null)?.closest('.react-flow')) {
-          markCanvasInteraction();
+        const target = e.target as HTMLElement;
+        if (target.closest('.react-flow')) {
+          const selecting = e.key === 'Tab' ||
+            ((e.key === 'Enter' || e.key === ' ') && target.matches('.react-flow__node'));
+          markCanvasInteraction(selecting ? 'selection' : undefined);
         }
       }}
       onFocusCapture={(e) => {
@@ -1265,8 +1265,6 @@ const FlowStage = memo(function FlowStage({
         colorMode={resolvedTheme}
         onlyRenderVisibleElements={nodes.length > VIRTUALIZE_ABOVE}
         defaultViewport={{ x: 0, y: 0, zoom: DEFAULT_CANVAS_ZOOM }}
-        fitView
-        fitViewOptions={DEFAULT_FIT_VIEW_OPTIONS}
         minZoom={0.15}
         maxZoom={2.2}
         proOptions={{ hideAttribution: true }}
@@ -1369,7 +1367,7 @@ function CanvasInner() {
 
   useCanvasStream(activeCanvasId);
 
-  const { fitView, screenToFlowPosition, setCenter, getViewport, setViewport } = useReactFlow();
+  const { fitView, screenToFlowPosition, setCenter, getViewport } = useReactFlow();
 
   // Blank-canvas Right-Click Quick Menu
   const [paneMenu, setPaneMenu] = useState<{
@@ -1637,7 +1635,7 @@ function CanvasInner() {
     [setCenter],
   );
 
-  // Ensure every newly entered / switched canvas starts at a comfortable, non-exaggerated zoom
+  useInitialCanvasViewport(activeCanvasId, DEFAULT_CANVAS_ZOOM);
   useEffect(() => {
     pendingDragArmCleanupRef.current?.();
     pendingDragArmCleanupRef.current = null;
@@ -1650,17 +1648,7 @@ function CanvasInner() {
     setEditingCommentId(null);
     setEditingCommentText('');
     setReplyText('');
-
-    const raf = window.requestAnimationFrame(() => {
-      const curNodes = useCanvasStore.getState().nodes;
-      if (curNodes.length > 0) {
-        void fitView({ padding: 0.28, maxZoom: DEFAULT_CANVAS_ZOOM, duration: 0 });
-      } else {
-        void setViewport({ x: 0, y: 0, zoom: DEFAULT_CANVAS_ZOOM }, { duration: 0 });
-      }
-    });
-    return () => window.cancelAnimationFrame(raf);
-  }, [activeCanvasId, fitView, setViewport]);
+  }, [activeCanvasId]);
 
   // Collect viewport dimensions and actively dragged / edited node IDs for backend soft-locks & placement
   const audioStudioNodeId = useRuntimeStore((s) => s.audioStudioNodeId);

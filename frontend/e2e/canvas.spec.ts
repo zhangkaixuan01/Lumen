@@ -112,7 +112,11 @@ test('two independent editors see rename, undo and full version recovery', async
     );
     await editor.press('Enter');
     expect((await committed).ok()).toBeTruthy();
+    // The live stream can deliver the new title before the reconnect snapshot.
+    // Finish that read before testing the separate reconciliation after a rejected undo.
+    const reconnected = b.waitForResponse((r) => r.url().includes(base + '/bootstrap') && r.ok());
     await contexts[1].setOffline(false);
+    expect(await (await reconnected).finished()).toBeNull();
     await expect(b.locator(selector)).toContainText('重连后标题');
 
     // Both editors start with the same title. A must not overwrite B on blur.
@@ -126,6 +130,7 @@ test('two independent editors see rename, undo and full version recovery', async
     );
     await otherEditor.press('Enter');
     expect((await saved).ok()).toBeTruthy();
+    await expect(b.locator(selector)).toContainText('协作端已提交');
     await editor.press('Enter');
     await expect(card).toContainText('协作端已提交');
 
@@ -143,6 +148,7 @@ test('two independent editors see rename, undo and full version recovery', async
     });
     await b.keyboard.press('Control+z');
     await expect.poll(() => writes).toBe(1);
+    await expect(b.locator(selector)).toContainText('重连后标题');
     await b.keyboard.press('Control+Shift+z');
     const synced = b.waitForResponse((r) => r.url().includes(base + '/bootstrap') && r.ok());
     release();

@@ -36,11 +36,10 @@
 }
 
 .react-flow__node.selected .lumen-node-card {
-  border-color: var(--lm-accent);
-  box-shadow:
-    0 0 0 2px var(--lm-bg-canvas),
-    0 0 0 4px var(--lm-accent),
-    var(--lm-shadow-sm);
+  border-color: transparent;
+  outline: 2px solid var(--lm-accent);
+  outline-offset: -1px;
+  box-shadow: var(--lm-shadow-sm);
 }
 
 /* Marquee Drag Box & Multi-Node Bounding Frame (14px/18px padding synced with MultiSelectToolbar) */
@@ -68,7 +67,7 @@
 /* When 2+ nodes are enclosed in a multi-selection box, keep inner cards clean */
 .lumen-multi-selected .react-flow__node.selected .lumen-node-card {
   border-color: var(--lm-line-strong);
-  box-shadow: var(--lm-shadow-sm);
+  outline: none;
 }
 
 .lumen-multi-selected .lumen-node-hover-ui {

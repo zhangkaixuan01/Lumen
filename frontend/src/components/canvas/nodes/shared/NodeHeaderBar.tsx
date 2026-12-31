@@ -66,6 +66,7 @@ export interface NodeHeaderBarProps {
   isBusy: boolean;
   gracefulLanding?: boolean;
   progress: number;
+  busyLabel: string;
   status: NodeStatus;
   versions: NodeVersionItem[];
   versionsCount?: number;
@@ -93,6 +94,7 @@ export function NodeHeaderBar({
   isBusy,
   gracefulLanding,
   progress,
+  busyLabel,
   status,
   versions,
   versionsCount,
@@ -491,7 +493,7 @@ export function NodeHeaderBar({
               </span>
             ) : (
               <span className="inline-flex items-center gap-1 text-[12px] font-medium tabular-nums text-accent">
-                · {status === 'queued' ? '排队中' : '生成中'} {progress > 0 && `${progress}%`}
+                · {busyLabel} {progress > 0 && `${progress}%`}
               </span>
             ))}
           {status === 'failed' && !isBusy && (

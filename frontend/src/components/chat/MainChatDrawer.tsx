@@ -1,3 +1,4 @@
+import { useRunRevert } from '@/components/chat/useRunRevert';
 import { scrollBehavior } from '@/lib/motion';
 import { submitApproval } from '@/store/approvalReceipt';
 import { captureTurn } from './turnBinding';
@@ -31,7 +32,6 @@ import {
   downloadBatchZipApi,
   fetchCanvasRuntimeSnapshot,
   fetchThreadMessagesApi,
-  revertReceptionRunApi,
   stopReceptionRunApi,
   triggerCanvasReceptionRun as triggerReceptionRun
 } from '@/api';
@@ -46,7 +46,7 @@ import {
   type SendPromptOptions,
 } from '@/components/chat/ChatMessageCard';
 import { ChatTimelineMinimap } from '@/components/chat/ChatTimelineMinimap';
-import { formatTokens, revertLabel } from '@/components/chat/chatHelpers';
+import { formatTokens } from '@/components/chat/chatHelpers';
 import {
   type AttachedComposerFile, type UploadedAssetPayload
 } from '@/components/chat/ComposerAttachmentStrip';
@@ -251,7 +251,6 @@ export function MainChatDrawer({
   const startThreadStreaming = useRuntimeStore((s) => s.startThreadStreaming);
   const clearThreadStreaming = useRuntimeStore((s) => s.clearThreadStreaming);
   const clearThreadSuggestions = useRuntimeStore((s) => s.clearThreadSuggestions);
-  const markRunMessagesReverted = useRuntimeStore((s) => s.markRunMessagesReverted);
   const resolvePendingConfirmation = useRuntimeStore((s) => s.resolvePendingConfirmation);
   const removeQueuedSteer = useRuntimeStore((s) => s.removeQueuedSteer);
   const setThreadContextUsage = useRuntimeStore((s) => s.setThreadContextUsage);
@@ -283,7 +282,6 @@ export function MainChatDrawer({
   const [reactionPickerMsgId, setReactionPickerMsgId] = useState<string | null>(null);
   const [reactionsByMsg, setReactionsByMsg] = useState<Record<string, string[]>>({});
   const [moreMenuMsgId, setMoreMenuMsgId] = useState<string | null>(null);
-  const [revertingRunId, setRevertingRunId] = useState<string | null>(null);
   const [approvingRunId, setApprovingRunId] = useState<string | null>(null);
   const [rejectingRunId, setRejectingRunId] = useState<string | null>(null);
   const confirmingRequestId = Object.keys(confirmingRequestIds)[0] ?? null;
@@ -1469,53 +1467,7 @@ export function MainChatDrawer({
     [openSettingsModal, showToast],
   );
 
-  const handleRevertRun = async (runId: string) => {
-    if (!useCanvasStore.getState().canEditActiveCanvas) {
-      showToast('当前画布为只读浏览模式', 'warning');
-      return;
-    }
-    const originCanvasId = useCanvasStore.getState().activeCanvasId || activeCanvasId;
-    if (!originCanvasId || !runId || revertingRunId) return;
-    if (isRunBusy) {
-      showToast('任务正在运行中，请先停止后再撤销', 'warning');
-      return;
-    }
-    setRevertingRunId(runId);
-    try {
-      const res = await revertReceptionRunApi(originCanvasId, runId);
-      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
-      const skippedList = res.skipped ?? [];
-      const skippedSummary =
-        skippedList.length > 0
-          ? skippedList.map((s) => `${s.title || s.node_id}: ${s.reason}`).join('、')
-          : '';
-      if (res.finished || (res.finished == null && res.reverted > 0)) markRunMessagesReverted(runId, res.revert_summary);
-      if (res.reverted === 0 && res.finished && !skippedList.length) {
-        showToast(revertLabel(res.revert_summary), res.revert_summary?.skipped ? 'warning' : 'info');
-        return;
-      }
-      if (res.reverted === 0) {
-        showToast(
-          skippedSummary
-            ? `未能撤销任何变更（跳过 ${skippedList.length} 项：${skippedSummary}）`
-            : '没有可撤销的操作',
-          'warning',
-        );
-        return;
-      }
-      showToast(
-        skippedSummary
-          ? `已撤销 ${res.reverted} 项操作；跳过 ${skippedList.length} 项（${skippedSummary}）`
-          : `已撤销 ${res.reverted} 项操作`,
-        skippedList.length > 0 ? 'warning' : 'success',
-      );
-    } catch (err) {
-      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
-      showToast(err instanceof Error ? err.message : '撤销失败', 'warning');
-    } finally {
-      setRevertingRunId(null);
-    }
-  };
+  const { revertingRunId, revert: handleRevertRun } = useRunRevert(isRunBusy);
 
   const handleApproveRun = async (
     runId: string,

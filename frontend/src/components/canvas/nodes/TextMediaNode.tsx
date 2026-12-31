@@ -66,7 +66,8 @@ import {
   useNodeSpeechDictation,
   useUpstreamNodeRefs,
 } from '@/components/canvas/nodes/shared/nodeConstants';
-import { useToolbarViewportLayout } from '@/components/canvas/nodes/shared/useClampedToolbarOffset';
+import { useComposerLayout } from './shared/useComposerLayout';
+import { MediaComposerToolbar } from './shared/MediaComposerToolbar';
 import { useNodeMention } from '@/components/canvas/nodes/shared/useNodeMention';
 import { AtMentionMenu } from '@/components/common/AtMentionMenu';
 import {
@@ -179,7 +180,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
   const hasTextMedia = Boolean(data.output?.text?.trim() || data.prompt?.trim());
   const refPick = useNodeRefPickState(id, 'text', hasTextMedia);
   const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
-  const { runtime, status, progress, isWaitingApproval, isBusy, lockedByAgent } =
+  const { runtime, status, progress, busyLabel, isWaitingApproval, isBusy, lockedByAgent } =
     useNodeApprovalState(id, Boolean(data.output?.text));
   const toolbarPresence = usePresence(
     isSingleSelected && !leftBranchOpen && !rightBranchOpen && !refPick.active,
@@ -281,15 +282,8 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
   const [savedFlag, setSavedFlag] = useState(false);
 
   const nodeRootRef = useRef<HTMLDivElement | null>(null);
-  const bottomToolbarRef = useRef<HTMLDivElement | null>(null);
-  const toolbarLayout = useToolbarViewportLayout(
-    bottomComposerPresence.mounted && !dragging,
-    bottomToolbarRef,
-  );
-  const menuPopDirectionCls =
-    toolbarLayout.nearTopViewport && !toolbarLayout.nearBottomViewport
-      ? 'lumen-anim-popover-tl top-full mt-1.5'
-      : 'lumen-anim-popover-up-left bottom-full mb-1.5';
+  const toolbarLayout = useComposerLayout(bottomComposerPresence.mounted && !dragging);
+  const { menuPopDirectionCls } = toolbarLayout;
   const ctxMenuRef = useRef<HTMLDivElement | null>(null);
   const promptInputRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -587,7 +581,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
     }
     setNodeRuntime(id, {
       status: 'generating',
-      progress: 15,
+      progress: 0,
       message: t.canvas.directGenerating,
     });
     try {
@@ -1122,6 +1116,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
         isWaitingApproval={isWaitingApproval}
         isBusy={isBusy}
         gracefulLanding={runtime?.gracefulLanding}
+        busyLabel={busyLabel}
         progress={progress}
         status={status}
         versions={versions}
@@ -1158,7 +1153,6 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
       <div className="relative">
         <NodeSideBranchButtons
           nodeId={id}
-          selected={selected}
           isSingleSelected={isSingleSelected}
           leftBranchOpen={leftBranchOpen}
           setLeftBranchOpen={setLeftBranchOpen}
@@ -1217,9 +1211,9 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
             refPick.isIneligible ? 'opacity-30 grayscale-[35%]' : ''
           }`}
         >
-          {isBusy && (
+          {isBusy && progress > 0 && (
             <div
-              style={{ width: `${Math.max(8, progress)}%` }}
+              style={{ width: `${progress}%` }}
               className="lumen-brand-bar pointer-events-none absolute top-0 left-0 z-30 h-[2px] transition-[width] duration-300"
             />
           )}
@@ -1272,7 +1266,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
                   <div className="mt-auto flex items-center justify-between gap-2 border-t border-line pt-1.5 text-[11px] tabular-nums text-fg-muted">
                     <span className="truncate">{runtime?.message || '正在生成内容'}</span>
                     <span className="shrink-0 font-medium text-accent">
-                      生成中 {progress > 0 && `${progress}%`}
+                      {busyLabel} {progress > 0 && `${progress}%`}
                     </span>
                   </div>
                 ))}
@@ -1295,7 +1289,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
                   <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums text-fg-muted">
                     <span className="truncate">{runtime?.message || '正在生成内容'}</span>
                     <span className="shrink-0 font-medium text-accent">
-                      生成中 {progress > 0 && `${progress}%`}
+                      {busyLabel} {progress > 0 && `${progress}%`}
                     </span>
                   </div>
                 ))}
@@ -1348,37 +1342,9 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
 
       {/* Bottom Parameter Console (conditionally mounted with explicit isVisible) */}
       {bottomComposerPresence.mounted && !dragging && (
-        <NodeToolbar
-          isVisible
-          position={Position.Bottom}
-          align="center"
-          offset={14}
-          style={{ zIndex: 1020 }}
-          className="lumen-node-hover-ui nodrag nopan nowheel"
-        >
-        <div
-          ref={bottomToolbarRef}
-          style={
-            toolbarLayout.offsetX !== 0 ||
-            toolbarLayout.offsetY !== 0 ||
-            toolbarLayout.isCompactZoom
-              ? {
-                  transform: `translate3d(${toolbarLayout.offsetX}px, ${toolbarLayout.offsetY}px, 0)${
-                    toolbarLayout.isCompactZoom ? ' scale(0.88)' : ''
-                  }`,
-                  transformOrigin: 'top center',
-                }
-              : undefined
-          }
-          onPointerDown={(e) => e.stopPropagation()}
-          onClick={(e) => e.stopPropagation()}
-          className={`flex w-[min(520px,calc(var(--lumen-stage-w,100vw)-88px))] flex-col justify-between rounded-[12px] border border-line-strong bg-elevated ${
-            toolbarLayout.isCompactZoom ? 'p-2.5' : 'p-3'
-          } shadow-lm-lg transition-[opacity,translate] ${
-            bottomComposerPresence.active
-              ? 'translate-y-0 opacity-100 duration-180'
-              : 'pointer-events-none -translate-y-1.5 opacity-0 duration-120'
-          }`}
+        <MediaComposerToolbar
+          toolbarLayout={toolbarLayout}
+          active={bottomComposerPresence.active}
         >
           <div>
             <NodeUpstreamRefStrip
@@ -1656,8 +1622,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
               }}
             />
           </div>
-        </div>
-      </NodeToolbar>
+        </MediaComposerToolbar>
       )}
 
       {ctxMenuPortal}

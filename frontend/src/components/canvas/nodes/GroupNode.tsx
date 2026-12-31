@@ -410,7 +410,7 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
           runnableNodes.push({ nd: fresh, parents });
           runtimeBatch[fresh.id] = {
             status: 'queued',
-            progress: 10,
+            progress: 0,
             lockedByAgent: true,
             message: waves.length > 1 ? `第 ${wi + 1}/${waves.length} 层并行生成中...` : '生成中...',
           };

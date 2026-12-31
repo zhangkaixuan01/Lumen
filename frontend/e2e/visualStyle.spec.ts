@@ -32,6 +32,7 @@ test('localized home keeps the three creation actions without the explanatory su
     await page.evaluate(value => localStorage.setItem('lumen_locale', value), locale);
     await page.reload();
     await expect(page.getByRole('heading', { name: heading, exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: /^(打开空白画布|開啟空白畫布|Open blank canvas)$/ })).toHaveCount(0);
     await expect(page.getByText(/和原生 AI Agent|Create images, audio and video with a native AI agent/)).toHaveCount(0);
     const options = page.locator('.lm-home-options');
     const starters = page.locator('.lm-home-starters');
@@ -55,6 +56,18 @@ test('localized home keeps the three creation actions without the explanatory su
     await expect(starters.getByRole('button', { name: names[1], exact: true })).toHaveAttribute('aria-pressed', 'true');
     await expect(page.locator('.lm-home-editor textarea')).not.toHaveValue('');
   }
+});
+
+test('signed-in home keeps blank canvas creation beside recent canvases', async ({ page, request }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await seed(page, request);
+  await page.reload();
+  const recent = page.locator('section').filter({ has: page.getByRole('heading', { name: '最近画布' }) });
+  const create = recent.getByRole('button', { name: '新建空白画布', exact: true });
+  await expect(create).toBeVisible();
+  await expect(page.getByRole('button', { name: '打开空白画布', exact: true })).toHaveCount(0);
+  await create.click();
+  await expect(page.locator('.react-flow')).toBeVisible();
 });
 
 test('home respects motion changes and only fills an available example', async ({ page }) => {

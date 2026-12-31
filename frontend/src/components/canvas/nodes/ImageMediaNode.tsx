@@ -58,7 +58,7 @@ import {
   useNodeSpeechDictation,
   useUpstreamNodeRefs,
 } from '@/components/canvas/nodes/shared/nodeConstants';
-import { useToolbarViewportLayout } from '@/components/canvas/nodes/shared/useClampedToolbarOffset';
+import { useComposerLayout } from './shared/useComposerLayout';
 import { useNodeMention } from '@/components/canvas/nodes/shared/useNodeMention';
 import { AtMentionMenu } from '@/components/common/AtMentionMenu';
 import {
@@ -128,7 +128,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   );
 
   const {
-    runtime, status, progress, isWaitingApproval, isBusy, lockedByAgent,
+    runtime, status, progress, busyLabel, isWaitingApproval, isBusy, lockedByAgent,
     canEditActiveCanvas, canMutateNode, isHighlighted, isFlashing,
     ctxMenuPos, setCtxMenuPos, savedFlag, handleSaveAsset,
   } = useMediaNodeActions(id, hasImageMedia, data.locked);
@@ -340,15 +340,8 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     !isUploadedImage &&
     !refPick.active;
   const bottomComposerPresence = usePresence(canEditImageDictation, 160);
-  const bottomToolbarRef = useRef<HTMLDivElement | null>(null);
-  const toolbarLayout = useToolbarViewportLayout(
-    bottomComposerPresence.mounted && !dragging,
-    bottomToolbarRef,
-  );
-  const menuPopDirectionCls =
-    toolbarLayout.nearTopViewport && !toolbarLayout.nearBottomViewport
-      ? 'lumen-anim-popover-tl top-full mt-1.5'
-      : 'lumen-anim-popover-up-left bottom-full mb-1.5';
+  const toolbarLayout = useComposerLayout(bottomComposerPresence.mounted && !dragging);
+  const { menuPopDirectionCls } = toolbarLayout;
 
   const plannedPromptText = localPrompt.trim();
   const rawImageDataRec = data as unknown as Record<string, unknown>;
@@ -679,7 +672,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     if (label === '智能抠图去背景') {
       delete nextParams.background;
     }
-    setNodeRuntime(newId, { status: 'generating', progress: 20, message: `${label}中...` });
+    setNodeRuntime(newId, { status: 'generating', progress: 0, message: `${label}中...` });
     const target = captureMediaTarget(newId, id);
     void target
       .submit({
@@ -732,7 +725,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     }
     setNodeRuntime(id, {
       status: 'generating',
-      progress: 15,
+      progress: 0,
       message: t.canvas.directGenerating,
     });
     try {
@@ -1151,6 +1144,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         isWaitingApproval={isWaitingApproval}
         isBusy={isBusy}
         gracefulLanding={runtime?.gracefulLanding}
+        busyLabel={busyLabel}
         progress={progress}
         status={status}
         versions={versions}
@@ -1195,7 +1189,6 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       <div className="relative">
         <NodeSideBranchButtons
           nodeId={id}
-          selected={selected}
           isSingleSelected={isSingleSelected}
           leftBranchOpen={leftBranchOpen}
           setLeftBranchOpen={setLeftBranchOpen}
@@ -1262,9 +1255,9 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
             refPick.isIneligible ? 'opacity-30 grayscale-[35%]' : ''
           }`}
         >
-          {isBusy && (
+          {isBusy && progress > 0 && (
             <div
-              style={{ width: `${Math.max(8, progress)}%` }}
+              style={{ width: `${progress}%` }}
               className="lumen-brand-bar pointer-events-none absolute top-0 left-0 z-20 h-[2px] transition-[width] duration-300"
             />
           )}
@@ -1407,7 +1400,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
               <span className="truncate">
                 {(status === 'generating' || status === 'queued') && runtime?.gracefulLanding
                   ? '收尾落盘中（已停后续）'
-                  : `生成中${progress > 0 ? ' ' + progress + '%' : ''}`}
+                  : `${busyLabel}${progress > 0 ? ' ' + progress + '%' : ''}`}
               </span>
             </div>
           )}
@@ -1425,7 +1418,6 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       {/* Bottom Parameter Console (conditionally mounted with explicit isVisible) */}
       {bottomComposerPresence.mounted && !dragging && (
         <MediaComposerToolbar
-          bottomToolbarRef={bottomToolbarRef}
           toolbarLayout={toolbarLayout}
           active={bottomComposerPresence.active}
         >

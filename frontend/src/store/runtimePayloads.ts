@@ -53,6 +53,12 @@ export function parseRevertSummary(raw: unknown): import('@/types/canvas').Rever
   };
 }
 
+function parseNodeVersions(raw: unknown) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+  const entries = Object.entries(raw).filter(([id, n]) => id && Number.isSafeInteger(n) && n > 0);
+  return entries.length ? Object.fromEntries(entries) : undefined;
+}
+
 export function parseChangesetSummary(raw: unknown): AgentChangesetSummary | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const r = raw as Record<string, unknown>;
@@ -69,6 +75,7 @@ export function parseChangesetSummary(raw: unknown): AgentChangesetSummary | und
     ...(Array.isArray(r.changed_node_ids) ? {
       changed_node_ids: [...new Set(r.changed_node_ids.filter((id): id is string => typeof id === 'string' && !!id))],
     } : {}),
+    ...(r.changed_node_versions ? { changed_node_versions: parseNodeVersions(r.changed_node_versions) } : {}),
     ...(typeof r.discussion_updates === 'number' && r.discussion_updates > 0 ? { discussion_updates: r.discussion_updates } : {}),
     ...(typeof r.outside_group === 'number' && r.outside_group > 0 ? { outside_group: r.outside_group } : {}),
     ...(typeof r.moved === 'number' ? { moved: r.moved } : {}),
@@ -331,6 +338,21 @@ export function parseCostBreakdown(raw: unknown): AgentCostBreakdown {
   };
 }
 
+// Settlement and the final message travel separately. Merge the same confirmed
+// writes into both receipt surfaces, regardless of which event arrives first.
+export function withSettledTargets(summary?: AgentChangesetSummary, cost?: AgentCostState) {
+  if (!summary || !cost?.reconciled || (!cost.settledNodeIds?.length && !cost.settledNodeVersions)) return summary;
+  const ids = new Set([...(summary.changed_node_ids ?? []), ...(cost.settledNodeIds ?? [])]);
+  const versions = { ...summary.changed_node_versions };
+  for (const [id, version] of Object.entries(cost.settledNodeVersions ?? {})) {
+    if (ids.has(id)) versions[id] = version;
+  }
+  return {
+    ...summary, changed_node_ids: [...ids],
+    ...(Object.keys(versions).length ? { changed_node_versions: versions } : {}),
+  };
+}
+
 export function withReconciledCost(message: ReceptionMessage, cost?: AgentCostState): ReceptionMessage {
   if (!cost?.reconciled || (cost.replyId && cost.replyId !== message.id)) return message;
   return {
@@ -339,21 +361,10 @@ export function withReconciledCost(message: ReceptionMessage, cost?: AgentCostSt
     costBreakdown: cost.breakdown,
     costBasis: cost.costBasis,
     generationOutcomes: cost.generationOutcomes ?? message.generationOutcomes,
-    ...(cost.settledNodeIds?.length
-      ? {
-          ...(message.role === 'system_stopped' && {
-            selectedNodeIds: [...new Set([...(message.selectedNodeIds ?? []), ...cost.settledNodeIds])],
-          }),
-          ...(message.changesetSummary && {
-            changesetSummary: {
-              ...message.changesetSummary,
-              changed_node_ids: [
-                ...new Set([...(message.changesetSummary.changed_node_ids ?? []), ...cost.settledNodeIds]),
-              ],
-            },
-          }),
-        }
-      : {}),
+    changesetSummary: withSettledTargets(message.changesetSummary, cost),
+    ...(message.role === 'system_stopped' && cost.settledNodeIds?.length && {
+      selectedNodeIds: [...new Set([...(message.selectedNodeIds ?? []), ...cost.settledNodeIds])],
+    }),
     budgetCny: cost.budgetCny,
     hasUnpriced: cost.hasUnpriced,
   };
@@ -383,6 +394,7 @@ export function parseCostState(raw: unknown): AgentCostState | null {
       reconciled: true,
       settledNodeIds: Array.isArray(r.settled_node_ids)
         ? r.settled_node_ids.filter((id): id is string => typeof id === 'string' && !!id) : undefined,
+      settledNodeVersions: parseNodeVersions(r.settled_node_versions),
       replyId: typeof r.reply_id === 'string' ? r.reply_id : undefined,
       generationOutcomes: parseGenerationOutcomes(r.generation_outcomes),
     } : {}),

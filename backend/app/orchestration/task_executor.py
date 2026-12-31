@@ -674,10 +674,7 @@ async def _cascade_cancel_dependents_and_sync_cost(
             st["generation_outcomes"] = await generation_outcomes(db, run_id)
             parent_run.state = st
             flag_modified(parent_run, "state")
-            targets: list[str] = []
-            reply_id, _ = await sync_run_reply_cost(db, parent_run, cost_payload, targets=targets)
-            if targets:
-                cost_payload["settled_node_ids"] = targets
+            reply_id, _ = await sync_run_reply_cost(db, parent_run, cost_payload, settlement=cost_payload)
             cost_payload.update(reconciled=True, reply_id=reply_id, generation_outcomes=st["generation_outcomes"])
 
     await db.commit()

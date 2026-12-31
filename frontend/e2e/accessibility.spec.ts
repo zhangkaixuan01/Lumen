@@ -555,10 +555,13 @@ for (const width of [390, 1440]) {
         await expect(button).toHaveCSS('opacity', '1');
         expect((await button.boundingBox())!.width).toBeGreaterThanOrEqual(24);
       }
+      await expect(page.getByText('2 个已上传，待发送')).toBeVisible();
       await first.tap();
       await expect(first).toHaveCount(0);
+      await expect(page.getByText('1 个已上传，待发送')).toBeVisible();
       await expect(last).toBeFocused();
       await last.press('Enter');
+      await expect(page.getByText(/个已上传，待发送/)).toHaveCount(0);
       await expect(ref).toBeFocused();
       await ref.press('Space');
       await expect(ref).toHaveCount(0);

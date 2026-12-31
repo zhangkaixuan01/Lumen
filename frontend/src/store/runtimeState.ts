@@ -13,6 +13,7 @@ import {
   type CanvasMemoryItem,
   type CollaboratorPresence,
   type FloatingAgentReplyState,
+  type GenerationOutcomes,
   type MemoryScope,
   type MessageAttachmentItem,
   type NodeModality,
@@ -106,7 +107,15 @@ export type ComposerBanner =
   | { kind: 'delivered'; agentText: string; expiresAt?: number }
   | { kind: 'waiting_approval'; runId: string; titles: string[] }
   | { kind: 'waiting_generation'; titles: string[] }
-  | { kind: 'completed'; count: number; nodeId?: string }
+  | {
+      kind: 'completed';
+      count: number;
+      runId?: string;
+      threadId?: string;
+      nodeId?: string;
+      failureTarget?: boolean;
+      generationOutcomes?: GenerationOutcomes;
+    }
   | {
       kind: 'error';
       text: string;

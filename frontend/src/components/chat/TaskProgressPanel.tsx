@@ -1,8 +1,10 @@
+import { RunFailureTargets } from './RunFailureTargets';
+import { RunUndoAction, RevertNotice } from './RunUndoAction';
 import { useCopy } from '@/lib/localeText';
 import { shortcut } from '@/lib/canvasShortcuts';
 import { historicalStepSummary } from './chatHelpers';
 import { useGenerationNow } from '@/hooks/useGenerationNow';
-import { elapsedSeconds, hasOtherLiveTask } from '@/lib/taskProgress';
+import { elapsedSeconds, hasOtherLiveTask, taskProgressSummary } from '@/lib/taskProgress';
 import { memo, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import {
   AlertCircle,
@@ -23,7 +25,6 @@ import {
   Sparkles,
   Square,
   Trash2,
-  Undo2,
   X,
 } from 'lucide-react';
 import { cancelTaskItemApi, forceStopRunApi } from '@/api/canvasElements';
@@ -31,7 +32,7 @@ import {
   InlineWaitingApprovalBanner,
   type SelectiveApproveOptions,
 } from '@/components/chat/ApprovalCards';
-import { activityParts, revertLabel, formatCostCny, generationOutcomeParts } from '@/components/chat/chatHelpers';
+import { activityParts, formatCostCny, generationOutcomeParts } from '@/components/chat/chatHelpers';
 import type { SendPromptOptions } from '@/components/chat/ChatMessageCard';
 import { CandidateComparisonCard } from '@/components/chat/CandidateComparisonCard';
 import { CreativeSpecsCard } from '@/components/chat/CreativeSpecsCard';
@@ -47,7 +48,6 @@ import { runWithoutTemporalHistory, useCanvasStore } from '@/store/useCanvasStor
 import type { StreamingThreadState } from '@/store/useChatStreamStore';
 import {
   buildFallbackStyleRefs,
-  type NodeRuntimeInfo,
   type QueuedSteerItem,
   type SettingsSection,
   useRuntimeStore,
@@ -128,17 +128,8 @@ function normalizeEllipsis(text: string): string {
     .replace(/…{2,}/g, '…');
 }
 
-function resolveStageText(
-  task: TaskBoardItem,
-  nodeRt: NodeRuntimeInfo | undefined,
-  effectiveProgress: number,
-): string {
-  const isNodeLive = nodeRt?.status === 'generating' || nodeRt?.status === 'queued';
-  const raw =
-    task.stage?.trim() ||
-    task.statusMessage?.trim() ||
-    (isNodeLive ? nodeRt?.stage?.trim() || nodeRt?.message?.trim() : '') ||
-    '';
+function resolveStageText(task: TaskBoardItem): string {
+  const raw = task.stage?.trim() || task.statusMessage?.trim();
   if (raw) {
     const cleaned = normalizeEllipsis(raw);
     return cleaned.length > 18
@@ -146,9 +137,7 @@ function resolveStageText(
       : cleaned;
   }
   if (task.status === 'ready') return '排队中';
-  if (task.status === 'running') {
-    return effectiveProgress <= 25 ? '排队中' : '渲染中';
-  }
+  if (task.status === 'running') return '生成中';
   return '';
 }
 
@@ -910,32 +899,11 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
     }
     return Array.from(map.entries())
       .sort((a, b) => a[0] - b[0])
-      .map(([batchId, items]) => {
-        const completed = items.filter((t) => t.status === 'completed').length;
-        const nonCancelled = items.filter((t) => t.status !== 'cancelled').length;
-        const denom = nonCancelled > 0 ? nonCancelled : items.length;
-        return { batchId, items, completed, denom };
-      });
+      .map(([batchId, items]) => ({ batchId, items, ...taskProgressSummary(items) }));
   }, [progressListTasks]);
 
   const hasMultiBatches = taskBatches.length > 1;
-  const headerProgressStats = useMemo(() => {
-    if (hasMultiBatches) {
-      const latest = taskBatches[taskBatches.length - 1];
-      return {
-        label: `批次 ${latest.batchId}`,
-        completed: latest.completed,
-        denom: latest.denom,
-      };
-    }
-    const completed = activeTasks.filter((t) => t.status === 'completed').length;
-    const nonCancelled = activeTasks.filter((t) => t.status !== 'cancelled').length;
-    return {
-      label: '',
-      completed,
-      denom: nonCancelled > 0 ? nonCancelled : activeTasks.length,
-    };
-  }, [activeTasks, hasMultiBatches, taskBatches]);
+  const totals = useMemo(() => taskProgressSummary(progressListTasks), [progressListTasks]);
 
   const hasAnyLiveTimerTask = useMemo(
     () =>
@@ -1138,15 +1106,11 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
     const isGracefulLanding = isLive && Boolean(task.gracefulLanding);
 
     const nodeRt = task.targetNodeId ? nodeRuntime[task.targetNodeId] : undefined;
-    const isNodeLive = nodeRt?.status === 'generating' || nodeRt?.status === 'queued';
-    const effectiveProgress =
-      isLive && isNodeLive && typeof nodeRt?.progress === 'number' && nodeRt.progress > task.progress
-        ? nodeRt.progress
-        : task.progress;
-    const stageText = isLive ? resolveStageText(task, nodeRt, effectiveProgress) : '';
-    const elapsedSec = isLive
-      ? elapsedSeconds(nowMs, task.startedAt, isNodeLive ? nodeRt?.startedAt : undefined)
-      : null;
+    // A reused node can already be running a different attempt. Only use
+    // observations associated with this task, including for the slow-task controls.
+    const percent = isRunning && task.progress > 0 ? Math.min(99, Math.round(task.progress)) : null;
+    const stageText = isLive ? resolveStageText(task) : '';
+    const elapsedSec = isLive ? elapsedSeconds(nowMs, task.startedAt) : null;
     const elapsedLabel = elapsedSec !== null ? formatElapsedMmSs(elapsedSec) : null;
 
     const canAbandon =
@@ -1258,8 +1222,8 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
                 : isFailed
                   ? '失败'
                   : task.status === 'cancelled'
-                    ? '已跳过'
-                    : `${Math.round(effectiveProgress)}%`}
+                    ? '已取消'
+                    : percent ? percent + '%' : task.status === 'pending' ? '等待中' : null}
             </span>
           </div>
         </div>
@@ -1272,7 +1236,7 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
               </span>
             ) : isSlowTask ? (
               <span className="mr-auto truncate text-[10px] text-warn">
-                {effectiveProgress <= 25
+                {isReady || stageText.includes('排队')
                   ? '排队较久 · 可切引擎或放弃重试'
                   : '耗时较长 · 可切引擎或放弃重试'}
               </span>
@@ -1379,36 +1343,21 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
   const isPostGenSummarizing =
     isRunBusy &&
     !isWaitingApproval &&
-    headerProgressStats.denom > 0 &&
-    headerProgressStats.completed >= headerProgressStats.denom;
+    totals.settled && !bgLandingTasks.length;
 
   return (
     <div className="lumen-anim-msg rounded-[12px] border border-line bg-panel p-3 shadow-lm-sm">
       {hasActiveSection && (
-        <div className="mb-2 flex items-center justify-between gap-2">
-          {isPostGenSummarizing ? (
-            <div className="flex min-w-0 items-center gap-1.5 text-[12px] font-semibold text-fg">
-              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-accent" />
-              <span className="truncate tabular-nums">
-                生成完成 ({headerProgressStats.completed}/{headerProgressStats.denom}) · Agent 正在整理结果…
-              </span>
-            </div>
-          ) : (
-            <div className="flex min-w-0 items-center gap-1.5">
-              <span className="text-[12px] font-semibold text-fg">{normalizeEllipsis(title)}</span>
-              {headerProgressStats.label && (
-                <span className="rounded-[5px] border border-line bg-control px-1.5 py-0.2 text-[10.5px] font-medium text-fg-muted">
-                  {headerProgressStats.label}
-                </span>
-              )}
-            </div>
-          )}
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-[12px]">
+            {isPostGenSummarizing && <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />}
+            <span className="font-semibold text-fg">
+              {isPostGenSummarizing ? 'Agent 正在整理结果…'
+                : totals.settled && !isWaitingApproval ? '生成结果' : normalizeEllipsis(title)}
+            </span>
+            {totals.label && <span className="text-fg-muted tabular-nums">{totals.label}</span>}
+          </div>
           <div className="flex shrink-0 items-center gap-2">
-            {!isPostGenSummarizing && headerProgressStats.denom > 0 && (
-              <span className="font-mono text-[12px] text-fg-faint tabular-nums">
-                {headerProgressStats.completed} / {headerProgressStats.denom}
-              </span>
-            )}
             {isRunBusy && !isPostGenSummarizing && !readOnly && (
               <button
                 type="button"
@@ -1429,7 +1378,7 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
             {taskBatches.map((batch, bIdx) => {
               const isLatestBatch = bIdx === taskBatches.length - 1;
               const isExpanded = isLatestBatch || Boolean(expandedPastBatches[batch.batchId]);
-              const allBatchDone = batch.denom > 0 && batch.completed >= batch.denom;
+              const allBatchDone = batch.succeeded;
               return (
                 <div
                   key={`batch_${batch.batchId}`}
@@ -1465,14 +1414,14 @@ export const TaskBoardPanel = memo(function TaskBoardPanel({
                         </span>
                       </span>
                       <span className="font-mono text-[11px] text-fg-faint tabular-nums">
-                        {batch.completed} / {batch.denom}
+                        {batch.label}
                       </span>
                     </button>
                   ) : (
                     <div className="flex items-center justify-between px-1 text-[10.5px] font-medium text-fg-faint">
                       <span>批次 {batch.batchId}（当前）</span>
                       <span className="font-mono tabular-nums">
-                        {batch.completed} / {batch.denom}
+                        {batch.label}
                       </span>
                     </div>
                   )}
@@ -1747,7 +1696,7 @@ export const FloatingAgentReplyCard = memo(function FloatingAgentReplyCard({
   const isPureGenerationRun = Boolean(summary && summary.generated > 0 && !hasNonGenChanges);
   const outcomes = generationOutcomeParts(card.generationOutcomes);
   const activity = activityParts(summary, card.involved);
-  const headerTitle = outcomes.length || activity.length ? [...activity, ...outcomes].join(' · ') :
+  const headerTitle = outcomes.length || activity.length ? [...outcomes, ...activity].join(' · ') :
     (card.completedCount ?? 0) > 0
       ? isPureGenerationRun
         ? `提交 ${card.completedCount} 项生成请求`
@@ -1771,13 +1720,13 @@ export const FloatingAgentReplyCard = memo(function FloatingAgentReplyCard({
     >
       {/* Header Bar */}
       <div
-        className={`flex shrink-0 items-center justify-between gap-2 ${
+        className={`flex shrink-0 flex-wrap items-center justify-between gap-2 ${
           hasScrollableBody || (!readOnly && card.suggestions && card.suggestions.length > 0)
             ? 'mb-1.5'
             : ''
         }`}
       >
-        <div className="flex min-w-0 items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           {card.generationOutcomes?.failed ? (
             <AlertCircle className="h-4 w-4 shrink-0 text-warn" strokeWidth={1.75} />
           ) : showCheckIcon ? (
@@ -1785,10 +1734,12 @@ export const FloatingAgentReplyCard = memo(function FloatingAgentReplyCard({
           ) : (
             <Sparkles className="h-4 w-4 shrink-0 text-accent" strokeWidth={1.75} />
           )}
-          <span title={headerTitle} className="truncate text-[13px] font-semibold text-fg tabular-nums">
+          <span title={headerTitle} className="min-w-0 text-[13px] font-semibold text-fg tabular-nums">
             {headerTitle}
           </span>
-          {card.lastNodeId && nodesById.has(card.lastNodeId) && (
+          {card.runId && card.generationOutcomes?.failed && !card.reverted ? (
+            <RunFailureTargets runId={card.runId} nodesById={nodesById} onFocusNode={onFocusNode} />
+          ) : card.lastNodeId && nodesById.has(card.lastNodeId) && (
             <button
               type="button"
               onClick={() => onFocusNode(card.lastNodeId!)}
@@ -1803,28 +1754,10 @@ export const FloatingAgentReplyCard = memo(function FloatingAgentReplyCard({
           {card.canRevert &&
             card.runId &&
             (card.reverted ? (
-              <span className="rounded-[6px] border border-line bg-control px-2 py-0.5 text-[11px] text-fg-faint">
-                {revertLabel(card.revertSummary)}
-              </span>
+              <RevertNotice summary={card.revertSummary} nodesById={nodesById} />
             ) : !readOnly ? (
-              <button
-                type="button"
-                disabled={revertingRunId === card.runId || isRunBusy}
-                title={
-                  isRunBusy
-                    ? '运行中无法撤销，请先停止'
-                    : '撤销本次任务的所有更改（含画布、素材库、角色卡与模板）'
-                }
-                onClick={() => onRevertRun(card.runId!)}
-                className="inline-flex h-7 items-center gap-1 rounded-[8px] border border-line bg-control px-2 text-[11px] font-medium text-fg-muted hover:border-line-strong hover:text-fg disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
-              >
-                {revertingRunId === card.runId ? (
-                  <Loader2 className="h-3 w-3 animate-spin" />
-                ) : (
-                  <Undo2 className="h-3 w-3" strokeWidth={1.75} />
-                )}
-                <span>撤销本轮</span>
-              </button>
+              <RunUndoAction runId={card.runId} summary={card.changesetSummary} nodesById={nodesById}
+                busy={revertingRunId === card.runId} disabled={isRunBusy} onRevertRun={onRevertRun} />
             ) : null)}
 
           <button

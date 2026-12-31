@@ -42,3 +42,28 @@ export function elapsedSeconds(now: number, ...starts: unknown[]): number | null
   const elapsed = now - Date.parse(start);
   return elapsed < 0 ? null : Math.floor(elapsed / 1000);
 }
+
+// A task count is not a count of canvas edits. Keep cancellations and failures
+// visible, even when the latest batch was entirely successful.
+export function taskResults(tasks: readonly TaskBoardItem[]) {
+  let completed = 0, failed = 0, cancelled = 0, pending = 0;
+  for (const t of tasks) {
+    if (t.supersededUnapproved || t.awaitingApproval) continue;
+    if (t.status === 'completed') completed++;
+    else if (t.status === 'failed') failed++;
+    else if (t.status === 'cancelled') cancelled++;
+    else pending++;
+  }
+  return { completed, failed, cancelled, pending };
+}
+
+export function taskProgressSummary(tasks: readonly TaskBoardItem[]) {
+  const { completed, failed, cancelled, pending } = taskResults(tasks);
+  const label = [
+    completed && '成功 ' + completed,
+    failed && '失败 ' + failed,
+    cancelled && '取消 ' + cancelled,
+    pending && '未结束 ' + pending,
+  ].filter(Boolean).join(' · ');
+  return { label, settled: Boolean(label) && !pending, succeeded: completed > 0 && completed === tasks.length };
+}

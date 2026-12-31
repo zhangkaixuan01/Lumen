@@ -1,3 +1,4 @@
+import { NodeTargetLabel } from './NodeTargetLabel';
 import { shortcut } from '@/lib/canvasShortcuts';
 import type { ReactNode, RefObject } from 'react';
 import { createPortal } from 'react-dom';
@@ -265,6 +266,7 @@ export function NodeContextMenuPortal({
       }}
       className="lumen-anim-popover-tl fixed w-[220px] overflow-y-auto rounded-[12px] border border-line-strong bg-elevated p-1.5 text-[13px] text-fg shadow-lm-lg select-none"
     >
+      <NodeTargetLabel id={nodeId} />
       {alwaysTopActions && (
         <>
           {alwaysTopActions}

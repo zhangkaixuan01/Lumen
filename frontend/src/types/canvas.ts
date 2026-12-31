@@ -720,6 +720,7 @@ export interface AgentCostState {
   reconciled?: boolean;
   replyId?: string;
   settledNodeIds?: string[];
+  settledNodeVersions?: Record<string, number>;
   generationOutcomes?: GenerationOutcomes;
   spentCny: number;
   reservedCny?: number;
@@ -736,6 +737,7 @@ export interface RevertSummary {
 
 export interface AgentChangesetSummary {
   changed_node_ids?: string[];
+  changed_node_versions?: Record<string, number>;
   discussion_updates?: number;
   outside_group?: number;
   moved?: number;
@@ -918,6 +920,7 @@ export interface TaskBoardItem {
 }
 
 export interface FloatingAgentReplyState {
+  replyId?: string;
   involved?: number;
   runId?: string;
   threadId: string;

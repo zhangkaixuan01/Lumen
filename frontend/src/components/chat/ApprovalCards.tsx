@@ -1,3 +1,4 @@
+import { currentVersion, duplicateLabel } from '@/lib/nodeIdentity';
 import { TargetThumbnail, targetPreview } from './TargetThumbnail';
 import { useCopy } from '@/lib/localeText';
 import { labelFor } from '@/lib/collaborationLabels';
@@ -27,7 +28,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { ApprovalBudget } from './ApprovalBudget';
+import { ApprovalBudget, approvalBalance, focusApprovalSelection } from './ApprovalBudget';
 import { fetchProviderSettingsApi, mapProviderSettingsToRuntimeStatus } from '@/api/settings';
 import {
   formatCostCny,
@@ -1910,9 +1911,9 @@ function useWaitingApprovalBatchState(options: {
       if (n.type === 'mediaNode' && !n.hidden) {
         map.set(n.id, {
           modality: n.data.modality,
-          title: n.data.title,
+          title: n.data.title + duplicateLabel(canvasNodes, n.id, copy),
           thumb: targetPreview(n.data.modality, n.data.output),
-          version: n.data.output?.active_version,
+          version: currentVersion(n),
           locked: Boolean(n.data.locked),
           model: n.data.model,
           prompt: n.data.prompt,
@@ -1921,7 +1922,7 @@ function useWaitingApprovalBatchState(options: {
       }
     }
     return map;
-  }, [canvasNodes]);
+  }, [canvasNodes, copy]);
 
   const sourceTasks = tasks && tasks.length > 0 ? tasks : storeTasks;
 
@@ -2153,6 +2154,8 @@ function useWaitingApprovalBatchState(options: {
   const incompleteEstimate = approvedTasks.some(
     (t) => !((taskPricingById.get(t.id)?.estimatedCny ?? t.estimatedCny ?? 0) > 0),
   );
+  const runCost = useRuntimeStore(state => state.runCostByRunId[runId]);
+  const overBudget = selectedCount > 0 && approvalBalance(runCost, selectedTotalCny).over;
   const hasApprovedPrice = selectedCount > 0 && !incompleteEstimate;
 
   const highCostApprovedCount = approvedTasks.filter(
@@ -2428,7 +2431,7 @@ function useWaitingApprovalBatchState(options: {
   };
 
   return {
-    visiblePlanNote, reviewedTasks, gate, showPreview, skippedEstimate,
+    visiblePlanNote, reviewedTasks, gate, showPreview, skippedEstimate, overBudget,
     pendingTasks,
     approvedTasks,
     skippedTasks,
@@ -2491,7 +2494,7 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
   }, [runId]);
 
   const {
-    visiblePlanNote, reviewedTasks, gate, showPreview, skippedEstimate,
+    visiblePlanNote, reviewedTasks, gate, showPreview, skippedEstimate, overBudget,
     pendingTasks,
     approvedTasks,
     skippedTasks,
@@ -2688,7 +2691,8 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
               type="button"
               disabled={isBusy || invalidScript || showPreview || !selectedCount}
               title={invalidScript ? labelFor("请修改朗读内容或取消勾选该任务") : undefined}
-              onClick={() => {
+              onClick={(event) => {
+                if (overBudget) return focusApprovalSelection(event.currentTarget);
                 if (!selectedCount) return;
                 const taskModelsPayload = collectApprovedTaskModels();
                 const taskParamsPayload = collectApprovedTaskParams();
@@ -2716,6 +2720,7 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
                   ? labelFor("请选择任务")
                   : approvingRunId === runId
                     ? labelFor("确认中...")
+                    : overBudget ? copy('调整所选', '調整所選', 'Adjust selection')
                     : hasAnyPrice
                       ? `${copy('批准所选','核准所選','Approve selected')} (${selectedCount} · ${labelFor('约 ¥')}${formatCostCny(selectedTotalCny)})`
                       : `${copy('批准所选','核准所選','Approve selected')} (${selectedCount})`}
@@ -3387,7 +3392,7 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
   }, [approvalRunId]);
 
   const {
-    visiblePlanNote, reviewedTasks, gate, showPreview, skippedEstimate,
+    visiblePlanNote, reviewedTasks, gate, showPreview, skippedEstimate, overBudget,
     pendingTasks,
     approvedTasks,
     skippedTasks,
@@ -3582,7 +3587,8 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
               type="button"
               disabled={floatingIsBusy || invalidScript || showPreview || !approvedTasks.length}
               title={invalidScript ? labelFor("请修改朗读内容或取消勾选该任务") : undefined}
-              onClick={() => {
+              onClick={(event) => {
+                if (overBudget) return focusApprovalSelection(event.currentTarget);
                 const taskModelsPayload = collectApprovedTaskModels();
                 const taskParamsPayload = collectApprovedTaskParams();
                 const hasTaskModelsPayload = Object.keys(taskModelsPayload).length > 0;
@@ -3607,6 +3613,7 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
                   ? labelFor("请选择任务")
                   : approvingRunId === approvalRunId
                     ? labelFor("启动中...")
+                    : overBudget ? copy('调整所选', '調整所選', 'Adjust selection')
                     : hasPrice
                       ? skippedTasks.length > 0
                         ? `${copy('批准可用','核准可用','Approve available')} (${itemCount} · ${labelFor('约 ¥')}${formatCostCny(totalEstCny)})`

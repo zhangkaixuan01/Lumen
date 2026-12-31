@@ -756,6 +756,11 @@ test('media review selects a named frame and returns to the video with the manua
   await go();
   const video = card(target.id);
   await video.click();
+  // The composer follows the video, so pan the first-frame controls clear of the sidebar.
+  const stage = (await page.locator('.react-flow').boundingBox())!;
+  await page.mouse.move(stage.x + stage.width / 2, stage.y + 110);
+  await page.mouse.wheel(-280, 90);
+  await expect(page.locator('[data-node-composer]')).toBeInViewport({ ratio: 0.99 });
   const before = await video.boundingBox();
   await page.getByTitle('从画布选择图片作为首帧').click({ timeout: 5000 });
   await page.getByLabel('搜索首尾帧图片').fill('风景');

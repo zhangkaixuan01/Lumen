@@ -1,6 +1,11 @@
-import { useEffect, useRef } from 'react';
+import { useEscapeLayer } from '@/hooks/useEscapeLayer';
+import { LAYERS } from '@/lib/layers';
+import { ExistingConnectionDialog } from './ExistingConnectionDialog';
+import { NodeActionBounds } from './NodeActionBounds';
+import { useCopy } from '@/lib/localeText';
+import { useEffect, useRef, useState } from 'react';
 import { Handle, NodeToolbar, Position } from '@xyflow/react';
-import { Plus } from 'lucide-react';
+import { Link2, Plus } from 'lucide-react';
 import {
   type BranchMenuItem,
 } from '@/components/canvas/nodes/shared/nodeConstants';
@@ -28,10 +33,41 @@ export function NodeBranchMenus({
 }) {
   const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
 
+  const copy = useCopy();
+  const [picker, setPicker] = useState<'left' | 'right' | null>(null);
+  const menu = useRef<HTMLDivElement>(null);
+  const focusPort = (side: 'left' | 'right') => {
+    const selector = `[data-lumen-branch-node="${CSS.escape(nodeId)}"][data-lumen-branch-btn="${side}"][role="button"]`;
+    document.querySelector<HTMLElement>(selector)?.focus({ preventScroll: true });
+  };
+  useEffect(() => {
+    if (!leftBranchOpen && !rightBranchOpen) return;
+    menu.current?.querySelector('button')?.focus({ preventScroll: true });
+  }, [leftBranchOpen, rightBranchOpen]);
+  useEscapeLayer(canEditActiveCanvas && (leftBranchOpen || rightBranchOpen), () => {
+    focusPort(leftBranchOpen ? 'left' : 'right');
+    setLeftBranchOpen(false);
+    setRightBranchOpen(false);
+  }, LAYERS.INLINE_POPOVER + 1);
   if (!canEditActiveCanvas) return null;
 
+  const linkExisting = (side: 'left' | 'right') => (
+    <button type="button" className="lm-action mt-1 flex min-h-9 w-full items-center gap-2 border-t border-line px-2 text-label font-medium text-accent hover:bg-control"
+      onClick={() => {
+        // Return focus to the port before the menu unmounts so the dialog can restore it.
+        focusPort(side);
+        setPicker(side);
+        setLeftBranchOpen(false);
+        setRightBranchOpen(false);
+      }}>
+      <Link2 className="size-4" />
+      {side === 'left' ? copy('选择已有上游','選擇現有上游','Use existing input')
+        : copy('连接到已有节点','連接至現有節點','Connect to existing node')}
+    </button>
+  );
   return (
     <>
+      {picker && <ExistingConnectionDialog anchor={nodeId} side={picker} close={() => setPicker(null)} />}
       {leftBranchOpen && !hideLeftBranch && (
         <NodeToolbar
           isVisible
@@ -41,43 +77,46 @@ export function NodeBranchMenus({
           style={{ zIndex: 1030 }}
           className="nodrag nopan"
         >
-          <div
-            data-lumen-branch-btn="left"
-            data-lumen-branch-node={nodeId}
-            onPointerDown={(e) => e.stopPropagation()}
-            onClick={(e) => e.stopPropagation()}
-            className="lumen-anim-popover-left w-[216px] rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-md"
-          >
-            <div className="px-2 pt-1 pb-1.5 text-[11px] font-medium text-fg-faint">
-              接入上游参考
-            </div>
-            <div className="space-y-0.5">
-              {leftItems.map(({ modality, title, desc, Icon }) => (
-                <button
-                  key={modality}
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setLeftBranchOpen(false);
-                    useCanvasStore.getState().branchUpstreamNode(nodeId, modality);
-                  }}
-                  className="flex w-full items-center gap-2.5 rounded-[8px] px-2 py-1.5 text-left transition-colors duration-120 hover:bg-control cursor-pointer"
-                >
-                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] border border-line bg-control text-fg">
-                    <Icon className="h-3.5 w-3.5" strokeWidth={1.75} />
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="block text-[12px] font-medium leading-snug text-fg">
-                      {title}
+          <NodeActionBounds>
+            <div ref={menu}
+              data-lumen-branch-btn="left"
+              data-lumen-branch-node={nodeId}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => e.stopPropagation()}
+              className="lumen-anim-popover-left w-[216px] max-w-full max-h-[min(70vh,calc(var(--lumen-stage-h,100vh)-88px))] overflow-y-auto rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-md"
+            >
+              <div className="px-2 pt-1 pb-1.5 text-[11px] font-medium text-fg-faint">
+                接入上游参考
+              </div>
+              <div className="space-y-0.5">
+                {leftItems.map(({ modality, title, desc, Icon }) => (
+                  <button
+                    key={modality}
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setLeftBranchOpen(false);
+                      useCanvasStore.getState().branchUpstreamNode(nodeId, modality);
+                    }}
+                    className="flex w-full items-center gap-2.5 rounded-[8px] px-2 py-1.5 text-left transition-colors duration-120 hover:bg-control cursor-pointer"
+                  >
+                    <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] border border-line bg-control text-fg">
+                      <Icon className="h-3.5 w-3.5" strokeWidth={1.75} />
                     </span>
-                    <span className="mt-0.5 block truncate text-[11px] text-fg-faint">
-                      {desc}
+                    <span className="min-w-0 flex-1">
+                      <span className="block text-[12px] font-medium leading-snug text-fg">
+                        {title}
+                      </span>
+                      <span className="mt-0.5 block truncate text-[11px] text-fg-faint">
+                        {desc}
+                      </span>
                     </span>
-                  </span>
-                </button>
-              ))}
+                  </button>
+                ))}
+              </div>
+              {linkExisting('left')}
             </div>
-          </div>
+          </NodeActionBounds>
         </NodeToolbar>
       )}
 
@@ -90,43 +129,46 @@ export function NodeBranchMenus({
           style={{ zIndex: 1030 }}
           className="nodrag nopan"
         >
-          <div
-            data-lumen-branch-btn="right"
-            data-lumen-branch-node={nodeId}
-            onPointerDown={(e) => e.stopPropagation()}
-            onClick={(e) => e.stopPropagation()}
-            className="lumen-anim-popover-side w-[220px] rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-md"
-          >
-            <div className="px-2 pt-1 pb-1.5 text-[11px] font-medium text-fg-faint">
-              衍生下游节点
-            </div>
-            <div className="space-y-0.5">
-              {rightItems.map(({ modality, title, desc, Icon }) => (
-                <button
-                  key={modality}
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setRightBranchOpen(false);
-                    useCanvasStore.getState().branchDownstreamNode(nodeId, modality);
-                  }}
-                  className="flex w-full items-center gap-2.5 rounded-[8px] px-2 py-1.5 text-left transition-colors duration-120 hover:bg-control cursor-pointer"
-                >
-                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] border border-line bg-control text-fg">
-                    <Icon className="h-3.5 w-3.5" strokeWidth={1.75} />
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="block text-[12px] font-medium leading-snug text-fg">
-                      {title}
+          <NodeActionBounds>
+            <div ref={menu}
+              data-lumen-branch-btn="right"
+              data-lumen-branch-node={nodeId}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => e.stopPropagation()}
+              className="lumen-anim-popover-side w-[220px] max-w-full max-h-[min(70vh,calc(var(--lumen-stage-h,100vh)-88px))] overflow-y-auto rounded-[12px] border border-line-strong bg-elevated p-1.5 shadow-lm-md"
+            >
+              <div className="px-2 pt-1 pb-1.5 text-[11px] font-medium text-fg-faint">
+                衍生下游节点
+              </div>
+              <div className="space-y-0.5">
+                {rightItems.map(({ modality, title, desc, Icon }) => (
+                  <button
+                    key={modality}
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setRightBranchOpen(false);
+                      useCanvasStore.getState().branchDownstreamNode(nodeId, modality);
+                    }}
+                    className="flex w-full items-center gap-2.5 rounded-[8px] px-2 py-1.5 text-left transition-colors duration-120 hover:bg-control cursor-pointer"
+                  >
+                    <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] border border-line bg-control text-fg">
+                      <Icon className="h-3.5 w-3.5" strokeWidth={1.75} />
                     </span>
-                    <span className="mt-0.5 block truncate text-[11px] text-fg-faint">
-                      {desc}
+                    <span className="min-w-0 flex-1">
+                      <span className="block text-[12px] font-medium leading-snug text-fg">
+                        {title}
+                      </span>
+                      <span className="mt-0.5 block truncate text-[11px] text-fg-faint">
+                        {desc}
+                      </span>
                     </span>
-                  </span>
-                </button>
-              ))}
+                  </button>
+                ))}
+              </div>
+              {linkExisting('right')}
             </div>
-          </div>
+          </NodeActionBounds>
         </NodeToolbar>
       )}
     </>
@@ -226,18 +268,16 @@ export function NodeWireDragOverlay({
  */
 export function NodeSideBranchButtons({
   nodeId,
-  selected,
   isSingleSelected,
   leftBranchOpen,
   setLeftBranchOpen,
   rightBranchOpen,
   setRightBranchOpen,
   hideLeftBranch = false,
-  leftTitle = '点击新建上游 · 拖拽手动连线',
-  rightTitle = '点击衍生下游 · 拖拽手动连线',
+  leftTitle = '上游节点',
+  rightTitle = '下游节点',
 }: {
   nodeId: string;
-  selected?: boolean;
   isSingleSelected: boolean;
   leftBranchOpen: boolean;
   setLeftBranchOpen: (open: boolean) => void;
@@ -293,7 +333,19 @@ export function NodeSideBranchButtons({
           <div
             data-lumen-branch-btn="left"
             data-lumen-branch-node={nodeId}
+            role="button"
+            tabIndex={isSingleSelected ? 0 : -1}
+            aria-expanded={leftBranchOpen}
+            aria-label={leftTitle}
             title={leftTitle}
+            onKeyDown={e => {
+              if (e.key !== 'Enter' && e.key !== ' ') return;
+              e.preventDefault();
+              e.stopPropagation();
+              if (e.repeat) return;
+              downPtRef.current = null;
+              e.currentTarget.click();
+            }}
             onPointerDown={(e) => {
               downPtRef.current = { x: e.clientX, y: e.clientY };
             }}
@@ -307,11 +359,6 @@ export function NodeSideBranchButtons({
               const nextOpen = !leftBranchOpen;
               setLeftBranchOpen(nextOpen);
               setRightBranchOpen(false);
-              if (nextOpen && selected) {
-                useCanvasStore
-                  .getState()
-                  .onNodesChange([{ id: nodeId, type: 'select', selected: false }]);
-              }
             }}
             className={`lumen-node-hover-ui touch-none absolute top-1/2 right-full flex -translate-y-1/2 items-center pr-2.5 ${
               wireDrag.active
@@ -362,7 +409,19 @@ export function NodeSideBranchButtons({
           <div
             data-lumen-branch-btn="right"
             data-lumen-branch-node={nodeId}
+            role="button"
+            tabIndex={isSingleSelected ? 0 : -1}
+            aria-expanded={rightBranchOpen}
+            aria-label={rightTitle}
             title={rightTitle}
+            onKeyDown={e => {
+              if (e.key !== 'Enter' && e.key !== ' ') return;
+              e.preventDefault();
+              e.stopPropagation();
+              if (e.repeat) return;
+              downPtRef.current = null;
+              e.currentTarget.click();
+            }}
             onPointerDown={(e) => {
               downPtRef.current = { x: e.clientX, y: e.clientY };
             }}
@@ -376,11 +435,6 @@ export function NodeSideBranchButtons({
               const nextOpen = !rightBranchOpen;
               setRightBranchOpen(nextOpen);
               setLeftBranchOpen(false);
-              if (nextOpen && selected) {
-                useCanvasStore
-                  .getState()
-                  .onNodesChange([{ id: nodeId, type: 'select', selected: false }]);
-              }
             }}
             className={`lumen-node-hover-ui touch-none absolute top-1/2 left-full flex -translate-y-1/2 items-center pl-2.5 ${
               wireDrag.active

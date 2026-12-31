@@ -420,6 +420,26 @@ async def test_replayed_live_step_cannot_reopen_completed_tool(monkeypatch):
     assert deps.steps[0]["attempt"] == 5 and publish.await_count == 3
 
 
+def test_undo_preview_only_uses_versions_from_recorded_media_changes():
+    from app.agents.ops.changeset import summarize_changeset
+
+    summary = summarize_changeset(
+        [
+            {"kind": "create_node", "node_id": "empty", "after_version": 1},
+            {"kind": "generate", "node_id": "pending", "after_version": 2},
+            {"kind": "generate", "node_id": "image", "after_version": 3, "completed": True},
+            {"kind": "set_version", "node_id": "audio", "after_version": 4},
+            {"kind": "set_version", "node_id": "audio", "after_version": 1},
+            {"kind": "update_node", "node_id": "text", "after_version": 2, "bumped_media_version": True},
+            {"kind": "move_node", "node_id": "moved", "after_version": 1},
+            {"kind": "set_version", "node_id": "gone", "after_version": 2},
+            {"kind": "delete_node", "node_id": "gone"},
+        ]
+    )
+    assert summary["changed_node_versions"] == {"image": 3, "audio": 1, "text": 2}
+    assert "changed_node_versions" not in summarize_changeset([{"kind": "set_version", "node_id": "old"}])
+
+
 def test_changeset_separates_actual_content_from_relayout():
     from app.agents.ops.changeset import summarize_changeset
 

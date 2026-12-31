@@ -20,9 +20,11 @@ async def sync_cancelled_run(db: AsyncSession, run: AgentRun) -> dict[str, Any]:
     snapshot = cost.to_dict()
     outcomes = await generation_outcomes(db, run.id)
     run.state = {**state, "cost": snapshot, "generation_outcomes": outcomes}
-    reply_id, _ = await sync_run_reply_cost(db, run, snapshot)
+    settlement: dict[str, Any] = {}
+    reply_id, _ = await sync_run_reply_cost(db, run, snapshot, settlement=settlement)
     return {
         **snapshot,
+        **settlement,
         "run_id": run.id,
         "reply_id": reply_id,
         "reconciled": True,

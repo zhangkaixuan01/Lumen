@@ -21,7 +21,7 @@ export async function uploadNodeMedia(
   const label = modality === 'video' ? '视频' : modality === 'audio' ? '音频' : '图片';
   const { setNodeRuntime } = useRuntimeStore.getState();
   setNodeRuntime(id, {
-    status: 'generating', progress: 40, startedAt: new Date().toISOString(), message: '上传' + label + '中...',
+    status: 'generating', progress: 0, stage: '上传中', startedAt: new Date().toISOString(), message: '上传' + label + '中...',
   });
   const token = Symbol();
   activeUploads.set(id, token);

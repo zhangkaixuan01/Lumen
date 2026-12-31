@@ -12,6 +12,7 @@ interface RuntimeStoreSingletonBag {
   panelWidthPersistTimer: number | null;
   pendingPanelWidths: { sidebarWidth: number; receptionWidth: number } | null;
   lastCanvasInteractionAt: number;
+  viewportIntentRevision: number;
   latestStreamId: string | null;
   editRevision: number;
   cursorFadeTimer: number | null;
@@ -31,6 +32,7 @@ export const runtimeBag = getOrCreateDevSingleton<RuntimeStoreSingletonBag>(
     panelWidthPersistTimer: null,
     pendingPanelWidths: null,
     lastCanvasInteractionAt: 0,
+    viewportIntentRevision: 0,
     latestStreamId: null,
     editRevision: 0,
     cursorFadeTimer: null,
@@ -45,8 +47,15 @@ export const runtimeBag = getOrCreateDevSingleton<RuntimeStoreSingletonBag>(
   }),
 );
 
-export function markCanvasInteraction(): void {
+// Selecting a card by keyboard pauses Agent auto-focus but doesn't choose
+// a viewport. Keep first fit alive until the user pans, edits or navigates.
+export function markCanvasInteraction(intent?: 'selection'): void {
   runtimeBag.lastCanvasInteractionAt = Date.now();
+  if (intent !== 'selection') runtimeBag.viewportIntentRevision = getViewportIntentRevision() + 1;
+}
+
+export function getViewportIntentRevision(): number {
+  return runtimeBag.viewportIntentRevision ?? 0;
 }
 
 export function getLastCanvasInteractionAt(): number {

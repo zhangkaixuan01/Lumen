@@ -35,6 +35,7 @@ export function useNodeApprovalState(
   runtime: NodeRuntimeInfo | undefined;
   status: NodeStatus;
   progress: number;
+  busyLabel: string;
   isWaitingApproval: boolean;
   isBusy: boolean;
   lockedByAgent: boolean;
@@ -44,7 +45,9 @@ export function useNodeApprovalState(
   const isTaskAwaitingApproval = useRuntimeStore((s) => Boolean(s.awaitingApprovalNodeIds[nodeId]));
   const isHoveredDraft = useIsHoveredDraftNode(nodeId);
   const status: NodeStatus = runtime?.status ?? (hasOutput ? 'done' : 'idle');
-  const progress = runtime?.progress ?? 0;
+  const busyLabel = status === 'queued' ? '排队中' : status === 'planning' ? '准备中'
+    : runtime?.stage === '上传中' ? '上传中' : '生成中';
+  const progress = status === 'generating' ? runtime?.progress ?? 0 : 0;
   const isWaitingApproval = status === 'needs_review' || isTaskAwaitingApproval;
   const isBusy =
     !isWaitingApproval &&
@@ -71,6 +74,7 @@ export function useNodeApprovalState(
     runtime,
     status,
     progress,
+    busyLabel,
     isWaitingApproval,
     isBusy,
     lockedByAgent,

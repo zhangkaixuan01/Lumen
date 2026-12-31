@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { AgentViewportNavigation } from '@/components/canvas/AgentViewportNavigation';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
-import { runtimeBag } from '@/store/runtimeSession';
+import { getLastCanvasInteractionAt, getViewportIntentRevision, markCanvasInteraction, runtimeBag } from '@/store/runtimeSession';
 
 const flow = vi.hoisted(() => ({ fitView: vi.fn(), getViewport: vi.fn(), setViewport: vi.fn() }));
 vi.mock('@xyflow/react', async original => ({
@@ -120,4 +120,13 @@ it('bounds long-distance zoom on virtualized canvases while retaining motion pre
   request('requested');
   finish();
   expect(flow.fitView).toHaveBeenLastCalledWith(expect.objectContaining({ interpolate: 'smooth' }));
+});
+
+it('keyboard selection defers automatic Agent focus without cancelling first fit, even in the same millisecond', () => {
+  const start = getViewportIntentRevision();
+  markCanvasInteraction('selection');
+  expect(getLastCanvasInteractionAt()).toBe(Date.now());
+  expect(getViewportIntentRevision()).toBe(start);
+  markCanvasInteraction();
+  expect(getViewportIntentRevision()).toBe(start + 1);
 });

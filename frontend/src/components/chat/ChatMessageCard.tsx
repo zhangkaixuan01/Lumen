@@ -1,5 +1,6 @@
-import { revertLabel } from './chatHelpers';
-import type { RevertSummary } from '@/types/canvas';
+import { RunFailureTargets } from './RunFailureTargets';
+import { currentVersion, nodeLabel } from '@/lib/nodeIdentity';
+import { RunUndoAction, RevertNotice } from './RunUndoAction';
 import { agentErrorText, hasRetainedWork } from '@/lib/agentFeedback';
 import { historicalStepSummary, recordedSpend } from './chatHelpers';
 import { useCopy } from '@/lib/localeText';
@@ -20,7 +21,6 @@ import {
   FileText,
   Globe,
   Layers,
-  Loader2,
   MessageSquare,
   MoreHorizontal,
   Palette,
@@ -67,14 +67,6 @@ import type {
   SelectedStyleRef,
 } from '@/types/canvas';
 
-function RevertNotice({ summary }: { summary?: RevertSummary }) {
-  if (!summary?.skipped) return <span>{revertLabel(summary)}</span>;
-  return <details className="max-w-full break-words text-xs text-fg-muted">
-    <summary className="cursor-pointer text-warn">{revertLabel(summary)}</summary>
-    {summary.retained.map((r, i) => <p key={i}>{r.title || r.node_id} · {r.reason}</p>)}
-    {summary.skipped > summary.retained.length && <p>另有 {summary.skipped - summary.retained.length} 项保留</p>}
-  </details>;
-}
 
 export interface SendPromptOptions {
   retryOf?: string;
@@ -214,6 +206,16 @@ export const ChatMessageCard = memo(function ChatMessageCard({
     !prevMessage ||
     (Number.isFinite(curMs) && Number.isFinite(prevMs) && Math.abs(curMs - prevMs) > 5 * 60 * 1000);
   const hm = formatHm(m.createdAt);
+  const outcomes = generationOutcomeParts(m.generationOutcomes);
+  const hasChangeset = Boolean(m.changesetSummary && m.changesetSummary.total > 0);
+  const undo = m.reverted ? <RevertNotice summary={m.revertSummary} nodesById={nodesById} />
+    : !readOnly && m.runId && hasChangeset ? (
+      <RunUndoAction runId={m.runId} summary={m.changesetSummary} nodesById={nodesById}
+        busy={isReverting} disabled={isRunBusy || isThisRunActive} onRevertRun={onRevertRun} />
+    ) : null;
+  const failureTargets = !m.reverted && m.runId && m.generationOutcomes?.failed ? (
+    <RunFailureTargets runId={m.runId} nodesById={nodesById} onFocusNode={onFocusNode} />
+  ) : null;
 
   if (m.role === 'system_stopped') {
     if (m.changesetSummary?.total || m.costCny != null || m.generationOutcomes || m.reverted) {
@@ -222,16 +224,13 @@ export const ChatMessageCard = memo(function ChatMessageCard({
         <section className="my-2 rounded-xl border border-line bg-panel p-3 text-xs leading-5 text-fg-muted">
           <p>停止时 · {m.content}</p>
           <p>{buildChangesetSummaryParts(m.changesetSummary, false).join(' · ')}</p>
-          {m.generationOutcomes && <p>最新结果 · {generationOutcomeParts(m.generationOutcomes).join(' · ')}</p>}
+          {outcomes.length > 0 && <p>最新结果 · {outcomes.join(' · ')}</p>}
           <RunSpend message={m} />
           <div className="mt-1 flex flex-wrap items-center gap-2">
             {retained.map((id) => <button key={id} type="button" className="text-accent"
-              onClick={() => onFocusNode(id)}>{nodesById.get(id)?.data.title || '查看节点'}</button>)}
-            {m.reverted ? <RevertNotice summary={m.revertSummary} /> : !readOnly && m.runId && Boolean(m.changesetSummary?.total) && (
-              <button type="button" className="text-accent disabled:opacity-50"
-                disabled={isReverting || isRunBusy || isThisRunActive}
-                onClick={() => onRevertRun(m.runId!)}>撤销本轮改动</button>
-            )}
+              onClick={() => onFocusNode(id)}>{nodesById.has(id) ? nodeLabel(nodesById, nodesById.get(id)!, copy) : '查看节点'}</button>)}
+            {failureTargets}
+            {undo}
           </div>
         </section>
       );
@@ -337,17 +336,18 @@ export const ChatMessageCard = memo(function ChatMessageCard({
             {(refNodes.length > 0 || fallbackAttachments.length > 0) && (
               <div className="flex flex-wrap gap-1.5">
                 {refNodes.map((rn) => {
+                  const refLabel = nodeLabel(nodesById, rn, copy);
                   if (rn.type === 'groupNode') {
                     return (
                       <button
                         key={rn.id}
                         type="button"
-                        title={`定位到分组：${rn.data.title}`}
+                        title={`定位到分组：${refLabel}`}
                         onClick={() => onFocusNode(rn.id)}
                         className="flex h-14 w-14 flex-col items-center justify-center gap-1 overflow-hidden rounded-[8px] border border-line bg-panel px-1 text-[11px] text-fg-muted transition-colors hover:border-line-strong hover:text-fg cursor-pointer"
                       >
                         <Layers className="h-4 w-4 text-fg-muted" strokeWidth={1.75} />
-                        <span className="max-w-full truncate">{rn.data.title}</span>
+                        <span className="max-w-full truncate">{refLabel}</span>
                       </button>
                     );
                   }
@@ -369,7 +369,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                     <button
                       key={rn.id}
                       type="button"
-                      title={`定位到节点：${rn.data.title}`}
+                      title={`定位到节点：${refLabel}`}
                       onClick={() => onFocusNode(rn.id)}
                       className="relative flex h-14 w-14 items-center justify-center overflow-hidden rounded-[8px] border border-line bg-panel transition-colors hover:border-line-strong cursor-pointer"
                     >
@@ -378,7 +378,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                           url={previewUrl}
                           poster={videoPoster}
                           modality={rn.data.modality}
-                          alt={rn.data.title}
+                          alt={refLabel}
                           className="h-full w-full object-cover"
                         />
                       ) : (
@@ -596,7 +596,15 @@ export const ChatMessageCard = memo(function ChatMessageCard({
               {displayErrText}
             </span>
           </div>
-          {partial && <p className="pl-6 text-xs text-fg-muted">
+          {(outcomes.length > 0 || undo || m.costCny != null) && (
+            <div className="flex flex-wrap items-center gap-2 pl-6 text-xs text-fg-muted">
+              {outcomes.length > 0 && <span>{outcomes.join(' · ')}</span>}
+              <RunSpend message={m} />
+              {failureTargets}
+              {undo}
+            </div>
+          )}
+          {partial && !m.reverted && <p className="pl-6 text-xs text-fg-muted">
             已有部分结果或画布改动，请在失败节点单独重试，或补充未完成的要求。
           </p>}
           {missingTargets && !partial && <p className="pl-6 text-xs text-fg-muted">原引用已变化，请重新选择对象后发送。</p>}
@@ -672,9 +680,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
   const involved = new Set(displaySteps.flatMap(step => step.nodeIds).filter(Boolean)).size;
   const stepCount = displaySteps.length;
   const hasReasoning = Boolean(m.reasoning && m.reasoning.trim());
-  const outcomes = generationOutcomeParts(m.generationOutcomes);
   const changesetParts = buildChangesetSummaryParts(m.changesetSummary, outcomes.length > 0);
-  const hasChangeset = Boolean(m.changesetSummary && m.changesetSummary.total > 0);
   const hasCost = typeof m.costCny === 'number' &&
     (m.costCny > 0 || m.hasUnpriced || m.costBasis === 'pending' || m.costBasis === 'unpriced');
   const isCostWarning = Boolean(
@@ -685,8 +691,6 @@ export const ChatMessageCard = memo(function ChatMessageCard({
   );
   const hasThinkingDuration = typeof m.thinkingSeconds === 'number';
   const hasFactualSummaryBar = m.reverted || stepCount > 0 || hasChangeset || hasCost || outcomes.length > 0;
-  const canRevert = Boolean(m.reverted || (hasChangeset && m.runId));
-  const isRevertingThis = isReverting;
 
   const factualSegments = [...outcomes];
   if (involved) factualSegments.push('涉及 ' + involved);
@@ -725,7 +729,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
       )}
       {primarySummaryText ? (
         <>
-          <span className="truncate" title={primarySummaryText}>{primarySummaryText}</span>
+          <span className="min-w-0 break-words" title={primarySummaryText}>{primarySummaryText}</span>
           {hasCost && (
             <span
               title={costTitle}
@@ -794,6 +798,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                 </div>
               )}
 
+              {failureTargets}
               {!readOnly && isCostWarning && (
                 <button
                   type="button"
@@ -805,29 +810,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
               )}
             </div>
 
-            {canRevert &&
-              (m.reverted ? (
-                <RevertNotice summary={m.revertSummary} />
-              ) : !readOnly ? (
-                <button
-                  type="button"
-                  disabled={isRevertingThis || isRunBusy || isThisRunActive}
-                  onClick={() => onRevertRun(m.runId!)}
-                  title={
-                    isRunBusy || isThisRunActive
-                      ? '运行中无法撤销，请先停止'
-                      : '撤销本次任务的所有更改（含画布、素材库、角色卡与模板）'
-                  }
-                  className="inline-flex shrink-0 items-center gap-1 rounded-[6px] border border-line bg-control px-2 py-0.5 text-[11px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
-                >
-                  {isRevertingThis ? (
-                    <Loader2 className="h-3 w-3 animate-spin" />
-                  ) : (
-                    <Undo2 className="h-3 w-3" strokeWidth={1.75} />
-                  )}
-                  <span>撤销</span>
-                </button>
-              ) : null)}
+            {undo}
           </div>
 
           {canExpandProcess && summaryPresence.mounted && (
@@ -851,7 +834,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                         const firstAvailable = uniqueStepNodeIds.find((id) => nodesById.has(id));
                         const firstStepNodeTitle =
                           firstAvailable
-                            ? nodesById.get(firstAvailable)?.data.title?.trim() || ''
+                            ? nodeLabel(nodesById, nodesById.get(firstAvailable)!, copy)
                             : '';
                         const isMcpStep =
                           st.tool === 'mcp_call' ||
@@ -920,7 +903,10 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                                       {m.reverted ? '撤销后不可用' : '节点已移除'}
                                     </span>
                                   );
-                                  const chipTitle = nd.data.title?.trim() || '定位节点';
+                                  const recorded = m.changesetSummary?.changed_node_versions?.[nid];
+                                  const current = currentVersion(nd);
+                                  const chipTitle = nodeLabel(nodesById, nd, copy) + (recorded && current && recorded !== current
+                                    ? ' · 本轮 v' + recorded : '');
                                   const StepIcon =
                                     nd?.type === 'mediaNode'
                                       ? getModalityIcon(nd.data.modality)

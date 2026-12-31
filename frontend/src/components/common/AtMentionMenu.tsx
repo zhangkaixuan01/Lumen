@@ -2,6 +2,8 @@ import { FileText, Image as ImageIcon, Layers, Music, UserRound, Video } from 'l
 import { Badge, Kbd } from '@/components/ui';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
 import { LAYERS } from '@/lib/layers';
+import { useCopy } from '@/lib/localeText';
+import { currentVersion, duplicateLabel } from '@/lib/nodeIdentity';
 import { mergeActiveCharacterCards, useCanvasStore } from '@/store/useCanvasStore';
 import type { CharacterCardItem, LumenNode, NodeModality } from '@/types/canvas';
 
@@ -378,21 +380,12 @@ export function AtMentionMenu({
     LAYERS.INLINE_POPOVER + 5,
   );
 
+  const nodes = useCanvasStore(s => s.nodes);
+  const copy = useCopy();
   if (candidates.length === 0) return null;
   const clampedIndex = Math.min(Math.max(0, activeIndex), candidates.length - 1);
   const hasCharacters = candidates.some((c) => c.kind === 'character');
   const normQuery = query.trim().replace(/\s+/g, ' ').toLowerCase();
-
-  const nodeTitleCounts = new Map<string, number>();
-  for (const c of candidates) {
-    if (c.kind === 'node') {
-      const nd = c.node;
-      const badgeLabel =
-        nd.type === 'groupNode' ? '分组' : (MODALITY_BADGE_LABELS[nd.data.modality] ?? '节点');
-      const normTitle = (nd.data.title || badgeLabel || '未命名节点').trim();
-      nodeTitleCounts.set(normTitle, (nodeTitleCounts.get(normTitle) ?? 0) + 1);
-    }
-  }
 
   return (
     <div
@@ -497,19 +490,12 @@ export function AtMentionMenu({
           const MIcon = !isGroup ? (MODALITY_ICONS[nd.data.modality] ?? FileText) : Layers;
           const badgeLabel = isGroup ? '分组' : (MODALITY_BADGE_LABELS[nd.data.modality] ?? '节点');
           const displayTitle = (nd.data.title || badgeLabel || '未命名节点').trim();
-          const isDuplicateTitle = (nodeTitleCounts.get(displayTitle) ?? 0) > 1;
-          let disambigHint = '';
-          if (isDuplicateTitle) {
-            const posLabel = `${Math.round(nd.position.x)},${Math.round(nd.position.y)}`;
-            if (isGroup) {
-              disambigHint = `${(nd.data.memberNodeIds ?? []).length}项 · ${posLabel}`;
-            } else {
-              const ver =
-                nd.data.output?.active_version ?? nd.data.output?.versions?.length ?? 0;
-              const stateTag = nd.selected ? '已选' : ver > 0 ? `v${ver}` : '草稿';
-              disambigHint = `${stateTag} · ${posLabel}`;
-            }
-          }
+          const suffix = duplicateLabel(nodes, nd.id, copy);
+          const version = currentVersion(nd);
+          const disambigHint = [
+            suffix, version ? 'v' + version : '',
+            suffix && nd.selected && copy('已选', '已選', 'Selected'),
+          ].filter(Boolean).join(' · ');
 
           return (
             <button

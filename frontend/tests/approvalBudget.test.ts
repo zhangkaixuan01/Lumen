@@ -3,7 +3,7 @@ import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { targetPreview } from '@/components/chat/TargetThumbnail';
-import { ApprovalBudget } from '@/components/chat/ApprovalBudget';
+import { ApprovalBudget, approvalBalance } from '@/components/chat/ApprovalBudget';
 import { InlineWaitingApprovalBanner } from '@/components/chat/ApprovalCards';
 import { getCostBasisMeta } from '@/components/audit/auditFormat';
 import { useCanvasStore } from '@/store/useCanvasStore';
@@ -128,4 +128,12 @@ it('reuses extensionless previews without downloading the original video or audi
   expect(targetPreview('video', { url: '/file.mp4' })).toBeUndefined();
   expect(targetPreview('video', { thumbnail_url: '/file.mp4', url: '/file.mp4' })).toBeUndefined();
   expect(targetPreview('audio', { url: '/file.mp3' })).toBeUndefined();
+});
+
+it('allows equality and the server tolerance, and treats a missing limit as unlimited', () => {
+  const cost = { spentCny: 0.1, reservedCny: 0.2, budgetCny: 1, breakdown: { generation: 0, llm: 0, tools: 0 } };
+  expect(approvalBalance(cost, 0.7)).toMatchObject({ over: false, balance: 0 });
+  expect(approvalBalance(cost, 0.700001).over).toBe(false);
+  expect(approvalBalance(cost, 0.700002).over).toBe(true);
+  expect(approvalBalance(undefined, 1).over).toBe(false);
 });

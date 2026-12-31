@@ -3,9 +3,9 @@ import { act, createElement, useRef } from 'react';
 import { createRoot } from 'react-dom/client';
 import { ReactFlowProvider } from '@xyflow/react';
 import { expect, it, vi } from 'vitest';
-import { useToolbarViewportLayout } from '@/components/canvas/nodes/shared/useClampedToolbarOffset';
+import { useClampedToolbarOffset } from '@/components/canvas/nodes/shared/useClampedToolbarOffset';
 
-it('clamps the toolbar to the latest viewport when two measurements precede a React commit', () => {
+it('clamps the upper actions to the latest viewport when two measurements precede a React commit', () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const frames = new Map<number, FrameRequestCallback>();
   let id = 0;
@@ -20,8 +20,8 @@ it('clamps the toolbar to the latest viewport when two measurements precede a Re
   const root = createRoot(host);
   function Toolbar() {
     const ref = useRef<HTMLDivElement>(null);
-    const { offsetX, offsetY } = useToolbarViewportLayout(true, ref);
-    return createElement('div', { ref, 'data-x': offsetX, 'data-y': offsetY });
+    const { x, y } = useClampedToolbarOffset(ref);
+    return createElement('div', { ref, 'data-x': x, 'data-y': y });
   }
   try {
     act(() => root.render(createElement(ReactFlowProvider, { children: createElement(Toolbar) })));

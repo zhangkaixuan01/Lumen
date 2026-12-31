@@ -1,3 +1,4 @@
+import { RunStatusAnnouncement } from '@/components/chat/RunStatusAnnouncement';
 import { shortcut } from '@/lib/canvasShortcuts';
 import { useCopy } from '@/lib/localeText';
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
@@ -793,6 +794,7 @@ function CanvasEditor() {
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
     typeof window !== 'undefined' ? window.innerWidth : 1440,
   );
+  const [initialPanels, setInitialPanels] = useState(true);
   const stageMainRef = useRef<HTMLDivElement | null>(null);
   const rightSlotRef = useRef<HTMLDivElement | null>(null);
 
@@ -861,6 +863,7 @@ function CanvasEditor() {
       }
     };
     healViewportWidths();
+    setInitialPanels(false);
     window.addEventListener('resize', healViewportWidths);
     return () => window.removeEventListener('resize', healViewportWidths);
   }, []);
@@ -897,6 +900,9 @@ function CanvasEditor() {
   }, [receptionOpen, sidebarCollapsed, setReceptionOpen]);
 
   const stacked = viewportWidth < 720;
+  // Match the resize policy on first paint, but allow an explicit reopen afterwards.
+  const collapseForEntry = (stacked && receptionOpen) ||
+    (initialPanels && (stacked || (viewportWidth < 1180 && receptionOpen)));
   const activeThread = useCanvasStore((state) => state.activeThreadId);
   const reviewing = useRuntimeStore((state) => Boolean(stacked && receptionOpen && activeThread &&
     state.activeRunsByThread[activeThread]?.status === 'waiting_approval'));
@@ -911,15 +917,16 @@ function CanvasEditor() {
   return (
     <div className="relative flex h-dvh w-screen overflow-hidden bg-shell text-fg"
       style={stacked ? { height: visibleHeight } : undefined}>
+      <RunStatusAnnouncement />
       {/* 2. LeftSidebar (crisp 1px right border, width 0 when collapsed) */}
       {/* Fit the initial graph using the full stage before the sidebar effect runs. */}
       <LeftSidebar
-        forceCollapsed={stacked && receptionOpen}
+        forceCollapsed={collapseForEntry}
         willCollapse={willCollapse === 'sidebar'}
         isResizing={dragging === 'sidebar'}
       />
 
-      {!sidebarCollapsed && !(stacked && receptionOpen) && (
+      {!sidebarCollapsed && !collapseForEntry && (
         <PanelSplitter side="sidebar" width={sidebarWidth}
           available={viewportWidth - (receptionOpen ? receptionWidth : 0) - 440}
           resize={setSidebarWidth} collapse={() => setSidebarCollapsed(true)}

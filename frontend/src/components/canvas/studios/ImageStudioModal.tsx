@@ -1109,7 +1109,7 @@ export function ImageStudioModal() {
       if (!newId) return;
       setNodeRuntime(newId, {
         status: 'generating',
-        progress: 20,
+        progress: 0,
         message: `${modelShortLabel} · 扩图延展生成中...`,
       });
       openImageStudio(null);
@@ -1157,7 +1157,7 @@ export function ImageStudioModal() {
     if (!newId) return;
     setNodeRuntime(newId, {
       status: 'generating',
-      progress: 20,
+      progress: 0,
       message: `${modelShortLabel} 正在重打光...`,
     });
     openImageStudio(null);
@@ -1344,7 +1344,7 @@ export function ImageStudioModal() {
         if (!newId) return;
         setNodeRuntime(newId, {
           status: 'generating',
-          progress: 20,
+          progress: 0,
           message: `${modelShortLabel} · ${label}生成中...`,
         });
         openImageStudio(null);
@@ -1383,7 +1383,7 @@ export function ImageStudioModal() {
       if (!newId) return;
       setNodeRuntime(newId, {
         status: 'generating',
-        progress: 20,
+        progress: 0,
         message: `${modelShortLabel} · ${label}生成中...`,
       });
       openImageStudio(null);
@@ -1432,7 +1432,7 @@ export function ImageStudioModal() {
     if (!newId) return;
     setNodeRuntime(newId, {
       status: 'generating',
-      progress: 20,
+      progress: 0,
       message: `${modelShortLabel} · 多角度生成中...`,
     });
     openImageStudio(null);
@@ -1510,7 +1510,7 @@ export function ImageStudioModal() {
     if (!newId) return;
     setNodeRuntime(newId, {
       status: 'generating',
-      progress: 20,
+      progress: 0,
       message: '正在精准抠图去除背景...',
     });
     openImageStudio(null);
@@ -1541,7 +1541,7 @@ export function ImageStudioModal() {
     if (!newId) return;
     setNodeRuntime(newId, {
       status: 'generating',
-      progress: 20,
+      progress: 0,
       message: 'Seedream 5.5 正在智能拆解前景与背景图层...',
     });
     openImageStudio(null);

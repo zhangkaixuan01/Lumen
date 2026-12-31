@@ -7,7 +7,10 @@ import { ChatMessageCard, type ChatMessageCardProps } from '@/components/chat/Ch
 import { recordFailedReply } from '@/store/runtimeMessageActions';
 import { hasAcceptedRetry } from '@/store/runtimeSubmissions';
 import { recordStopReceipt } from '@/store/stopReceipt';
-import { parseAgentStep } from '@/store/runtimePayloads';
+import { RunStatusAnnouncement } from '@/components/chat/RunStatusAnnouncement';
+import { RunUndoAction } from '@/components/chat/RunUndoAction';
+import { useRunRevert } from '@/components/chat/useRunRevert';
+import { parseAgentStep, parseChangesetSummary } from '@/store/runtimePayloads';
 import { CreativeSpecsCard } from '@/components/chat/CreativeSpecsCard';
 import { historicalStepSummary } from '@/components/chat/chatHelpers';
 import { agentErrorText, groupRetryHistory } from '@/lib/agentFeedback';
@@ -54,7 +57,7 @@ beforeEach(() => {
     threads: [{ id: 'a', title: 'A', role: 'reception_desk' }, { id: 'b', title: 'B', role: 'general' }],
     nodes: tasks.map((t) => ({ id: t.id, type: 'mediaNode', position: { x: 0, y: 0 },
       data: { title: t.id, prompt: 'prompt', executionMode: 'agent', modality: 'image', model, params: t.params } })),
-    updateNodeData: (id, patch) => useCanvasStore.setState((s) => ({
+    updateNodeData: async (id, patch) => useCanvasStore.setState((s) => ({
       graphMetaVersion: s.graphMetaVersion + 1,
       nodes: s.nodes.map((n) => n.id !== id ? n : { ...n, data: { ...n.data, ...patch } }),
     })),
@@ -83,8 +86,8 @@ it.each([0, 1])('keeps positive approval choices across hard reload, excluded in
   }));
 });
 
-it('shows why locked and dependent tasks are skipped, while keeping their prices readable', () => {
-  act(() => useCanvasStore.getState().updateNodeData('blue', { locked: true }));
+it('shows why locked and dependent tasks are skipped, while keeping their prices readable', async () => {
+  await act(() => useCanvasStore.getState().updateNodeData('blue', { locked: true }));
   render([tasks[0], { ...tasks[1], dependsOn: ['blue'] }]);
   expect(checked()).toEqual(['false', 'false']);
   expect(boxes().every(box => box.disabled)).toBe(true);
@@ -190,9 +193,9 @@ it('requires choices for missing records, new items, changed prices and new prin
   expect(byText('全部跳过')?.disabled).toBe(true);
 });
 
-it('omits empty tier changes for models with a single tier in both approval views', () => {
+it('omits empty tier changes for models with a single tier in both approval views', async () => {
   const fixed = 'dashscope:wan2.7-image-pro';
-  useCanvasStore.getState().updateNodeData('blue', { model: fixed });
+  await act(() => useCanvasStore.getState().updateNodeData('blue', { model: fixed }));
   const list = [{ ...tasks[0], modelSpec: fixed }];
   render(list);
   expect(checked()).toEqual(['true']);
@@ -229,7 +232,7 @@ it.each([[false,true],[true,false],[true,true]])('only writes canvas defaults wi
   const save = vi.fn();
   useCanvasStore.setState({ updateCanvasSettings: save, canvasSettings: { production_bible: { default_ratio: '16:9' } } });
   act(() => root.render(createElement(CreativeSpecsCard, {
-    action: { action: 'ask_specs', questions: [{ id: 'ratio', header: '画幅', options: [{ label: '1:1（推荐）' }] }] },
+    action: { action: 'ask_specs', label: '创作规格', questions: [{ id: 'ratio', header: '画幅', options: [{ label: '1:1（推荐）' }] }] },
     isLastMessage: true, isRunBusy: false, onSendPrompt: async () => sent,
   })));
   if (optedIn) act(() => host.querySelector<HTMLInputElement>('input[type=checkbox]')!.click());
@@ -342,7 +345,7 @@ it.each([true, false])('allows explicit settings undo only for the unchanged sav
   });
   useCanvasStore.setState({ updateCanvasSettings: save, canvasSettings: { production_bible: { default_ratio: '16:9' } } });
   act(() => root.render(createElement(CreativeSpecsCard, {
-    action: { action: 'ask_specs', questions: [{ id: 'ratio', header: '画幅', options: [{ label: '1:1（推荐）' }] }] },
+    action: { action: 'ask_specs', label: '创作规格', questions: [{ id: 'ratio', header: '画幅', options: [{ label: '1:1（推荐）' }] }] },
     isLastMessage: true, isRunBusy: false, onSendPrompt: async () => true,
   })));
   act(() => host.querySelector<HTMLInputElement>('input[type=checkbox]')!.click());
@@ -367,7 +370,7 @@ it('sends a guarded defaults patch and restores local settings without copying i
   vi.stubGlobal('fetch', fetchSettings);
   useCanvasStore.setState({ canvasSettings: { production_bible: project } });
   act(() => root.render(createElement(CreativeSpecsCard, {
-    action: { action: 'ask_specs', questions: [{ id: 'ratio', header: '画幅', options: [{ label: '1:1（推荐）' }] }] },
+    action: { action: 'ask_specs', label: '创作规格', questions: [{ id: 'ratio', header: '画幅', options: [{ label: '1:1（推荐）' }] }] },
     isLastMessage: true, isRunBusy: false, onSendPrompt: async () => true,
   })));
   act(() => host.querySelector<HTMLInputElement>('input[type=checkbox]')!.click());
@@ -423,7 +426,16 @@ it('renders exactly one confirmed stop receipt with only live targets and the gu
     generationOutcomes: { completed: 2, cancelled: 1 }, settledNodeIds: ['late', 'blue'],
     breakdown: { generation: 0.33, llm: 0.003, tools: 0 }, reconciled: true, replyId: 'msg_stop_r', costBasis: 'exact_usage' }));
   expect(useRuntimeStore.getState().messagesByThread.a[0].costCny).toBe(0.333);
-  act(() => byText('撤销本轮改动').click());
+  const undo = () => act(() => byText('撤销本轮 2 项').click());
+  const previewButton = (label: string) => [...document.querySelectorAll<HTMLButtonElement>('[data-confirm-dialog] button')]
+    .find(button => button.textContent === label)!;
+  undo();
+  expect(document.querySelector('[data-confirm-dialog]')?.textContent).toContain('新建 2');
+  act(() => previewButton('取消').click());
+  expect(onRevertRun).not.toHaveBeenCalled();
+  undo();
+  act(() => previewButton('确认撤销').click());
+  expect(onRevertRun).toHaveBeenCalledTimes(1);
   expect(onFocusNode).toHaveBeenCalledWith('blue');
   expect(byText('deleted')).toBeUndefined();
   expect(onRevertRun).toHaveBeenCalledWith('r');
@@ -438,7 +450,7 @@ it('renders exactly one confirmed stop receipt with only live targets and the gu
   expect(host.textContent).toContain('晚到图片 · 有手动修改');
   act(() => byText('晚到图片').click());
   expect(card.onFocusNode).toHaveBeenCalledWith('late');
-  expect(byText('撤销本轮改动')).toBeUndefined();
+  expect(byText('撤销本轮 2 项')).toBeUndefined();
 });
 
 it('dismissing the specification card and using the quick start both leave defaults untouched', async () => {
@@ -446,7 +458,7 @@ it('dismissing the specification card and using the quick start both leave defau
   const send = vi.fn().mockResolvedValue(true);
   useCanvasStore.setState({ updateCanvasSettings: save });
   act(() => root.render(createElement(CreativeSpecsCard, {
-    action: { action: 'ask_specs', questions: [
+    action: { action: 'ask_specs', label: '创作规格', questions: [
       { id: 'ratio', header: '画幅', options: [{ label: '1:1（推荐）' }] },
       { id: 'style', header: '风格', options: [{ label: '水彩（推荐）' }] },
     ] },
@@ -513,4 +525,109 @@ it('keeps reconciliation when the stop receipt is delivered last or redelivered 
   recordStopReceipt('a', 'delayed', { status: 'cancelled', stop_content: receipt.stop_content });
   recordStopReceipt('a', 'delayed', { ...receipt, cost_cny: 0.25 });
   expect(useRuntimeStore.getState().messagesByThread.a[1].costCny).toBe(0.25);
+});
+
+it.each([false, true])('over-budget approval moves to the checklist without submitting, floating=%s', (floating) => {
+  const cost = { breakdown: { generation: 0, llm: 0, tools: 0 }, spentCny: 0.1, budgetCny: 0.65, reservedCny: 0.2 };
+  useRuntimeStore.setState({ runCostByRunId: { r: cost } });
+  if (floating) {
+    act(() => root.render(createElement(FloatingWaitingApprovalCard, {
+      approvalRunId: 'r', approvalTitles: [], minimized: false, setMinimized: vi.fn(), onOpenDrawer: vi.fn(), ...handlers,
+    })));
+  } else render();
+  expect(checked()).toEqual(['true', 'true']);
+  const adjust = () => Array.from(host.querySelectorAll('button')).find(b => b.textContent === '调整所选')!;
+  const focus = vi.spyOn(boxes()[0], 'focus');
+  act(() => adjust().click());
+  expect(focus).toHaveBeenCalled();
+  expect(handlers.onApprove).not.toHaveBeenCalled();
+  expect(checked()).toEqual(['true', 'true']);
+  act(() => boxes()[1].click());
+  expect(host.textContent).toContain('所选执行后预计剩余 ¥0.00');
+  act(() => useRuntimeStore.setState({ runCostByRunId: { r: { ...cost, spentCny: 0.3 } } }));
+  act(() => adjust().click());
+  expect(handlers.onApprove).not.toHaveBeenCalled();
+  act(() => useRuntimeStore.setState({ runCostByRunId: { r: cost } }));
+  act(() => byText(floating ? '批准可用' : '批准所选').click());
+  expect(handlers.onApprove).toHaveBeenCalledTimes(1);
+  expect(handlers.onApprove).toHaveBeenCalledWith('r', expect.objectContaining({ approvedTaskIds: ['blue'] }));
+});
+
+it('announces the active thread and changes in outcomes without percentage or timer chatter', () => {
+  const item = { ...tasks[0], status: 'running' as const, awaitingApproval: false, progress: 10 };
+  useRuntimeStore.setState({
+    activeRunsByThread: { a: { runId: 'r', status: 'running' } },
+    taskBoard: [item, { ...item, id: 'other', runId: 'other', status: 'failed' }],
+  });
+  act(() => root.render(createElement(RunStatusAnnouncement)));
+  const status = host.querySelector('[role=status]')!;
+  expect(status.textContent).toBe('未结束 1');
+  const observer = new MutationObserver(() => {});
+  observer.observe(status, { subtree: true, childList: true, characterData: true });
+  act(() => useRuntimeStore.setState({ taskBoard: [{ ...item, progress: 99 }] }));
+  expect(observer.takeRecords()).toHaveLength(0);
+  observer.disconnect();
+  act(() => useRuntimeStore.setState({ taskBoard: [{ ...item, status: 'failed' }, { ...item, id: 'done', status: 'completed' }] }));
+  expect(status.textContent).toBe('成功 1 · 失败 1');
+  act(() => useRuntimeStore.setState({ activeRunsByThread: { a: { runId: 'r', status: 'waiting_approval' } } }));
+  expect(status.textContent).toBe('等待确认');
+  act(() => useCanvasStore.setState({ activeThreadId: 'b' }));
+  expect(status.textContent).toBe('');
+});
+
+it('keeps a single move direct and rejects a preview from a different thread', () => {
+  const revert = vi.fn();
+  const action = (summary: Record<string, unknown>) => act(() => root.render(createElement(RunUndoAction, {
+    runId: 'r', nodesById: new Map(useCanvasStore.getState().nodes.map(n => [n.id, n])),
+    busy: false, disabled: false, onRevertRun: revert,
+    summary: parseChangesetSummary({ changed_node_ids: ['blue'], ...summary }),
+  })));
+  action({ moved: 1 });
+  act(() => byText('撤销本轮 1 项').click());
+  expect(revert).toHaveBeenCalledTimes(1);
+  action({ generated: 1, changed_node_versions: { blue: 2 } });
+  act(() => byText('撤销本轮 1 项').click());
+  const dialog = document.querySelector('[data-confirm-dialog]')!;
+  expect(dialog.textContent).toContain('本轮 v2');
+  useCanvasStore.setState({ activeThreadId: 'b' });
+  act(() => Array.from(dialog.querySelectorAll('button')).find(b => b.textContent === '确认撤销')!.click());
+  expect(revert).toHaveBeenCalledTimes(1);
+});
+
+it('shares an in-flight undo lock across floating and drawer callbacks', async () => {
+  const request = vi.fn().mockResolvedValue({ ok: true, json: async () => ({
+    run_id: 'r', reverted: 1, finished: true, skipped: [], revert_summary: { restored: 1, skipped: 0, retained: [] },
+  }) });
+  vi.stubGlobal('fetch', request);
+  const calls: Array<ReturnType<typeof useRunRevert>['revert']> = [];
+  function Surface({ index }: { index: number }) {
+    calls[index] = useRunRevert(false).revert;
+    return null;
+  }
+  act(() => root.render([0, 1].map(index => createElement(Surface, { key: index, index }))));
+  await act(async () => { await Promise.all(calls.map(revert => revert('r'))); });
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(request.mock.calls[0][0]).toContain('/canvases/c/runs/r/revert');
+});
+
+it.each(['success', 'error', 'stopped'])('keeps failure targets and undo available on a partial %s receipt', kind => {
+  useRuntimeStore.setState({ taskBoard: [
+    { ...tasks[0], awaitingApproval: false, status: 'failed' },
+    { ...tasks[1], awaitingApproval: false, status: 'completed' },
+    { ...tasks[1], id: 'other', runId: 'another', awaitingApproval: false, status: 'failed' },
+  ] });
+  const { onFocusNode } = messageCard({
+    id: 'partial', runId: 'r', role: kind === 'stopped' ? 'system_stopped' : 'assistant',
+    isError: kind === 'error', content: '已返回结果', createdAt: '',
+    changesetSummary: parseChangesetSummary({ updated: 1, changed_node_ids: ['warm'] }),
+    generationOutcomes: { completed: 1, failed: 1 },
+  }, new Map(useCanvasStore.getState().nodes.map(node => [node.id, node])));
+  expect(host.textContent).toContain('生成失败 1 · 生成成功 1');
+  expect(byText('撤销本轮 1 项').getAttribute('aria-haspopup')).toBe('dialog');
+  expect(byText('重试')).toBeUndefined();
+  const button = byText('定位失败项');
+  expect(button.getAttribute('aria-label')).toContain('blue');
+  act(() => button.click());
+  expect(onFocusNode).toHaveBeenCalledWith('blue');
+  expect(fetch).not.toHaveBeenCalled();
 });

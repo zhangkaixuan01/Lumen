@@ -1955,15 +1955,14 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
                 {moreScenes ? copy('收起','收合','Less') : copy('更多场景','更多情境','More ideas')}
               </button>
             </div>
-            <div className="mt-4 flex flex-wrap items-center justify-center gap-3 text-xs text-fg-muted">
-              <button type="button" disabled={submitting} className="lm-action text-label font-medium text-accent"
-                title={copy('导入、整理与修剪无需模型密钥','匯入、整理與修剪無需模型金鑰','Import, organize and trim without model keys')}
-                onClick={() => void handleNewProjectCard()}>
-                {copy('打开空白画布','開啟空白畫布','Open blank canvas')}
-              </button>
-              {!importDraft && attachedFiles.length > 0 && <button type="button" disabled={submitting} className="lm-action text-label font-medium text-accent"
-                onClick={() => void executeHomeSubmit(false, true)}>{copy('仅导入画布','僅匯入畫布','Import only')}</button>}
-            </div>
+            {!importDraft && attachedFiles.length > 0 && (
+              <div className="mt-4 flex justify-center">
+                <button type="button" disabled={submitting} className="lm-action text-label font-medium text-accent"
+                  onClick={() => void executeHomeSubmit(false, true)}>
+                  {copy('仅导入画布','僅匯入畫布','Import only')}
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Logged-In Recent Canvases Section */}

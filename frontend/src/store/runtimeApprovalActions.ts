@@ -1,4 +1,4 @@
-import { withReconciledCost } from './runtimePayloads';
+import { withReconciledCost, withSettledTargets } from './runtimePayloads';
 import { registerKnownStyleMeta, buildFallbackStyleRefs } from './styleReferences';
 import { useChatStreamStore } from '@/store/useChatStreamStore';
 import { type ReceptionMessage, type SelectedStyleRef, type TaskBoardItem } from '@/types/canvas';
@@ -229,8 +229,40 @@ export function createRuntimeApprovalActions(context: RuntimeActionContext): Act
       set((state) => {
         const previous = state.runCostByRunId[runId];
         if (previous?.reconciled && !cost.reconciled) return state;
+        if (previous?.reconciled && previous.replyId === cost.replyId) {
+          // A subsequent billing-only adjustment may omit the delivery fields.
+          cost = {
+            ...cost,
+            settledNodeIds: cost.settledNodeIds?.length ? cost.settledNodeIds : previous.settledNodeIds,
+            settledNodeVersions: cost.settledNodeVersions ?? previous.settledNodeVersions,
+            generationOutcomes: cost.generationOutcomes ?? previous.generationOutcomes,
+          };
+        }
         const runCostByRunId = { ...state.runCostByRunId, [runId]: cost };
         if (!cost.reconciled) return { runCostByRunId };
+        // Background generation can finish after the thread has closed its stream.
+        // Reconcile the owning receipt, without replacing a newer run or reviving a dismissed one.
+        const banner = state.composerBanner;
+        const card = state.floatingAgentCard;
+        const outcomes = cost.generationOutcomes;
+        const failed = outcomes?.failed
+          ? state.taskBoard.find(t => t.runId === runId && !t.supersededUnapproved && !t.awaitingApproval &&
+              t.status === 'failed' && t.targetNodeId)?.targetNodeId
+          : undefined;
+        const target = failed ?? cost.settledNodeIds?.at(-1);
+        const receipts = {
+          runCostByRunId,
+          ...(outcomes && banner?.kind === 'completed' && banner.runId === runId ? {
+            composerBanner: { ...banner, generationOutcomes: outcomes, nodeId: target ?? banner.nodeId,
+              failureTarget: Boolean(failed) },
+          } : {}),
+          ...(card?.runId === runId && (!card.replyId || !cost.replyId || card.replyId === cost.replyId) ? {
+            floatingAgentCard: {
+              ...card, generationOutcomes: outcomes ?? card.generationOutcomes, lastNodeId: target ?? card.lastNodeId,
+              changesetSummary: withSettledTargets(card.changesetSummary, cost),
+            },
+          } : {}),
+        };
         for (const [thread, messages] of Object.entries(state.messagesByThread)) {
           let idx = messages.length - 1;
           while (idx >= 0 && (!['assistant', 'system_stopped'].includes(messages[idx].role) || messages[idx].runId !== runId ||
@@ -238,9 +270,9 @@ export function createRuntimeApprovalActions(context: RuntimeActionContext): Act
           if (idx < 0) continue;
           const updated = messages.slice();
           updated[idx] = withReconciledCost(messages[idx], cost);
-          return { runCostByRunId, messagesByThread: { ...state.messagesByThread, [thread]: updated } };
+          return { ...receipts, messagesByThread: { ...state.messagesByThread, [thread]: updated } };
         }
-        return { runCostByRunId };
+        return receipts;
       }),
 
     addQueuedSteer: (steer) =>

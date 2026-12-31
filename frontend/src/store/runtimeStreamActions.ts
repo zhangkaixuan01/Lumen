@@ -1,4 +1,4 @@
-import { upsertClientActionList } from './runtimePayloads';
+import { upsertClientActionList, withReconciledCost } from './runtimePayloads';
 import { getCanvasStoreState } from '@/store/canvasStoreRegistry';
 import { isRunTerminated, useChatStreamStore } from '@/store/useChatStreamStore';
 import { type AgentStepItem, type FloatingAgentReplyState, type ReceptionMessage } from '@/types/canvas';
@@ -349,7 +349,7 @@ export function createRuntimeStreamActions(context: RuntimeActionContext): Actio
 
         const fromLiveStream = Boolean(stream || msg.fromLiveStream);
 
-        const mergedMsg: ReceptionMessage = {
+        const mergedMsg = withReconciledCost({
           ...msg,
           ...(fromLiveStream ? { fromLiveStream: true } : {}),
           runId,
@@ -373,13 +373,7 @@ export function createRuntimeStreamActions(context: RuntimeActionContext): Actio
           costBreakdown: msg.costBreakdown ?? costFromRun?.breakdown,
           budgetCny: msg.budgetCny !== undefined ? msg.budgetCny : costFromRun?.budgetCny,
           hasUnpriced: msg.hasUnpriced ?? costFromRun?.hasUnpriced,
-          ...(costFromRun?.reconciled ? {
-            costCny: costFromRun.spentCny, costBreakdown: costFromRun.breakdown,
-            costBasis: costFromRun.costBasis, budgetCny: costFromRun.budgetCny,
-            hasUnpriced: costFromRun.hasUnpriced,
-            generationOutcomes: costFromRun.generationOutcomes ?? msg.generationOutcomes,
-          } : {}),
-        };
+        }, costFromRun);
 
         const existing = state.messagesByThread[threadId] ?? [];
         const dupIdx = existing.findIndex((m) => m.id === mergedMsg.id);

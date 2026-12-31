@@ -1,3 +1,4 @@
+import { duplicateLabel, nodeLabel } from '@/lib/nodeIdentity';
 import { useCopy } from '@/lib/localeText';
 import { TargetThumbnail, targetPreview } from './TargetThumbnail';
 import { captureTurn, imageAxis, imageUseHint, pendingExclusion } from './turnBinding';
@@ -5,7 +6,7 @@ import { useMemo, useState } from 'react';
 import type { CharacterCardItem, LumenNode } from '@/types/canvas';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
-import { mediaSeconds, versionLabel } from '@/lib/mediaFacts';
+import { mediaSeconds } from '@/lib/mediaFacts';
 import { buildMentionRightGuard, mentionStart, spliceAtMention } from '@/components/common/AtMentionMenu';
 
 type Candidate = { id: string; title: string };
@@ -43,20 +44,21 @@ export function unresolvedMentions(text: string, bound: Candidate[], candidates:
   return [...issues.values()];
 }
 
-function availability(n: LumenNode | undefined) {
+function availability(n: LumenNode | undefined, catalog: readonly LumenNode[], copy: ReturnType<typeof useCopy>) {
   if (!n) return '不可用或已移除';
-  if (n.type === 'groupNode') return n.data.title;
+  const label = nodeLabel(catalog, n, copy);
+  if (n.type === 'groupNode') return label;
   const out = n.data.output;
   const timeline = n.data.timelineSpec ?? n.data.params?.timeline_spec;
   if (timeline && typeof timeline === 'object') {
     const clips = (timeline as Record<string, unknown>).video_clips;
-    return versionLabel(n) + (Array.isArray(clips) ? `（时间轴工程 · ${clips.length} 段）` : '（时间轴工程）');
+    return label + (Array.isArray(clips) ? `（时间轴工程 · ${clips.length} 段）` : '（时间轴工程）');
   }
   if (n.data.modality === 'audio' && out?.url) {
     const state = out.transcript || out.subtitle_srt || out.text ? '有文字记录' : '未附转写';
-    return `${versionLabel(n)}（${mediaSeconds(out.duration)} · ${state}）`;
+    return `${label}（${mediaSeconds(out.duration)} · ${state}）`;
   }
-  return versionLabel(n) + (out?.url || out?.text ? '' : n.data.prompt ? '（仅提示词）' : '（暂无内容）');
+  return label + (out?.url || out?.text ? '' : n.data.prompt ? '（仅提示词）' : '（暂无内容）');
 }
 
 export function ComposerScope({ text, nodes, refs, ambient, cards, picked }: {
@@ -86,7 +88,6 @@ export function ComposerScope({ text, nodes, refs, ambient, cards, picked }: {
   const visible = Boolean(/不要使用|不要参考|不使用|排除|忽略/.test(text) || refs.length || ambient.length || styles.length || matches.length || text.includes('@') || (tone && text.trim()));
   const { byId, titles, disambiguate, groupName } = useMemo(() => {
     const byId = new Map<string, LumenNode>();
-    const counts = new Map<string, number>();
     const disambiguate = new Map<string, string>();
     const groupName = new Map<string, string>();
     const titles: Candidate[] = [];
@@ -95,21 +96,15 @@ export function ComposerScope({ text, nodes, refs, ambient, cards, picked }: {
         byId.set(n.id, n);
         const title = n.data.title?.replace(/^@+/, '').trim() || '';
         titles.push({ id: n.id, title });
-        counts.set(title, (counts.get(title) ?? 0) + 1);
+        const suffix = duplicateLabel(nodes, n.id, copy);
+        if (suffix) disambiguate.set(n.id, suffix);
         if (n.type === 'groupNode') {
           for (const id of n.data.memberNodeIds ?? []) groupName.set(id, title);
         }
       }
-      const seen = new Map<string, number>();
-      for (const { id, title } of titles) {
-        if ((counts.get(title) ?? 0) < 2) continue;
-        const index = (seen.get(title) ?? 0) + 1;
-        seen.set(title, index);
-        disambiguate.set(id, `（同名 ${index}）`);
-      }
     }
     return { byId, titles, disambiguate, groupName };
-  }, [nodes, visible]);
+  }, [nodes, visible, copy]);
   if (!visible) return null;
   const exclusion = pendingExclusion(text, titles);
   const roles = cards.filter(c => characterIds.includes(c.id));
@@ -123,17 +118,18 @@ export function ComposerScope({ text, nodes, refs, ambient, cards, picked }: {
     const suffix = disambiguate.get(id) ?? '';
     if (n.type === 'mediaNode') {
       const group = groupName.get(id);
-      return availability(n) + suffix + (group ? ` · ${group}` : '');
+      return availability(n, nodes, copy) + (group ? ` · ${group}` : '');
     }
     const members = n.data.memberNodeIds ?? [];
     const ready = members.filter(mid => {
       const child = byId.get(mid);
       return child?.type === 'mediaNode' && (child.data.output?.url || child.data.output?.text);
     });
-    return `${n.data.title}${suffix}〔${ready.length}/${members.length} 项有输出 · ${members.map(mid => availability(byId.get(mid))).join('、')}〕`;
+    return `${n.data.title}${suffix}〔${ready.length}/${members.length} 项有输出 · ${members.map(mid => availability(byId.get(mid), nodes, copy)).join('、')}〕`;
   };
   const editing = target && refs.includes(target.nodeId) ? target : undefined;
   const others = refs.filter(id => id !== editing?.nodeId);
+  const selection = ambient.length ? `选区提示 ${ambient.map(name).join('、')}` : '';
   const summary = [
     axis === 'mixed' ? '同时出现上下和左右，请明确目标' :
       tied ? sides.join('') + '位置重合，请明确目标' : pair.length ? pair.map((n, i) =>
@@ -141,7 +137,7 @@ export function ComposerScope({ text, nodes, refs, ambient, cards, picked }: {
     matches.some(id => ignored.includes(id)) && '保留角色名原文',
     editing && `精剪目标 ${name(editing.nodeId)} · ${editing.detail}`,
     others.length ? `引用 ${others.map(name).join('、')}` : '',
-    ambient.length ? `选区提示 ${ambient.map(name).join('、')}` : '',
+    selection,
     roles.length ? '角色 ' + roles.map(c => c.name).join('、') : '',
     styles.length ? '风格 ' + styles.map(s => s.title).join('、') : '',
     tone && '基调 ' + tone,
@@ -178,7 +174,9 @@ export function ComposerScope({ text, nodes, refs, ambient, cards, picked }: {
     </div>}
     {summary && <details>
       <summary className="cursor-pointer truncate text-accent" title={summary}>
-        {copy('本轮范围', '本輪範圍', 'Context')} · {summary}
+        {ambient.length === 1 && summary === selection
+          ? copy('选区详情', '選取詳情', 'Selection details')
+          : copy('本轮范围', '本輪範圍', 'Context') + ' · ' + summary}
       </summary>
       <div className="break-words">{summary}</div>
       {[...new Set([...refs, ...ambient])].slice(0, 12).map(id => {
@@ -187,7 +185,7 @@ export function ComposerScope({ text, nodes, refs, ambient, cards, picked }: {
         return <button type="button" key={id} className="mr-2 inline-flex max-w-full items-center gap-1 text-accent"
           onClick={() => useRuntimeStore.getState().requestViewportFocus({ nodeIds: [id], highlight: true, ts: Date.now(), agent: 'requested' })}>
           {n.type === 'mediaNode' && <TargetThumbnail modality={n.data.modality} src={targetPreview(n.data.modality, n.data.output)} />}
-          <span className="truncate">定位 {n.data.title}{disambiguate.get(id)}</span>
+          <span className="truncate">定位 {nodeLabel(nodes, n, copy)}</span>
         </button>;
       })}
       {cards.filter(c => matches.includes(c.id) && (characterIds.includes(c.id) || ignored.includes(c.id))).map(c =>

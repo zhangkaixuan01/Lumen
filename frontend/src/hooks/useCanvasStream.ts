@@ -4,6 +4,7 @@ import { hasAcceptedRetry } from '@/store/runtimeSubmissions';
 import { clearTabDrafts } from '@/store/tabDrafts';
 import { clearGenerationTimings, markGeneration } from '@/lib/generationTiming';
 import { hasOtherLiveTask, liveProgress, taskStart } from '@/lib/taskProgress';
+import { completionReceipt, replyReceipt } from './canvasStream/receipt';
 import { useNavigationStore } from '@/store/useNavigationStore';
 import { getCanvasEpoch, getCanvasSessionGeneration } from '@/store/canvasSession';
 import { recordsWithId } from './canvasStream/snapshotRules';
@@ -49,7 +50,6 @@ import {
   parseCostState,
   parseCostBasis,
   stopCostFields,
-  parseGenerationOutcomes,
   parseEntityLinks,
   parseThreadContextUsage,
   setLatestStreamId,
@@ -468,8 +468,8 @@ export function useCanvasStream(canvasId: string) {
                     : st === 'idle' || st === 'failed'
                       ? 0
                       : prevNodeRt && isActiveSt && prevNodeRt.status === st
-                        ? Math.max(prevNodeRt.progress, 15)
-                        : 15,
+                        ? prevNodeRt.progress
+                        : 0,
                 lockedByAgent: isActiveSt,
                 ...(st === 'done' || st === 'idle' ? { message: '' } : {}),
                 ...(!isActiveSt ? { stage: undefined, startedAt: undefined } : {}),
@@ -1044,8 +1044,9 @@ export function useCanvasStream(canvasId: string) {
                   .map((s, idx) => parseAgentStep(s, idx + 1))
                   .filter((x): x is AgentStepItem => Boolean(x))
               : undefined;
-            const changesetSummary = parseChangesetSummary(evt.data.changeset_summary);
-            const generationOutcomes = parseGenerationOutcomes(evt.data.generation_outcomes);
+            const { changesetSummary, generationOutcomes } = replyReceipt(
+              evt.data, runId ? runtime.runCostByRunId[runId] : undefined, serverId,
+            );
             const suggestions = Array.isArray(evt.data.suggestions)
               ? evt.data.suggestions
                   .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
@@ -1132,6 +1133,7 @@ export function useCanvasStream(canvasId: string) {
               runtime.setFloatingAgentCard({
                 runId,
                 threadId,
+                replyId: serverId || undefined,
                 content: reply,
                 involved: steps?.length ? new Set(steps.flatMap(s => s.nodeIds)).size : undefined,
                 suggestions: mergedSuggestions,
@@ -1483,26 +1485,8 @@ export function useCanvasStream(canvasId: string) {
           }
         } else if (evt.type === 'run.completed') {
           const completedRunId = extractExplicitRunId(evt);
-          const rawCount = evt.data.completed_count;
-          const count =
-            rawCount !== undefined && rawCount !== null
-              ? Number(rawCount)
-              : runtime.taskBoard.filter(
-                  (t) =>
-                    t.status === 'completed' &&
-                    (!completedRunId || !t.runId || t.runId === completedRunId),
-                ).length;
-          const lastTask = [...runtime.taskBoard]
-            .reverse()
-            .find(
-              (t) =>
-                !t.supersededUnapproved &&
-                (!completedRunId || !t.runId || t.runId === completedRunId),
-            );
-          const lastNodeId =
-            typeof evt.data.last_node_id === 'string' && evt.data.last_node_id
-              ? evt.data.last_node_id
-              : lastTask?.targetNodeId;
+          const { summary, count, outcomes, failedNode, lastNodeId } =
+            completionReceipt(evt.data, completedRunId, useRuntimeStore.getState());
           const threadId = resolveEventThreadId(
             evt.thread_id,
             canvasStore,
@@ -1557,14 +1541,17 @@ export function useCanvasStream(canvasId: string) {
           }
           const curCard = useRuntimeStore.getState().floatingAgentCard;
           const hasMatchingFloatingCard = Boolean(
-            curCard && (!completedRunId || !curCard.runId || curCard.runId === completedRunId),
+            curCard && (!threadId || curCard.threadId === threadId) &&
+              (!completedRunId || !curCard.runId || curCard.runId === completedRunId),
           );
 
           if (isInitiator && hasMatchingFloatingCard && curCard) {
             runtime.setFloatingAgentCard({
               ...curCard,
               runId: completedRunId || curCard.runId,
-              completedCount: count,
+              completedCount: count || curCard.completedCount,
+              changesetSummary: summary ?? curCard.changesetSummary,
+              generationOutcomes: outcomes ?? curCard.generationOutcomes,
               lastNodeId: lastNodeId ?? curCard.lastNodeId,
               canRevert: Boolean(
                 curCard.canRevert || (count > 0 && (completedRunId || curCard.runId)),
@@ -1573,10 +1560,14 @@ export function useCanvasStream(canvasId: string) {
           }
 
           const curBanner = useRuntimeStore.getState().composerBanner;
-          if (isInitiator && count > 0 && !hasMatchingFloatingCard && !otherRunActive) {
+          if (isInitiator && (count > 0 || outcomes) && !hasMatchingFloatingCard && !otherRunActive) {
             runtime.setComposerBanner({
               kind: 'completed',
+              runId: completedRunId || undefined,
               count,
+              generationOutcomes: outcomes,
+              failureTarget: Boolean(failedNode),
+              threadId: threadId || undefined,
               nodeId: lastNodeId,
             });
           } else if (

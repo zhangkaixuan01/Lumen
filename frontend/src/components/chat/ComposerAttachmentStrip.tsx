@@ -1,3 +1,4 @@
+import { currentVersion, duplicateLabel } from '@/lib/nodeIdentity';
 import { TargetThumbnail, targetPreview } from './TargetThumbnail';
 import { keepRemovalFocus } from '@/lib/removalFocus';
 import { useCopy } from '@/lib/localeText';
@@ -129,13 +130,14 @@ export const ComposerAttachmentStrip = memo(function ComposerAttachmentStrip({
       {effectiveRefIds.map((rid) => {
         const rn = nodesById.get(rid);
         if (!rn) return null;
+        const name = rn.data.title + duplicateLabel(nodesById, rid, copy);
         const isSelectedOnly =
           selectedCanvasIds.includes(rid) && !composerRefNodeIds.includes(rid);
         if (rn.type === 'groupNode') {
           return (
             <div
               key={rid}
-              title={`${rn.data.title}${isSelectedOnly ? '（当前画布已选中）' : ''}`}
+              title={`${name}${isSelectedOnly ? '（当前画布已选中）' : ''}`}
               className={`group/rref relative inline-flex min-h-[26px] items-center gap-1.5 rounded-[6px] border bg-control pr-1.5 pl-2 text-[12px] font-medium text-fg ${
                 isSelectedOnly ? 'border-accent/45 ring-1 ring-accent-ring' : 'border-line'
               }`}
@@ -146,14 +148,14 @@ export const ComposerAttachmentStrip = memo(function ComposerAttachmentStrip({
                 className="inline-flex min-w-0 items-center gap-1.5 cursor-pointer"
               >
                 <Layers className="h-3.5 w-3.5 shrink-0 text-fg-muted" strokeWidth={1.75} />
-                <span className="max-w-[96px] truncate">{rn.data.title}</span>
+                <span className="max-w-[96px] truncate">{name}</span>
               </button>
               <button
                 type="button"
                 disabled={disabled}
                 data-remove
                 title="从本次提问移除"
-                aria-label={removeRef + ' ' + rn.data.title}
+                aria-label={removeRef + ' ' + name}
                 onClick={() => onRemoveRefChip(rid)}
                 className="inline-flex size-[24px] shrink-0 items-center justify-center rounded-[4px] text-fg-muted transition-colors hover:bg-hover hover:text-fg disabled:pointer-events-none disabled:opacity-45 cursor-pointer"
               >
@@ -163,8 +165,8 @@ export const ComposerAttachmentStrip = memo(function ComposerAttachmentStrip({
           );
         }
 
-        const version = rn.data.output?.active_version;
-        const label = [rn.data.title, version && 'v' + version].filter(Boolean).join(' ');
+        const version = currentVersion(rn);
+        const label = [name, version && 'v' + version].filter(Boolean).join(' ');
         return (
           <div
             key={rid}
@@ -180,7 +182,7 @@ export const ComposerAttachmentStrip = memo(function ComposerAttachmentStrip({
               className="inline-flex min-w-0 cursor-pointer items-center gap-1.5 rounded-[8px] text-caption font-medium text-fg hover:text-accent"
             >
               <TargetThumbnail modality={rn.data.modality} src={targetPreview(rn.data.modality, rn.data.output)} />
-              <span className="max-w-[9rem] truncate">{rn.data.title}</span>
+              <span className="max-w-[9rem] truncate">{name}</span>
               {version ? <span className="text-fg-muted tabular-nums">v{version}</span> : null}
             </button>
             <button
@@ -211,7 +213,7 @@ export const ComposerAttachmentStrip = memo(function ComposerAttachmentStrip({
                 ? `${item.file.name} — ${item.error || '上传失败，点击重试'}`
                 : item.status === 'uploading'
                   ? `${item.file.name}（后台上传中...）`
-                  : item.file.name
+                  : item.file.name + copy(' · 已上传，待发送', ' · 已上傳，待傳送', ' · Uploaded, not sent')
             }
             className="group/fref relative shrink-0 pt-1 pr-[14px]"
           >

@@ -353,7 +353,14 @@ async def test_background_completion_replaces_pending_counts_in_reply_and_live_e
                 thread_id="th",
                 goal="test",
                 status="cancelled" if stopped else "completed",
-                state={"generation_outcomes": {"pending": 1}},
+                state={
+                    "generation_outcomes": {"pending": 1},
+                    "changeset": [
+                        {"kind": "generate", "node_id": "late", "task_id": "t", "after_version": 3},
+                        {"kind": "generate", "node_id": "late", "task_id": "other", "after_version": 4},
+                        {"kind": "generate", "node_id": "other", "task_id": "t", "after_version": 5},
+                    ],
+                },
             )
         )
         await db.flush()
@@ -394,6 +401,8 @@ async def test_background_completion_replaces_pending_counts_in_reply_and_live_e
             == {"completed": 1}
         )
         assert event["settled_node_ids"] == meta["changeset_summary"]["changed_node_ids"] == ["late"]
+        assert event["settled_node_versions"] == meta["changeset_summary"]["changed_node_versions"] == {"late": 3}
+        assert "settled_node_versions" not in state["cost"]
         if stopped:
             assert event["settled_node_ids"] == meta["selected_node_ids"] == ["late"]
         assert "生成成功 1" in meta["folded_action_log"] and "未结束" not in meta["folded_action_log"]
@@ -449,8 +458,12 @@ async def test_stop_preserves_previously_completed_targets_and_repairs_older_rec
         assert msg.metadata_json["selected_node_ids"] == ["done"]
         msg.metadata_json = {**msg.metadata_json, "selected_node_ids": ["written"]}
         await db.flush()
-        targets = []
-        _, changed = await sync_run_reply_cost(db, run, run.state["cost"], targets=targets)
-        assert changed and targets == msg.metadata_json["selected_node_ids"] == ["written", "done"]
+        settlement = {}
+        _, changed = await sync_run_reply_cost(db, run, run.state["cost"], settlement=settlement)
+        assert changed and settlement["settled_node_ids"] == msg.metadata_json["selected_node_ids"] == [
+            "written",
+            "done",
+        ]
+        assert "settled_node_versions" not in settlement
         await db.flush()
         assert not (await sync_run_reply_cost(db, run, run.state["cost"]))[1]

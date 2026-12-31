@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { AtMentionMenu } from '@/components/common/AtMentionMenu';
+import { nodeLabel } from '@/lib/nodeIdentity';
 import { ComposerScope } from '@/components/chat/ComposerScope';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -234,6 +236,35 @@ it('requires a separate choice for unreferenced finished works during cleanup', 
   expect(removeNodes).not.toHaveBeenCalled();
 });
 
+it('keeps duplicate identities across reordered snapshots, filtered mentions and version gaps', () => {
+  const first = node('z', { title: '站台', created_at: '2026-10-01T10:00:00Z' });
+  const next = node('a', {
+    title: '站台', created_at: '2026-10-01T10:00:01Z',
+    output: { versions: [{ id: 'v', version: 7, prompt: '', created_at: '' }], active_version_id: 'v' },
+  });
+  const hidden = { ...node('hidden', { title: '站台', created_at: '2025-10-01T00:00:00Z' }), hidden: true };
+  const copy = (cn: string) => cn;
+  const nodes = [next, hidden, first];
+  expect(nodeLabel(nodes, first, copy)).toBe('站台（同名 1）');
+  expect(nodeLabel(new Map([[first.id, first], [next.id, next]]), next, copy)).toBe('站台（同名 2） · v7');
+  useCanvasStore.setState({ nodes });
+  const onSelect = vi.fn();
+  const candidate = { kind: 'node' as const, node: next, id: next.id };
+  const scroll = HTMLElement.prototype.scrollIntoView;
+  HTMLElement.prototype.scrollIntoView = vi.fn();
+  try {
+    act(() => root.render(createElement(AtMentionMenu, { candidates: [candidate], activeIndex: 0, onSelect })));
+    expect(host.textContent).toContain('站台（同名 2） · v7');
+    click('站台');
+    expect(onSelect).toHaveBeenCalledWith(candidate);
+    expect(next.data.title).toBe('站台');
+  } finally {
+    HTMLElement.prototype.scrollIntoView = scroll;
+  }
+  const legacy = [node('z'), node('a')];
+  expect(nodeLabel(legacy, legacy[1], copy)).toBe('图片（同名 1）');
+});
+
 it('explains usable group members, sound transcript availability and scene defaults before send', () => {
   useCanvasStore.setState({ canvasSettings: { production_bible: { visual_style: '墨色' } } });
   const nodes = [
@@ -243,7 +274,7 @@ it('explains usable group members, sound transcript availability and scene defau
       data: { title: '参考组', memberNodeIds: ['empty', 'sound'] } },
   ];
   act(() => root.render(createElement(ComposerScope, {
-    text: '看看', nodes, refs: ['group'], ambient: ['sound'], cards: [], characterIds: [],
+    text: '看看', nodes, refs: ['group'], ambient: ['sound'], cards: [], picked: [],
   })));
   const scope = host.querySelector('summary')!.textContent;
   expect(scope).toContain('1/2 项有输出');

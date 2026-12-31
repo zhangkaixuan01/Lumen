@@ -3,6 +3,7 @@ import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { TaskBoardPanel } from '@/components/chat/TaskProgressPanel';
+import { useNodeApprovalState } from '@/components/canvas/nodes/shared/NodeStatusBadges';
 import { elapsedSeconds } from '@/lib/taskProgress';
 import { clearGenerationTimings, markGeneration, markImageInView, markPreviewInView } from '@/lib/generationTiming';
 import { useCanvasStore } from '@/store/useCanvasStore';
@@ -55,7 +56,7 @@ it('opens usable media before the summary without changing the selected card or 
   const select = vi.fn();
   useCanvasStore.setState({ nodes: [{
     id: 'n', type: 'mediaNode', position: { x: 0, y: 0 },
-    data: { modality: 'video', title: task.title, executionMode: 'agent', output: { url: 'sample.mp4' } },
+    data: { modality: 'video', title: task.title, prompt: '', executionMode: 'agent', output: { url: 'sample.mp4' } },
   }] });
   act(() => root.render(panel({ ...task, status: 'completed', progress: 100 }, select)));
   expect(target.querySelector('button[aria-label^="预览"]')).toBeNull();
@@ -104,4 +105,38 @@ it('bounds local marks, checks the delivered version and clears on a canvas chan
   clearGenerationTimings();
   frames.splice(0).forEach(f => f(20));
   expect(keys).toEqual([]);
+});
+
+it('keeps unknown progress indeterminate, including when the node had another attempt', () => {
+  useRuntimeStore.setState({ nodeRuntime: { n: {
+    status: 'generating', progress: 15, startedAt: '2026-12-27T12:00:00.000+08:00', stage: '上一轮处理中',
+  } } });
+  act(() => root.render(panel({ ...task, status: 'ready', progress: 5, startedAt: undefined })));
+  expect(target.textContent).toContain('排队中');
+  expect(target.textContent).not.toMatch(/%|上一轮|排队较久|切引擎|05:04/);
+  act(() => root.render(panel({ ...task, progress: 0, stage: '等待供应商' })));
+  expect(target.textContent).toContain('等待供应商');
+  expect(target.textContent).toContain('00:11');
+  expect(target.textContent).not.toContain('%');
+  act(() => root.render(panel({ ...task, progress: 6 })));
+  expect(target.textContent).toContain('6%');
+  expect(target.textContent).not.toContain('排队中');
+  act(() => root.render(panel({ ...task, status: 'cancelled' })));
+  expect(target.textContent).toContain('取消 1');
+  expect(target.textContent).not.toMatch(/0\s*\/\s*1/);
+});
+
+it('distinguishes upload, queue and measured node progress', () => {
+  function Probe() {
+    const { busyLabel, progress } = useNodeApprovalState('n', false);
+    return busyLabel + ' ' + progress;
+  }
+  act(() => root.render(createElement(Probe)));
+  const update = useRuntimeStore.getState().setNodeRuntime;
+  act(() => update('n', { status: 'queued', progress: 5 }));
+  expect(target.textContent).toBe('排队中 0');
+  act(() => update('n', { status: 'generating', stage: '上传中', progress: 0 }));
+  expect(target.textContent).toBe('上传中 0');
+  act(() => update('n', { status: 'generating', stage: '渲染', progress: 6 }));
+  expect(target.textContent).toBe('生成中 6');
 });

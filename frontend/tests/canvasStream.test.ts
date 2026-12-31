@@ -702,7 +702,7 @@ it('accepts camera movement only for this idle client, live thread and run, with
     emit('agent.viewport', data, { ...ids, thread_id: 'elsewhere' });
     expect(useRuntimeStore.getState().viewportFocusRequest).toBeNull();
     expect(useRuntimeStore.getState().viewportSuggestion).toBeNull();
-    useCanvasStore.setState({ activeThreadId: null });
+    useCanvasStore.setState({ activeThreadId: '' });
     emit('agent.viewport', data, ids);
     expect(useRuntimeStore.getState().viewportFocusRequest).toBeNull();
     useCanvasStore.setState({ activeThreadId: ids.thread_id });
@@ -724,7 +724,7 @@ it('accepts camera movement only for this idle client, live thread and run, with
     expect(useRuntimeStore.getState().followPaused).toBe(false);
   } finally {
     await act(async () => { useAuthStore.setState({ user: me }); });
-    useCanvasStore.setState({ activeThreadId: null });
+    useCanvasStore.setState({ activeThreadId: '' });
     rt.setFollowingUserId(null);
     rt.setViewportSuggestion(null);
     rt.requestViewportFocus(null);
@@ -745,5 +745,71 @@ it('rejects a replay before updating the cursor and never associates an untarget
   expect(stream.steps[0].status).toBe('done');
   emit('agent.step', { step: 8, summary: '准备', status: 'running' }, ids);
   expect(useRuntimeStore.getState().agentCursor).toBeNull();
-  useCanvasStore.setState({ activeThreadId: null });
+  useCanvasStore.setState({ activeThreadId: '' });
+});
+
+it('does not present operation counts as successful generations and locates a failure of the same run', () => {
+  useRuntimeStore.setState({ floatingAgentCard: null, composerBanner: null, taskBoard: [
+    { id: 't', title: '失败', runId: 'this-run', targetNodeId: 'n', status: 'failed', progress: 0 },
+    { id: 'old', title: '历史', runId: 'other', targetNodeId: 'other-node', status: 'failed', progress: 0 },
+  ] });
+  emit('run.completed', { completed_count: 12, last_node_id: 'other-success',
+    generation_outcomes: { completed: 2, failed: 1 } }, { run_id: 'this-run', thread_id: 'a' });
+  expect(useRuntimeStore.getState().composerBanner).toMatchObject({
+    kind: 'completed', count: 12, generationOutcomes: { completed: 2, failed: 1 },
+    nodeId: 'n', threadId: 'a', failureTarget: true,
+  });
+  emit('run.completed', { completed_count: 1 }, { run_id: 'next-run', thread_id: 'a' });
+  expect(useRuntimeStore.getState().composerBanner).toMatchObject({
+    kind: 'completed', count: 1, generationOutcomes: undefined, nodeId: undefined, failureTarget: false,
+  });
+  useRuntimeStore.setState({ composerBanner: null });
+});
+
+it('late background receipts update matching surfaces and never overwrite a newer banner', () => {
+  const initial = { pending: 1, completed: 2 };
+  useRuntimeStore.setState({
+    composerBanner: { kind: 'completed', count: 12, runId: 'background', generationOutcomes: initial },
+    floatingAgentCard: { threadId: 'a', runId: 'background', content: '已提交', generationOutcomes: initial },
+    taskBoard: [{ id: 'failed', status: 'failed', progress: 0, runId: 'background', targetNodeId: 'n', title: '站台' }],
+  });
+  const result = { completed: 2, failed: 1 };
+  const event = { reconciled: true, generation_outcomes: result, spent_cny: 1 };
+  emit('run.cost', event, { run_id: 'background', thread_id: 'a' });
+  emit('run.cost', { ...event, generation_outcomes: { completed: 7 } }, { run_id: 'another', thread_id: 'b' });
+  expect(useRuntimeStore.getState().composerBanner).toMatchObject({
+    generationOutcomes: result, nodeId: 'n', failureTarget: true,
+  });
+  expect(useRuntimeStore.getState().floatingAgentCard).toMatchObject({
+    generationOutcomes: result, lastNodeId: 'n',
+  });
+  useRuntimeStore.setState({ composerBanner: null, floatingAgentCard: null });
+});
+
+it.each(['before', 'after'])('merges confirmed versions when generation settles %s the final reply', order => {
+  const owner = { run_id: 'background-' + order, thread_id: 'a' };
+  useRuntimeStore.setState({ messagesByThread: {}, runCostByRunId: {}, floatingAgentCard: null, taskBoard: [] });
+  const changeset_summary = { total: 2, generated: 1, updated: 1, changed_node_ids: ['first'],
+    changed_node_versions: { first: 2 } };
+  const settle = () => {
+    emit('run.cost', { reconciled: true, reply_id: 'fin', spent_cny: 1, generation_outcomes: { completed: 1 },
+      settled_node_ids: ['late', 'first'], settled_node_versions: { late: 3, unrelated: 5, first: -2 } }, owner);
+    emit('run.cost', { reconciled: true, reply_id: 'fin', spent_cny: 1.2 }, owner);
+  };
+  if (order === 'before') settle();
+  emit('reception.message.done', {
+    id: 'fin', reply: '已提交', changeset_summary, generation_outcomes: { pending: 1 },
+  }, owner);
+  if (order === 'after') settle();
+  emit('run.completed', { changeset_summary, generation_outcomes: { pending: 1 } }, owner);
+  const { messagesByThread, floatingAgentCard } = useRuntimeStore.getState();
+  for (const receipt of [messagesByThread.a[0], floatingAgentCard]) {
+    expect(receipt?.generationOutcomes).toEqual({ completed: 1 });
+    expect(receipt?.changesetSummary?.changed_node_ids).toEqual(['first', 'late']);
+    expect(receipt?.changesetSummary?.changed_node_versions).toEqual({ first: 2, late: 3 });
+  }
+  expect(messagesByThread.a[0].costCny).toBe(1.2);
+  useRuntimeStore.getState().dismissFloatingAgentCard();
+  settle();
+  expect(useRuntimeStore.getState().floatingAgentCard).toBeNull();
 });

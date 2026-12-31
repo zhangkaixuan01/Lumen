@@ -1,6 +1,7 @@
 import { useCopy } from '@/lib/localeText';
 import { labelFor } from '@/lib/collaborationLabels';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
+import type { AgentCostState } from '@/types/canvas';
 import { formatCostCny } from './chatHelpers';
 
 interface ApprovalBudgetProps {
@@ -10,15 +11,29 @@ interface ApprovalBudgetProps {
   incomplete?: boolean;
 }
 
+// Match RunCostTracker.can_spend. Pending approval items are not in reservedCny.
+// Missing prices can only increase the known subtotal. The server re-quotes on submit.
+export function approvalBalance(cost: AgentCostState | undefined, selected: number) {
+  const budget = cost?.budgetCny ?? 0;
+  const spent = cost?.spentCny ?? 0;
+  const reserved = cost?.reservedCny ?? 0;
+  const committed = Math.round((spent + reserved) * 1e6);
+  const remaining = (Math.round(budget * 1e6) - committed - Math.round(selected * 1e6)) / 1e6;
+  return { spent, budget, reserved, balance: remaining, over: budget > 0 && remaining < -1e-6 };
+}
+
+export function focusApprovalSelection(button: HTMLButtonElement) {
+  const task = button.closest('.lm-approval')
+    ?.querySelector<HTMLButtonElement>('[role="checkbox"][aria-checked="true"]:not(:disabled)');
+  task?.focus({ preventScroll: true });
+  task?.scrollIntoView?.({ block: 'nearest' });
+}
+
 export function ApprovalBudget({ runId, selected, skipped = 0, incomplete = false }: ApprovalBudgetProps) {
   const copy = useCopy();
   const cost = useRuntimeStore((state) => state.runCostByRunId[runId]);
   if (!cost && !skipped && !incomplete) return null;
-  const budget = cost?.budgetCny ?? 0;
-  const spent = cost?.spentCny ?? 0;
-  const reserved = cost?.reservedCny ?? 0;
-  const balance = budget - spent - reserved - selected;
-  const over = balance < -1e-6;
+  const { budget, spent, reserved, balance, over } = approvalBalance(cost, selected);
   const pending = cost?.costBasis === 'pending';
   const unpriced = cost?.hasUnpriced || cost?.costBasis === 'unpriced';
   // Unknown charges can increase an overrun. They cannot establish a remaining balance.

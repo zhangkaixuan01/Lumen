@@ -1,3 +1,5 @@
+import { nodeLabel } from '@/lib/nodeIdentity';
+import { useRunRevert } from '@/components/chat/useRunRevert';
 import { keepRemovalFocus } from '@/lib/removalFocus';
 import { submitApproval } from '@/store/approvalReceipt';
 import { captureTurn } from '@/components/chat/turnBinding';
@@ -55,7 +57,6 @@ import {
   confirmAgentActionApi,
   downloadBatchZipApi,
   fetchCanvasRuntimeSnapshot,
-  revertReceptionRunApi,
   stopReceptionRunApi,
   triggerCanvasReceptionRun as triggerReceptionRun,
   updateUserPreferencesApi,
@@ -73,7 +74,7 @@ import {
   getMemoryScopeBannerLabel,
   undoSavedMemory,
 } from '@/components/chat/CanvasMemoryPopover';
-import { getModalityIcon, revertLabel } from '@/components/chat/chatHelpers';
+import { getModalityIcon, generationOutcomeParts } from '@/components/chat/chatHelpers';
 import { McpPlusMenuSection } from '@/components/common/McpPlusMenuSection';
 import {
   FloatingAgentReplyCard,
@@ -316,6 +317,8 @@ const StandaloneComposerBanner = memo(function StandaloneComposerBanner({
   const composerBanner = useRuntimeStore((s) => s.composerBanner);
   const setComposerBanner = useRuntimeStore((s) => s.setComposerBanner);
   const hasFloatingAgentCard = useRuntimeStore((s) => Boolean(s.floatingAgentCard));
+  const target = composerBanner?.kind === 'completed' ? composerBanner.nodeId : undefined;
+  const canLocate = useCanvasStore(s => Boolean(target && s.nodes.some(n => n.id === target && !n.hidden)));
   const canvasId = useCanvasStore((s) => s.activeCanvasId);
   const threads = useCanvasStore((s) => s.threads);
   const activeThreadId = useCanvasStore((s) => s.activeThreadId);
@@ -360,6 +363,8 @@ const StandaloneComposerBanner = memo(function StandaloneComposerBanner({
   );
 
   if (!showStandaloneBanner || !composerBanner) return null;
+  if (composerBanner.kind === 'completed' && composerBanner.threadId && activeThreadId &&
+      composerBanner.threadId !== activeThreadId) return null;
 
   return (
     <div className="lumen-anim-pill-float pointer-events-auto flex max-w-[min(600px,calc(var(--lumen-stage-w,100vw)-88px))] shrink-0 flex-wrap items-center gap-2.5 rounded-[10px] border border-line-strong bg-elevated/95 px-3 py-1.5 text-[12px] text-fg shadow-lm-md backdrop-blur-md">
@@ -384,16 +389,17 @@ const StandaloneComposerBanner = memo(function StandaloneComposerBanner({
 
       {composerBanner.kind === 'completed' && (
         <>
-          <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-ok" />
-          <button
-            type="button"
-            onClick={() => {
-              if (composerBanner.nodeId) onFocusNode(composerBanner.nodeId);
-            }}
-            className="font-medium text-ok hover:underline cursor-pointer"
-          >
-            已完成 {composerBanner.count} 项 · 定位 →
-          </button>
+          {composerBanner.generationOutcomes?.failed
+            ? <AlertCircle className="h-3.5 w-3.5 shrink-0 text-warn" />
+            : <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-ok" />}
+          <span className="font-medium tabular-nums">
+            {generationOutcomeParts(composerBanner.generationOutcomes).join(' · ') ||
+              '本轮 ' + composerBanner.count + ' 项变更'}
+          </span>
+          {canLocate && target && <button type="button" onClick={() => onFocusNode(target)}
+            className="cursor-pointer font-medium text-accent hover:underline">
+            {composerBanner.failureTarget ? '定位失败项' : '定位'}
+          </button>}
         </>
       )}
 
@@ -524,6 +530,12 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
   const setAgentModel = usePreferencesStore((s) => s.setAgentModel);
   const agentThinkingEffort = usePreferencesStore((s) => s.agentThinkingEffort);
   const setAgentThinkingEffort = usePreferencesStore((s) => s.setAgentThinkingEffort);
+  const { copy, agentModels, thinkingLevels, qualityTiers, generationModes } = useAgentOptions();
+  const mode = resolveEffectiveGenerationMode(
+    useCanvasStore(s => s.canvasSettings.generation_mode),
+    useAuthStore(s => s.user?.preferences?.generation_mode),
+    usePreferencesStore(s => s.generationMode),
+  );
   const agentWebSearch = usePreferencesStore((s) => s.agentWebSearch);
   const setAgentWebSearch = usePreferencesStore((s) => s.setAgentWebSearch);
   const mediaQualityTier = usePreferencesStore((s) => s.mediaQualityTier);
@@ -558,7 +570,6 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
   const startThreadStreaming = useRuntimeStore((s) => s.startThreadStreaming);
   const clearThreadStreaming = useRuntimeStore((s) => s.clearThreadStreaming);
   const clearThreadSuggestions = useRuntimeStore((s) => s.clearThreadSuggestions);
-  const markRunMessagesReverted = useRuntimeStore((s) => s.markRunMessagesReverted);
   const appendThreadMessage = useRuntimeStore((s) => s.appendThreadMessage);
   const reconcileUserMessageId = useRuntimeStore((s) => s.reconcileUserMessageId);
   const setNodeRuntime = useRuntimeStore((s) => s.setNodeRuntime);
@@ -608,7 +619,6 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
   const [approvingRunId, setApprovingRunId] = useState<string | null>(null);
   const [rejectingRunId, setRejectingRunId] = useState<string | null>(null);
   const confirmingRequestId = Object.keys(confirmingRequestIds)[0] ?? null;
-  const [revertingRunId, setRevertingRunId] = useState<string | null>(null);
   const [stoppingRun, setStoppingRun] = useState(false);
   const [downloadingActionKey, setDownloadingActionKey] = useState<string | null>(null);
   const [submittingSendCount, setSubmittingSendCount] = useState(0);
@@ -841,7 +851,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
       if (nd.type === 'groupNode') {
         items.push({
           id: nd.id,
-          title: nd.data.title || '新建组',
+          title: nodeLabel(allNodes, nd, copy),
           modality: 'text',
           isGroup: true,
           thumb: '',
@@ -858,7 +868,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
             : undefined;
         items.push({
           id: nd.id,
-          title: nd.data.title || nd.data.modality,
+          title: nodeLabel(allNodes, nd, copy),
           modality: nd.data.modality,
           thumb: previewUrl,
           poster: videoPoster,
@@ -875,7 +885,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
       ambientSelectedIds: ambientIds,
       refItems: items,
     };
-  }, [nodeCatalogSig, composerRefNodeIds, excludedSelectedIds]);
+  }, [nodeCatalogSig, composerRefNodeIds, excludedSelectedIds, copy]);
 
   useEffect(() => {
     pruneExcludedSelectedIds(selectedCanvasIds);
@@ -1025,8 +1035,8 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
   const firstAmbientTitle = useMemo(() => {
     if (ambientSelectedIds.length === 0) return '';
     const nd = nodesById.get(ambientSelectedIds[0]);
-    return nd?.data.title?.trim() || '画布节点';
-  }, [ambientSelectedIds, nodesById]);
+    return nd ? nodeLabel(nodesById, nd, copy) : '画布节点';
+  }, [ambientSelectedIds, nodesById, copy]);
 
   const ambientSummaryLabel = useMemo(() => {
     const total = ambientSelectedIds.length;
@@ -1157,7 +1167,6 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
         ? composerBanner.runId
         : null;
 
-  const { copy, agentModels, thinkingLevels, qualityTiers } = useAgentOptions();
   const replaceWarningId = useId();
   const replacingApproval = Boolean(approvalRunId) || effectiveRunStatus === 'waiting_approval';
   const replaceWarning = copy('发送新指令将取消待确认的生成','傳送新指令會取消待確認的生成','Sending will cancel the pending generation');
@@ -2364,53 +2373,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     }
   };
 
-  const handleRevertFloatingRun = async (runId: string) => {
-    if (!useCanvasStore.getState().canEditActiveCanvas) {
-      showToast('当前画布为只读浏览模式', 'warning');
-      return;
-    }
-    const originCanvasId = useCanvasStore.getState().activeCanvasId || activeCanvasId;
-    if (!originCanvasId || !runId || revertingRunId) return;
-    if (hasActualLiveRun) {
-      showToast('任务正在运行中，请先停止后再撤销', 'warning');
-      return;
-    }
-    setRevertingRunId(runId);
-    try {
-      const res = await revertReceptionRunApi(originCanvasId, runId);
-      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
-      const skippedList = res.skipped ?? [];
-      const skippedSummary =
-        skippedList.length > 0
-          ? skippedList.map((s) => `${s.title || s.node_id}: ${s.reason}`).join('、')
-          : '';
-      if (res.finished || (res.finished == null && res.reverted > 0)) markRunMessagesReverted(runId, res.revert_summary);
-      if (res.reverted === 0 && res.finished && !skippedList.length) {
-        showToast(revertLabel(res.revert_summary), res.revert_summary?.skipped ? 'warning' : 'info');
-        return;
-      }
-      if (res.reverted === 0) {
-        showToast(
-          skippedSummary
-            ? `未能撤销任何变更（跳过 ${skippedList.length} 项：${skippedSummary}）`
-            : '没有可撤销的变更',
-          'warning',
-        );
-        return;
-      }
-      showToast(
-        skippedSummary
-          ? `已撤销 ${res.reverted} 项变更；跳过 ${skippedList.length} 项（${skippedSummary}）`
-          : `已撤销 ${res.reverted} 项变更`,
-        skippedList.length > 0 ? 'warning' : 'success',
-      );
-    } catch (err) {
-      if (useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
-      showToast(err instanceof Error ? err.message : '撤销失败', 'warning');
-    } finally {
-      setRevertingRunId(null);
-    }
-  };
+  const { revertingRunId, revert: handleRevertFloatingRun } = useRunRevert(hasActualLiveRun);
 
   const handleClientAction = async (act: AgentClientAction, key: string) => {
     if (act.action === 'open_settings') {
@@ -2449,6 +2412,12 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     }
   };
 
+  const waitingFiles = refItems.filter(r => uploadedAttachmentsByNodeIdRef.current.has(r.id)).length;
+  const composerStatus = [
+    waitingFiles && copy(waitingFiles + ' 个已上传，待发送', waitingFiles + ' 個已上傳，待傳送', waitingFiles + ' uploaded, not sent'),
+    !expanded && mode !== 'smart' && generationModes.find(o => o.id === mode)?.shortLabel,
+    !expanded && agentWebSearch && copy('联网已开启', '聯網已開啟', 'Web on'),
+  ].filter(Boolean).join(' · ');
   const hasRefs =
     refItems.length > 0 || composerStyleRefs.length > 0 || Boolean(pointAnchor);
   const canSend =
@@ -2741,7 +2710,10 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
             )}
           </div>
         ) : (
-          <div className="pointer-events-auto flex shrink-0 items-end justify-center">
+          <div className="pointer-events-auto flex shrink-0 flex-col items-center justify-center gap-1">
+            {composerStatus && <p role="status" className="max-w-full rounded-lg border border-line bg-panel px-2 py-1 text-caption text-fg-muted">
+              {composerStatus}
+            </p>}
             {!expanded ? (
               <div
                 onClick={() => {

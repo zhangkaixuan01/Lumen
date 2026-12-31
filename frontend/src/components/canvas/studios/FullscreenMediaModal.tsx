@@ -908,7 +908,7 @@ export function FullscreenMediaModal() {
     const newId = branchDownstreamNode(node.id, 'video');
     if (!newId) return;
     const packPrompt = `${node.data.prompt || node.data.title} · [动态标题与节奏字幕包装]`;
-    setNodeRuntime(newId, { status: 'generating', progress: 20, message: 'Agent 正在包装字幕...' });
+    setNodeRuntime(newId, { status: 'generating', progress: 0, message: 'Agent 正在包装字幕...' });
     openFullscreenNode(null);
     setComposerBanner({ kind: 'delivered', agentText: '正在原节点旁生成带标题字幕的包装视频' });
     void submitStudioNode(node.id, newId, {

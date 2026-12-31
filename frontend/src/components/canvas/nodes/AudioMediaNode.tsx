@@ -74,7 +74,7 @@ import {
   useNodeSpeechDictation,
   useUpstreamNodeRefs,
 } from '@/components/canvas/nodes/shared/nodeConstants';
-import { useToolbarViewportLayout } from '@/components/canvas/nodes/shared/useClampedToolbarOffset';
+import { useComposerLayout } from './shared/useComposerLayout';
 import { useNodeMention } from '@/components/canvas/nodes/shared/useNodeMention';
 import { AtMentionMenu } from '@/components/common/AtMentionMenu';
 import { Badge, Switch } from '@/components/ui';
@@ -167,7 +167,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   );
 
   const {
-    runtime, status, progress, isWaitingApproval, isBusy, lockedByAgent,
+    runtime, status, progress, busyLabel, isWaitingApproval, isBusy, lockedByAgent,
     canEditActiveCanvas, canMutateNode, isHighlighted, isFlashing,
     ctxMenuPos, setCtxMenuPos, savedFlag, handleSaveAsset,
   } = useMediaNodeActions(id, hasAudio, data.locked);
@@ -616,15 +616,8 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       !refPick.active,
     160,
   );
-  const bottomToolbarRef = useRef<HTMLDivElement | null>(null);
-  const toolbarLayout = useToolbarViewportLayout(
-    bottomComposerPresence.mounted && !dragging,
-    bottomToolbarRef,
-  );
-  const menuPopDirectionCls =
-    toolbarLayout.nearTopViewport && !toolbarLayout.nearBottomViewport
-      ? 'lumen-anim-popover-tl top-full mt-1.5'
-      : 'lumen-anim-popover-up-left bottom-full mb-1.5';
+  const toolbarLayout = useComposerLayout(bottomComposerPresence.mounted && !dragging);
+  const { menuPopDirectionCls } = toolbarLayout;
 
   const plannedAudioPromptText = localPrompt.trim();
   const rawAudioDataRec = data as unknown as Record<string, unknown>;
@@ -1295,7 +1288,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       : cleanParams;
     setNodeRuntime(id, {
       status: 'generating',
-      progress: 15,
+      progress: 0,
       message: t.canvas.directGenerating,
     });
     try {
@@ -1908,6 +1901,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         isWaitingApproval={isWaitingApproval}
         isBusy={isBusy}
         gracefulLanding={runtime?.gracefulLanding}
+        busyLabel={busyLabel}
         progress={progress}
         status={status}
         versions={versions}
@@ -1954,7 +1948,6 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       <div className="relative">
         <NodeSideBranchButtons
           nodeId={id}
-          selected={selected}
           isSingleSelected={isSingleSelected}
           leftBranchOpen={leftBranchOpen}
           setLeftBranchOpen={setLeftBranchOpen}
@@ -2039,9 +2032,9 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
             refPick.isIneligible ? 'opacity-30 grayscale-[35%]' : ''
           }`}
         >
-          {isBusy && (
+          {isBusy && progress > 0 && (
             <div
-              style={{ width: `${Math.max(8, progress)}%` }}
+              style={{ width: `${progress}%` }}
               className="lumen-brand-bar pointer-events-none absolute top-0 left-0 z-30 h-[2px] transition-[width] duration-300"
             />
           )}
@@ -2150,6 +2143,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                   (status === 'generating' || status === 'queued') && runtime?.gracefulLanding,
                 )}
                 gracefulLandingMessage={runtime?.message}
+                busyLabel={busyLabel}
                 progress={progress}
               />
             </div>
@@ -2327,7 +2321,6 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       {/* Bottom Parameter Console (conditionally mounted with explicit isVisible) */}
       {bottomComposerPresence.mounted && !dragging && (
         <MediaComposerToolbar
-          bottomToolbarRef={bottomToolbarRef}
           toolbarLayout={toolbarLayout}
           active={bottomComposerPresence.active}
         >

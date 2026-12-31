@@ -858,7 +858,7 @@ export function VideoStudioModal() {
         extendPrompt.trim() ||
         '承接首帧画面自然延续主体动作、神态与镜头运动，保持人物外观与光影环境连续一致';
       const fallbackNotice = '当前模型不支持原生视频流延长，已自动提取尾帧作为首帧接续生成';
-      setNodeRuntime(newId, { status: 'generating', progress: 20, message: '尾帧接续生成中...' });
+      setNodeRuntime(newId, { status: 'generating', progress: 0, message: '尾帧接续生成中...' });
       openVideoStudio(null);
       showToast(fallbackNotice, 'info');
       setComposerBanner({ kind: 'delivered', agentText: fallbackNotice });
@@ -996,7 +996,7 @@ export function VideoStudioModal() {
       );
     }
     if (!newId) return;
-    setNodeRuntime(newId, { status: 'generating', progress: 20, message: `${label}生成中...` });
+    setNodeRuntime(newId, { status: 'generating', progress: 0, message: `${label}生成中...` });
     openVideoStudio(null);
     setComposerBanner({
       kind: 'delivered',
@@ -1042,7 +1042,7 @@ export function VideoStudioModal() {
       },
     );
     if (!newId) return;
-    setNodeRuntime(newId, { status: 'generating', progress: 20, message: '新机位重拍中...' });
+    setNodeRuntime(newId, { status: 'generating', progress: 0, message: '新机位重拍中...' });
     openVideoStudio(null);
     setComposerBanner({
       kind: 'delivered',
@@ -1115,7 +1115,7 @@ export function VideoStudioModal() {
         { slot: 'reference' },
       );
     }
-    setNodeRuntime(newId, { status: 'generating', progress: 20, message: `${label}处理中...` });
+    setNodeRuntime(newId, { status: 'generating', progress: 0, message: `${label}处理中...` });
     openVideoStudio(null);
     setComposerBanner({ kind: 'delivered', agentText: `正在右侧新节点执行「${label}」` });
     runStudioDirect(newId, `${activeNode.data.title} · ${label}`, prompt, editParams, targetModel);

@@ -1,4 +1,5 @@
 import { test, expect, type Locator } from '@playwright/test';
+import { seed } from './seed';
 
 async function reachable(button: Locator) {
   await expect(button).toBeVisible();
@@ -9,6 +10,49 @@ async function reachable(button: Locator) {
   })).toBe(true);
   await button.focus();
   await expect(button).toBeFocused();
+}
+
+for (const type of ['text', 'image', 'audio', 'video']) {
+  test(`${type} selection has one outline and keeps the composer below the node at the stage edge`, async ({ page, request }) => {
+    await page.setViewportSize({ width: 1440, height: 830 });
+    const { create, card, go } = await seed(page, request);
+    const { id } = await create({ node_type: type, title: type, status: 'idle' });
+    await go();
+    const node = card(id);
+    // Keyboard selection during first fit must not strand a card outside the stage.
+    await node.press('Enter');
+    await expect.poll(() => node.evaluate(el => {
+      const bounds = el.closest('.react-flow')!.getBoundingClientRect();
+      const rect = el.getBoundingClientRect();
+      return Math.abs((rect.top + rect.bottom - bounds.top - bounds.bottom) / 2);
+    })).toBeLessThan(2);
+    await expect(node).toHaveClass(/\bselected\b/);
+    const face = node.locator('.lumen-node-card');
+    await expect(face).toHaveCSS('outline-style', 'solid');
+    await expect(face).toHaveCSS('outline-width', '2px');
+    await expect(face).toHaveCSS('border-top-color', 'rgba(0, 0, 0, 0)');
+    const composer = page.locator('[data-node-composer]');
+    await expect(composer).toBeVisible();
+
+    // Pan into the lower left, then resize to force a new viewport measurement.
+    const stage = await page.locator('.react-flow').boundingBox();
+    await page.mouse.move(stage!.x + 125, stage!.y + 120);
+    await page.mouse.wheel(380, -320);
+    await expect.poll(() => node.evaluate(el => el.getBoundingClientRect().bottom))
+      .toBeGreaterThan(stage!.y + stage!.height - 120);
+    await page.setViewportSize({ width: 1410, height: 795 });
+    await expect.poll(() => composer.evaluate(el => {
+      const stage = el.closest('.react-flow')!;
+      const bounds = stage.getBoundingClientRect();
+      const node = stage.querySelector('.react-flow__node.selected')!.getBoundingClientRect();
+      const panel = el.getBoundingClientRect();
+      return {
+        centerError: Math.round(Math.abs(panel.left + panel.right - node.left - node.right) / 2),
+        gap: Math.round(panel.top - node.bottom),
+        overflows: panel.left < bounds.left && panel.bottom > bounds.bottom,
+      };
+    })).toEqual({ centerError: 0, gap: 14, overflows: true });
+  });
 }
 
 test('canvas toolbars stay reachable with Agent open and search selects the result', async ({

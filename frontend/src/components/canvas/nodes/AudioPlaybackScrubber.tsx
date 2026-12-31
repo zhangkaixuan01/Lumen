@@ -22,6 +22,7 @@ export const AudioPlaybackScrubber = memo(function AudioPlaybackScrubber({
   gracefulLanding,
   gracefulLandingMessage,
   progress,
+  busyLabel,
 }: {
   nodeId: string;
   audioUrl: string;
@@ -30,6 +31,7 @@ export const AudioPlaybackScrubber = memo(function AudioPlaybackScrubber({
   gracefulLanding?: boolean;
   gracefulLandingMessage?: string;
   progress: number;
+  busyLabel: string;
 }) {
   const isPlaying = useAudioPlaybackStore(
     (s) => s.activeNodeId === nodeId && s.activeUrl === audioUrl && s.isPlaying,
@@ -252,7 +254,7 @@ export const AudioPlaybackScrubber = memo(function AudioPlaybackScrubber({
               </span>
             ) : (
               <span className="tabular-nums text-[11px] font-medium text-accent">
-                生成中 {progress > 0 && `${progress}%`}
+                {busyLabel} {progress > 0 && `${progress}%`}
               </span>
             )
           ) : (

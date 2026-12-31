@@ -1153,7 +1153,7 @@ async def approve_run_pending_generations(
                 canvas_id=locked_run.canvas_id,
                 run_id=locked_run.id,
                 node_id=nd.id,
-                data={"status": "queued", "progress": 5, "message": "已确认，排队生成中"},
+                data={"status": "queued", "progress": 0, "message": "已确认，排队生成中"},
             ),
         )
     if model_patched_nodes:
@@ -1184,7 +1184,7 @@ async def approve_run_pending_generations(
                 data={
                     "task_id": pt.id,
                     "status": pt.status,
-                    "progress": 5,
+                    "progress": 0,
                     "estimated_cny": float(pt_pl.get("estimated_cny") or 0.0),
                     "model_spec": pt_pl.get("model_spec"),
                 },

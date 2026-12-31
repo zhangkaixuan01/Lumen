@@ -1,5 +1,6 @@
+import { useCopy } from '@/lib/localeText';
 import { shortcut } from '@/lib/canvasShortcuts';
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useStore, useStoreApi } from '@xyflow/react';
 import {
   ChevronDown,
@@ -59,32 +60,20 @@ export const MultiSelectToolbar = memo(function MultiSelectToolbar({
 
   const [fanInOpen, setFanInOpen] = useState(false);
   const fanInRef = useRef<HTMLDivElement | null>(null);
-  const stageWidthRef = useRef<number>(
-    typeof window !== 'undefined' ? window.innerWidth : 1280,
-  );
-
-  useEffect(() => {
-    if (typeof document === 'undefined') return;
-    const el = document.querySelector('.react-flow') as HTMLElement | null;
+  const stageW = useStore(s => s.width);
+  const stageH = useStore(s => s.height);
+  const [size, setSize] = useState({ width: 0, height: 0 });
+  const measureToolbar = useCallback((el: HTMLDivElement | null) => {
     if (!el) return;
-    const syncWidth = () => {
-      if (el.clientWidth > 0) {
-        stageWidthRef.current = el.clientWidth;
-      }
+    const measure = () => {
+      const { offsetWidth: width, offsetHeight: height } = el;
+      setSize(old => old.width === width && old.height === height ? old : { width, height });
     };
-    syncWidth();
-    if (typeof ResizeObserver === 'undefined') {
-      window.addEventListener('resize', syncWidth);
-      return () => window.removeEventListener('resize', syncWidth);
-    }
-    const ro = new ResizeObserver((entries) => {
-      const w = entries[0]?.contentRect?.width;
-      if (w && w > 0) {
-        stageWidthRef.current = w;
-      }
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
   }, []);
 
   const {
@@ -151,6 +140,7 @@ export const MultiSelectToolbar = memo(function MultiSelectToolbar({
     return count;
   }, [selectedIds, graphMetaVersion]);
 
+  const copy = useCopy();
   const totalSelectedCount = selectedIds.length + emptySelectedGroupIds.length;
   // Activate box & floating toolbar for >=2 selected items OR a 1-node left-mouse marquee selection
   const isBoxActive =
@@ -256,10 +246,17 @@ export const MultiSelectToolbar = memo(function MultiSelectToolbar({
   const boxRight = maxX * zoom + tx + 18 * zoom;
   const boxTop = minY * zoom + ty - 14 * zoom;
 
-  const stageW = stageWidthRef.current || (typeof window !== 'undefined' ? window.innerWidth : 1280);
+  // Reserve the creation rail. Width varies with the selection, locale and touch targets.
+  const inset = canEditActiveCanvas ? 64 : 8;
+  const available = Math.max(0, stageW - inset - 8);
+  const compact = available < 450;
   const rawPillLeft = (boxLeft + boxRight) / 2;
-  const pillLeft = Math.max(180, Math.min(rawPillLeft, Math.max(180, stageW - 180)));
-  const pillTop = Math.max(54, boxTop - 48);
+  const half = Math.min(available, size.width) / 2;
+  const pillLeft = Math.max(inset + half, Math.min(rawPillLeft, stageW - 8 - half));
+  const pillTop = Math.max(54, Math.min(boxTop - 8, stageH - 54) - size.height);
+  const above = pillTop - 54;
+  const below = stageH - pillTop - size.height - 54;
+  const openAbove = below < 170 && above > below;
 
   const canCopy = selectedIds.length >= 1;
   const canGroup = canEditActiveCanvas && ungroupedSelectedIds.length >= 2;
@@ -300,24 +297,34 @@ export const MultiSelectToolbar = memo(function MultiSelectToolbar({
 
   return (
     <div
+      ref={measureToolbar}
+      role="group"
+      aria-label={copy('选区操作', '選取操作', 'Selection actions')}
       style={{
         left: pillLeft,
         top: pillTop,
+        maxWidth: available,
         zIndex: fanInOpen ? LAYERS.INLINE_POPOVER : LAYERS.CANVAS_FLOATING,
       }}
-      className="lumen-anim-pill-float pointer-events-auto absolute flex -translate-x-1/2 items-center gap-1 rounded-[10px] border border-line-strong bg-elevated/95 p-1 shadow-lm-md backdrop-blur-md"
+      className="lumen-anim-pill-float pointer-events-auto absolute flex w-max -translate-x-1/2 flex-wrap items-center justify-end gap-1 rounded-[10px] border border-line-strong bg-elevated/95 p-1 shadow-lm-md backdrop-blur-md"
     >
+      <span className="shrink-0 px-1 text-caption font-medium text-fg-muted tabular-nums">
+        {copy(`${totalSelectedCount} 项`, `${totalSelectedCount} 項`, `${totalSelectedCount} selected`)}
+      </span>
       {canStoryboard && (
         <>
           <Button
             size="sm"
             variant="primary"
+            aria-label="分镜连播 / 合成"
+            title="分镜连播 / 合成"
+            className={compact ? 'min-w-8 px-1.5!' : undefined}
             icon={<Clapperboard className="h-3.5 w-3.5" />}
             onClick={() => openStoryboardPlayer(selectedIds)}
           >
-            分镜连播 / 合成
+            {!compact && '分镜连播 / 合成'}
           </Button>
-          {(canCopy || canGroup || canSaveTemplate || canDelete || canFanIn) && (
+          {!compact && (canCopy || canGroup || canSaveTemplate || canDelete || canFanIn) && (
             <div className="mx-0.5 h-4 w-px bg-line" />
           )}
         </>
@@ -325,7 +332,7 @@ export const MultiSelectToolbar = memo(function MultiSelectToolbar({
 
       {canCopy && (
         <Tooltip label="复制" shortcut={shortcut('Ctrl+C')}>
-          <IconButton size="sm" aria-label="复制" onClick={handleCopy}>
+          <IconButton size="sm" aria-label={copy(`复制 ${selectedIds.length} 项`, `複製 ${selectedIds.length} 項`, `Copy ${selectedIds.length} items`)} onClick={handleCopy}>
             <Copy className="h-3.5 w-3.5" />
           </IconButton>
         </Tooltip>
@@ -348,14 +355,14 @@ export const MultiSelectToolbar = memo(function MultiSelectToolbar({
             className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[7px] px-2 text-[12px] font-medium whitespace-nowrap text-fg-muted hover:bg-hover hover:text-fg cursor-pointer"
           >
             <LayoutTemplate className="h-3.5 w-3.5 shrink-0" />
-            <span>存为模板</span>
+            {!compact && <span>存为模板</span>}
           </button>
         </Tooltip>
       )}
 
       {canDelete && (
         <Tooltip label="删除" shortcut="Del">
-          <IconButton size="sm" tone="danger" aria-label="删除" onClick={handleDeleteSelection}>
+          <IconButton size="sm" tone="danger" aria-label={copy(`删除 ${totalSelectedCount} 项`, `刪除 ${totalSelectedCount} 項`, `Delete ${totalSelectedCount} items`)} onClick={handleDeleteSelection}>
             <Trash2 className="h-3.5 w-3.5" />
           </IconButton>
         </Tooltip>
@@ -363,7 +370,7 @@ export const MultiSelectToolbar = memo(function MultiSelectToolbar({
 
       {canFanIn && (
         <>
-          {(canCopy || canGroup || canSaveTemplate || canDelete) && (
+          {!compact && (canCopy || canGroup || canSaveTemplate || canDelete) && (
             <div className="mx-0.5 h-4 w-px bg-line" />
           )}
           <div ref={fanInRef} className="relative shrink-0">
@@ -371,6 +378,8 @@ export const MultiSelectToolbar = memo(function MultiSelectToolbar({
               type="button"
               onClick={() => setFanInOpen((v) => !v)}
               aria-expanded={fanInOpen}
+              aria-label="汇总衍生"
+              title="汇总衍生"
               className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-[7px] border px-2 text-[12px] font-medium whitespace-nowrap cursor-pointer ${
                 fanInOpen
                   ? 'border-accent/40 bg-accent-soft text-accent'
@@ -378,7 +387,7 @@ export const MultiSelectToolbar = memo(function MultiSelectToolbar({
               }`}
             >
               <GitMerge className="h-3.5 w-3.5 shrink-0 text-accent" />
-              <span>汇总衍生</span>
+              {available >= 310 && <span>汇总衍生</span>}
               <ChevronDown
                 className={`h-3 w-3 shrink-0 text-fg-faint transition-transform duration-150 ${
                   fanInOpen ? 'rotate-180' : ''
@@ -388,9 +397,9 @@ export const MultiSelectToolbar = memo(function MultiSelectToolbar({
 
             {fanInOpen && (
               <div
-                style={{ zIndex: LAYERS.INLINE_POPOVER }}
-                className={` absolute right-0 w-[152px] rounded-[10px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg ${
-                  typeof window !== 'undefined' && pillTop + 210 > window.innerHeight - 16
+                style={{ zIndex: LAYERS.INLINE_POPOVER, maxHeight: Math.max(64, openAbove ? above : below) }}
+                className={`nowheel absolute right-0 w-[152px] overflow-y-auto rounded-[10px] border border-line-strong bg-elevated p-1 text-[12px] text-fg shadow-lm-lg ${
+                  openAbove
                     ? 'lumen-anim-popover-up bottom-full mb-1.5'
                     : 'lumen-anim-popover-tr top-full mt-1.5'
                 }`}

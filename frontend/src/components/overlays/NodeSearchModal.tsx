@@ -1,3 +1,4 @@
+import { duplicateLabel, currentVersion } from '@/lib/nodeIdentity';
 import { labelFor } from '@/lib/collaborationLabels';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { lastNodeOperation } from '@/api/editBaselines';
@@ -437,6 +438,10 @@ export function NodeSearchModal({ onFocusNode }: { onFocusNode: (nodeId: string)
                           <span className="truncate text-[13px] font-medium text-fg">
                             {m.data.title || labelFor('未命名节点')}
                           </span>
+                          {duplicateLabel(nodes, m.id, copy) && (
+                            <span className="shrink-0 text-caption text-fg-muted">{duplicateLabel(nodes, m.id, copy)}</span>
+                          )}
+                          {currentVersion(m) ? <span className="shrink-0 text-caption text-fg-muted">v{currentVersion(m)}</span> : null}
                           {state && (
                             <span className="shrink-0 text-[11px] text-fg-muted">{states[state]}</span>
                           )}
