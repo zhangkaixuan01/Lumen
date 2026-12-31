@@ -7,7 +7,7 @@ export type TimelineSubscription = Pick<TimelineRenderJob,
   'client_timeline_node_id' | 'client_revision_label'
 > & { user_id: string; generation: number };
 
-export function sameTimelineJob(a: TimelineSubscription | TimelineRenderJob, b: TimelineRenderJob) {
+export function sameTimelineJob(a: TimelineSubscription | TimelineRenderJob, b: TimelineSubscription | TimelineRenderJob) {
   return a.job_id === b.job_id && a.canvas_id === b.canvas_id && a.kind === b.kind &&
     (!a.user_id || a.user_id === b.user_id) &&
     (!a.quality || a.quality === b.quality) && (!a.save_mode || a.save_mode === b.save_mode);

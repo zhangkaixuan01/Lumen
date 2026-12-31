@@ -674,7 +674,7 @@ export function TimelineStudioModal() {
         ? 'new_node'
         : saveMode;
 
-    const origin = timelineOrigin(activeCanvasId);
+    const origin = timelineOrigin(activeCanvasId, state.draftJobs);
     const sessionEpoch = state.getSessionEpoch();
     const edit = state.getEditKey();
     const current = () => origin.current() && sessionEpoch === state.getSessionEpoch();

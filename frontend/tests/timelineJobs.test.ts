@@ -4,7 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { AuthUser } from '@/api/auth';
 import type { TimelineRenderJob } from '@/api/timeline';
-import { TimelineJobMonitor, requestTimelineCancel, timelineOrigin } from '@/components/canvas/studios/timeline/useTimelineJobPolling';
+import { TimelineJobMonitor, requestTimelineCancel, timelineDraftJobs, timelineOrigin } from '@/components/canvas/studios/timeline/useTimelineJobPolling';
 import { useRuntimeStore } from '@/store/useRuntimeStore';
 import { useAuthStore } from '@/store/useAuthStore';
 import { useCanvasStore } from '@/store/useCanvasStore';
@@ -97,6 +97,51 @@ it('retains an early SSE terminal result while adding client metadata once and n
     runtime().upsertTimelineRenderJob({ ...remote, status: 'cancelled' });
   });
   expect(runtime().timelineRenderJobs.file).toMatchObject({ ...done, client_revision_label: 'r3' });
+  await advance();
+  expect(get).not.toHaveBeenCalled();
+});
+
+it.each(['bundle', 'proxy', 'final'] as const)('binds the pending %s on first save without restarting an in-flight read', async kind => {
+  const draft = timelineDraftJobs('A');
+  const ticket: TimelineRenderJob = {
+    ...job, client_timeline_node_id: null, client_revision_label: '草稿-编辑中',
+    kind: kind === 'bundle' ? 'bundle' : 'render', save_mode: 'export_only',
+    quality: kind === 'proxy' ? 'proxy' : 'final',
+  };
+  const response = Promise.withResolvers<Response>();
+  get.mockReturnValueOnce(response.promise);
+  act(() => { timelineOrigin('A', draft).track(ticket); });
+  await advance();
+  expect(get).toHaveBeenCalledOnce();
+  act(() => { draft.bind('created'); });
+  expect(get.mock.calls[0][1]?.signal?.aborted).toBe(false);
+  expect(runtime().timelineSubscriptions.file.client_timeline_node_id).toBe('created');
+  response.resolve(Response.json({ ...ticket, user_id: 'me', status: 'done', progress: 100, result: { url: '/ready' } }));
+  await advance(10000);
+  expect(get).toHaveBeenCalledOnce();
+  expect(runtime().timelineSubscriptions).toEqual({});
+  expect(runtime().timelineRenderJobs.file).toMatchObject({
+    client_timeline_node_id: 'created', client_revision_label: '草稿-编辑中', result: { url: '/ready' },
+  });
+});
+
+it('keeps early and late results with their first saved project, including two drafts on the same canvas', async () => {
+  const first = timelineDraftJobs('A');
+  const second = timelineDraftJobs('A');
+  const start = timelineOrigin('A', first);
+  const file = { ...done, client_timeline_node_id: null };
+  act(() => {
+    start.track(file);
+    timelineOrigin('A', second).track({ ...file, job_id: 'other' });
+    first.bind('original');
+    first.bind('replacement');
+    start.track({ ...file, job_id: 'late' });
+    timelineOrigin('A', first).track({ ...file, job_id: 'fixed', client_timeline_node_id: 'existing' });
+  });
+  const owner = (id: string) => runtime().timelineRenderJobs[id].client_timeline_node_id;
+  expect(['file', 'late', 'other', 'fixed'].map(owner)).toEqual(['original', 'original', null, 'existing']);
+  act(() => second.bind('different'));
+  expect(owner('other')).toBe('different');
   await advance();
   expect(get).not.toHaveBeenCalled();
 });

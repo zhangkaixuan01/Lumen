@@ -10,6 +10,7 @@ import {
   saveTimelineDraftApi,
 } from '@/api/timeline';
 import type { TimelinePlaybackApi } from './useTimelinePlayback';
+import { timelineDraftJobs } from './useTimelineJobPolling';
 import { runWithoutTemporalHistory, useCanvasStore } from '@/store/useCanvasStore';
 import {
   coerceTimelineSpec,
@@ -251,6 +252,7 @@ export function useTimelineState({
   dirtyRef.current = dirty;
   const loadedRef = useRef(false);
   const sessionEpochRef = useRef(0);
+  const draftJobs = useRef<ReturnType<typeof timelineDraftJobs> | null>(null);
   const createOperation = useRef<string | undefined>(undefined);
   const loadedCanvasIdRef = useRef<string | null>(null);
   const retryTimerRef = useRef<number | null>(null);
@@ -292,6 +294,10 @@ export function useTimelineState({
   }, [clearRetryTimer]);
 
   const setNodeId = useCallback((id: string | null) => {
+    if (id && draftJobs.current) {
+      draftJobs.current.bind(id);
+      draftJobs.current = null;
+    }
     nodeIdRef.current = id;
     setNodeIdState(id);
   }, []);
@@ -309,6 +315,7 @@ export function useTimelineState({
     (next: TimelineSpec, opts: { nodeId: string | null; markClean?: boolean; title?: string }) => {
       clearRetryTimer();
       sessionEpochRef.current += 1;
+      draftJobs.current = !opts.nodeId && canvasIdRef.current ? timelineDraftJobs(canvasIdRef.current) : null;
       createOperation.current = undefined;
       loadedRef.current = true;
       loadedCanvasIdRef.current = canvasIdRef.current;
@@ -343,6 +350,7 @@ export function useTimelineState({
   const unload = useCallback(() => {
     clearRetryTimer();
     sessionEpochRef.current += 1;
+    draftJobs.current = null;
     loadedRef.current = false;
     loadedCanvasIdRef.current = null;
     savingRef.current = false;
@@ -782,6 +790,7 @@ export function useTimelineState({
 
   return {
     loaded,
+    draftJobs: draftJobs.current,
     spec,
     layout,
     commit,

@@ -431,7 +431,7 @@ export function PreviewStage({
       showToast(issues[0], 'warning');
       return;
     }
-    const origin = timelineOrigin(canvasId);
+    const origin = timelineOrigin(canvasId, state.draftJobs);
     const session = state.getSessionEpoch();
     const seq = state.getSeq();
     const current = () => origin.current() && session === state.getSessionEpoch();

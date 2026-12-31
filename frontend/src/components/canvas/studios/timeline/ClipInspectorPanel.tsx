@@ -391,7 +391,7 @@ export function ClipInspectorPanel({
     if (offlineList.length > 0) {
       notify('存在离线片段，将在 FCPXML 中以 <gap> 空隙占位导出', 'info');
     }
-    const origin = timelineOrigin(canvasId);
+    const origin = timelineOrigin(canvasId, state.draftJobs);
     const session = state.getSessionEpoch();
     const current = () => origin.current() && state.getSessionEpoch() === session;
     setBundleStarting(true);

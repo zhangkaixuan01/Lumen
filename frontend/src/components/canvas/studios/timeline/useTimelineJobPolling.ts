@@ -11,9 +11,47 @@ function sessionUser() {
   return token ? user?.id : undefined;
 }
 
+// A new cut has no node ID until its first save. Retain only IDs submitted
+// by this particular draft. A POST may resolve either side of that save.
+export function timelineDraftJobs(canvasId: string) {
+  const userId = sessionUser();
+  const generation = getCanvasSessionGeneration();
+  const ids = new Set<string>();
+  let project: string | null = null;
+  const sameSession = () => !!userId && userId === sessionUser() && generation === getCanvasSessionGeneration();
+  return {
+    register(job: TimelineRenderJob) {
+      if (job.canvas_id !== canvasId || !sameSession()) return null;
+      if (!project) ids.add(job.job_id);
+      return project;
+    },
+    bind(nodeId: string) {
+      if (project || !sameSession()) return;
+      project = nodeId;
+      if (!ids.size) return;
+      const state = useRuntimeStore.getState();
+      const jobs = { ...state.timelineRenderJobs };
+      const tickets = { ...state.timelineSubscriptions };
+      for (const id of ids) {
+        const job = jobs[id];
+        const ticket = tickets[id];
+        if (job?.canvas_id === canvasId && job.user_id === userId && !job.client_timeline_node_id) {
+          jobs[id] = { ...job, client_timeline_node_id: nodeId };
+        }
+        if (ticket?.canvas_id === canvasId && ticket.user_id === userId && ticket.generation === generation &&
+            !ticket.client_timeline_node_id) {
+          tickets[id] = { ...ticket, client_timeline_node_id: nodeId };
+        }
+      }
+      ids.clear();
+      useRuntimeStore.setState({ timelineRenderJobs: jobs, timelineSubscriptions: tickets });
+    },
+  };
+}
+
 // Capture *before* saving or submitting. A late POST may still represent real
 // work, but only its original session may observe it or update the open editor.
-export function timelineOrigin(canvasId: string) {
+export function timelineOrigin(canvasId: string, draft?: ReturnType<typeof timelineDraftJobs> | null) {
   const userId = sessionUser();
   const generation = getCanvasSessionGeneration();
   const epoch = getCanvasEpoch();
@@ -25,7 +63,8 @@ export function timelineOrigin(canvasId: string) {
     const ticket: TimelineSubscription = {
       user_id: userId, generation, canvas_id: canvasId, job_id: job.job_id, kind: job.kind,
       quality: job.quality, save_mode: job.save_mode,
-      client_revision_label: job.client_revision_label, client_timeline_node_id: job.client_timeline_node_id,
+      client_revision_label: job.client_revision_label,
+      client_timeline_node_id: job.client_timeline_node_id ?? draft?.register(job) ?? null,
     };
     useRuntimeStore.setState(s => ({
       timelineSubscriptions: { ...s.timelineSubscriptions, [job.job_id]: ticket },
@@ -63,19 +102,28 @@ export function TimelineJobMonitor() {
   return Object.values(tickets)
     .filter(t => t.user_id === user && t.generation === getCanvasSessionGeneration() &&
       t.canvas_id === canvas && (canEdit || !needsTimelineEdit(t)))
-    .map(ticket => createElement(TimelinePoll, { key: epoch + ':' + ticket.job_id, ticket }));
+    .map(ticket => createElement(TimelinePoll, {
+      key: [ticket.generation, epoch, ticket.job_id].join(':'), jobId: ticket.job_id,
+    }));
 }
 
-function TimelinePoll({ ticket }: { ticket: TimelineSubscription }) {
+function TimelinePoll({ jobId }: { jobId: string }) {
   useEffect(() => {
-    const { canvas_id: canvasId, job_id: jobId } = ticket;
+    const ticket = useRuntimeStore.getState().timelineSubscriptions[jobId];
+    if (!ticket) return;
+    const canvasId = ticket.canvas_id;
     const origin = timelineOrigin(canvasId);
     const controller = new AbortController();
     let failures = 0;
     let timer: number;
-    const live = () => !controller.signal.aborted && origin.current() &&
-      (!needsTimelineEdit(ticket) || useCanvasStore.getState().canEditActiveCanvas) &&
-      useRuntimeStore.getState().timelineSubscriptions[jobId] === ticket;
+    const live = () => {
+      const active = useRuntimeStore.getState().timelineSubscriptions[jobId];
+      // Binding the first project ID is metadata only. Keep the existing
+      // request and timer while the server job and session still match.
+      return !controller.signal.aborted && origin.current() &&
+        (!needsTimelineEdit(ticket) || useCanvasStore.getState().canEditActiveCanvas) &&
+        active?.generation === ticket.generation && sameTimelineJob(ticket, active);
+    };
     const { showToast, upsertTimelineRenderJob, timelineRenderJobs } = useRuntimeStore.getState();
     const restored = !timelineRenderJobs[jobId];
     const { generation: _generation, ...metadata } = ticket;
@@ -107,6 +155,6 @@ function TimelinePoll({ ticket }: { ticket: TimelineSubscription }) {
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [ticket]);
+  }, [jobId]);
   return null;
 }

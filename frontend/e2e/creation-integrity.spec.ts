@@ -2053,12 +2053,24 @@ test('canvas 3D an older proxy stays closed after editing while the package comp
   const release = Promise.withResolvers<void>();
   const job = { canvas_id: route.split('/').at(-1), user_id: me.user.id, save_mode: 'export_only',
     status: 'done', error: null, progress: 100 };
+  const packaging = Promise.withResolvers<void>();
+  const finishPackage = Promise.withResolvers<void>();
+  // Force the first autosave to assign a project ID during the ZIP progress
+  // request. The old draft and the saved project share this one export.
+  await page.route('**/timeline-draft', async r => {
+    await packaging.promise;
+    await r.continue();
+  });
   await page.route('**/timeline-render', r => r.fulfill({ json: { job_id: 'small', status: 'queued' } }));
   await page.route('**/timeline-export-project', r => r.fulfill({ json: { job_id: 'package' } }));
   await page.route('**/render-jobs/*', async r => {
     const id = new URL(r.request().url()).pathname.split('/').at(-1)!;
     reads.push(id);
     if (id === 'small') await release.promise;
+    else {
+      packaging.resolve();
+      await finishPackage.promise;
+    }
     await r.fulfill({ json: { ...job, job_id: id, kind: id === 'small' ? 'render' : 'bundle',
       quality: id === 'small' ? 'proxy' : 'final', result: { url: id === 'small' ? '/preview.mp4' : '/package.zip' } } });
   });
@@ -2080,8 +2092,19 @@ test('canvas 3D an older proxy stays closed after editing while the package comp
   }
   await expect(start).toBeEnabled();
   await editor.getByText('工程包 ZIP', { exact: true }).click();
+  try {
+    await expect(editor.getByText('已保存 r1', { exact: true })).toBeVisible();
+  } finally {
+    packaging.resolve();
+    finishPackage.resolve();
+  }
   await expect(editor.getByText(/FCPXML 工程包已就绪/)).toBeVisible();
   expect(reads).toEqual(['small', 'package']);
   expect(playback).toEqual([]);
   await expect(editor.getByText('重看精确预览', { exact: true })).toHaveCount(0);
+  await editor.getByRole('button', { name: '关闭剪辑台' }).click();
+  await expect(editor).toBeHidden();
+  await page.getByTitle(/分镜剪辑台 · 多轨/).click();
+  await expect(editor.getByText('下载 ZIP', { exact: true })).toBeVisible();
+  expect(reads).toEqual(['small', 'package']);
 });
