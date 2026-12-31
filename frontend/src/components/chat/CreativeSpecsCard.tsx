@@ -413,7 +413,7 @@ export function CreativeSpecsCard({
       <div className="flex items-center justify-between gap-2 rounded-[10px] border border-line bg-panel/75 px-3 py-2 text-[12px] text-fg-muted">
         <span className="inline-flex min-w-0 items-center gap-1.5">
           <SlidersHorizontal className="h-3.5 w-3.5 shrink-0 opacity-70" strokeWidth={1.75} />
-          <span className="truncate">已暂不选择（可直接发消息继续）</span>
+          <span className="truncate">暂未选择</span>
         </span>
         <button
           type="button"
@@ -544,7 +544,7 @@ export function CreativeSpecsCard({
             }
           }}
           placeholder={
-            readOnly ? '只读浏览模式下不可填写规格' : '补充说明，或直接忽略在下方自由回复（可选）...'
+            readOnly ? '只读浏览模式下不可填写规格' : '补充说明（可选）'
           }
           className="h-8 w-full rounded-[8px] border border-line bg-control px-3 text-[12px] text-fg placeholder:text-fg-faint focus:border-accent focus:bg-panel focus:ring-2 focus:ring-accent-ring focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
         />
@@ -555,8 +555,8 @@ export function CreativeSpecsCard({
               onChange={(e) => setSaveDefaults(e.target.checked)} />
             <span>同时更新本画布默认规格{currentBible?.default_ratio ? '（当前画幅 ' + currentBible.default_ratio + '）' : ''}
               <small className="block">{saveDefaults
-                ? '后续创作将沿用以下默认值。快捷开始按推荐选项保存。'
-                : '未勾选时仅用于本轮，包括快捷采用推荐。'}</small>
+                ? '快捷开始将保存推荐值。'
+                : '仅本轮生效，含快捷开始。'}</small>
               {Object.entries(previewDefaults).map(([key, value]) => (
                 <small key={key} className="block break-words">{defaultNames[key]} · {String(currentBible?.[key] || '未设置')} → {String(value)}</small>
               ))}

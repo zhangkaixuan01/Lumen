@@ -5,6 +5,36 @@ const prefix = 'lumen.tab.v1:';
 const maxAge = 12 * 60 * 60 * 1000;
 const fallback = new Map<string, string>();
 
+// Only a guest who has actually entered authentication opts into tab recovery.
+export const guestHomeKey = prefix + 'guest-home';
+export interface GuestDraft {
+  prompt: string;
+  fileNames: string[];
+  importOnly: boolean;
+  generationMode?: 'manual' | 'auto' | 'smart';
+}
+
+export function saveGuestDraft(draft: GuestDraft, queued: boolean) {
+  const { prompt, fileNames, importOnly, generationMode } = draft;
+  if (!prompt.trim() && !fileNames.length) {
+    clearHomeDraft(guestHomeKey);
+    return;
+  }
+  saveDraft(guestHomeKey, { prompt, fileNames, importOnly, generationMode, queued });
+}
+
+export function readGuestDraft(queuedOnly = false): GuestDraft | null {
+  const data = readDraft<GuestDraft & { queued: boolean }>(guestHomeKey);
+  if (!data || (queuedOnly && data.queued !== true) || typeof data.prompt !== 'string' ||
+      !Array.isArray(data.fileNames) || !data.fileNames.every(name => typeof name === 'string') ||
+      (!data.prompt.trim() && !data.fileNames.length)) return null;
+  const mode = data.generationMode;
+  return {
+    prompt: data.prompt, fileNames: data.fileNames, importOnly: data.importOnly === true,
+    generationMode: mode === 'smart' || mode === 'manual' || mode === 'auto' ? mode : undefined,
+  };
+}
+
 export function draftKey(kind: 'home' | 'composer' | 'markup' | 'approval' | 'sound', canvas = '', id = '') {
   const user = getAuthState()?.user?.id;
   return user && (kind === 'home' || (canvas && id))

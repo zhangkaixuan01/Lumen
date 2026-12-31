@@ -1021,6 +1021,7 @@ export function FullscreenMediaModal() {
         <div className="flex min-w-0 items-center gap-1.5 overflow-x-auto sm:gap-2">
           {viewModeOptions.length > 1 && (
             <SegmentedControl
+              ariaLabel="预览模式"
               size="sm"
               options={viewModeOptions}
               value={activeLoupeViewMode}

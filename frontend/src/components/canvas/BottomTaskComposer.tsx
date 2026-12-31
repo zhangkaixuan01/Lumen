@@ -1,3 +1,4 @@
+import { keepRemovalFocus } from '@/lib/removalFocus';
 import { submitApproval } from '@/store/approvalReceipt';
 import { captureTurn } from '@/components/chat/turnBinding';
 import { agentSetupHint } from '@/lib/agentSetup';
@@ -17,6 +18,7 @@ import {
   type MutableRefObject,
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -184,7 +186,7 @@ function RefThumbCard({
 
   return (
     <div
-      className="group/cref relative shrink-0"
+      className="group/cref relative shrink-0 pt-1 pr-3"
       onClick={(e) => e.stopPropagation()}
     >
       <div
@@ -205,12 +207,14 @@ function RefThumbCard({
 
       <button
         type="button"
+        data-remove
         title="移除该参考"
+        aria-label={'移除参考 ' + item.title}
         onClick={(e) => {
           e.stopPropagation();
           onRemove(item.id);
         }}
-        className="absolute -top-1.5 -right-1.5 z-20 flex h-4 w-4 items-center justify-center rounded-[5px] border border-line-strong bg-elevated text-fg-muted opacity-0 shadow-lm-sm transition-opacity duration-120 group-hover/cref:opacity-100 hover:bg-danger hover:text-white cursor-pointer"
+        className="absolute top-0 right-0 flex size-[24px] cursor-pointer items-center justify-center rounded-full border border-line-strong bg-elevated text-fg-muted shadow-lm-sm hover:bg-control hover:text-fg disabled:pointer-events-none disabled:opacity-45"
       >
         <X className="h-2.5 w-2.5" />
       </button>
@@ -388,7 +392,7 @@ const StandaloneComposerBanner = memo(function StandaloneComposerBanner({
             }}
             className="font-medium text-ok hover:underline cursor-pointer"
           >
-            已完成 {composerBanner.count} 项 · 点击定位 →
+            已完成 {composerBanner.count} 项 · 定位 →
           </button>
         </>
       )}
@@ -1153,6 +1157,11 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
         ? composerBanner.runId
         : null;
 
+  const { copy, agentModels, thinkingLevels, qualityTiers } = useAgentOptions();
+  const replaceWarningId = useId();
+  const replacingApproval = Boolean(approvalRunId) || effectiveRunStatus === 'waiting_approval';
+  const replaceWarning = copy('发送新指令将取消待确认的生成','傳送新指令會取消待確認的生成','Sending will cancel the pending generation');
+  const nextInstruction = copy('告诉 Agent 下一步怎么改', '告訴 Agent 下一步怎麼改', 'What should the Agent do next?');
   const approvalTitles = useMemo(() => {
     if (composerBanner?.kind === 'waiting_approval' && composerBanner.titles.length > 0) {
       return composerBanner.titles;
@@ -1208,7 +1217,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     if (composerBanner?.kind === 'delivered') {
       return composerBanner.agentText;
     }
-    return '正在理解需求并规划画布步骤…';
+    return '正在规划…';
   }, [activeStream, composerBanner, effectiveRunStatus, hasActualLiveRun]);
 
   // Bi-directional sync: if user deletes `@Title` from draft text, remove auto-linked ref chip
@@ -1263,6 +1272,14 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
       }
     }
   }, [composerRefNodeIds]);
+
+  const focusComposer = () => {
+    if (inputRef.current) inputRef.current.focus({ preventScroll: true });
+    else {
+      setExpanded(true);
+      requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
+    }
+  };
 
   const handleRemoveRef = useCallback(
     (nodeId: string) => {
@@ -1363,7 +1380,6 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     return detectSlashCommandQuery(composerDraft);
   }, [atMatch, canEditActiveCanvas, composerDraft, hashMatch, isSlashDismissed]);
 
-  const { copy, agentModels, thinkingLevels, qualityTiers } = useAgentOptions();
   const slashCandidates = useMemo(() => filterSlashCommands(slashQuery), [slashQuery, copy]);
 
   const handleSelectHashStyle = useCallback(
@@ -1842,7 +1858,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     }
     setComposerBanner({
       kind: 'delivered',
-      agentText: 'Agent 已收到你的指令，正在规划处理…',
+      agentText: 'Agent 正在规划…',
     });
 
     setSubmittingSendCount((c) => c + 1);
@@ -2738,14 +2754,14 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                 }}
                 onDragLeave={() => setDragOverComposer(false)}
                 onDrop={handleDropMedia}
-                className={`flex h-11.5 w-[min(680px,calc(var(--lumen-stage-w,100vw)-88px))] items-center gap-2.5 rounded-full border bg-elevated/90 px-4 shadow-lm-md backdrop-blur-xl transition-[border-color,box-shadow] cursor-text ${
+                className={`flex h-11.5 w-[min(680px,calc(var(--lumen-stage-w,100vw)-88px))] items-center gap-2.5 rounded-full border bg-panel px-4 shadow-lm-md transition-[border-color,box-shadow] cursor-text ${
                   dragOverComposer
                     ? 'border-accent ring-3 ring-accent-ring'
                     : 'border-line-strong/80 hover:border-fg-faint/45'
                 }`}
               >
                 {hasRefs ? (
-                  <div className="flex shrink-0 items-center gap-1.5">
+                  <div onClickCapture={e => keepRemovalFocus(e, focusComposer)} className="flex shrink-0 items-center gap-1.5">
                     {refItems.slice(0, 3).map((item) => (
                       <RefThumbCard
                         key={item.id}
@@ -2771,6 +2787,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                         <button
                           type="button"
                           disabled={isSubmittingSend}
+                          data-remove
                           title="移除该风格参考"
                           aria-label={`移除风格参考 ${sref.title}`}
                           onClick={(e) => {
@@ -2845,18 +2862,18 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                   </div>
                 )}
 
-                <span
-                  className={`min-w-0 flex-1 truncate text-[13px] select-none ${
+                <button
+                  type="button"
+                  aria-label={copy('展开 Agent 输入框', '展開 Agent 輸入框', 'Expand Agent composer')}
+                  className={`min-h-[32px] min-w-0 flex-1 cursor-text truncate rounded-lg text-left text-label select-none ${
                     composerDraft.trim() ? 'text-fg' : 'text-fg-faint'
                   }`}
                 >
                   {uploadingCount > 0
                     ? `正在上传 ${uploadingCount} 个素材…`
                     : composerDraft.trim() ||
-                      (Boolean(approvalRunId) || effectiveRunStatus === 'waiting_approval'
-                        ? '待确认生成中，直接发消息可取消上版并按新指令调整…'
-                        : '继续描述，输入 / 调用技能，@ 引用节点，# 挂载风格')}
-                </span>
+                      (replacingApproval ? replaceWarning : nextInstruction)}
+                </button>
 
                 <div
                   onClick={(e) => e.stopPropagation()}
@@ -2906,7 +2923,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                 }}
                 onDragLeave={() => setDragOverComposer(false)}
                 onDrop={handleDropMedia}
-                className={`relative flex w-[min(680px,calc(var(--lumen-stage-w,100vw)-88px))] flex-col gap-2 rounded-[22px] border bg-elevated/92 px-4 pt-3.5 pb-3 shadow-lm-lg backdrop-blur-2xl transition-[border-color,box-shadow] cursor-text ${
+                className={`relative flex w-[min(680px,calc(var(--lumen-stage-w,100vw)-88px))] flex-col gap-2 rounded-[20px] border bg-panel px-4 pt-3.5 pb-3 shadow-lm-md transition-[border-color,box-shadow] cursor-text ${
                   dragOverComposer
                     ? 'border-accent ring-3 ring-accent-ring'
                     : 'border-line-strong/80 focus-within:border-accent/55 focus-within:ring-3 focus-within:ring-accent-ring'
@@ -3010,6 +3027,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
 
                 {(hasRefs || uploadingCount > 0) && (
                   <div
+                    onClickCapture={e => keepRemovalFocus(e, focusComposer)}
                     className={`flex flex-wrap items-center gap-2 ${
                       hasComposerClearable ? 'pr-7' : ''
                     }`}
@@ -3028,13 +3046,14 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                         <button
                           type="button"
                           disabled={isSubmittingSend}
+                          data-remove
                           title="移除该风格参考"
                           aria-label={`移除风格参考 ${sref.title}`}
                           onClick={(e) => {
                             e.stopPropagation();
                             removeComposerStyleRef(sref.style_id);
                           }}
-                          className="inline-flex h-4 w-4 items-center justify-center rounded-[4px] text-accent/80 transition-colors hover:bg-accent/15 hover:text-accent disabled:pointer-events-none disabled:opacity-45 cursor-pointer"
+                          className="inline-flex size-[24px] shrink-0 items-center justify-center rounded-[4px] text-accent/80 transition-colors hover:bg-accent/15 hover:text-accent disabled:pointer-events-none disabled:opacity-45 cursor-pointer"
                         >
                           <X className="h-3 w-3" />
                         </button>
@@ -3073,8 +3092,13 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                   </div>
                 )}
 
+                {replacingApproval && (
+                  <p id={replaceWarningId} className="text-caption font-medium text-warn">{replaceWarning}</p>
+                )}
                 <textarea
                   ref={inputRef}
+                  aria-describedby={replacingApproval ? replaceWarningId : undefined}
+                  aria-label={copy('给 Agent 的指令', '給 Agent 的指令', 'Message Agent')}
                   value={composerDraft}
                   onPaste={handlePasteMedia}
                   onChange={(e) => {
@@ -3198,7 +3222,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                     if (e.key === 'Enter' && !e.shiftKey) {
                       e.preventDefault();
                       if (uploadingCount > 0) {
-                        showToast('素材正在上传中，请稍候片刻再发送', 'info');
+                        showToast('请等素材上传完成再发送', 'info');
                         return;
                       }
                       if (!canSend) return;
@@ -3206,11 +3230,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                     }
                   }}
                   rows={1}
-                  placeholder={
-                    Boolean(approvalRunId) || effectiveRunStatus === 'waiting_approval'
-                      ? '待确认生成中，直接发消息可取消上版并按新指令调整…'
-                      : '继续描述，输入 / 调用技能，@ 引用节点，# 挂载风格'
-                  }
+                  placeholder={replacingApproval ? undefined : nextInstruction}
                   className={`max-h-[120px] min-h-[24px] w-full resize-none bg-transparent py-0 text-[14px] leading-6 text-fg placeholder:text-fg-faint outline-none ${
                     hasComposerClearable ? 'pr-7' : ''
                   }`}
@@ -3544,7 +3564,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
                         aria-label="语音输入"
                         active={dictating}
                         onClick={handleToggleDictation}
-                        className={dictating ? '!bg-danger !text-white animate-pulse' : ''}
+                        className={dictating ? '!bg-danger-fill !text-white animate-pulse' : ''}
                       >
                         <Mic className="h-3.5 w-3.5" />
                       </IconButton>
@@ -3731,7 +3751,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       });
       rt.setComposerBanner({
         kind: 'delivered',
-        agentText: 'Agent 已收到你的指令，正在规划处理…',
+        agentText: 'Agent 正在规划…',
       });
 
       try {

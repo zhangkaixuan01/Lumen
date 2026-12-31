@@ -51,10 +51,10 @@ export function TopNavBar({ activeTab }: TopNavBarProps) {
   return (
     <header
       style={{ zIndex: LAYERS.CANVAS_FLOATING }}
-      className={`relative flex h-14 w-full shrink-0 items-center justify-between px-3.5 sm:px-5 md:px-8 select-none ${
+      className={`lm-top-nav relative flex min-h-[58px] flex-wrap w-full shrink-0 items-center justify-between px-3.5 sm:px-5 md:px-8 select-none ${
         activeTab === 'home'
           ? 'border-b border-transparent bg-transparent'
-          : 'border-b border-line bg-shell/82 backdrop-blur-xl'
+          : 'border-b border-line bg-panel'
       }`}
     >
       {/* Left: Brand Lockup + Inline Primary Navigation */}
@@ -65,18 +65,19 @@ export function TopNavBar({ activeTab }: TopNavBarProps) {
           aria-label="Lumen"
           className="inline-flex shrink-0 items-center text-left transition-opacity hover:opacity-85 cursor-pointer"
         >
-          <LumenLogo size={20} tone={isDark ? 'light' : 'dark'} showWordmark animateOnBoot />
+          <LumenLogo size={23} tone={isDark ? 'light' : 'dark'} showWordmark animateOnBoot className="hidden sm:block" />
+          <LumenLogo size={24} className="sm:hidden" />
         </button>
 
         <nav
           aria-label={t.nav.mainAria}
-          className="flex min-w-0 items-center gap-0.5 rounded-full border border-line bg-control/75 p-0.5 backdrop-blur-md"
+          className="lm-segments min-w-0 overflow-x-auto [scrollbar-width:none]"
         >
           <button
             type="button"
             aria-current={activeTab === 'home' ? 'page' : undefined}
             onClick={goHome}
-            className={`inline-flex h-7 items-center rounded-full px-3.5 text-[13px] font-medium whitespace-nowrap transition-all duration-150 cursor-pointer ${
+            className={`inline-flex min-h-[32px] shrink-0 items-center px-3 sm:px-4 text-label font-medium whitespace-nowrap transition-all duration-150 cursor-pointer ${
               activeTab === 'home'
                 ? 'bg-panel text-fg shadow-lm-sm'
                 : 'text-fg-muted hover:text-fg'
@@ -89,7 +90,7 @@ export function TopNavBar({ activeTab }: TopNavBarProps) {
             type="button"
             aria-current={activeTab === 'workspace' ? 'page' : undefined}
             onClick={handleClickWorkspace}
-            className={`inline-flex h-7 items-center rounded-full px-3.5 text-[13px] font-medium whitespace-nowrap transition-all duration-150 cursor-pointer ${
+            className={`inline-flex min-h-[32px] shrink-0 items-center px-3 sm:px-4 text-label font-medium whitespace-nowrap transition-all duration-150 cursor-pointer ${
               activeTab === 'workspace'
                 ? 'bg-panel text-fg shadow-lm-sm'
                 : 'text-fg-muted hover:text-fg'
@@ -103,7 +104,7 @@ export function TopNavBar({ activeTab }: TopNavBarProps) {
               type="button"
               aria-current="page"
               onClick={enterAudit}
-              className="inline-flex h-7 items-center rounded-full bg-panel px-3.5 text-[13px] font-medium whitespace-nowrap text-fg shadow-lm-sm transition-all duration-150 cursor-pointer"
+              className="inline-flex min-h-[32px] shrink-0 items-center bg-panel px-3 sm:px-4 text-label font-medium whitespace-nowrap text-fg shadow-lm-sm transition-all duration-150 cursor-pointer"
             >
               {copy("用量与审计","用量與稽核","Usage and audit")}
             </button>
@@ -114,7 +115,7 @@ export function TopNavBar({ activeTab }: TopNavBarProps) {
               type="button"
               aria-current="page"
               onClick={() => enterAdminEvals()}
-              className="inline-flex h-7 items-center rounded-full bg-panel px-3.5 text-[13px] font-medium whitespace-nowrap text-fg shadow-lm-sm transition-all duration-150 cursor-pointer"
+              className="inline-flex min-h-[32px] shrink-0 items-center bg-panel px-3 sm:px-4 text-label font-medium whitespace-nowrap text-fg shadow-lm-sm transition-all duration-150 cursor-pointer"
             >
               {copy("Agent 评测","Agent 評測","Agent evaluations")}
             </button>

@@ -234,6 +234,7 @@ function DailyTrendPanel({
         <h2 className="text-[14px] font-semibold text-fg">{labelFor("每日消耗与调用趋势")}</h2>
 
         <SegmentedControl<TrendMetric>
+          kind="radio" ariaLabel={labelFor("每日消耗与调用趋势")}
           size="sm"
           value={metric}
           onChange={onMetricChange}
@@ -504,6 +505,7 @@ function TopRankingsPanel({
         <h2 className="text-[14px] font-semibold text-fg">{labelFor("消耗排行 Top 5")}</h2>
 
         <SegmentedControl<RankingTab>
+          ariaLabel={labelFor("消耗排行 Top 5")}
           size="sm"
           value={tab}
           onChange={setTab}
@@ -1201,6 +1203,7 @@ export function AuditPage() {
 
               {scopeOptions.length > 1 && (
                 <SegmentedControl<AuditScope>
+                  ariaLabel={copy('统计范围', '統計範圍', 'Usage scope')}
                   value={scope}
                   onChange={handleScopeChange}
                   options={scopeOptions}
@@ -1234,6 +1237,7 @@ export function AuditPage() {
 
             <div className="flex flex-wrap items-center gap-2">
               <SegmentedControl<TimePreset>
+                ariaLabel={copy('时间范围', '時間範圍', 'Date range')}
                 size="sm"
                 value={timePreset}
                 onChange={handleTimePresetChange}
@@ -1468,7 +1472,7 @@ export function AuditPage() {
                             }
                             className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-all cursor-pointer ${
                               statusFilter === 'failed'
-                                ? 'border-danger bg-danger text-white shadow-2xs'
+                                ? 'border-danger bg-danger-fill text-white shadow-2xs'
                                 : 'border-danger/30 bg-danger/12 text-danger hover:bg-danger/20'
                             }`}
                           >
@@ -1873,13 +1877,9 @@ export function AuditPage() {
                             <EmptyState
                               icon={<BarChart3 className="h-4 w-4" />}
                               title={hasActiveFilters ? labelFor("没有匹配的调用记录") : labelFor("暂无模型调用审计记录")}
-                              description={
-                                hasActiveFilters
-                                  ? labelFor("尝试放宽时间范围或清除部分筛选条件")
-                                  : scope === 'team'
-                                    ? labelFor("仅统计归属该团队空间的画布调用（个人空间记录不计入）；请在「工作空间 → 团队空间」内的画布发起调用后查看")
-                                    : labelFor("开始在画布中对话或生成图文音视频后，所有调用与费用明细将自动归档在此")
-                              }
+                              description={scope === 'team' && !hasActiveFilters
+                                ? labelFor("仅统计归属该团队空间的画布调用")
+                                : undefined}
                               action={
                                 hasActiveFilters ? (
                                   <Button

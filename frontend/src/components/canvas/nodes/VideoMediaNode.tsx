@@ -2099,9 +2099,9 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   ).trim();
   const videoSkipReasonTip =
     videoSkipReason === 'cancelled'
-      ? '该节点上次生成已手动放弃，随时可点击重新生成'
+      ? '上次生成已手动放弃'
       : videoSkipReason === 'skipped'
-        ? '该节点在确认卡片中已跳过，随时可点击生成'
+        ? '已在审批时跳过'
         : videoSkipReason || undefined;
   const isVideoExplicitSkipped =
     Boolean(videoSkipReason) ||
@@ -2582,7 +2582,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                       void handleDraftUpscale('1080p');
                     }}
                     title="基于当前 480p 样片直接升清为 1080p 正式版（保持构图与运镜一致，样片 14 天内有效）"
-                    className="inline-flex items-center gap-1 rounded-full border border-accent/45 bg-accent/95 px-2.5 py-1 text-[11px] font-medium text-white shadow-lm-sm transition-colors hover:bg-accent cursor-pointer"
+                    className="inline-flex items-center gap-1 rounded-full border border-accent/45 bg-accent/95 px-2.5 py-1 text-[11px] font-medium text-accent-fg shadow-lm-sm transition-colors hover:bg-accent cursor-pointer"
                   >
                     <Sparkles className="h-3 w-3 shrink-0" strokeWidth={2} />
                     <span>升清 1080p</span>
@@ -2660,7 +2660,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                 <Clapperboard className="h-5 w-5" strokeWidth={1.75} />
               </div>
               <span className="text-[12px] font-medium text-fg">
-                时间轴草稿 · 点击进入剪辑台渲染
+                时间轴草稿 · 进入剪辑台
               </span>
               <span className="text-[11px] text-fg-muted tabular-nums">
                 {timelineVideoCount} 个镜头{timelineRevision > 0 ? ` · r${timelineRevision}` : ''}
@@ -2794,7 +2794,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                     void handleCancelNodeGeneration();
                   }}
                   title="放弃当前等待中的生成任务并释放并发槽位"
-                  className="inline-flex shrink-0 items-center gap-0.5 rounded-[5px] border border-current/25 bg-black/10 px-1.5 py-0.5 text-[10px] font-semibold transition-colors hover:border-danger hover:bg-danger hover:text-white disabled:opacity-50 cursor-pointer"
+                  className="inline-flex shrink-0 items-center gap-0.5 rounded-[5px] border border-current/25 bg-black/10 px-1.5 py-0.5 text-[10px] font-semibold transition-colors hover:border-danger hover:bg-danger-fill hover:text-white disabled:opacity-50 cursor-pointer"
                 >
                   <X className="h-2.5 w-2.5" strokeWidth={2.2} />
                   <span>{cancellingGen ? '放弃中' : '放弃'}</span>
@@ -2990,10 +2990,10 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                         rows={toolbarLayout.isCompactZoom ? 2 : 3}
                         placeholder={
                           isKlingOmniVideoModel(selectedModel)
-                            ? '输入运镜与动作描述，可用 <<<image_1>>> / <<<video_1>>> 或 @角色 引用参考素材'
+                            ? '运镜与动作 · <<<image_1>>> / <<<video_1>>> / @角色'
                             : isWan30VideoModel(selectedModel)
-                              ? '输入运镜与动作描述，可用 图1 / 视频1 / 音频1 或 @角色 引用参考素材'
-                              : '输入运镜与动作描述，输入 @ 引用角色或节点'
+                              ? '运镜与动作 · 图1 / 视频1 / 音频1 / @角色'
+                              : '运镜与动作 · @ 引用角色或节点'
                         }
                         className="w-full resize-none bg-transparent text-[13px] leading-relaxed text-fg placeholder:text-fg-faint outline-none"
                       />
@@ -3114,6 +3114,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
                     {isAudioLipSyncMode ? (
                       <SegmentedControl
+                        ariaLabel="分辨率"
                         size="sm"
                         value={
                           resolutionOptions.some((o) => o.value === resolution)
@@ -3177,6 +3178,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                                 </span>
                               </div>
                               <SegmentedControl
+                                ariaLabel="视频模式"
                                 size="sm"
                                 fullWidth
                                 value={
@@ -3207,6 +3209,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                                 )}
                               </div>
                               <SegmentedControl
+                                ariaLabel="分辨率"
                                 size="sm"
                                 fullWidth
                                 value={
@@ -3277,6 +3280,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                                           输出封装
                                         </div>
                                         <SegmentedControl
+                                          ariaLabel="输出封装"
                                           size="sm"
                                           fullWidth
                                           value={isDraft480p ? 'mp4' : outputFormat}

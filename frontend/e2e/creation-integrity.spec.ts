@@ -1,3 +1,4 @@
+import { seed } from './seed';
 import { execFileSync } from 'node:child_process';
 import { test, expect, type Page, type APIRequestContext } from '@playwright/test';
 test.beforeEach(async ({ baseURL }) => {
@@ -5,43 +6,6 @@ test.beforeEach(async ({ baseURL }) => {
     throw Error('需要隔离测试环境');
 });
 test.use({ viewport: { width: 1440, height: 900 } });
-async function seed(page: Page, request: APIRequestContext) {
-  const newUser = async (nick: string) => {
-    const s = await request.post('/api/v1/auth/register', {
-      data: { username: 'rc' + nick + Date.now(), nickname: nick, password: 'TestReviewFixture2026' },
-    });
-    expect(s.ok()).toBeTruthy();
-    return s.json();
-  };
-  const me = await newUser('Alpha');
-  const headers = { Authorization: 'Bearer ' + me.access_token };
-  await page.goto('/');
-  await page.evaluate(({ access_token, user }) => {
-    localStorage.setItem('lumen_access_token', access_token);
-    localStorage.setItem('lumen_auth_user', JSON.stringify(user));
-  }, me);
-  const { id } = await (
-    await request.post('/api/v1/canvases', { headers, data: { title: 'Review' } })
-  ).json();
-  const route = '/api/v1/canvases/' + id;
-  const create = async (data: Record<string, unknown>) => {
-    const response = await request.post(route + '/nodes', {
-      headers,
-      data: { node_type: 'text', position_x: 120, position_y: 120, status: 'done', ...data },
-    });
-    expect(response.ok()).toBeTruthy();
-    return response.json();
-  };
-  const go = async () => {
-    await page.goto('/?view=editor#canvas/' + id);
-    await expect(
-      page.getByRole('main').getByRole('button', { name: 'Review', exact: true }),
-    ).toBeVisible();
-  };
-  const card = (id: string) => page.locator('.react-flow__node[data-id="' + id + '"]');
-  return { go, card, create, newUser, me, headers, route };
-}
-
 test('a session change closes stale settings without writing either profile', async ({ page, request, context }) => {
   const { go, newUser, me } = await seed(page, request);
   await go();
@@ -474,6 +438,21 @@ test('a failed initial canvas load keeps editing closed and lets the user retry'
   await expect(page.getByRole('button', { name: '圈画给 Agent' })).toBeEnabled();
 });
 
+test('saving a text node confirms once without a duplicate Agent banner', async ({ page, request }) => {
+  const { go, create, card } = await seed(page, request);
+  const item = await create({ title: '旁白', output: { text: '傍晚的站台' } });
+  await go();
+  await card(item.id).click();
+  const [saved] = await Promise.all([
+    page.waitForResponse(response =>
+      response.url().endsWith('/assets/from-node/' + item.id) && response.request().method() === 'POST'),
+    page.getByRole('button', { name: '保存到素材库', exact: true }).click({ timeout: 6000 }),
+  ]);
+  expect(saved.ok()).toBeTruthy();
+  await expect(page.getByRole('status').filter({ hasText: '已保存到素材库' })).toBeVisible();
+  await expect(page.getByText(/^已保存到素材库/)).toHaveCount(1);
+});
+
 test('conversation and spatial drafts survive closing and refreshing independently', async ({ page, request }) => {
   const { go, create, card, headers, route } = await seed(page, request);
   const versions = [{ id: 'station1', version: 1, text: '报站词' }, { id: 'station2', version: 2, text: '修订稿' }];
@@ -482,26 +461,28 @@ test('conversation and spatial drafts survive closing and refreshing independent
     output: { text: '报站词', active_version: 1, active_version_id: 'station1', versions },
   });
   await go();
-  const input = page.getByPlaceholder(/继续描述，输入/);
+  const input = page.getByRole('textbox', { name: '给 Agent 的指令' });
   await input.fill('只优化一句');
   await page.reload();
   await expect(input).toHaveValue('只优化一句');
   const annotate = page.getByRole('button', { name: '圈画给 Agent' });
   await annotate.click();
-  await expect(page.getByPlaceholder(/框选画面局部/)).toBeVisible();
+  const overall = page.getByRole('textbox', { name: '整体修改说明', exact: true });
+  await expect(overall).toBeVisible();
+  await expect(overall).toHaveAttribute('placeholder', /框选/);
   const bounds = await card(node.id).boundingBox();
   if (!bounds) throw new Error('缺少测试节点');
   await page.mouse.click(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
-  const note = page.getByPlaceholder(/补充该处修改要求|输入修改说明/);
+  const note = page.getByRole('textbox', { name: '局部修改说明', exact: true });
   await note.fill('只改这处，不改背景');
   const confirm = page.getByRole('button', { name: '确认', exact: true });
   if (await confirm.isVisible()) await confirm.click();
   else await note.press('Enter');
-  await page.getByPlaceholder(/补充整体修改说明/).fill('补充全局说明');
+  await overall.fill('补充全局说明');
   await page.keyboard.press('Escape');
-  await expect(page.getByPlaceholder(/补充整体修改说明/)).toBeHidden();
+  await expect(overall).toBeHidden();
   await annotate.click();
-  await expect(page.getByPlaceholder(/补充整体修改说明/)).toHaveValue('补充全局说明');
+  await expect(overall).toHaveValue('补充全局说明');
   // Hold the initial response so the first click cannot open a blank,
   // unbound editor and be lost when the real thread arrives.
   let release!: () => void;
@@ -519,7 +500,7 @@ test('conversation and spatial drafts survive closing and refreshing independent
     release();
   }
   await annotate.click();
-  await expect(page.getByPlaceholder(/补充整体修改说明/)).toHaveValue('补充全局说明');
+  await expect(overall).toHaveValue('补充全局说明');
   const send = page.getByRole('button', { name: '发送给 Agent', exact: true });
   await expect(send).toBeEnabled();
   await send.click();
@@ -527,7 +508,7 @@ test('conversation and spatial drafts survive closing and refreshing independent
   await expect(review).toContainText('只改这处，不改背景');
   await expect(review).toContainText('补充全局说明');
   await review.getByRole('button', { name: '取消' }).click();
-  await expect(page.getByPlaceholder(/补充整体修改说明/)).toHaveValue('补充全局说明');
+  await expect(overall).toHaveValue('补充全局说明');
   const renamed = await request.patch(route + '/nodes/' + node.id, {
     headers, data: {
       title: '新版空间草稿',
@@ -547,7 +528,8 @@ test('conversation and spatial drafts survive closing and refreshing independent
   await page.getByRole('button', { name: '核对后使用原位置的当前版本' }).click();
   await expect(send).toBeEnabled();
   await page.getByRole('button', { name: '清空全部标注' }).click();
-  await expect(page.getByPlaceholder(/框选画面局部/)).toBeVisible();
+  await expect(overall).toBeVisible();
+  await expect(overall).toHaveAttribute('placeholder', /框选/);
 });
 
 test('share dialog identifies the canvas, team, and actual edit permission before moving', async ({ page, request }) => {
@@ -557,6 +539,7 @@ test('share dialog identifies the canvas, team, and actual edit permission befor
     await (await request.post('/api/v1/teams', { headers, data: { name: '空间测试' } })).json();
   await go();
   await page.getByTitle('分享与协作', { exact: true }).click();
+  await expect(page.getByRole('dialog', { name: '分享、克隆与团队协作' })).toContainText(team.name);
   await page.getByRole('button', { name: '移至团队', exact: true }).click();
   const confirm = page.getByRole('dialog', { name: '转移至团队空间' });
   await expect(confirm).toContainText('「Review」');
@@ -620,7 +603,7 @@ test('media review provides unbound-name recovery without mistaking email for a 
   const { go, create } = await seed(page, request);
   await create({ title: '车站', output: { text: '广播词' } });
   await go();
-  const input = page.getByPlaceholder(/继续描述，输入/);
+  const input = page.getByRole('textbox', { name: '给 Agent 的指令' });
   await input.fill('a+b@mail.com');
   await expect(page.getByText(/未绑定.*将按文字发送/)).toHaveCount(0);
   await input.fill('a+b@mail.com  润色 @mail.com');
@@ -780,11 +763,11 @@ test('media review passes only the selected shot into a saved edit and removes t
   const target = page.locator('summary').filter({ hasText: '精剪目标' }).first();
   await expect(target).toContainText('播放头');
   await expect(target).not.toContainText('选区提示');
-  const input = page.getByPlaceholder(/继续描述，输入/);
+  const input = page.getByRole('textbox', { name: '给 Agent 的指令' });
   await input.fill('缩短到两秒');
   await page.reload();
   await expect(target).toContainText('播放头');
-  await page.getByTitle('从本次提问移除').first().click({ timeout: 5000 });
+  await page.getByRole('button', { name: /^移除参考 / }).first().click({ timeout: 5000 });
   await expect(input).toHaveValue('缩短到两秒');
   await expect(target).toHaveCount(0);
 });
@@ -796,7 +779,9 @@ test('media review shows binding and literal choices while typing in the bottom 
   await expect(panel).toHaveAttribute('aria-pressed', 'true');
   await panel.click();
   await expect(panel).toHaveAttribute('aria-pressed', 'false');
-  await page.getByText(/继续描述，输入/).filter({ visible: true }).first().click({ timeout: 5000 });
+  const expand = page.getByRole('button', { name: '展开 Agent 输入框' });
+  await expect(expand).toHaveText('告诉 Agent 下一步怎么改');
+  await expand.press('Enter');
   const input = page.locator('textarea:not([data-reception-input]):visible').first();
   const bar = input.locator('..');
   await input.fill('场景 @月台');
@@ -905,9 +890,9 @@ test('media review keeps newer edits in the timeline while a handoff save is in 
   const target = page.locator('summary').filter({ hasText: '精剪目标' }).first();
   await expect(target).toContainText('黄昏回望');
   await expect(target).toContainText('时间轴工程 · 1 段');
-  const input = page.getByPlaceholder(/继续描述，输入/);
+  const input = page.getByRole('textbox', { name: '给 Agent 的指令' });
   await input.fill('保留 @黄昏回望  这几个字');
-  await page.getByTitle('从本次提问移除').first().click();
+  await page.getByRole('button', { name: /^移除参考 / }).first().click();
   await expect(input).toHaveValue('保留 @黄昏回望  这几个字');
   await expect(target).toHaveCount(0);
 });
@@ -924,7 +909,7 @@ test('media review keeps a cancelled sound request and replaces only a confirmed
   await page.getByRole('button', { name: 'AI 协助精剪' }).click();
   const target = page.locator('summary').filter({ hasText: '精剪目标' }).first();
   await expect(target).toContainText('时间轴工程');
-  const input = page.getByPlaceholder(/继续描述，输入/);
+  const input = page.getByRole('textbox', { name: '给 Agent 的指令' });
   await input.fill('延长最后一镜');
   await timeline.click();
   await page.getByTitle('内置音效', { exact: true }).click();
@@ -1099,6 +1084,7 @@ test.describe('phase C', () => {
       const rail = page.locator('[data-creation-rail]');
       const tools = rail.locator('button');
       for (const element of [title, tools.first(), tools.last()]) {
+        await expect(element).toBeInViewport({ ratio: 0.99 });
         await expect
           .poll(() =>
             element.evaluate((el) => {
@@ -1138,7 +1124,17 @@ test.describe('phase C', () => {
     const input = page.locator('textarea[data-reception-input]');
     await input.fill('/');
     await page.setViewportSize({ width: 390, height: 359 });
+    const menu = page.getByRole('listbox', { name: '导演快捷指令菜单' });
+    await expect(menu.getByText('发给 Agent 会调用模型')).toHaveCount(1);
+    const local = menu.getByRole('option', { name: /音频修剪/ });
+    await expect(local).toContainText('本地工具');
+    await expect(local).not.toHaveAttribute('aria-describedby');
     const active = page.getByRole('option', { selected: true });
+    await expect(active).toHaveAccessibleDescription('发给 Agent 会调用模型');
+    await input.fill('/trim');
+    await expect(local).toHaveCount(1);
+    await expect(menu.getByText('发给 Agent 会调用模型')).toHaveCount(0);
+    await input.fill('/');
     for (const key of ['Home', 'ArrowUp', 'ArrowDown']) {
       await input.press(key);
       await expect.poll(() => active.evaluate(el => {
@@ -1351,6 +1347,8 @@ test('phase C · translated settings, sharing and audit respect user titles', as
     .click();
   const dialog = page.getByRole('dialog', { name: 'Share, clone and collaborate' });
   await expect(dialog.getByRole('button', { name: 'Copy link' })).toBeDisabled();
+  await expect(dialog.getByText(/Signed-in visitors can clone/)).toHaveCount(1);
+  await expect(dialog.getByText(/Enable public sharing to copy/)).toHaveCount(0);
   await page.keyboard.press('Escape');
   await expect(dialog).toHaveCount(0);
   await page.getByRole('button', { name: 'Alpha', exact: true }).click();
@@ -1374,9 +1372,12 @@ test('phase C · a short style description is enough to save and reopen a style 
   await page.getByText('风格', { exact: true }).first().click();
   await page.getByText('萃取/新建', { exact: true }).first().click();
   const title = page.getByPlaceholder('例如，雨夜车站');
+  await expect(page.getByText(/示例 · 冷蓝基调/)).toHaveCount(0);
+  await expect(page.getByText(/从参考图或文字提取风格/)).toContainText('可能产生费用');
   await title.fill('月台微光');
   const desc = page.getByPlaceholder(/例如，冷蓝基调/);
   await desc.fill('冷蓝基调和一盏暖灯');
+  await expect(page.locator('strong').filter({ hasText: '月台微光' })).toBeVisible();
   await expect(page.getByRole('button', { name: '一键萃取风格基因' })).toBeHidden();
   await page.getByRole('button', { name: '保存风格卡', exact: true }).click();
   await expect(title).toBeHidden();

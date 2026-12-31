@@ -1,9 +1,10 @@
+import { useModalFocus } from '@/hooks/useDialogFocus';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 import { labelFor } from '@/lib/profileLabels';
 import { ConfirmDialogModal } from '@/components/common/ConfirmDialogModal';
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { AlertCircle, Check, Loader2, X } from 'lucide-react';
+import { AlertCircle, Check, X } from 'lucide-react';
 import { LogoutConfirmModal } from '@/components/common/LogoutConfirmModal';
 import { Button, IconButton, SegmentedControl, type SegmentedOption } from '@/components/ui';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
@@ -14,7 +15,7 @@ import { useCanvasStore } from '@/store/useCanvasStore';
 import { type SettingsSection, useRuntimeStore } from '@/store/useRuntimeStore';
 import type { MemoryScope } from '@/types/canvas';
 import { MemorySection } from './MemorySection';
-import { PANEL_CLS } from './SettingsFields';
+import { SettingsSectionLoading } from './SettingsFields';
 import { ProfileSection } from './ProfileSection';
 import { PreferencesSection } from './PreferencesSection';
 import { ProvidersSection } from './ProvidersSection';
@@ -52,6 +53,9 @@ export function SettingsModal() {
   }, [open, isAdmin, section, openSettingsModal]);
 
   const presence = usePresence(open, 200);
+  const modal = useModalFocus(open, '[data-account-trigger], [data-canvas-more]');
+  const panelId = useId();
+  const visibleSection = !isAdmin && section === 'eval' ? 'profile' : section;
   const keepPendingByokOnCloseRef = useRef(false);
   const saveRef = useRef<(() => Promise<void>) | null>(null);
   const dirtyRef = useRef(false);
@@ -184,10 +188,7 @@ export function SettingsModal() {
     setSaveError('');
   }, [section, open]);
 
-  const hasFooter = useMemo(
-    () => section !== 'memory' && section !== 'connectors',
-    [section],
-  );
+  const hasFooter = section !== 'memory' && section !== 'connectors';
 
   const handleSave = useCallback(async () => {
     if (!saveRef.current || saving || !dirtyRef.current) return;
@@ -221,13 +222,14 @@ export function SettingsModal() {
   return createPortal(
     <>
       <div
+        {...modal}
         role="dialog"
         aria-modal="true"
         aria-label={labelFor("设置")}
         style={{ zIndex: LAYERS.SETTINGS }}
         onClick={(e) => e.stopPropagation()}
         className={`fixed inset-0 flex items-center justify-center p-4 sm:p-6 transition-opacity duration-180 ${
-          presence.active ? 'bg-scrim opacity-100 backdrop-blur-[6px]' : 'pointer-events-none opacity-0'
+          presence.active ? 'bg-scrim opacity-100' : 'pointer-events-none opacity-0'
         }`}
       >
         <div
@@ -236,17 +238,19 @@ export function SettingsModal() {
             if (e.key === 'Escape') return;
             e.stopPropagation();
           }}
-          className={`flex h-[min(680px,calc(100dvh-32px))] w-[min(920px,calc(100vw-32px))] sm:h-[min(680px,calc(100dvh-48px))] sm:w-[min(920px,calc(100vw-48px))] flex-col overflow-hidden rounded-[22px] border border-line-strong/80 bg-shell/96 text-fg shadow-lm-lg backdrop-blur-2xl transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
+          className={`flex h-[min(680px,calc(100dvh-32px))] w-[min(920px,calc(100vw-32px))] sm:h-[min(680px,calc(100dvh-48px))] sm:w-[min(920px,calc(100vw-48px))] flex-col overflow-hidden rounded-[24px] border border-line bg-panel text-fg shadow-lm-lg transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
             presence.active ? 'scale-100 opacity-100' : 'scale-[0.98] opacity-0'
           }`}
         >
           {/* Top Bar */}
-          <header className="flex min-h-[60px] shrink-0 items-center justify-between gap-3 border-b border-line px-5 py-3.5 sm:gap-4 sm:px-7">
+          <header className="lm-settings-head flex min-h-[60px] shrink-0 items-center justify-between gap-3 border-b border-line px-5 py-3.5 sm:gap-4 sm:px-7">
             <div className="flex min-w-0 flex-1 items-center gap-3 sm:gap-4">
-              <span className="shrink-0 text-[16px] leading-8 font-semibold text-fg">{labelFor("设置")}</span>
+              <span className="shrink-0 text-heading leading-tight font-semibold text-fg">{labelFor("设置")}</span>
               <SegmentedControl
+                ariaLabel={labelFor("设置")}
+                panelId={panelId}
                 className="min-w-0 shrink overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-                value={!isAdmin && section === 'eval' ? 'profile' : section}
+                value={visibleSection}
                 onChange={(next) => void handleNavigateSection(next)}
                 options={sectionTabs}
               />
@@ -261,14 +265,18 @@ export function SettingsModal() {
               onClick={handleClose}
               title={labelFor("关闭 (Esc)")}
               aria-label={labelFor("关闭设置")}
-              className="-mr-1.5"
+              className="lm-dismiss -mr-1.5"
             >
               <X className="h-4 w-4" />
             </IconButton>
           </header>
 
           {/* Scrollable Body */}
-          <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5 sm:px-7 sm:py-6">
+          <div
+            id={panelId}
+            role="tabpanel"
+            aria-labelledby={panelId + '-' + visibleSection}
+            className="lm-settings-body min-h-0 flex-1 overflow-y-auto bg-canvas p-4 sm:px-7 sm:py-6">
             <div key={`${section}-${openSessionTick}`} inert={saving} aria-busy={saving}>
               {section === 'profile' && (
                 <ProfileSection
@@ -297,28 +305,12 @@ export function SettingsModal() {
                 />
               )}
               {section === 'connectors' && (
-                <Suspense
-                  fallback={
-                    <div
-                      className={`${PANEL_CLS} flex items-center justify-center py-16 text-fg-faint`}
-                    >
-                      <Loader2 className="h-5 w-5 animate-spin" />
-                    </div>
-                  }
-                >
+                <Suspense fallback={<SettingsSectionLoading />}>
                   <McpConnectorsSection onBusyChange={setConnectorBusy} />
                 </Suspense>
               )}
               {section === 'eval' && isAdmin && (
-                <Suspense
-                  fallback={
-                    <div
-                      className={`${PANEL_CLS} flex items-center justify-center py-16 text-fg-faint`}
-                    >
-                      <Loader2 className="h-5 w-5 animate-spin" />
-                    </div>
-                  }
-                >
+                <Suspense fallback={<SettingsSectionLoading />}>
                   <EvalSettingsSection
                     registerSave={registerSave}
                     onDirtyChange={handleSectionDirtyChange}
@@ -332,27 +324,27 @@ export function SettingsModal() {
 
           {/* Sticky Footer */}
           {hasFooter && (
-            <footer className="flex min-h-[60px] shrink-0 items-center justify-between gap-4 border-t border-line px-5 py-3.5 sm:px-7">
+            <footer className="flex min-h-[60px] shrink-0 flex-wrap items-center justify-between gap-2 border-t border-line px-5 py-3.5 sm:px-7">
               <div className="min-w-0 flex-1">
                 {saveError ? (
-                  <span className="inline-flex items-center gap-1.5 text-[12px] text-danger">
+                  <span role="alert" className="inline-flex max-w-full items-center gap-1.5 text-[12px] text-danger">
                     <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-                    <span className="truncate">{saveError}</span>
+                    <span className="max-h-[18dvh] overflow-y-auto break-words">{saveError}</span>
                   </span>
                 ) : saved && !sectionDirty ? (
-                  <span className="inline-flex items-center gap-1.5 text-[12px] text-ok">
+                  <span role="status" className="inline-flex items-center gap-1.5 text-[12px] text-ok">
                     <Check className="h-3.5 w-3.5 shrink-0" />
                     <span>{labelFor("已保存")}</span>
                   </span>
                 ) : sectionDirty ? (
                   <span className="inline-flex items-center gap-2 text-[12px] text-fg-muted">
                     <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />
-                    <span>{labelFor("有未保存的修改，切换分区时自动保存")}</span>
+                    <span>{labelFor("未保存 · 切换分区时自动保存")}</span>
                   </span>
                 ) : null}
               </div>
 
-              <div className="flex shrink-0 items-center gap-2">
+              <div className="ml-auto flex shrink-0 flex-wrap items-center gap-2">
                 <Button variant="ghost" disabled={saving} onClick={handleClose}>
                   {labelFor("取消")}
                 </Button>
@@ -362,7 +354,7 @@ export function SettingsModal() {
                   disabled={!saveFn || saving || !sectionDirty}
                   onClick={() => void handleSave()}
                 >
-                  {saved && !sectionDirty ? labelFor("已保存") : labelFor("保存")}
+                  {labelFor("保存")}
                 </Button>
               </div>
             </footer>

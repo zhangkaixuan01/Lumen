@@ -1,3 +1,4 @@
+import { REDUCED_MOTION } from '@/lib/motion';
 import { useEffect, useRef } from 'react';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 
@@ -287,9 +288,7 @@ export function HomeAuroraCanvas() {
     if (!ctx) return;
 
     const isDark = resolvedTheme === 'dark';
-    const reducedMotion =
-      typeof window !== 'undefined' &&
-      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    const motion = window.matchMedia?.(REDUCED_MOTION);
 
     let width = 620;
     let height = 420;
@@ -312,7 +311,7 @@ export function HomeAuroraCanvas() {
     const MOTION_SPEED = 1.65;
 
     const renderFrame = (nowMs: number) => {
-      const t = reducedMotion ? 1.4 : (nowMs - startMs) * 0.001 * MOTION_SPEED;
+      const t = motion?.matches ? 1.4 : (nowMs - startMs) * 0.001 * MOTION_SPEED;
       ctx.clearRect(0, 0, width, height);
 
       const centerX = width * (0.5 + 0.03 * Math.sin(t * 0.3) + 0.016 * Math.cos(t * 0.2));
@@ -391,7 +390,7 @@ export function HomeAuroraCanvas() {
         isDark ? 0.1 : 0.18,
       );
 
-      if (!reducedMotion && !document.hidden) {
+      if (!motion?.matches && !document.hidden) {
         rafId = window.requestAnimationFrame(renderFrame);
       }
     };
@@ -400,17 +399,23 @@ export function HomeAuroraCanvas() {
 
     const handleVisibility = () => {
       window.cancelAnimationFrame(rafId);
-      if (!document.hidden && !reducedMotion) {
+      if (!document.hidden) {
         rafId = window.requestAnimationFrame(renderFrame);
       }
     };
 
-    window.addEventListener('resize', syncSize, { passive: true });
+    const resize = () => {
+      syncSize();
+      if (motion?.matches) handleVisibility();
+    };
+    motion?.addEventListener?.('change', handleVisibility);
+    window.addEventListener('resize', resize, { passive: true });
     document.addEventListener('visibilitychange', handleVisibility);
 
     return () => {
       window.cancelAnimationFrame(rafId);
-      window.removeEventListener('resize', syncSize);
+      motion?.removeEventListener?.('change', handleVisibility);
+      window.removeEventListener('resize', resize);
       document.removeEventListener('visibilitychange', handleVisibility);
     };
   }, [resolvedTheme]);

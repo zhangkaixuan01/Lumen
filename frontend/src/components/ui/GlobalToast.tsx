@@ -23,6 +23,7 @@ export function GlobalToast() {
 
   return createPortal(
     <div
+      data-global-toast
       style={{ zIndex: LAYERS.TOAST }}
       className="pointer-events-none fixed inset-x-0 top-14 flex justify-center px-4"
     >
@@ -30,7 +31,7 @@ export function GlobalToast() {
         key={toastMessage.id}
         role="status"
         aria-live="polite"
-        className="lumen-anim-popover pointer-events-auto flex max-w-md items-center gap-2.5 rounded-full border border-line-strong/80 bg-elevated/92 px-4 py-2 text-[13px] font-medium text-fg shadow-lm-lg backdrop-blur-xl"
+        className="lumen-anim-popover pointer-events-auto flex max-w-md items-center gap-2.5 rounded-[16px] border border-line bg-elevated px-4 py-2 text-label font-medium text-fg shadow-lm-md"
       >
         <Icon className={`h-4 w-4 shrink-0 ${iconCls}`} />
         <span className="min-w-0 break-words">{toastMessage.text}</span>
@@ -38,7 +39,7 @@ export function GlobalToast() {
           type="button"
           onClick={clearToast}
           aria-label={t.toast.dismiss}
-          className="ml-1 flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-fg-faint hover:bg-hover hover:text-fg cursor-pointer"
+          className="lm-dismiss ml-1 flex size-[28px] shrink-0 items-center justify-center rounded-full text-fg-faint hover:bg-hover hover:text-fg cursor-pointer"
         >
           <X className="h-3.5 w-3.5" />
         </button>

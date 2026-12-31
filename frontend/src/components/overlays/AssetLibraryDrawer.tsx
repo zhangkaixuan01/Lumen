@@ -1324,6 +1324,7 @@ export function AssetLibraryDrawer({
       {/* Top Header */}
       <div className="flex items-center justify-between gap-2">
         <SegmentedControl<LibraryTab>
+          ariaLabel="素材类型"
           fullWidth
           size="sm"
           value={activeTab}
@@ -1378,6 +1379,7 @@ export function AssetLibraryDrawer({
       {activeTab === 'assets' && (
         <div className="mt-2.5 flex items-center justify-between gap-2">
           <SegmentedControl<SpaceType>
+            ariaLabel="素材空间"
             fullWidth
             size="sm"
             value={spaceScope}
@@ -1960,12 +1962,7 @@ export function AssetLibraryDrawer({
                   ? '未找到匹配的风格或媒介规范'
                   : styleFilter === 'mine_team'
                     ? '暂无个人或团队专属风格卡'
-                    : '暂无匹配的风格知识卡'
-              }
-              description={
-                committedSearchKw.trim()
-                  ? '请尝试更换关键词，或点击右上角「+ 萃取/新建」上传参考图提炼专属基因。'
-                  : '上传品牌 Lookbook 或勾选画布代表帧，一键萃取专属色板光影与版式基因；也可从官方精品卡复制定制。'
+                    : '暂无匹配的风格卡'
               }
               action={
                 <Button
@@ -2312,11 +2309,6 @@ export function AssetLibraryDrawer({
             <EmptyState
               icon={<LayoutTemplate className="h-5 w-5" />}
               title={committedSearchKw.trim() ? '未找到匹配的工作流模板' : '暂无工作流模板'}
-              description={
-                committedSearchKw.trim()
-                  ? '请尝试更换搜索关键词，或切换上方模板范围。'
-                  : '框选多个节点点击「存为模板」，或在编组工具栏保存常用工作流。'
-              }
               className="py-10"
             />
           ) : (
@@ -2507,7 +2499,7 @@ export function AssetLibraryDrawer({
                               <span
                                 className={`mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-[5px] border transition-colors ${
                                   checked
-                                    ? 'border-accent bg-accent text-white'
+                                    ? 'border-accent bg-accent text-accent-fg'
                                     : canDeleteTpl
                                       ? 'border-line-strong bg-control'
                                       : 'border-line bg-control/50'
@@ -2650,14 +2642,7 @@ export function AssetLibraryDrawer({
                   : '未找到匹配的素材'
                 : activeTab === 'history'
                   ? '暂无生成历史记录'
-                  : '素材库暂无内容'
-            }
-            description={
-              submittedSearchKwRef.current || mediaFilter
-                ? '请尝试更换搜索关键词，或切换上方类型筛选条件。'
-                : activeTab === 'history'
-                  ? '画布节点生成完成后，历史产物会自动归档至此。'
-                  : '可在任意节点工具栏点击「保存到素材库」，或点击右上角直接上传。'
+                  : '暂无素材'
             }
             className="py-10"
           />
@@ -2723,7 +2708,7 @@ export function AssetLibraryDrawer({
                     <span
                       className={`pointer-events-none absolute top-2 left-2 inline-flex h-5 w-5 items-center justify-center rounded-full border shadow-lm-sm transition-colors ${
                         checked
-                          ? 'border-accent bg-accent text-white'
+                          ? 'border-accent bg-accent text-accent-fg'
                           : 'border-white/75 bg-black/38 text-transparent backdrop-blur-xs'
                       }`}
                     >

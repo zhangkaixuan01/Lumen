@@ -1,9 +1,11 @@
 import { useAgentOptions } from '@/hooks/useAgentOptions';
+import { TargetThumbnail, targetPreview } from './TargetThumbnail';
 import { ComposerScope } from '@/components/chat/ComposerScope';
 import {
   memo,
   type MutableRefObject,
   useCallback,
+  useId,
   useEffect,
   useMemo,
   useRef,
@@ -371,6 +373,13 @@ export const DrawerComposer = memo(function DrawerComposer({
   const [dragOverInput, setDragOverInput] = useState(false);
 
   const composerBoxRef = useRef<HTMLDivElement | null>(null);
+  const draftHint = useId();
+  const warningId = useId();
+  const replaceWarning = copy('发送新指令将取消待确认的生成','傳送新指令會取消待確認的生成','Sending will cancel the pending generation');
+  const addLabel = copy('添加参考、角色卡或外部连接器','加入參考、角色卡或外部連接器','Add references, characters or connectors');
+  const markLabel = copy('圈画给 Agent', '圈畫給 Agent', 'Mark for Agent');
+  const voiceLabel = copy('语音输入', '語音輸入', 'Voice input');
+  const stopLabel = copy('停止本次回复', '停止本次回覆', 'Stop response');
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const styleMenuRef = useRef<StyleMentionMenuHandle | null>(null);
   const plusMenuRef = useRef<HTMLDivElement | null>(null);
@@ -867,16 +876,15 @@ export const DrawerComposer = memo(function DrawerComposer({
       );
   }, [ambientSelectedIds, excludeSelectedNodeId]);
 
-  const firstAmbientTitle = useMemo(() => {
-    if (ambientSelectedIds.length === 0) return '';
-    const nd = nodesById.get(ambientSelectedIds[0]);
-    return nd?.data.title?.trim() || '画布节点';
-  }, [ambientSelectedIds, nodesById]);
+  const ambientNode = ambientSelectedIds.length === 1 ? nodesById.get(ambientSelectedIds[0]) : undefined;
+  const ambientVersion = ambientNode?.type === 'mediaNode' ? ambientNode.data.output?.active_version : undefined;
+  const firstAmbientTitle = [ambientNode?.data.title || copy('画布节点', '畫布節點', 'Canvas node'),
+    ambientVersion && 'v' + ambientVersion].filter(Boolean).join(' ');
 
   const ambientSummaryLabel = useMemo(() => {
     const total = ambientSelectedIds.length;
     if (total === 0) return '';
-    if (total === 1) return `已选 1 项：${firstAmbientTitle}`;
+    if (total === 1) return copy('仅选中 · ', '僅選取 · ', 'Selected · ') + firstAmbientTitle;
     const counts = { text: 0, image: 0, video: 0, audio: 0, group: 0 };
     for (const id of ambientSelectedIds) {
       const nd = nodesById.get(id);
@@ -891,7 +899,7 @@ export const DrawerComposer = memo(function DrawerComposer({
     if (counts.audio > 0) parts.push(`${counts.audio}音频`);
     if (counts.group > 0) parts.push(`${counts.group}编组`);
     return parts.length > 0 ? `已选 ${total} 项（${parts.join(' · ')}）` : `已选 ${total} 项`;
-  }, [ambientSelectedIds, firstAmbientTitle, nodesById]);
+  }, [ambientSelectedIds, firstAmbientTitle, nodesById, copy]);
 
   const hasComposerClearable =
     input.length > 0 ||
@@ -1330,7 +1338,7 @@ export const DrawerComposer = memo(function DrawerComposer({
               handleAddFiles(dropped);
             }
           }}
-          className={`relative flex flex-col gap-2 rounded-[20px] border bg-panel px-3.5 pt-3 pb-2.5 shadow-lm-sm transition-[border-color,box-shadow] duration-150 focus-within:border-accent/55 focus-within:ring-3 focus-within:ring-accent-ring ${
+          className={`lm-agent-input relative flex flex-col gap-2 rounded-[18px] border bg-panel px-3.5 pt-3 pb-2.5 shadow-lm-sm transition-[border-color,box-shadow] duration-150 focus-within:border-accent/55 focus-within:ring-3 focus-within:ring-accent-ring ${
             dragOverInput
               ? 'border-accent bg-accent-soft/40 ring-3 ring-accent-ring'
               : 'border-line-strong/85'
@@ -1371,31 +1379,32 @@ export const DrawerComposer = memo(function DrawerComposer({
             ambient={ambientSelectedIds} cards={mergedCharacterCards}
             picked={composerCharacterIds} />
           {ambientSelectedIds.length > 0 && (
-            <div className="pointer-events-none absolute -top-2.5 right-9 left-3.5 z-10 flex items-center">
-              <div className="pointer-events-auto inline-flex h-5 max-w-full items-center gap-1 rounded-full border border-line-strong bg-elevated px-2 text-[11px] text-fg-muted shadow-2xs">
+            <div className="flex min-w-0 items-center pr-7">
+              <div className="lm-selection inline-flex w-full items-center gap-2 text-caption text-fg-muted">
                 <button
                   type="button"
-                  title="定位到当前画布已选节点（可直接用「这个画面」指代）"
+                  title={ambientSummaryLabel}
                   onClick={() => onFocusNode(ambientSelectedIds[0])}
-                  className="inline-flex min-w-0 items-center gap-1 hover:text-fg cursor-pointer"
+                  className="inline-flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-lg hover:text-fg"
                 >
-                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />
+                  {ambientNode?.type === 'mediaNode' && (
+                    <TargetThumbnail modality={ambientNode.data.modality} src={targetPreview(ambientNode.data.modality, ambientNode.data.output)} />
+                  )}
                   <span className="max-w-[185px] truncate">{ambientSummaryLabel}</span>
                 </button>
                 <button
                   type="button"
-                  title="显式引用到本条消息"
+                  title={copy("引用到本条指令", "引用至這條指令", "Include with this message")}
                   onClick={handlePromoteAmbientToRefs}
                   className="shrink-0 rounded-[4px] px-1 font-medium text-accent transition-colors hover:bg-accent-soft cursor-pointer"
                 >
-                  + 引用
+                  {copy('+ 引用', '+ 引用', '+ Reference')}
                 </button>
                 <button
                   type="button"
-                  title="忽略当前画布选中项"
-                  aria-label="忽略当前画布选中项"
-                  onClick={handleDismissAmbientSelection}
-                  className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full text-fg-faint transition-colors hover:bg-control hover:text-fg cursor-pointer"
+                  aria-label={copy("忽略当前画布选中项", "忽略目前選取項目", "Ignore selection")}
+                  onClick={() => { handleDismissAmbientSelection(); textareaRef.current?.focus(); }}
+                  className="inline-flex size-[24px] shrink-0 items-center justify-center rounded-full text-fg-muted transition-colors hover:bg-control hover:text-fg cursor-pointer"
                 >
                   <X className="h-2.5 w-2.5" strokeWidth={2} />
                 </button>
@@ -1434,11 +1443,21 @@ export const DrawerComposer = memo(function DrawerComposer({
             onRetryFile={handleRetryAttachedFile}
             onRemoveFile={handleRemoveAttachedFile}
             onClearPointAnchor={handleClearPointAnchor}
+            onEmpty={() => textareaRef.current?.focus({ preventScroll: true })}
             className={hasComposerClearable ? 'pr-7' : undefined}
           />
 
+          {isWaitingApproval && (
+            <p id={warningId} className="text-caption font-medium text-warn">{replaceWarning}</p>
+          )}
+          <span id={draftHint} className="sr-only">
+            {copy('文字在本标签页保留 12 小时，退出清除。刷新后需重新添加附件。',
+              '文字在本分頁保留 12 小時，登出清除。重新整理後請重新加入附件。',
+              'Text stays in this tab for 12 hours or until sign-out. Reattach files after reloading.')}
+          </span>
           <textarea
-            title="文字草稿在此标签页保留 12 小时，退出账号清除。刷新后附件需重新添加。"
+            aria-label={copy('给 Agent 的指令', '給 Agent 的指令', 'Message Agent')}
+            aria-describedby={isWaitingApproval ? warningId + ' ' + draftHint : draftHint}
             ref={textareaRef}
             data-reception-input="true"
             value={input}
@@ -1587,19 +1606,21 @@ export const DrawerComposer = memo(function DrawerComposer({
             rows={2}
             placeholder={
               isWaitingApproval
-                ? '待确认生成中，直接发消息可取消上版并按新指令调整...'
+                ? undefined
                 : isRunBusy
-                  ? '运行中，可输入插话补充指令...'
-                  : '继续描述，输入 / 调用技能，@ 引用节点，# 挂载风格'
+                  ? copy('补充指令，下一步处理','補充指令，下一步處理','Add instructions for the next step')
+                  : allMentionableNodes.length
+                    ? copy('告诉 Agent 下一步怎么改','告訴 Agent 下一步怎麼改','What should the Agent do next?')
+                    : copy('想创作什么？','想創作什麼？','What would you like to create?')
             }
-            className={`min-h-[40px] max-h-[140px] w-full resize-none bg-transparent text-[13px] leading-relaxed text-fg placeholder:text-fg-faint outline-none ${
+            className={`min-h-[40px] max-h-[140px] w-full resize-none bg-transparent text-body leading-relaxed text-fg placeholder:text-fg-faint outline-none ${
               hasComposerClearable ? 'pr-7' : ''
             }`}
           />
 
           <div
             ref={toolbarRowRef}
-            className="relative flex items-center justify-between gap-1.5 pt-0.5"
+            className="lm-composer-tools relative flex items-center justify-between gap-1.5 pt-0.5"
           >
             {/* Ultra-Narrow Consolidated Settings Popover (flush with composer width) */}
             {isCollapsedToSettingsPill && compactSettingsOpen && (
@@ -1834,7 +1855,7 @@ export const DrawerComposer = memo(function DrawerComposer({
                   type="button"
                   aria-haspopup="menu"
                   aria-expanded={plusMenuOpen}
-                  aria-label="添加参考、角色卡或外部连接器"
+                  aria-label={addLabel}
                   onClick={() => {
                     setPlusMenuOpen((v) => !v);
                     setAgentModelMenuOpen(false);
@@ -1843,7 +1864,7 @@ export const DrawerComposer = memo(function DrawerComposer({
                     setGenModeMenuOpen(false);
                     setCompactSettingsOpen(false);
                   }}
-                  title="添加参考、角色卡或外部连接器"
+                  title={addLabel}
                   className={`flex h-[26px] w-[26px] items-center justify-center rounded-full border transition-colors cursor-pointer ${
                     plusMenuOpen
                       ? 'border-line-strong bg-control text-fg'
@@ -2181,7 +2202,7 @@ export const DrawerComposer = memo(function DrawerComposer({
 
             {/* Bottom-Right Circle-to-Agent, Mic & Send / Stop */}
             <div className="flex shrink-0 items-center gap-0.5">
-              <Tooltip label="圈画给 Agent" shortcut="A">
+              <Tooltip label={markLabel} shortcut="A">
                 <button
                   type="button"
                   onClick={() => {
@@ -2194,7 +2215,7 @@ export const DrawerComposer = memo(function DrawerComposer({
                     setAtMatch(null);
                     setCanvasToolMode(canvasToolMode === 'annotate' ? 'select' : 'annotate');
                   }}
-                  aria-label="圈画给 Agent"
+                  aria-label={markLabel}
                   className={`flex h-7 w-7 items-center justify-center rounded-full transition-colors cursor-pointer ${
                     canvasToolMode === 'annotate'
                       ? 'bg-accent-soft text-accent'
@@ -2205,14 +2226,14 @@ export const DrawerComposer = memo(function DrawerComposer({
                 </button>
               </Tooltip>
 
-              <Tooltip label="语音输入">
+              <Tooltip label={voiceLabel}>
                 <button
                   type="button"
                   onClick={toggleDictation}
-                  aria-label="语音输入"
+                  aria-label={voiceLabel}
                   className={`flex h-7 w-7 items-center justify-center rounded-full transition-colors cursor-pointer ${
                     dictating
-                      ? 'bg-danger text-white animate-pulse'
+                      ? 'bg-danger-fill text-white animate-pulse'
                       : 'text-fg-muted hover:bg-control hover:text-fg'
                   }`}
                 >
@@ -2221,11 +2242,11 @@ export const DrawerComposer = memo(function DrawerComposer({
               </Tooltip>
 
               {isRunBusy && (
-                <Tooltip label="停止本次回复">
+                <Tooltip label={stopLabel}>
                   <button
                     type="button"
                     onClick={onStopActiveRun}
-                    aria-label="停止本次回复"
+                    aria-label={stopLabel}
                     className="flex h-8 w-8 items-center justify-center rounded-full border border-line-strong bg-control text-fg transition-colors hover:bg-hover cursor-pointer"
                   >
                     <Square className="h-3 w-3 fill-current" />
@@ -2240,12 +2261,14 @@ export const DrawerComposer = memo(function DrawerComposer({
                   disabled={!canSendComposer}
                   title={
                     isWaitingApproval
-                      ? '发送新指令（将取消上版待确认生成）'
+                      ? replaceWarning
                       : isRunBusy
-                        ? '发送插话（将在下一步处理）'
-                        : '发送 (Enter) · 对话和只读分析也可能产生模型费用'
+                        ? copy('发送插话，下一步处理','傳送插話，下一步處理','Send for the next step')
+                        : copy('发送 (Enter) · 对话和只读分析也可能产生模型费用',
+                          '傳送 (Enter) · 對話和唯讀分析也可能產生模型費用',
+                          'Send (Enter) · Chat and read-only analysis may incur model fees')
                   }
-                  aria-label="发送"
+                  aria-label={copy('发送', '傳送', 'Send')}
                   className="lm-press ml-0.5 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-cta text-cta-fg shadow-lm-cta transition-all hover:bg-cta-hover disabled:pointer-events-none disabled:opacity-45 cursor-pointer"
                 >
                   {awaitingSendUploads ? (

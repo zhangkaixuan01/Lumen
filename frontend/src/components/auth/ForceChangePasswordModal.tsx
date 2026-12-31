@@ -1,5 +1,5 @@
 import { type FormEvent, useId, useState } from 'react';
-import { AlertCircle, Eye, EyeOff, KeyRound, LogOut, ShieldAlert } from 'lucide-react';
+import { AlertCircle, Eye, EyeOff, KeyRound, LogOut } from 'lucide-react';
 import { changePasswordApi } from '@/api';
 import { continueAfterAuth } from '@/components/auth/postAuthRedirect';
 import { LumenLogo } from '@/components/common/LumenLogo';
@@ -90,7 +90,7 @@ export function ForceChangePasswordModal() {
     try {
       setSession(res.access_token, res.user);
       if (useAuthStore.getState().token !== res.access_token) return;
-      showToast('密码已更新，欢迎使用 Lumen', 'success');
+      showToast('密码已更新', 'success');
 
       if (typeof window !== 'undefined' && window.location.hash.startsWith('#canvas/')) {
         // Hydrate deep-link before clearing completingPostAuth so AuthPage never flashes
@@ -146,10 +146,7 @@ export function ForceChangePasswordModal() {
       <div className="relative z-10 w-full max-w-[440px] rounded-[20px] border border-line bg-panel p-6 shadow-lm-lg sm:p-7">
         <div className="mb-5 flex items-center justify-between">
           <LumenLogo size={20} tone={resolvedTheme === 'dark' ? 'light' : 'dark'} showWordmark />
-          <span className="inline-flex items-center gap-1 rounded-full border border-warn/30 bg-warn/10 px-2.5 py-0.5 text-[11.5px] font-medium text-warn">
-            <ShieldAlert className="h-3.5 w-3.5" />
-            首次登录安全校验
-          </span>
+          <span className="min-w-0 truncate text-[13px] text-fg-muted">${user?.username || 'admin'}</span>
         </div>
 
         <h1
@@ -158,11 +155,6 @@ export function ForceChangePasswordModal() {
         >
           请先修改初始密码
         </h1>
-        <p className="mt-1.5 text-[13px] leading-relaxed text-fg-muted">
-          当前账号 <span className="font-medium text-fg">@{user?.username || 'admin'}</span>{' '}
-          正在使用需要更新的密码。为保护工作台与模型资产安全，请先设置一个至少 6 位的新密码后继续使用。
-        </p>
-
         <form onSubmit={(e) => void handleSubmit(e)} className="mt-5 space-y-4">
           <div>
             <label
@@ -211,7 +203,6 @@ export function ForceChangePasswordModal() {
                 maxLength={128}
                 value={newPassword}
                 onChange={(e) => setNewPassword(e.target.value)}
-                placeholder="设置新的高强度密码"
                 autoComplete="new-password"
                 className="pr-9"
               />

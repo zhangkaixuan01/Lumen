@@ -70,6 +70,7 @@ export function AudioTuningPanel({
             )}
           </div>
           <SegmentedControl<AudioFormat>
+            ariaLabel="输出格式"
             size="sm"
             fullWidth
             value={effectiveAudioFormat}
@@ -180,6 +181,7 @@ export function AudioTuningPanel({
             人声增强
           </div>
           <SegmentedControl<AudioDialogueEnhancement>
+            ariaLabel="人声增强"
             size="sm"
             fullWidth
             value={dialogueEnhancement}

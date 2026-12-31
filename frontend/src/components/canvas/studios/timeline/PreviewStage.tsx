@@ -535,7 +535,7 @@ export function PreviewStage({
           {spec.video_clips.length === 0 && (
             <div className="absolute inset-0 z-[4] flex flex-col items-center justify-center gap-2 text-white/55">
               <Sparkles className="h-6 w-6" />
-              <span className="text-[12px]">从左侧素材栏把视频或图片拖到 V1 轨道开始剪辑</span>
+              <span className="text-[12px]">暂无画面</span>
             </div>
           )}
           {subsVisible && (

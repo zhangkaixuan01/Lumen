@@ -63,7 +63,6 @@ export function SaveTemplateModal() {
   const openSaveTemplateModal = useRuntimeStore((s) => s.openSaveTemplateModal);
   const openLibraryDrawer = useRuntimeStore((s) => s.openLibraryDrawer);
   const showToast = useRuntimeStore((s) => s.showToast);
-  const setComposerBanner = useRuntimeStore((s) => s.setComposerBanner);
 
   const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
   const activeSpaceType = useCanvasStore((s) => s.activeSpaceType);
@@ -199,11 +198,6 @@ export function SaveTemplateModal() {
       if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) {
         return;
       }
-      showToast('已保存到工作流模板库', 'success');
-      setComposerBanner({
-        kind: 'delivered',
-        agentText: `已保存工作流模板「${cleanName}」，可在模板库随时一键复用`,
-      });
       setSavedTemplateName(cleanName);
     } catch (err) {
       if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) {
@@ -279,14 +273,13 @@ export function SaveTemplateModal() {
       footer={footerNode}
     >
       {savedTemplateName ? (
-        <div className="flex items-start gap-3 rounded-[12px] border border-ok/25 bg-ok/10 p-4">
+        <div role="status" className="flex items-start gap-3 rounded-[12px] border border-ok/25 bg-ok/10 p-4">
           <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-ok" />
           <div className="space-y-1">
             <div className="text-[14px] font-semibold text-fg">已保存到工作流模板库</div>
             <p className="text-[12px] leading-relaxed text-fg-muted">
               模板「{savedTemplateName}」包含 {targetMediaNodes.length} 个节点
               {internalEdgeSpecs.length > 0 ? `与 ${internalEdgeSpecs.length} 条连线` : ''}
-              ，已支持在任意画布中一键载入。
             </p>
           </div>
         </div>
@@ -335,7 +328,7 @@ export function SaveTemplateModal() {
               value={description}
               disabled={saving}
               onChange={(e) => setDescription(e.target.value)}
-              placeholder="简要描述输入要求、出片风格或执行步骤..."
+              placeholder="输入要求、风格或步骤"
               className="resize-none"
             />
           </label>

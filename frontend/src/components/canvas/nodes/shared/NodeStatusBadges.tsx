@@ -1,3 +1,5 @@
+import { useCopy } from '@/lib/localeText';
+import { scrollBehavior } from '@/lib/motion';
 import { useEffect } from 'react';
 import { useNodeId } from '@xyflow/react';
 import { Clock } from 'lucide-react';
@@ -115,10 +117,11 @@ export function NodeHeaderAgentBadge({
 }
 
 export function NodeHeaderWaitingBadge() {
+  const copy = useCopy();
   return (
-    <span className="inline-flex items-center gap-1 rounded-[6px] border border-warn/25 bg-warn/12 px-1.5 py-0.5 text-[11px] font-medium text-amber-800 dark:text-warn">
+    <span className="inline-flex items-center gap-1 rounded-[6px] border border-line-strong bg-panel px-1.5 py-0.5 text-caption font-medium text-fg-muted">
       <Clock className="h-2.5 w-2.5 shrink-0" strokeWidth={1.75} />
-      <span>待确认</span>
+      <span>{copy('待确认', '待確認', 'Pending')}</span>
     </span>
   );
 }
@@ -130,6 +133,7 @@ export function NodeCardWaitingOverlay({
   hasContent: boolean;
   nodeId?: string;
 }) {
+  const copy = useCopy();
   const flowNodeId = useNodeId();
   const resolvedNodeId = propNodeId ?? flowNodeId ?? undefined;
   const isHoveredDraft = useIsHoveredDraftNode(resolvedNodeId);
@@ -139,25 +143,25 @@ export function NodeCardWaitingOverlay({
     if (hasContent) {
       return (
         <span
-          className={`pointer-events-none absolute top-2 left-2 z-20 inline-flex items-center gap-1 rounded-[6px] border border-warn/35 bg-elevated/95 px-2 py-1 text-[11px] font-medium text-amber-800 shadow-lm-sm dark:text-warn ${
+          className={`pointer-events-none absolute top-2 left-2 z-20 inline-flex items-center gap-1 rounded-[6px] border border-line-strong bg-panel px-2 py-1 text-caption font-medium text-fg-muted shadow-lm-sm ${
             isHoveredDraft ? 'ring-2 ring-warn/75 ring-offset-2' : ''
           }`}
         >
           <Clock className="h-3 w-3 shrink-0" strokeWidth={1.75} />
-          <span>等待确认</span>
+          <span>{copy('等待确认', '等待確認', 'Awaiting approval')}</span>
         </span>
       );
     }
 
     return (
       <div
-        className={`pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center gap-1.5 bg-panel/88 px-3 text-center ${
+        className={`pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center gap-1.5 bg-panel px-3 text-center ${
           isHoveredDraft ? 'ring-2 ring-warn/75 ring-offset-2' : ''
         }`}
       >
-        <span className="inline-flex items-center gap-1.5 rounded-[8px] border border-warn/30 bg-warn/12 px-2.5 py-1 text-[12px] font-medium text-amber-800 dark:text-warn">
+        <span className="inline-flex items-center gap-1.5 rounded-[8px] border border-line-strong bg-panel px-2.5 py-1 text-caption font-medium text-fg">
           <Clock className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
-          <span>等待确认</span>
+          <span>{copy('等待确认', '等待確認', 'Awaiting approval')}</span>
         </span>
       </div>
     );
@@ -230,7 +234,7 @@ export function NodeCardWaitingOverlay({
       window.requestAnimationFrame(() => {
         const banner = document.querySelector<HTMLElement>('[data-approval-banner="true"]');
         if (banner) {
-          banner.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          banner.scrollIntoView({ behavior: scrollBehavior(), block: 'nearest' });
           const focusBtn = banner.querySelector<HTMLElement>('button:not([disabled])');
           focusBtn?.focus({ preventScroll: true });
         } else {
@@ -245,30 +249,28 @@ export function NodeCardWaitingOverlay({
       <button
         type="button"
         onClick={handleOpenApproval}
-        className={`nodrag absolute top-2 left-2 z-20 inline-flex items-center gap-1 rounded-[6px] border border-warn/35 bg-elevated/95 px-2 py-1 text-[11px] font-medium text-amber-800 shadow-lm-sm transition hover:bg-elevated dark:text-warn cursor-pointer ${
+        className={`nodrag absolute top-2 left-2 z-20 inline-flex items-center gap-1 rounded-[6px] border border-line-strong bg-panel px-2 py-1 text-caption font-medium text-fg shadow-lm-sm transition hover:bg-elevated cursor-pointer ${
           isHoveredDraft ? 'ring-2 ring-warn/75 ring-offset-2' : ''
         }`}
       >
         <Clock className="h-3 w-3 shrink-0" strokeWidth={1.75} />
-        <span>待确认生成</span>
+        <span>{copy('待确认生成', '待確認生成', 'Review generation')}</span>
       </button>
     );
   }
 
   return (
-    <div
+    <button
+      type="button"
       onClick={handleOpenApproval}
-      className={`nodrag absolute inset-0 z-20 flex flex-col items-center justify-center gap-1.5 bg-panel/88 px-3 text-center transition hover:bg-panel/92 cursor-pointer ${
+      className={`nodrag absolute inset-0 z-20 flex flex-col items-center justify-center gap-1.5 bg-panel px-3 text-center transition hover:bg-panel cursor-pointer ${
         isHoveredDraft ? 'ring-2 ring-warn/75 ring-offset-2' : ''
       }`}
     >
-      <span className="inline-flex items-center gap-1.5 rounded-[8px] border border-warn/30 bg-warn/12 px-2.5 py-1 text-[12px] font-medium text-amber-800 dark:text-warn">
+      <span className="inline-flex items-center gap-1.5 rounded-[8px] border border-line-strong bg-panel px-2.5 py-1 text-caption font-medium text-fg">
         <Clock className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
-        <span>待确认生成</span>
+        <span>{copy('待确认生成', '待確認生成', 'Review generation')}</span>
       </span>
-      <span className="text-[11px] text-fg-faint">
-        点击卡片可在下方微调参数，或在右侧面板确认生成
-      </span>
-    </div>
+    </button>
   );
 }

@@ -407,7 +407,7 @@ export const CandidateComparisonCard = memo(function CandidateComparisonCard({
 
                 {/* Selected Badge */}
                 {isSelectedCard && (
-                  <span className="pointer-events-none absolute top-2 right-2 inline-flex items-center gap-1 rounded-[6px] bg-ok px-2 py-0.5 text-[11px] font-medium text-white dark:text-[#072116] shadow-2xs">
+                  <span className="pointer-events-none absolute top-2 right-2 inline-flex items-center gap-1 rounded-[6px] bg-ok-fill px-2 py-0.5 text-[11px] font-medium text-white dark:text-[#072116] shadow-2xs">
                     <Check className="h-3 w-3 stroke-[2.2]" />
                     <span>已选定</span>
                   </span>

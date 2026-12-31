@@ -599,7 +599,7 @@ export const CanvasTopBar = memo(function CanvasTopBar({
     >
       {/* Left Cluster: Project / Canvas Breadcrumb + Read-Only Status Badge + Pin Color Filter Chips */}
       <div className="pointer-events-auto flex min-w-0 flex-wrap items-center gap-2">
-        <div className="flex h-8.5 min-w-0 max-w-full items-center gap-1.5 rounded-full border border-line-strong/70 bg-elevated/88 px-3 text-[12px] text-fg shadow-lm-md backdrop-blur-xl select-none">
+        <div className="flex h-8.5 min-w-0 max-w-full items-center gap-1.5 rounded-full border border-line-strong/70 lm-floating-tools px-3 text-[12px] text-fg select-none">
           {!sidebarCollapsed && (
             <div className="hidden min-w-0 items-center gap-1.5 @[760px]/stage:flex">
               <FolderOpen className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
@@ -679,7 +679,7 @@ export const CanvasTopBar = memo(function CanvasTopBar({
           )}
         </div>
         {!canEditActiveCanvas && (
-          <div className="flex h-8.5 min-w-0 max-w-full items-center gap-2 rounded-full border border-warn/35 bg-elevated/95 px-3 text-[12px] text-fg shadow-lm-md backdrop-blur-xl @max-[900px]/stage:absolute @max-[900px]/stage:left-3 @max-[900px]/stage:top-10 @max-[900px]/stage:max-w-[calc(100%-24px)]">
+          <div data-review-toolbar className="flex h-8.5 min-w-0 max-w-full items-center gap-2 rounded-full border border-warn/35 lm-floating-tools px-3 text-[12px] text-fg @max-[900px]/stage:absolute @max-[900px]/stage:left-3 @max-[900px]/stage:top-10 @max-[900px]/stage:max-w-[calc(100%-24px)]">
             <span className="inline-flex min-w-0 items-center gap-1.5 font-medium text-fg-muted">
               {activeCanvasPendingRequestId
                 ? <Clock className="h-3.5 w-3.5 shrink-0 text-warn" />
@@ -706,7 +706,7 @@ export const CanvasTopBar = memo(function CanvasTopBar({
           <div
             ref={pinWrapRef}
             data-topbar-popover="true"
-            className="relative flex min-h-8.5 max-w-full flex-wrap items-center gap-0.5 rounded-2xl border border-line-strong/70 bg-elevated/88 px-2 shadow-lm-md backdrop-blur-xl"
+            className="relative flex min-h-8.5 max-w-full flex-wrap items-center gap-0.5 rounded-2xl border border-line-strong/70 lm-floating-tools px-2"
           >
             {Array.from(pinGroups.entries()).map(([color, list]) => {
               const isOpen = openPinGroup === color;
@@ -739,7 +739,7 @@ export const CanvasTopBar = memo(function CanvasTopBar({
       </div>
 
       {/* Right Cluster: Unified Floating Capsule Chrome Bar */}
-      <div className="pointer-events-auto relative flex shrink-0 items-center gap-1 rounded-full border border-line-strong/70 bg-elevated/88 px-2 py-1 shadow-lm-md backdrop-blur-xl select-none">
+      <div className="pointer-events-auto relative flex shrink-0 items-center gap-1 rounded-full border border-line-strong/70 lm-floating-tools px-2 py-1 select-none">
         <CanvasOverflowActions side="top">
         {showCollabButton && (
           <>
@@ -783,7 +783,7 @@ export const CanvasTopBar = memo(function CanvasTopBar({
                 )}
 
                 {activeCanvasAccessRole === 'owner' && pendingRequests.length > 0 && (
-                  <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-[5px] bg-danger px-1 text-[10px] leading-none font-semibold text-white tabular-nums">
+                  <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-[5px] bg-danger-fill px-1 text-[10px] leading-none font-semibold text-white tabular-nums">
                     {pendingRequests.length}
                   </span>
                 )}

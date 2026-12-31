@@ -353,6 +353,7 @@ export function TeamMembersModal({
       >
         {modeOptions.length > 1 && (
           <SegmentedControl<'manage' | 'join'>
+            ariaLabel="团队成员"
             fullWidth
             value={effectiveMode}
             onChange={(next) => {
@@ -394,7 +395,7 @@ export function TeamMembersModal({
                       void handleAddMember();
                     }
                   }}
-                  placeholder="输入对方的用户名或注册邮箱…"
+                  placeholder="用户名或邮箱"
                   className="flex-1"
                 />
                 <Button
@@ -414,7 +415,7 @@ export function TeamMembersModal({
                 <div className="flex min-w-0 items-center gap-2">
                   <KeyRound className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
                   <span className="truncate font-mono text-[12px] font-medium text-fg select-all tabular-nums">
-                    {inviteCode || '点击右侧「重置」生成邀请码'}
+                    {inviteCode || '暂无邀请码'}
                   </span>
                 </div>
                 <div className="flex shrink-0 items-center gap-1">
@@ -425,7 +426,7 @@ export function TeamMembersModal({
                     icon={<RefreshCw className="h-3 w-3" />}
                     onClick={() => setPendingConfirm({ kind: 'reset_code' })}
                   >
-                    重置
+                    {inviteCode ? '重置' : '生成邀请码'}
                   </Button>
                   <Button
                     variant="secondary"
@@ -547,7 +548,7 @@ export function TeamMembersModal({
                 void handleJoinByCode();
               }
             }}
-            placeholder="输入邀请码，例如 inv_xxxxxxxx…"
+            placeholder="inv_xxxxxxxx"
             className="h-10 font-mono placeholder:font-sans"
           />
         </div>

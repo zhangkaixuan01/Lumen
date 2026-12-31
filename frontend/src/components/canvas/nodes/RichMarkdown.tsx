@@ -1139,7 +1139,7 @@ export function FullscreenTextEditor({
         >
           {isEmpty && (
             <span className="pointer-events-none absolute top-8 left-8 text-[14px] text-fg-faint select-none sm:top-12 sm:left-12">
-              {readOnly ? '暂无文本内容' : '输入正文内容，支持 # 标题、- 列表与 --- 分割线...'}
+              {readOnly ? '暂无文本内容' : '输入正文…'}
             </span>
           )}
           <div

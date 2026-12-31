@@ -395,12 +395,9 @@ export function NodeSearchModal({ onFocusNode }: { onFocusNode: (nodeId: string)
           {matches.length === 0 ? (
             <EmptyState
               icon={<Search className="h-4 w-4" />}
-              title={labelFor('未找到匹配的节点')}
-              description={
-                kw || filter !== 'all' || typeFilter !== 'all'
-                  ? labelFor('试试更换关键词或切换上方筛选类型')
-                  : labelFor('当前画布暂无可定位的节点')
-              }
+              title={kw || filter !== 'all' || typeFilter !== 'all'
+                ? labelFor('未找到匹配的节点')
+                : labelFor('当前画布暂无可定位的节点')}
               className="py-9"
             />
           ) : (

@@ -1,3 +1,4 @@
+import { useCopy } from '@/lib/localeText';
 import { shortcut } from '@/lib/canvasShortcuts';
 import { historicalStepSummary } from './chatHelpers';
 import { useGenerationNow } from '@/hooks/useGenerationNow';
@@ -249,7 +250,7 @@ function resolveHeavyVideoDurationHint(task: TaskBoardItem): string | null {
     return null;
   }
   const modelLabel = getShortNodeModelLabel('video', modelSpec) || '百炼视频';
-  return `${modelLabel} 音频驱动/多参考视频合成通常需 3~5 分钟，请耐心等待`;
+  return `${modelLabel} 音频驱动或多参考视频通常需 3–5 分钟`;
 }
 
 export const ClientActionButtons = memo(function ClientActionButtons({
@@ -376,6 +377,7 @@ export function LiveStreamProgressCard({
   renderLiveClientActions: () => ReactNode;
   readOnly?: boolean;
 }) {
+  const copy = useCopy();
   const fallbackNodesById = useMemo(() => {
     if (nodesById) return nodesById;
     const map = new Map<string, LumenNode>();
@@ -452,13 +454,13 @@ export function LiveStreamProgressCard({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 text-[13px] text-fg-muted">
           {threadRunStatus === 'waiting_approval' ? (
-            <Clock className="h-4 w-4 shrink-0 text-warn" strokeWidth={1.75} />
+            <Clock className="h-4 w-4 shrink-0 text-fg-muted" strokeWidth={1.75} />
           ) : (
             <Loader2 className="h-4 w-4 shrink-0 animate-spin text-accent" strokeWidth={1.75} />
           )}
           <span className="font-medium text-fg">
             {threadRunStatus === 'waiting_approval'
-              ? '等待确认生成参数'
+              ? copy('等待确认', '等待確認', 'Awaiting approval')
               : threadRunStatus === 'waiting_generation' || activeStream?.waitingGeneration
                 ? '等待生成完成后继续审片'
                 : activeStream?.text
@@ -543,13 +545,13 @@ export function LiveStreamProgressCard({
           {canCollapseLiveSteps && (
             <button
               type="button"
+              aria-expanded={liveStepsExpanded}
               onClick={() => setLiveStepsExpanded((v) => !v)}
               className="mb-1 inline-flex w-full items-center justify-between gap-1.5 rounded-[7px] border border-line bg-control/65 px-2.5 py-1 text-left text-[11.5px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:text-fg cursor-pointer"
             >
               <span className="flex min-w-0 items-center gap-1.5">
                 <span className="truncate">
-                  已执行 {visibleLiveSteps.length} 步（
-                  {liveStepsExpanded ? '点击收起' : '点击展开全部'}）
+                  已执行 {visibleLiveSteps.length} 步
                 </span>
                 {!liveStepsExpanded && hiddenErrorCount > 0 && (
                   <span className="shrink-0 rounded-[5px] border border-danger/30 bg-danger/10 px-1.5 py-0.5 text-[10.5px] font-medium text-danger tabular-nums">

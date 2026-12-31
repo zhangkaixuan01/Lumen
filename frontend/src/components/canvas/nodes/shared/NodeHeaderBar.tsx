@@ -40,7 +40,7 @@ export function NodeLowDetailHeader({
       }}
       className="pointer-events-none absolute left-0.5 flex items-center gap-1.5 overflow-hidden whitespace-nowrap text-[12px] text-fg-muted/85 dark:text-fg-faint"
     >
-      {playing && <span className="shrink-0 rounded bg-accent px-1 text-[11px] font-medium text-white">播放中</span>}
+      {playing && <span className="shrink-0 rounded bg-accent px-1 text-caption font-medium text-accent-fg">播放中</span>}
       {badge && <span className="shrink-0 rounded bg-panel px-1 text-[11px] font-medium text-fg">{badge}</span>}
       {!playing && !badge && <Icon className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />}
       <span className="min-w-0 max-w-[160px] truncate font-medium select-none">
@@ -281,8 +281,8 @@ export function NodeHeaderBar({
         transform: 'scale(var(--lumen-inv-zoom, 1)) translateY(-6px)',
         maxWidth: 'calc(100% / var(--lumen-inv-zoom, 1))',
       }}
-      className={`nodrag nopan absolute left-0.5 ${versionMenuOpen ? 'z-50' : 'z-10'} flex items-center gap-1.5 whitespace-nowrap text-[12px] transition-colors duration-150 ${
-        isSingleSelected ? 'text-fg' : 'text-fg-muted/85 dark:text-fg-faint'
+      className={`nodrag nopan absolute left-0.5 ${versionMenuOpen ? 'z-50' : 'z-10'} flex items-center gap-1.5 whitespace-nowrap text-label transition-colors duration-150 ${
+        isSingleSelected ? 'text-accent' : 'text-fg-muted'
       }`}
     >
       <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
@@ -349,7 +349,7 @@ export function NodeHeaderBar({
               setTitleEditing(true);
             }}
             title={!canEditActiveCanvas || locked || lockedByAgent ? title || defaultTitle : `${title || defaultTitle}（双击重命名）`}
-            className="min-w-[68px] max-w-[180px] flex-1 truncate font-medium select-none"
+            className="min-w-0 max-w-[180px] flex-1 truncate font-medium select-none"
           >
             {title || defaultTitle}
           </span>
@@ -364,7 +364,7 @@ export function NodeHeaderBar({
                 setVersionMenuOpen((v) => !v);
               }}
               title={`查看与切换历史版本 (共 ${effectiveVersionCount} 版)`}
-              className="nodrag inline-flex items-center rounded-[6px] px-1 py-0.5 text-[12px] font-medium tabular-nums text-fg-faint transition-colors hover:bg-control hover:text-fg cursor-pointer"
+              className="nodrag inline-flex items-center rounded-[6px] px-1 py-0.5 text-caption font-medium tabular-nums text-fg-muted transition-colors hover:bg-control hover:text-fg cursor-pointer"
             >
               · v{activeVersion}
             </button>

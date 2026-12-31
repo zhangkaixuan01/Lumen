@@ -1,3 +1,4 @@
+import { scrollBehavior } from '@/lib/motion';
 import { submitApproval } from '@/store/approvalReceipt';
 import { captureTurn } from './turnBinding';
 import { agentSetupHint } from '@/lib/agentSetup';
@@ -765,9 +766,9 @@ export function MainChatDrawer({
       updateShowScrollToBottom(false);
       if (!el) return;
 
-      if (behavior === 'smooth') {
+      if (behavior === 'smooth' && scrollBehavior() === 'smooth') {
         smoothScrollingToBottomRef.current = true;
-        el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+        el.scrollTo({ top: el.scrollHeight, behavior: scrollBehavior() });
         // Safety fallback so rapid streaming resumes sticking once smooth animation settles
         smoothScrollResetTimerRef.current = window.setTimeout(() => {
           smoothScrollResetTimerRef.current = null;
@@ -1013,7 +1014,7 @@ export function MainChatDrawer({
         const token = beginProgrammaticScroll();
         rowVirtualizer.scrollToIndex(targetIdx, {
           align: 'start',
-          behavior: 'smooth',
+          behavior: scrollBehavior(),
           onSettled: () => {
             const after = scrollContainerRef.current;
             if (after && programmaticScrollTokenRef.current === token) {
@@ -1077,7 +1078,7 @@ export function MainChatDrawer({
               el.removeEventListener('scrollend', onScrollEnd);
             }
           };
-          el.scrollTo({ top: clampedTarget, behavior: 'smooth' });
+          el.scrollTo({ top: clampedTarget, behavior: scrollBehavior() });
         }
       }
       setActiveTurnMsgId(messageId);
@@ -2664,7 +2665,7 @@ export function MainChatDrawer({
       const draft = `「${task.title}」排队/渲染超时，请放弃当前卡住的任务并切换备用视频模型（${suggestedAlt}）重新生成`;
       composerBridgeRef.current?.setInputDraft(draft);
       composerBridgeRef.current?.focusTextarea();
-      showToast('已定位到节点并填入切引擎重试指令，可直接发送或先点「放弃」并在画布切换模型', 'info');
+      showToast('已填入切换模型的指令，尚未发送', 'info');
     },
     [handleFocusCanvasNode, showToast],
   );
@@ -2735,7 +2736,7 @@ export function MainChatDrawer({
 
   return (
     <aside
-      className={`relative flex h-full w-full flex-col bg-shell text-fg transition-opacity duration-150 @container/copilot ${
+      className={`relative flex h-full w-full flex-col bg-panel text-fg transition-opacity duration-150 @container/copilot ${
         !receptionOpen ? 'opacity-0' : willCollapse ? 'opacity-45' : 'opacity-100'
       }`}
     >
@@ -2745,7 +2746,7 @@ export function MainChatDrawer({
       )}
 
       {/* Top Header: Session Switcher + Running Dot | ContextMeter + Memory + New Session + Collapse */}
-      <header className="flex h-[48px] shrink-0 items-center justify-between gap-1.5 border-b border-line px-3">
+      <header className="lm-agent-heading flex min-h-[52px] shrink-0 items-center justify-between gap-1.5 border-b border-line px-3.5">
         <div className="flex min-w-0 flex-1 items-center gap-2">
           {/* Session Switcher Dropdown + Inline Rename */}
           <div ref={threadMenuRef} className="relative flex min-w-0">
@@ -2808,7 +2809,7 @@ export function MainChatDrawer({
                   setHeaderRenameText(currentThread.title);
                   setHeaderRenaming(true);
                 }}
-                className="inline-flex h-7 min-w-0 max-w-full items-center gap-1 rounded-[8px] px-2 text-[13px] font-semibold text-fg transition-colors hover:bg-control cursor-pointer"
+                className="inline-flex h-7 min-w-0 max-w-full items-center gap-1 rounded-[8px] px-2 text-input font-semibold text-fg transition-colors hover:bg-control cursor-pointer"
               >
                 <span className="truncate">{currentThreadDisplayTitle}</span>
                 <ChevronDown

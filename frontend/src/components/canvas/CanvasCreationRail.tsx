@@ -1,3 +1,4 @@
+import { localeText } from '@/lib/localeText';
 import { creationKeys } from '@/lib/canvasShortcuts';
 import { type ChangeEvent, memo, useEffect, useRef, useState } from 'react';
 import {
@@ -192,7 +193,10 @@ export const CanvasCreationRail = memo(function CanvasCreationRail({
     }
     if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) return;
     if (createdIds.length > 0) {
-      showToast(`已导入 ${createdIds.length} 个素材节点`, 'success');
+      // A partial import must not replace the actionable file error with success.
+      if (createdIds.length === files.length) {
+        showToast(`已导入 ${createdIds.length} 个素材节点`, 'success');
+      }
       const runtime = useRuntimeStore.getState();
       if (
         createdIds.length > 1 &&
@@ -209,6 +213,11 @@ export const CanvasCreationRail = memo(function CanvasCreationRail({
     return null;
   }
 
+  const selectLabel = localeText(locale, '选择工具', '選擇工具', 'Select');
+  const handLabel = localeText(locale, '抓手平移', '抓手平移', 'Hand Pan');
+  const uploadLabel = localeText(locale, '上传本地素材', '上傳本機素材', 'Upload Media');
+  const annotationLabel = localeText(locale, '框选批注', '框選批註', 'Mark for Agent');
+  const commentLabel = localeText(locale, '添加评论', '新增評論', 'Team comment');
   const isSelectActive = canvasToolMode === 'select' && !spacePanning;
 
   return (
@@ -227,13 +236,14 @@ export const CanvasCreationRail = memo(function CanvasCreationRail({
         className="hidden"
       />
 
-      <div className="lumen-creation-tools flex flex-col items-center gap-1 rounded-full border border-line-strong/70 bg-elevated/88 p-1.5 shadow-lm-md backdrop-blur-xl">
+      <div className="lumen-creation-tools flex flex-col items-center gap-1 rounded-full border border-line-strong/70 lm-floating-tools p-1.5">
         {/* Mode Controls */}
-        <Tooltip label={locale === 'en' ? 'Select' : '选择工具'} shortcut="Esc" side="right">
+        <Tooltip label={selectLabel} shortcut="Esc" side="right">
           <IconButton
             size="md"
             active={isSelectActive}
-            aria-label="选择工具"
+            aria-pressed={isSelectActive}
+            aria-label={selectLabel}
             onClick={() => {
               setSpacePanning(false);
               setCanvasToolMode('select');
@@ -243,11 +253,12 @@ export const CanvasCreationRail = memo(function CanvasCreationRail({
           </IconButton>
         </Tooltip>
 
-        <Tooltip label={locale === 'en' ? 'Hand Pan' : '抓手平移'} shortcut="Space" side="right">
+        <Tooltip label={handLabel} shortcut="Space" side="right">
           <IconButton
             size="md"
             active={spacePanning}
-            aria-label="抓手平移"
+            aria-pressed={spacePanning}
+            aria-label={handLabel}
             onClick={() => {
               setCanvasToolMode('select');
               setSpacePanning(!spacePanning);
@@ -276,10 +287,10 @@ export const CanvasCreationRail = memo(function CanvasCreationRail({
           );
         })}
 
-        <Tooltip label={locale === 'en' ? 'Upload Media' : '上传本地素材'} shortcut="U" side="right">
+        <Tooltip label={uploadLabel} shortcut="U" side="right">
           <IconButton
             size="md"
-            aria-label="上传本地素材"
+            aria-label={uploadLabel}
             onClick={() => fileInputRef.current?.click()}
           >
             <Upload className="h-4 w-4 stroke-[1.75]" />
@@ -289,11 +300,12 @@ export const CanvasCreationRail = memo(function CanvasCreationRail({
         <div className="my-1 h-px w-5 bg-line" />
 
         {/* Annotation, Pin Comment & Asset Library */}
-        <Tooltip label={locale === 'en' ? 'Mark for Agent' : '圈画给 Agent 改图'} shortcut="A" side="right">
+        <Tooltip label={annotationLabel} shortcut="A" side="right">
           <IconButton
             size="md"
-            active={canvasToolMode === 'annotate'}
-            aria-label="框选批注"
+            active={!spacePanning && canvasToolMode === 'annotate'}
+            aria-pressed={!spacePanning && canvasToolMode === 'annotate'}
+            aria-label={annotationLabel}
             onClick={() => {
               setSpacePanning(false);
               setCanvasToolMode(canvasToolMode === 'annotate' ? 'select' : 'annotate');
@@ -303,11 +315,12 @@ export const CanvasCreationRail = memo(function CanvasCreationRail({
           </IconButton>
         </Tooltip>
 
-        <Tooltip label={locale === 'en' ? 'Team comment' : '给团队评论'} shortcut="C" side="right">
+        <Tooltip label={commentLabel} shortcut="C" side="right">
           <IconButton
             size="md"
-            active={canvasToolMode === 'comment'}
-            aria-label="添加评论"
+            active={!spacePanning && canvasToolMode === 'comment'}
+            aria-pressed={!spacePanning && canvasToolMode === 'comment'}
+            aria-label={commentLabel}
             onClick={() => {
               setSpacePanning(false);
               setCanvasToolMode(canvasToolMode === 'comment' ? 'select' : 'comment');

@@ -227,7 +227,7 @@ export function NodeUpstreamRefStrip({
                   setHoveredEdgeId(null);
                   removeEdge(refItem.edgeId);
                 }}
-                className="absolute -top-1.5 -right-1.5 z-20 flex h-4 w-4 items-center justify-center rounded-full border border-line-strong bg-elevated text-fg-muted opacity-0 shadow-lm-sm transition-opacity duration-150 group-hover/refthumb:opacity-100 hover:border-danger hover:bg-danger hover:text-white cursor-pointer"
+                className="absolute -top-1.5 -right-1.5 z-20 flex h-4 w-4 items-center justify-center rounded-full border border-line-strong bg-elevated text-fg-muted opacity-0 shadow-lm-sm transition-opacity duration-150 group-hover/refthumb:opacity-100 hover:border-danger hover:bg-danger-fill hover:text-white cursor-pointer"
               >
                 <X className="h-2.5 w-2.5" strokeWidth={2} />
               </button>

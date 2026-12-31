@@ -446,7 +446,7 @@ export function EvalSettingsSection({
           </span>
           <div className="flex min-w-0 flex-wrap items-center gap-2">
             <h3 className="text-[14px] font-semibold text-fg">评测专用密钥与护栏（仅超管）</h3>
-            <HelpTip label="优先级：管理后台加密存储 > .env 专用 EVAL_* > 未配置（与个人 BYOK 密钥物理隔离）" />
+            <HelpTip label="优先使用后台密钥，其次读取 .env 的 EVAL_*。不使用个人密钥。" />
             <Badge tone={data.agent_ready ? 'ok' : 'warn'}>
               候选模型{data.agent_ready ? '已就绪' : '未就绪'}
             </Badge>
@@ -491,7 +491,7 @@ export function EvalSettingsSection({
             <div className="font-semibold">检测到加密密钥无法解密（可能已轮换服务端主密钥）</div>
             <p className="mt-0.5 opacity-90">
               受影响字段：<span className="font-mono">{decryptionErrors.join(', ')}</span>
-              。请重新粘贴对应密钥保存，或点击「清除并回落 .env」以移除损坏密文。未编辑的字段不会被静默覆盖。
+              。请更新密钥或清除后回落到 .env。未编辑的字段保持不变。
             </p>
           </div>
         </div>

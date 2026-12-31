@@ -365,9 +365,9 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   ).trim();
   const imageSkipReasonTip =
     imageSkipReason === 'cancelled'
-      ? '该节点上次生成已手动放弃，随时可点击重新生成'
+      ? '上次生成已手动放弃'
       : imageSkipReason === 'skipped'
-        ? '该节点在确认卡片中已跳过，随时可点击生成'
+        ? '已在审批时跳过'
         : imageSkipReason || undefined;
   const isImageExplicitSkipped =
     Boolean(imageSkipReason) ||
@@ -1490,8 +1490,8 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                 rows={toolbarLayout.isCompactZoom ? 2 : 3}
                 placeholder={
                   isLayerDecomp
-                    ? '图层拆解模式（留空可自动全图拆层，或输入定向拆解指令）'
-                    : '输入画面描述，输入 @ 引用角色或节点'
+                    ? '拆解要求（默认全图拆层）'
+                    : '画面描述 · @ 引用角色或节点'
                 }
                 className="w-full resize-none bg-transparent text-[13px] leading-relaxed text-fg placeholder:text-fg-faint outline-none"
               />

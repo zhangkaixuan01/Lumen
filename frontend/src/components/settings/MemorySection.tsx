@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useId, useEffect, useMemo, useState } from 'react';
 import { ArrowRight, Brain, FolderOpen, Layers, Loader2 } from 'lucide-react';
 import { MemoryTierListEditor, useUserMemoriesUpdater } from '@/components/chat/CanvasMemoryPopover';
 import {
@@ -60,6 +60,7 @@ export function MemorySection() {
     return canvases.find((c) => c.id === activeCanvasId)?.title || '未命名画布';
   }, [inCanvas, canvases, activeCanvasId]);
 
+  const panelId = useId();
   const [activeTab, setActiveTab] = useState<MemoryScope>(
     () => initialScope ?? (inCanvas ? 'canvas' : targetFolderId ? 'project' : 'user'),
   );
@@ -128,6 +129,8 @@ export function MemorySection() {
       {/* Scope Switcher + Compact Precedence Tooltip */}
       <div className="flex items-center gap-2.5">
         <SegmentedControl
+          panelId={panelId}
+          ariaLabel="记忆范围"
           fullWidth
           value={activeTab}
           onChange={setActiveTab}
@@ -139,10 +142,10 @@ export function MemorySection() {
 
       {/* Scope 1: 个人长期记忆 */}
       {activeTab === 'user' && (
-        <div className={PANEL_CLS}>
+        <div id={panelId} role="tabpanel" aria-labelledby={panelId + '-' + activeTab} className={PANEL_CLS}>
           <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-[8px] border border-line bg-control/60 px-3.5 py-2.5 text-[12px]">
             <div className="min-w-0 flex-1">
-              <div className="font-medium text-fg">全局创作指令（长文本）</div>
+              <div className="font-medium text-fg">全局创作指令</div>
               <div className="mt-0.5 truncate text-fg-faint">
                 {customInstructions || '未设置'}
               </div>
@@ -160,16 +163,15 @@ export function MemorySection() {
           <MemoryTierListEditor
             memories={userMemories}
             onChange={updateUserMemories}
-            placeholder="新增个人长期记忆，例如：商业海报默认使用 4:5 画幅与克制留白…"
+            placeholder="例如，产品图默认 4:5"
             emptyTitle="暂无个人长期记忆"
-            emptyHint="添加常用的画风偏好、默认规格与协作习惯，跨所有画布自动生效"
           />
         </div>
       )}
 
       {/* Scope 2: 项目记忆 */}
       {activeTab === 'project' && (
-        <div className={PANEL_CLS}>
+        <div id={panelId} role="tabpanel" aria-labelledby={panelId + '-' + activeTab} className={PANEL_CLS}>
           {targetFolderId ? (
             <>
               <div className="mb-3.5 flex items-center justify-between gap-2">
@@ -188,16 +190,14 @@ export function MemorySection() {
                 onChange={(nextOrUpdater) =>
                   updateActiveFolderMemories(targetFolderId, nextOrUpdater)
                 }
-                placeholder="新增项目记忆，例如：主角固定银白短发与琥珀瞳色，冷暖霓虹撞色…"
+                placeholder="例如，主角留银色短发"
                 emptyTitle="暂无项目记忆"
-                emptyHint="添加后，该项目下的所有画布与分集都会自动遵循"
               />
             </>
           ) : (
             <EmptyState
               icon={<FolderOpen className="h-5 w-5" />}
               title="当前未进入项目"
-              description="在工作空间打开某个项目，或进入归属项目的画布后，可在此管理跨画布共享的角色与视觉规范记忆。"
             />
           )}
         </div>
@@ -205,7 +205,7 @@ export function MemorySection() {
 
       {/* Scope 3: 当前画布记忆 */}
       {activeTab === 'canvas' && (
-        <div className={PANEL_CLS}>
+        <div id={panelId} role="tabpanel" aria-labelledby={panelId + '-' + activeTab} className={PANEL_CLS}>
           {inCanvas ? (
             <>
               <div className="mb-3.5 flex items-center gap-2 text-[13px] font-semibold text-fg">
@@ -217,16 +217,14 @@ export function MemorySection() {
                 readOnly={!canEditActiveCanvas}
                 memories={canvasMemories}
                 onChange={updateCanvasMemories}
-                placeholder="新增当前画布记忆，例如：本集场景固定雨夜天台，35mm 胶片颗粒质感…"
+                placeholder="例如，本集场景为雨夜天台"
                 emptyTitle="暂无当前画布记忆"
-                emptyHint="记录本张画布专属的场景氛围、镜头语言与本集剧情决策"
               />
             </>
           ) : (
             <EmptyState
               icon={<Brain className="h-5 w-5" />}
               title="当前未打开画布"
-              description="进入任意画布后，可在此管理仅对该画布生效的分镜与画面记忆。"
             />
           )}
         </div>

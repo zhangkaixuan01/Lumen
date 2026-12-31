@@ -374,20 +374,20 @@ export function MediaBinSidebar({ onRequestAiSfx }: MediaBinSidebarProps) {
   let body: React.ReactNode;
   if (tab === 'video') {
     const list = videoNodes.filter((n) => filterByTitle(n.data.title || ''));
-    body = list.length ? list.map(renderVideoRow) : <EmptyHint text="画布上暂无可用的视频镜头" />;
+    body = list.length ? list.map(renderVideoRow) : <EmptyHint text="暂无可用视频" />;
   } else if (tab === 'image') {
     const list = imageNodes.filter((n) => filterByTitle(n.data.title || ''));
     body = list.length ? (
       list.map(renderImageRow)
     ) : (
-      <EmptyHint text="画布上暂无可用的图片节点；图片拖入 V1 后支持 Ken Burns 运镜" />
+      <EmptyHint text="暂无可用图片" />
     );
   } else if (tab === 'audio') {
     const list = audioNodes.filter((n) => filterByTitle(n.data.title || ''));
-    body = list.length ? list.map(renderAudioRow) : <EmptyHint text="画布上暂无音频节点（配音 / 配乐 / 音效）" />;
+    body = list.length ? list.map(renderAudioRow) : <EmptyHint text="暂无音频节点" />;
   } else if (tab === 'text') {
     const list = sortedTexts.filter((n) => filterByTitle(n.data.title || ''));
-    body = list.length ? list.map(renderTextRow) : <EmptyHint text="画布上暂无文本节点；可在右侧字幕面板导入 SRT" />;
+    body = list.length ? list.map(renderTextRow) : <EmptyHint text="暂无文本节点" />;
   } else {
     body = sfxError ? (
       <div className="space-y-2 px-2 py-6 text-center text-[12px] text-fg-faint">

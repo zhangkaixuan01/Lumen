@@ -572,7 +572,7 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
       setTplDesc('');
       setComposerBanner({
         kind: 'delivered',
-        agentText: `已创建模板「${cleanName}」（已保存分组背景色），可在左侧素材库 -> 模板中随时复用`,
+        agentText: `已创建模板「${cleanName}」（含分组背景色）`,
       });
     } catch (err) {
       if (originCanvasId && useCanvasStore.getState().activeCanvasId !== originCanvasId) {
@@ -792,7 +792,7 @@ function GroupNodeComponent({ id, data, selected, dragging }: NodeProps<LumenGro
                 <Clapperboard className="h-3.5 w-3.5" strokeWidth={1.75} />
                 <span>连播成片</span>
                 <span className={tooltipCls('group-hover/gstory:opacity-100')}>
-                  分镜连播预览与一键导出 MP4
+                  分镜连播与 MP4 导出
                 </span>
               </button>
             )}

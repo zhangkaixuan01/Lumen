@@ -528,7 +528,6 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
       setSavedFlag(true);
       window.setTimeout(() => setSavedFlag(false), 1800);
       showToast('已保存到素材库', 'success');
-      setComposerBanner({ kind: 'delivered', agentText: '已保存到素材库 (按 L 可随时复用)' });
     } catch (err) {
       const msg = err instanceof Error ? err.message : '保存失败';
       showToast(msg, 'warning');
@@ -769,7 +768,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
           }
         }
         showToast('已加入 Agent 队列，将在下一步拆解分镜工作流', 'info');
-        setComposerBanner({ kind: 'delivered', agentText: '已排队，将在下一步自动拆解分镜工作流' });
+        setComposerBanner({ kind: 'delivered', agentText: '分镜拆解已排队' });
       } else {
         if (resolvedTid && res.run_id) {
           runtime.startThreadStreaming(resolvedTid, res.run_id);
@@ -777,7 +776,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
         runtime.setActiveRun(res.run_id, res.status, resolvedTid || undefined);
         setComposerBanner({
           kind: 'delivered',
-          agentText: 'Agent 正在基于该剧本文本拆解相连的分镜工作流...',
+          agentText: 'Agent 正在拆解分镜…',
         });
       }
     } catch (err) {
@@ -1281,7 +1280,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
           ) : (
             <div className="flex h-full flex-col justify-between select-none">
               <span className="text-[13px] text-fg-faint">
-                {canEditActiveCanvas ? '双击进入全屏编辑器，或在下方输入提示词生成' : '暂无文本内容'}
+                {canEditActiveCanvas ? '双击编辑正文' : '暂无文本内容'}
               </span>
               {isBusy &&
                 ((status === 'generating' || status === 'queued') && runtime?.gracefulLanding ? (

@@ -1,3 +1,4 @@
+import { motionDuration } from '@/lib/motion';
 import { generationChoices } from '@/config/agentPreferences';
 import { memo, useEffect, useRef, useState } from 'react';
 import { useReactFlow, useStore, useStoreApi } from '@xyflow/react';
@@ -132,12 +133,12 @@ export const CanvasBottomRightControls = memo(function CanvasBottomRightControls
   return (
     <div
       style={{ zIndex: settingsOpen ? LAYERS.INLINE_POPOVER : LAYERS.CANVAS_CHROME }}
-      className="pointer-events-auto absolute right-3 bottom-3 flex items-center gap-0.5 rounded-full border border-line-strong/70 bg-elevated/88 px-1.5 py-1 shadow-lm-md backdrop-blur-xl select-none"
+      className="pointer-events-auto absolute right-3 bottom-3 flex items-center gap-0.5 rounded-full border border-line-strong/70 lm-floating-tools px-1.5 py-1 select-none"
     >
       {/* Zoom Controls */}
       <IconButton
         size="sm"
-        onClick={() => { useRuntimeStore.getState().pauseFollowing(); void zoomOut({ duration: 160 }); }}
+        onClick={() => { useRuntimeStore.getState().pauseFollowing(); void zoomOut({ duration: motionDuration(160) }); }}
         title="缩小画布"
         aria-label="缩小画布"
       >
@@ -146,7 +147,7 @@ export const CanvasBottomRightControls = memo(function CanvasBottomRightControls
 
       <button
         type="button"
-        onClick={() => { useRuntimeStore.getState().pauseFollowing(); void zoomTo(0.82, { duration: 200 }); }}
+        onClick={() => { useRuntimeStore.getState().pauseFollowing(); void zoomTo(0.82, { duration: motionDuration(200) }); }}
         title="点击重置缩放至 82%"
         className="inline-flex @max-[248px]/stage:hidden h-7 min-w-[44px] items-center justify-center rounded-full px-1.5 text-center text-[12px] font-medium text-fg-muted tabular-nums transition-colors hover:bg-control hover:text-fg cursor-pointer"
       >
@@ -155,7 +156,7 @@ export const CanvasBottomRightControls = memo(function CanvasBottomRightControls
 
       <IconButton
         size="sm"
-        onClick={() => { useRuntimeStore.getState().pauseFollowing(); void zoomIn({ duration: 160 }); }}
+        onClick={() => { useRuntimeStore.getState().pauseFollowing(); void zoomIn({ duration: motionDuration(160) }); }}
         title="放大画布"
         aria-label="放大画布"
       >
@@ -164,7 +165,7 @@ export const CanvasBottomRightControls = memo(function CanvasBottomRightControls
 
       <IconButton
         size="sm"
-        onClick={() => { useRuntimeStore.getState().pauseFollowing(); void fitView({ duration: 260, padding: 0.24 }); }}
+        onClick={() => { useRuntimeStore.getState().pauseFollowing(); void fitView({ duration: motionDuration(260), padding: 0.24 }); }}
         title="适应画布"
         aria-label="适应画布"
       >
@@ -265,6 +266,7 @@ export const CanvasBottomRightControls = memo(function CanvasBottomRightControls
                   <div className="space-y-1">
                     <div className="text-[12px] text-fg-muted">{locale === 'en' ? 'Canvas generation' : locale === 'zh-TW' ? '此畫布 · 生成方式' : '本画布 · 生成方式'}</div>
                     <SegmentedControl<GenerationAutonomy>
+                      ariaLabel={locale === 'en' ? 'Canvas generation' : locale === 'zh-TW' ? '此畫布 · 生成方式' : '本画布 · 生成方式'}
                       size="sm"
                       fullWidth
                       value={currentGenMode}
@@ -276,6 +278,7 @@ export const CanvasBottomRightControls = memo(function CanvasBottomRightControls
                   <div className="space-y-1">
                     <div className="text-[12px] text-fg-muted">节点协作标记</div>
                     <SegmentedControl<'character' | 'dot'>
+                      ariaLabel="节点协作标记"
                       size="sm"
                       fullWidth
                       value={agentAppearance === 'dot' ? 'dot' : 'character'}
@@ -300,7 +303,7 @@ export const CanvasBottomRightControls = memo(function CanvasBottomRightControls
               </div>
             ) : (
               <div className="rounded-[10px] border border-line bg-panel px-3 py-2 text-[12px] text-fg-muted">
-                当前画布为只读浏览模式，画布级参数不可修改。
+                只读画布，无法修改设置
               </div>
             )}
 

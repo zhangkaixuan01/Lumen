@@ -2,6 +2,7 @@ import {
   type CSSProperties,
   forwardRef,
   type HTMLAttributes,
+  type KeyboardEvent,
   type InputHTMLAttributes,
   type ReactNode,
   type TextareaHTMLAttributes,
@@ -22,7 +23,7 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
   return (
     <input
       ref={ref}
-      className={`h-8 w-full rounded-[10px] border bg-control/65 px-3 text-[13px] text-fg outline-none transition-[border-color,background-color,box-shadow] duration-150 placeholder:text-fg-faint disabled:opacity-50 ${
+      className={`lm-input h-[36px] w-full rounded-[10px] border bg-control px-3 text-body text-fg outline-none transition-[border-color,background-color,box-shadow] duration-150 placeholder:text-fg-faint disabled:opacity-50 ${
         invalid
           ? 'border-danger focus:border-danger focus:ring-3 focus:ring-danger/20'
           : 'border-line focus:border-accent/65 focus:bg-panel focus:ring-3 focus:ring-accent-ring'
@@ -44,7 +45,7 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaProps>(function 
   return (
     <textarea
       ref={ref}
-      className={`w-full rounded-[12px] border bg-control/65 px-3.5 py-2.5 text-[13px] leading-relaxed text-fg outline-none transition-[border-color,background-color,box-shadow] duration-150 placeholder:text-fg-faint disabled:opacity-50 ${
+      className={`lm-input w-full rounded-[12px] border bg-control px-3.5 py-2.5 text-body leading-relaxed text-fg outline-none transition-[border-color,background-color,box-shadow] duration-150 placeholder:text-fg-faint disabled:opacity-50 ${
         invalid
           ? 'border-danger focus:border-danger focus:ring-3 focus:ring-danger/20'
           : 'border-line focus:border-accent/65 focus:bg-panel focus:ring-3 focus:ring-accent-ring'
@@ -180,7 +181,34 @@ export interface SegmentedOption<T extends string> {
   title?: string;
 }
 
+// Manual activation for pages (switching may save a draft), automatic for radio choices.
+export function navigateSegments(event: KeyboardEvent<HTMLDivElement>) {
+  if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey ||
+      event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+  const group = event.currentTarget;
+  const radio = group.getAttribute('role') === 'radiogroup';
+  const buttons = Array.from(group.querySelectorAll<HTMLButtonElement>(':scope > button:enabled'));
+  const index = buttons.findIndex(button => button === event.target);
+  if (index < 0) return;
+  const { key } = event;
+  let next = index;
+  if (key === 'Home') next = 0;
+  else if (key === 'End') next = buttons.length - 1;
+  else if (key === 'ArrowRight' || (radio && key === 'ArrowDown')) next++;
+  else if (key === 'ArrowLeft' || (radio && key === 'ArrowUp')) next--;
+  else return;
+  event.preventDefault();
+  event.stopPropagation();
+  const target = buttons[(next + buttons.length) % buttons.length];
+  target.focus({ preventScroll: true });
+  target.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  if (radio && target.getAttribute('aria-checked') !== 'true') target.click();
+}
+
 export interface SegmentedControlProps<T extends string> {
+  ariaLabel: string;
+  panelId?: string;
+  kind?: 'tabs' | 'radio';
   options: readonly SegmentedOption<T>[];
   value: T;
   onChange: (next: T) => void;
@@ -191,19 +219,34 @@ export interface SegmentedControlProps<T extends string> {
 
 export function SegmentedControl<T extends string>({
   options,
+  ariaLabel,
+  panelId,
+  kind = 'tabs',
   value,
   onChange,
   size = 'md',
   fullWidth = false,
   className = '',
 }: SegmentedControlProps<T>) {
-  const itemH = size === 'sm' ? 'h-6 px-3 text-[12px]' : 'h-7 px-3.5 text-[12px]';
+  const radio = kind === 'radio';
+  // While previewing a tab, keep the group's only Tab stop on the focused button.
+  // Once focus leaves, re-entry goes to the selected tab without activating the preview.
+  const [focusedTab, setFocusedTab] = useState<T | null>(null);
+  const tabStop = options.find(opt => opt.value === (focusedTab ?? value) && !opt.disabled)
+    ?? options.find(opt => opt.value === value && !opt.disabled)
+    ?? options.find(opt => !opt.disabled);
+  const itemH = size === 'sm' ? 'px-3 text-caption' : 'min-h-[32px] px-3.5 text-label';
   return (
     <div
-      role="tablist"
+      role={radio ? 'radiogroup' : 'tablist'}
+      aria-label={ariaLabel}
+      onBlur={radio ? undefined : e => {
+        if (!e.currentTarget.contains(e.relatedTarget)) setFocusedTab(null);
+      }}
+      onKeyDown={navigateSegments}
       className={`${
         fullWidth ? 'flex w-full' : 'inline-flex'
-      } items-center gap-0.5 rounded-full border border-line bg-control/85 p-0.5 ${className}`}
+      } lm-segments ${className}`}
     >
       {options.map((opt) => {
         const active = opt.value === value;
@@ -212,20 +255,25 @@ export function SegmentedControl<T extends string>({
           <button
             key={opt.value}
             type="button"
-            role="tab"
-            aria-selected={active}
+            role={radio ? 'radio' : 'tab'}
+            id={panelId ? panelId + '-' + opt.value : undefined}
+            aria-controls={panelId}
+            aria-selected={radio ? undefined : active}
+            aria-checked={radio ? active : undefined}
+            tabIndex={opt === tabStop ? 0 : -1}
+            onFocus={radio ? undefined : () => setFocusedTab(opt.value)}
             disabled={isDisabled}
             title={opt.title}
             onClick={() => {
               if (!isDisabled) onChange(opt.value);
             }}
-            className={`inline-flex shrink-0 items-center justify-center gap-1.5 rounded-full font-medium whitespace-nowrap transition-all duration-150 ${itemH} ${
+            className={`inline-flex shrink-0 items-center justify-center gap-1.5 font-medium whitespace-nowrap ${itemH} ${
               fullWidth ? 'flex-1' : ''
             } ${
               isDisabled
                 ? 'cursor-not-allowed opacity-45 text-fg-faint'
                 : active
-                  ? 'cursor-pointer bg-panel text-fg shadow-lm-sm'
+                  ? 'cursor-pointer text-fg'
                   : 'cursor-pointer text-fg-muted hover:text-fg'
             }`}
           >

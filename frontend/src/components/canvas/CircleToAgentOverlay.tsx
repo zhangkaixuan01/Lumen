@@ -1717,7 +1717,7 @@ function MarkupSession({ storageKey }: { storageKey: string }) {
         <span className="shrink-0 font-semibold text-fg">给 Agent 改图</span>
         <span className="shrink-0 text-fg-faint">·</span>
         <span className="truncate text-fg/90">
-          圈选画面局部 · 每处最多 500 字 · 按 Enter 核对后发送
+          每处最多 500 字 · Enter 核对后发送
         </span>
         <button
           type="button"
@@ -1827,6 +1827,7 @@ function MarkupSession({ storageKey }: { storageKey: string }) {
                     <input
                       type="text"
                       data-mark-note-input="true"
+                      aria-label={copy('局部修改说明', '局部修改說明', 'Edit for marked area')}
                       maxLength={500}
                       value={mark.note}
                       onFocus={() => setNoteFocused(true)}
@@ -1840,7 +1841,7 @@ function MarkupSession({ storageKey }: { storageKey: string }) {
                           setNoteFocused(false);
                         }
                       }}
-                      placeholder="输入修改说明，或点击语音…"
+                      placeholder={copy('修改说明', '修改說明', 'Describe the edit')}
                       className="min-w-0 flex-1 bg-transparent text-[13px] text-fg placeholder:text-fg-faint outline-none"
                     />
                     <IconButton
@@ -1851,7 +1852,7 @@ function MarkupSession({ storageKey }: { storageKey: string }) {
                         e.stopPropagation();
                         handleToggleTargetDictation(mark.id);
                       }}
-                      className={isDictatingThis ? '!bg-danger !text-white animate-pulse' : ''}
+                      className={isDictatingThis ? '!bg-danger-fill !text-white animate-pulse' : ''}
                     >
                       <Mic className="h-3.5 w-3.5" />
                     </IconButton>
@@ -1865,6 +1866,7 @@ function MarkupSession({ storageKey }: { storageKey: string }) {
                       autoFocus
                       rows={2}
                       data-mark-note-input="true"
+                      aria-label={copy('局部修改说明', '局部修改說明', 'Edit for marked area')}
                       maxLength={500}
                       value={mark.note}
                       onChange={(e) => handleUpdateMarkNote(mark.id, e.target.value)}
@@ -1877,7 +1879,7 @@ function MarkupSession({ storageKey }: { storageKey: string }) {
                           setNoteFocused(false);
                         }
                       }}
-                      placeholder="补充该处修改要求…"
+                      placeholder={copy('修改说明', '修改說明', 'Describe the edit')}
                       className="w-full resize-none rounded-[8px] border border-line bg-control px-2.5 py-1.5 text-[13px] leading-relaxed text-fg placeholder:text-fg-faint outline-none focus:border-accent focus:bg-panel"
                     />
                     <div className="flex items-center justify-between">
@@ -1897,7 +1899,7 @@ function MarkupSession({ storageKey }: { storageKey: string }) {
                           title="语音输入"
                           active={isDictatingThis}
                           onClick={() => handleToggleTargetDictation(mark.id)}
-                          className={isDictatingThis ? '!bg-danger !text-white animate-pulse' : ''}
+                          className={isDictatingThis ? '!bg-danger-fill !text-white animate-pulse' : ''}
                         >
                           <Mic className="h-3.5 w-3.5" />
                         </IconButton>
@@ -2068,6 +2070,7 @@ function MarkupSession({ storageKey }: { storageKey: string }) {
 
               {/* Inline Segmented Stroke Width [细 | 中 | 粗] */}
               <SegmentedControl<StrokeKey>
+                kind="radio" ariaLabel={copy('笔画粗细', '筆畫粗細', 'Stroke width')}
                 size="sm"
                 options={STROKE_OPTIONS}
                 value={String(strokeWidth) as StrokeKey}
@@ -2169,12 +2172,13 @@ function MarkupSession({ storageKey }: { storageKey: string }) {
 
             <input
               type="text"
+              aria-label={copy('整体修改说明', '整體修改說明', 'Overall edit instructions')}
               value={summaryText}
               onChange={(e) => setSummaryText(e.target.value)}
               placeholder={
                 marks.length === 0
-                  ? '框选画面局部、绘制指向箭头，或点击节点添加修改说明'
-                  : '补充整体修改说明（可选，按 Enter 核对后发送）…'
+                  ? copy('框选、画箭头或点选节点', '框選、畫箭頭或點選節點', 'Mark an area, draw an arrow or select a node')
+                  : copy('补充整体修改说明（可选）', '補充整體修改說明（選填）', 'Overall edits (optional)')
               }
               className="h-8 min-w-0 flex-1 rounded-[8px] border border-line bg-control px-2.5 text-[13px] text-fg placeholder:text-fg-muted outline-none focus:border-accent focus:bg-panel"
             />
@@ -2185,7 +2189,7 @@ function MarkupSession({ storageKey }: { storageKey: string }) {
                 aria-label="语音输入"
                 active={isSummaryDictating}
                 onClick={() => handleToggleTargetDictation(SUMMARY_DICTATION_KEY)}
-                className={isSummaryDictating ? '!bg-danger !text-white animate-pulse' : ''}
+                className={isSummaryDictating ? '!bg-danger-fill !text-white animate-pulse' : ''}
               >
                 <Mic className="h-4 w-4" />
               </IconButton>

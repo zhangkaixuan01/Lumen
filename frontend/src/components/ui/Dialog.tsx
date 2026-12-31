@@ -47,7 +47,7 @@ export function Dialog({
   const { mounted, active } = usePresence(open, 200);
   const backdropPointerDownRef = useRef(false);
   const panel = useRef<HTMLDivElement>(null);
-  useDialogFocus(panel, open && mounted && dataConfirmDialog);
+  useDialogFocus(panel, open && mounted);
   const titleId = useId();
   const hasVisibleTitle = !hideHeader && Boolean(title);
 
@@ -92,12 +92,12 @@ export function Dialog({
         if (shouldClose) onClose();
       }}
       className={`fixed inset-0 flex items-center justify-center p-4 sm:p-6 transition-opacity duration-180 ${
-        active ? 'bg-scrim opacity-100 backdrop-blur-[6px]' : 'pointer-events-none opacity-0'
+        active ? 'bg-scrim opacity-100' : 'pointer-events-none opacity-0'
       }`}
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className={`flex max-h-[calc(100dvh-32px)] sm:max-h-[calc(100dvh-48px)] w-full flex-col overflow-hidden rounded-[22px] border border-line-strong/80 bg-shell/96 text-fg shadow-lm-lg backdrop-blur-2xl transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${maxWidthClass} ${
+        className={`flex max-h-[calc(100dvh-32px)] sm:max-h-[calc(100dvh-48px)] w-full flex-col overflow-hidden rounded-[24px] border border-line bg-panel text-fg shadow-lm-lg transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${maxWidthClass} ${
           active ? 'scale-100 opacity-100' : 'scale-[0.98] opacity-0'
         } ${panelClassName}`}
       >
@@ -107,7 +107,7 @@ export function Dialog({
               {title && (
                 <div
                   id={titleId}
-                  className="truncate text-[16px] leading-6 font-semibold text-fg"
+                  className="break-words text-heading leading-snug font-semibold text-fg"
                 >
                   {title}
                 </div>
@@ -119,7 +119,7 @@ export function Dialog({
             <div className="-mt-0.5 flex min-h-7 shrink-0 items-center gap-2">
               {headerRight}
               {!disableClose && (
-                <IconButton onClick={onClose} aria-label="Close" className="-mr-1.5">
+                <IconButton onClick={onClose} aria-label="Close" className="lm-dismiss -mr-1.5">
                   <X className="h-4 w-4" />
                 </IconButton>
               )}

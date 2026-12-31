@@ -30,18 +30,10 @@ import { useCanvasStore } from '@/store/useCanvasStore';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 import {
   clampPanelWidthsToViewport,
-  flushPersistPanelWidths,
-  getDefaultReceptionWidth,
-  getDefaultSidebarWidth,
-  RECEPTION_COLLAPSE_AT,
-  RECEPTION_MAX_WIDTH,
-  RECEPTION_MIN_WIDTH,
-  SIDEBAR_COLLAPSE_AT,
-  SIDEBAR_MAX_WIDTH,
-  SIDEBAR_MIN_WIDTH,
   useRuntimeStore,
 } from '@/store/useRuntimeStore';
 import { useTeamStore } from '@/store/useTeamStore';
+import { PanelSplitter } from './PanelSplitter';
 import type { FolderItem } from '@/types/canvas';
 import {
   type DraftCandidate, collectDraftCandidates, previewDraftRemoval, selectedDrafts,
@@ -227,7 +219,7 @@ export function DraftCleanupToolbarButton() {
           }
         }}
         title="查看草稿与未引用节点，仅预选无内容、无连线的空白节点"
-        className={`inline-flex h-8 items-center gap-1.5 rounded-full border px-3 @max-[464px]/stage:px-2 text-[12px] font-medium shadow-lm-md backdrop-blur-xl transition-colors cursor-pointer ${
+        className={`inline-flex h-8 items-center gap-1.5 rounded-full border px-3 @max-[464px]/stage:px-2 text-[12px] font-medium lm-floating-tools transition-colors cursor-pointer ${
           open
             ? 'border-accent/45 bg-elevated text-fg'
             : candidates.length > 0
@@ -570,7 +562,7 @@ function CollapsedTopNavBar() {
     <div
       ref={barRef}
       style={{ zIndex: projMenuOpen ? LAYERS.INLINE_POPOVER : LAYERS.DOCK_DRAWER }}
-      className="absolute top-2.5 left-3 flex h-8.5 w-[204px] @max-[520px]/stage:w-[136px] @max-[340px]/stage:w-[92px] @max-[340px]/stage:px-1 @max-[340px]/stage:gap-0.5 items-center gap-1 rounded-full border border-line-strong/70 bg-elevated/88 px-2.5 text-[13px] text-fg shadow-lm-md backdrop-blur-xl select-none"
+      className="absolute top-2.5 left-3 flex h-8.5 w-[204px] @max-[520px]/stage:w-[136px] @max-[340px]/stage:w-[92px] @max-[340px]/stage:px-1 @max-[340px]/stage:gap-0.5 items-center gap-1 rounded-full border border-line-strong/70 lm-floating-tools px-2.5 text-label text-fg select-none"
     >
       <button
         type="button"
@@ -664,6 +656,7 @@ function CollapsedTopNavBar() {
 
       <IconButton
         size="xs"
+        data-sidebar-toggle
         onClick={() => setSidebarCollapsed(false)}
         title={shortcut('展开侧边栏 (Ctrl+\\)')}
         aria-label="展开侧边栏"
@@ -789,6 +782,7 @@ function CanvasEditor() {
   const setReceptionOpen = useCanvasStore((s) => s.setReceptionOpen);
 
   const sidebarCollapsed = useRuntimeStore((s) => s.sidebarCollapsed);
+  const sidebarWidth = useRuntimeStore(s => s.sidebarWidth);
   const receptionWidth = useRuntimeStore((s) => s.receptionWidth);
   const setSidebarCollapsed = useRuntimeStore((s) => s.setSidebarCollapsed);
   const setSidebarWidth = useRuntimeStore((s) => s.setSidebarWidth);
@@ -799,11 +793,6 @@ function CanvasEditor() {
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
     typeof window !== 'undefined' ? window.innerWidth : 1440,
   );
-  const willCollapseRef = useRef<'sidebar' | 'reception' | null>(null);
-  const startWidthsRef = useRef<{ sidebar: number; reception: number }>({
-    sidebar: 220,
-    reception: 380,
-  });
   const stageMainRef = useRef<HTMLDivElement | null>(null);
   const rightSlotRef = useRef<HTMLDivElement | null>(null);
 
@@ -907,90 +896,13 @@ function CanvasEditor() {
     }
   }, [receptionOpen, sidebarCollapsed, setReceptionOpen]);
 
-  // Drag resize handlers for LeftSidebar (left edge) & Right Agent Panel (inverted right edge)
-  useEffect(() => {
-    if (!dragging) return;
-
-    const prevCursor = document.body.style.cursor;
-    const prevUserSelect = document.body.style.userSelect;
-    document.body.style.cursor = 'col-resize';
-    document.body.style.userSelect = 'none';
-
-    const onPointerMove = (e: PointerEvent) => {
-      const rt = useRuntimeStore.getState();
-      const cvs = useCanvasStore.getState();
-      const vw = window.innerWidth;
-
-      if (dragging === 'sidebar') {
-        const rawW = e.clientX;
-        if (rawW < SIDEBAR_COLLAPSE_AT) {
-          willCollapseRef.current = 'sidebar';
-          setWillCollapse('sidebar');
-        } else {
-          willCollapseRef.current = null;
-          setWillCollapse(null);
-          const maxAllowed = Math.max(
-            SIDEBAR_MIN_WIDTH,
-            Math.min(SIDEBAR_MAX_WIDTH, vw - (cvs.receptionOpen ? rt.receptionWidth : 0) - 440),
-          );
-          rt.setSidebarWidth(Math.min(maxAllowed, Math.max(SIDEBAR_MIN_WIDTH, rawW)));
-        }
-      } else if (dragging === 'reception') {
-        const rawW = vw - e.clientX;
-        if (rawW < RECEPTION_COLLAPSE_AT) {
-          willCollapseRef.current = 'reception';
-          setWillCollapse('reception');
-        } else {
-          willCollapseRef.current = null;
-          setWillCollapse(null);
-          const minCanvasReserve = vw < 690 ? 120 : 440;
-          const maxAllowed = Math.max(
-            RECEPTION_MIN_WIDTH,
-            Math.min(
-              RECEPTION_MAX_WIDTH,
-              vw - (rt.sidebarCollapsed ? 0 : rt.sidebarWidth) - minCanvasReserve,
-            ),
-          );
-          rt.setReceptionWidth(Math.min(maxAllowed, Math.max(RECEPTION_MIN_WIDTH, rawW)));
-        }
-      }
-    };
-
-    const finishDrag = () => {
-      const collapseTarget = willCollapseRef.current;
-      willCollapseRef.current = null;
-      setWillCollapse(null);
-      setDragging(null);
-
-      if (collapseTarget === 'sidebar') {
-        useRuntimeStore.getState().setSidebarWidth(startWidthsRef.current.sidebar);
-        useRuntimeStore.getState().setSidebarCollapsed(true);
-      } else if (collapseTarget === 'reception') {
-        useRuntimeStore.getState().setReceptionWidth(startWidthsRef.current.reception);
-        useCanvasStore.getState().setReceptionOpen(false);
-      }
-      flushPersistPanelWidths();
-    };
-
-    window.addEventListener('pointermove', onPointerMove);
-    window.addEventListener('pointerup', finishDrag);
-    window.addEventListener('pointercancel', finishDrag);
-    window.addEventListener('blur', finishDrag);
-
-    return () => {
-      document.body.style.cursor = prevCursor;
-      document.body.style.userSelect = prevUserSelect;
-      window.removeEventListener('pointermove', onPointerMove);
-      window.removeEventListener('pointerup', finishDrag);
-      window.removeEventListener('pointercancel', finishDrag);
-      window.removeEventListener('blur', finishDrag);
-    };
-  }, [dragging, setReceptionOpen, setSidebarCollapsed]);
-
   const stacked = viewportWidth < 720;
+  const activeThread = useCanvasStore((state) => state.activeThreadId);
+  const reviewing = useRuntimeStore((state) => Boolean(stacked && receptionOpen && activeThread &&
+    state.activeRunsByThread[activeThread]?.status === 'waiting_approval'));
   // Preserve the visible tools at typical phone heights and prioritize the
   // composer while the software keyboard consumes most of the viewport.
-  const stageHeight = Math.round(visibleHeight < 540
+  const stageHeight = Math.round(visibleHeight < 540 || reviewing
     ? visibleHeight * 0.28
     : Math.min(visibleHeight * 0.54, Math.max(380, visibleHeight * 0.46)));
   const targetOpenReceptionWidth = stacked ? viewportWidth : receptionWidth;
@@ -1007,35 +919,15 @@ function CanvasEditor() {
         isResizing={dragging === 'sidebar'}
       />
 
-      {/* 3. Left 1px/4px resize splitter */}
-      {!sidebarCollapsed && (
-        <div
-          role="separator"
-          aria-orientation="vertical"
-          title="拖动调节侧边栏宽度 · 向左继续拖动收起 · 双击恢复默认宽度"
-          onPointerDown={(e) => {
-            e.preventDefault();
-            const rt = useRuntimeStore.getState();
-            startWidthsRef.current = {
-              sidebar: rt.sidebarWidth,
-              reception: rt.receptionWidth,
-            };
-            setDragging('sidebar');
+      {!sidebarCollapsed && !(stacked && receptionOpen) && (
+        <PanelSplitter side="sidebar" width={sidebarWidth}
+          available={viewportWidth - (receptionOpen ? receptionWidth : 0) - 440}
+          resize={setSidebarWidth} collapse={() => setSidebarCollapsed(true)}
+          onDrag={(active, closing) => {
+            setDragging(active ? 'sidebar' : null);
+            setWillCollapse(closing ? 'sidebar' : null);
           }}
-          onDoubleClick={() => setSidebarWidth(getDefaultSidebarWidth())}
-          style={{ zIndex: LAYERS.DOCK_DRAWER + 1 }}
-          className="group/split relative w-0 shrink-0 select-none"
-        >
-          <div className="absolute inset-y-0 left-[-2px] flex w-2.5 cursor-col-resize items-center justify-start">
-            <div
-              className={`h-full w-[2px] transition-colors duration-150 ${
-                dragging === 'sidebar'
-                  ? 'bg-accent'
-                  : 'bg-transparent group-hover/split:bg-accent/75'
-              }`}
-            />
-          </div>
-        </div>
+        />
       )}
 
       {/* 4. Central Infinite Canvas Stage */}
@@ -1052,39 +944,20 @@ function CanvasEditor() {
         <DraftCleanupToolbarButton />
       </div>
 
-      {/* 5. Right 1px/4px resize splitter (shown when receptionOpen) */}
       {receptionOpen && !stacked && (
-        <div
-          role="separator"
-          aria-orientation="vertical"
-          title="拖动调节 Agent 面板宽度 · 向右继续拖动收起 · 双击恢复默认宽度"
-          onPointerDown={(e) => {
-            e.preventDefault();
-            const rt = useRuntimeStore.getState();
-            startWidthsRef.current = {
-              sidebar: rt.sidebarWidth,
-              reception: rt.receptionWidth,
-            };
-            setDragging('reception');
+        <PanelSplitter side="reception" width={receptionWidth}
+          available={viewportWidth - (sidebarCollapsed ? 0 : sidebarWidth) - 440}
+          resize={setReceptionWidth} collapse={() => setReceptionOpen(false)}
+          onDrag={(active, closing) => {
+            setDragging(active ? 'reception' : null);
+            setWillCollapse(closing ? 'reception' : null);
           }}
-          onDoubleClick={() => setReceptionWidth(getDefaultReceptionWidth())}
-          style={{ zIndex: LAYERS.DOCK_DRAWER + 1 }}
-          className="group/split relative w-0 shrink-0 select-none"
-        >
-          <div className="absolute inset-y-0 -left-2 flex w-2.5 cursor-col-resize items-center justify-end">
-            <div
-              className={`h-full w-[2px] transition-colors duration-150 ${
-                dragging === 'reception'
-                  ? 'bg-accent'
-                  : 'bg-transparent group-hover/split:bg-accent/75'
-              }`}
-            />
-          </div>
-        </div>
+        />
       )}
 
       {/* 6. Right Agent Panel Slot */}
       <div
+        id="canvas-reception"
         ref={rightSlotRef}
         inert={!receptionOpen || undefined}
         aria-hidden={!receptionOpen}
@@ -1107,7 +980,7 @@ function CanvasEditor() {
         }`}
       >
         {stacked && receptionOpen && (
-          <button type="button" className="shrink-0 border-y border-line bg-panel py-1.5 text-xs text-fg-muted"
+          <button type="button" className="lm-agent-back shrink-0 border-y border-line bg-control py-1.5 text-caption font-medium text-fg-muted"
             onClick={() => {
               setReceptionOpen(false);
               requestAnimationFrame(() => document.querySelector<HTMLElement>('[data-agent-panel-toggle]')?.focus());

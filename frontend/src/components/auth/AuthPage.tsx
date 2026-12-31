@@ -1,5 +1,6 @@
+import { useCopy } from '@/lib/localeText';
 import { type FormEvent, useId, useState } from 'react';
-import { ArrowLeft, Check, Eye, EyeOff, Sparkles } from 'lucide-react';
+import { ArrowLeft, Eye, EyeOff, Sparkles } from 'lucide-react';
 import { continueAfterAuth } from '@/components/auth/postAuthRedirect';
 import { LumenLogo } from '@/components/common/LumenLogo';
 import { Button, Input, SegmentedControl } from '@/components/ui';
@@ -23,6 +24,7 @@ export function AuthPage() {
 
   const resolvedTheme = usePreferencesStore((s) => s.resolvedTheme);
   const { t } = useI18n();
+  const copy = useCopy();
   const isDark = resolvedTheme === 'dark';
 
   const [nickname, setNickname] = useState('');
@@ -35,6 +37,7 @@ export function AuthPage() {
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const idPrefix = useId();
+  const panelId = idPrefix + '-auth';
   const nicknameId = `${idPrefix}-nickname`;
   const usernameId = `${idPrefix}-username`;
   const passwordId = `${idPrefix}-password`;
@@ -119,15 +122,18 @@ export function AuthPage() {
     }
   };
 
-  const pendingAttachmentLabel =
-    pendingIntent?.type === 'submit_prompt'
-      ? pendingIntent.uploadedFiles?.[0]?.name || pendingIntent.attachedName || ''
-      : '';
-  const pendingPromptPreview =
-    pendingIntent?.type === 'submit_prompt'
-      ? pendingIntent.prompt.trim() ||
-        (pendingAttachmentLabel ? `${t.auth.attachmentTag} ${pendingAttachmentLabel}` : '')
-      : '';
+  const pending = pendingIntent?.type === 'submit_prompt' ? pendingIntent : null;
+  const files = pending?.fileNames ?? pending?.uploadedFiles?.map(file => file.name) ??
+    (pending?.attachedName ? [pending.attachedName] : []);
+  const login = authMode === 'login';
+  const action = pending?.restored
+    ? login ? copy('登录并恢复草稿','登入並復原草稿','Sign in to recover draft')
+            : copy('注册并恢复草稿','註冊並復原草稿','Sign up to recover draft')
+    : pending?.importOnly
+      ? login ? copy('登录并导入','登入並匯入','Sign in and import')
+              : copy('注册并导入','註冊並匯入','Sign up and import')
+      : pending ? (login ? t.auth.btnLoginContinue : t.auth.btnRegisterContinue)
+                : (login ? t.auth.btnLogin : t.auth.btnRegister);
 
   return (
     <div className="h-screen w-screen overflow-hidden bg-canvas text-fg lg:grid lg:grid-cols-[1.05fr_1fr]">
@@ -163,26 +169,9 @@ export function AuthPage() {
           </button>
         </div>
 
-        {/* Center: Editorial Copy & 3 Brand Capability Points */}
-        <div className="relative z-10 my-auto max-w-[460px]">
-          <h2 className="text-[28px] leading-[1.22] font-semibold tracking-[-0.02em] text-fg">
-            {t.home.headline}
-          </h2>
-          <p className="mt-3 text-[15px] leading-relaxed text-fg-muted">
-            {t.auth.brandTagline}
-          </p>
-
-          <ul className="mt-8 space-y-3.5">
-            {t.auth.brandPoints.map((point, idx) => (
-              <li key={idx} className="flex items-start gap-3">
-                <span className="mt-0.5 inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[6px] border border-line bg-panel text-accent shadow-lm-sm">
-                  <Check className="h-3 w-3" strokeWidth={2} aria-hidden="true" />
-                </span>
-                <span className="text-[14px] leading-relaxed text-fg">{point}</span>
-              </li>
-            ))}
-          </ul>
-        </div>
+        <h2 className="relative z-10 my-auto text-balance text-[clamp(1.75rem,3vw,3rem)] font-semibold leading-[1.22] tracking-[-0.02em] text-fg">
+          {t.home.headline}
+        </h2>
 
         {/* Bottom: Signature Brand Spectrum Accent */}
         <div className="relative z-10 flex items-center gap-3">
@@ -224,6 +213,8 @@ export function AuthPage() {
 
             {/* Mode Segmented Control */}
             <SegmentedControl
+              ariaLabel={copy('账号登录与注册', '帳號登入與註冊', 'Account access')}
+              panelId={panelId}
               fullWidth
               className="mt-5"
               value={authMode}
@@ -235,7 +226,7 @@ export function AuthPage() {
             />
 
             {/* Pending Prompt Continuation Preview Banner */}
-            {pendingIntent?.type === 'submit_prompt' && pendingPromptPreview && (
+            {pending && (
               <div className="mt-4 flex items-start gap-2.5 rounded-[8px] border border-accent/30 bg-accent-soft px-3 py-2.5 text-[12px] text-fg">
                 <Sparkles
                   className="mt-0.5 h-3.5 w-3.5 shrink-0 text-accent"
@@ -243,14 +234,22 @@ export function AuthPage() {
                   aria-hidden="true"
                 />
                 <div className="min-w-0 flex-1">
-                  <div className="font-medium text-accent">{t.auth.pendingBannerTitle}</div>
-                  <div className="mt-0.5 truncate text-fg-muted">{pendingPromptPreview}</div>
+                  <div className="font-medium text-accent">{pending.importOnly
+                    ? copy('仅导入画布', '僅匯入畫布', 'Import only') : t.auth.pendingBannerTitle}</div>
+                  {pending.prompt && <div className="mt-0.5 line-clamp-2 break-words text-fg-muted">{pending.prompt}</div>}
+                  {files.length > 0 && <div className="mt-0.5 truncate text-fg-muted" title={files.join('、')}>
+                    {pending.restored && copy('需重新添加 · ', '需重新加入 · ', 'Reattach · ')}{files.join('、')}
+                  </div>}
+                  {!pending.restored && files.length > 0 && <div className="text-fg-muted">
+                    {copy('刷新后需重新添加附件','重新整理後需重新加入附件','Reattach files after reloading.')}
+                  </div>}
                 </div>
               </div>
             )}
 
             {/* Auth Form */}
-            <form onSubmit={(e) => void handleSubmit(e)} className="mt-5 space-y-3.5">
+            <form id={panelId} aria-labelledby={panelId + '-' + authMode}
+              onSubmit={(e) => void handleSubmit(e)} className="mt-5 space-y-3.5">
               {authMode === 'register' && (
                 <div>
                   <label
@@ -403,13 +402,7 @@ export function AuthPage() {
                 disabled={hasSpecialChars}
                 className="mt-2 w-full"
               >
-                {authMode === 'login'
-                  ? pendingPromptPreview
-                    ? t.auth.btnLoginContinue
-                    : t.auth.btnLogin
-                  : pendingPromptPreview
-                    ? t.auth.btnRegisterContinue
-                    : t.auth.btnRegister}
+                {action}
               </Button>
             </form>
           </div>

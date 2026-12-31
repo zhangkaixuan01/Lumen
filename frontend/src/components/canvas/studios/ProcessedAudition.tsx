@@ -1,9 +1,11 @@
-import { type RefObject, useEffect, useRef, useState } from 'react';
+import { type RefObject, useId, useEffect, useRef, useState } from 'react';
 import { previewAudioClip, type NodeAudioClipPayload } from '@/api/canvasElements';
 
 function TimeInput({ name, value, min, max, set }: {
   name: string; value: number; min: number; max: number; set: (v: number) => void;
 }) {
+  const hintId = useId();
+  const keys = '← → 微调 0.01 秒，按住 Shift 调整 1 秒';
   const [draft, setDraft] = useState<string | null>(null);
   const commit = () => {
     const n = Number(draft);
@@ -11,10 +13,12 @@ function TimeInput({ name, value, min, max, set }: {
     setDraft(null);
   };
   return <label className="flex items-center gap-1">{name}
-    <input aria-label={name + '秒'} type="number" min={min} max={max} step={0.01}
+    <span id={hintId} className="sr-only">{keys}</span>
+    <input title={keys} aria-describedby={hintId} aria-label={name + '秒'} type="number" min={min} max={max} step={0.01}
       value={draft ?? Number(value.toFixed(3))} onChange={(e) => setDraft(e.target.value)}
       onBlur={commit} onKeyDown={(e) => {
         e.stopPropagation();
+        if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
         if (e.key === 'Enter') e.currentTarget.blur();
         if (e.key === 'Escape') setDraft(null);
         if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
@@ -66,17 +70,17 @@ export function ProcessedAudition({ nodeId, payload, start, end, duration, onSta
       if (!ctrl.signal.aborted) setLoading(false);
     }
   };
-  return <fieldset disabled={busy} className="space-y-1.5 text-[11px] text-fg-muted">
+  return <fieldset disabled={busy} className="min-w-0 space-y-2 text-[12px] leading-relaxed text-[#b8becd]">
     <div className="flex flex-wrap items-center gap-2">
       <TimeInput name="起点" value={start} min={0} max={end - .2} set={onStart} />
       <TimeInput name="终点" value={end} min={start + .2} max={duration} set={onEnd} />
       <button type="button" onClick={listen} disabled={loading || end - start > 30.001 || end - start < .19999}
-        className="rounded-md bg-control px-2 py-1 text-accent disabled:opacity-50">
+        className="rounded-md border border-white/25 bg-white/10 px-2 py-1 text-white disabled:text-white/65">
         {loading ? '处理中…' : '成品试听'}
       </button>
     </div>
-    <p>← → 微调 0.01 秒，按住 Shift 调整 1 秒。成品试听使用全部导出效果，限 30 秒，不入库。</p>
-    {error && <p role="alert" className="text-danger">{error}</p>}
+    <p>选段试听含变速。成品试听含全部导出效果，限 30 秒，不入库。</p>
+    {error && <p role="alert" className="break-words text-[#ff9299]">{error}</p>}
     {url && <audio ref={processedRef} className="h-9 w-full" aria-label="成品试听结果" src={url} controls autoPlay onPlay={() => sourceRef.current?.pause()} />}
   </fieldset>;
 }

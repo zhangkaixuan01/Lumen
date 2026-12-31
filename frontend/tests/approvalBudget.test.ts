@@ -2,6 +2,7 @@
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
+import { targetPreview } from '@/components/chat/TargetThumbnail';
 import { ApprovalBudget } from '@/components/chat/ApprovalBudget';
 import { InlineWaitingApprovalBanner } from '@/components/chat/ApprovalCards';
 import { getCostBasisMeta } from '@/components/audit/auditFormat';
@@ -75,6 +76,36 @@ it('shows the budget of the current run and updates the difference after selecti
     expect(el.textContent).toContain('跳过项估价（未计入） ¥3.00');
     expect(el.textContent).toContain('本轮已用 ¥1.00');
     expect(el.textContent).toContain('预计剩余 ¥2.00');
+    const details = el.querySelector('details')!;
+    expect(details.open).toBe(false);
+    expect(details.textContent).toContain('跳过项估价（未计入） ¥3.00');
+    expect(details.textContent).not.toContain('预计剩余');
+    details.querySelector('summary')!.click();
+    expect(details.open).toBe(true);
+    const summary = () => el.querySelector('[aria-live]')?.textContent;
+    act(() => root.render(createElement(ApprovalBudget, { runId: 'selected', selected: 5, incomplete: true })));
+    expect(summary()).toContain('已估价部分 ¥5.00');
+    expect(summary()).toContain('所选费用待核对');
+    expect(summary()).not.toContain('预计剩余');
+    act(() => root.render(createElement(ApprovalBudget, { runId: 'selected', selected: 9, incomplete: true })));
+    expect(summary()).toContain('预计超出 ¥2.00');
+    act(() => root.render(createElement(ApprovalBudget, { runId: 'other', selected: 0, incomplete: true })));
+    expect(summary()).toContain('所选费用待核对');
+    expect(summary()).not.toContain('¥0.00');
+    for (const status of [{ hasUnpriced: true }, { costBasis: 'unpriced' }, { costBasis: 'pending' }] as const) {
+      act(() => useRuntimeStore.setState({
+        runCostByRunId: { selected: {
+          breakdown: { llm: 0, tools: 0, generation: 0 }, budgetCny: 10, spentCny: 0, ...status,
+        } },
+      }));
+      render(3);
+      expect(summary()).toContain('本次所选预计 ¥3.00');
+      expect(summary()).not.toContain('预计剩余');
+      expect(el.querySelector('details')?.textContent).toContain('本轮已用 待核算');
+      expect(el.querySelector('details [title="¥0.000000"]')).toBeNull();
+      render(12);
+      expect(summary()).toContain('预计超出 ¥2.00');
+    }
   } finally {
     act(() => root.unmount());
     useRuntimeStore.setState({ runCostByRunId: before });
@@ -88,4 +119,13 @@ it('distinguishes interrupted settlement from missing rates and pending costs', 
   expect(getCostBasisMeta('unknown', 'success', null, 'no_exact_pricing_table').full).toContain('费率');
   expect(getCostBasisMeta('zero', 'running').full).toContain('待结算');
   expect(getCostBasisMeta('zero', 'cancelled').full).toBe('未计费');
+});
+
+it('reuses extensionless previews without downloading the original video or audio', () => {
+  const poster = '/media/preview?size=sm';
+  expect(targetPreview('image', { url: poster })).toBe(poster);
+  expect(targetPreview('video', { thumbnail_url: poster, url: '/file.mp4' })).toBe(poster);
+  expect(targetPreview('video', { url: '/file.mp4' })).toBeUndefined();
+  expect(targetPreview('video', { thumbnail_url: '/file.mp4', url: '/file.mp4' })).toBeUndefined();
+  expect(targetPreview('audio', { url: '/file.mp3' })).toBeUndefined();
 });

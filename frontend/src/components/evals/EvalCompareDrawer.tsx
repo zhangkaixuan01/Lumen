@@ -1121,6 +1121,7 @@ export function EvalCompareDrawer({
           {hasBaselineSide && (
             <div className="mt-3 md:hidden">
               <SegmentedControl<'baseline' | 'candidate'>
+                ariaLabel="对比版本"
                 size="sm"
                 fullWidth
                 value={mobileSide}

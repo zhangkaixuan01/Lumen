@@ -641,9 +641,9 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   ).trim();
   const audioSkipReasonTip =
     audioSkipReason === 'cancelled'
-      ? '该节点上次生成已手动放弃，随时可点击重新生成'
+      ? '上次生成已手动放弃'
       : audioSkipReason === 'skipped'
-        ? '该节点在确认卡片中已跳过，随时可点击生成'
+        ? '已在审批时跳过'
         : audioSkipReason || undefined;
   const isAudioExplicitSkipped =
     Boolean(audioSkipReason) ||
@@ -2060,7 +2060,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                   <span className="truncate text-[12px] font-medium text-fg">
                     {data.title || 'Audio'}
                   </span>
-                  <span className="shrink-0 text-[11px] font-medium text-fg-faint">
+                  <span className="shrink-0 text-[11px] font-medium text-fg-muted">
                     {soundNames[mediaSoundRole(data)]} · {displayAudioFormatLabel}
                   </span>
                 </div>
@@ -2073,7 +2073,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                     {transcriptPreview}
                   </p>
                 ) : (
-                  <p className="truncate text-[11px] text-fg-faint">
+                  <p className="truncate text-[11px] text-fg-muted">
                     {resultSource(data)}
                   </p>
                 )}
@@ -2442,8 +2442,8 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
               ) : !voiceCloneId && !speakerSlotId && !(voiceId && (voiceId.startsWith('S_') || voiceId.startsWith('vcl_'))) ? (
                 <div className="mb-2 rounded-[8px] border border-dashed border-line bg-panel/50 px-2.5 py-1.5 text-[11px] text-fg-faint">
                   {isVolcIcl
-                    ? '请连入 3~20s 纯音频节点（视频请先「提取音轨」），或在下方选择「我的复刻音色」/ 填 S_... 槽位'
-                    : '请连入 1 段 3~20s 清晰人声音频（视频请先「提取音轨」），或在下方选择「我的复刻音色」'}
+                    ? '接入 3–20 秒人声，或选用复刻音色、S_... 槽位。视频需先提取音轨。'
+                    : '接入一段 3–20 秒人声或选用复刻音色。视频需先提取音轨。'}
                 </div>
               ) : null
             )}
@@ -2516,30 +2516,30 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                 readOnly={isDubbingMode}
                 placeholder={
                   isMiniMaxMusic
-                    ? '描述曲风、流派、配器、节奏与情绪氛围（如：温暖治愈独立民谣，木吉他与大提琴，95 BPM）'
+                    ? '例如，民谣，木吉他与大提琴，95 BPM'
                     : isMiniMaxSpeech
-                      ? '输入要朗读的配音台词，支持 <#0.5#> 停顿与 (laughs)/(sighs) 语气词，或 @ 引用角色音色'
+                      ? '台词 · @角色 · 停顿 <#0.5#> · 语气 (laughs)'
                       : isVoiceClone
-                        ? '输入要合成的新台词文本（将使用上方参考人声或已选「我的复刻音色」高保真朗读，无需附带额外说明）'
+                        ? '用复刻音色朗读的台词'
                         : isDubbingMode
-                          ? '视频翻配无需填写提示词：连入左侧源视频后，在下方选择目标语种即可自动翻译并克隆原声配音'
+                          ? '接入视频并选择目标语种，自动翻译并复刻原声'
                           : isSeparateMode
-                            ? '用听觉特征描述分轨策略（如：分离清亮女声人声、分离钢琴弦乐配乐；留空默认拆分为人声/BGM/音效）'
+                            ? '要分离的声音（默认分离人声、配乐和音效）'
                             : isAudio15
                               ? purpose === 'music'
-                                ? '描述纯器乐配乐的乐器编配、情绪节奏与氛围（最长 6 分钟，不支持人声歌唱，如：温暖疗愈的原声吉他与大提琴铺底）'
+                                ? '乐器、节奏与氛围（纯器乐，最长 6 分钟）'
                                 : purpose === 'sfx'
-                                  ? '描述纯环境与动作音效的材质、空间混响与动态变化（如：清晨林间微风拂过树叶，远处传来清脆鸟鸣与木屋推门声）'
+                                  ? '例如，风吹树叶，远处传来鸟鸣'
                                   : hasUpstreamAudioRef
-                                    ? '用双引号包裹台词并用 @音频1 绑定音色，如：旁白（@音频1）以温和语气说：“欢迎来到深空站。”'
+                                    ? '例如，旁白（@音频1）轻声说：“欢迎回来。”'
                                     : hasUpstreamVideoRef
-                                      ? '用双引号包裹需朗读的台词并描述画面配音/音效，如：女主低声说：“别回头。”伴随轻缓脚步声与风声'
-                                      : '用双引号包裹台词并描述音色与氛围，如：温暖磁性男声旁白说：“故事从雨夜开始。”伴随细雨声'
+                                      ? '例如，女主低声说：“别回头。”脚步声渐近。'
+                                      : '例如，雨声中，男声说：“故事从雨夜开始。”'
                               : purpose === 'voice'
-                                ? '输入配音台词，输入 @ 引用角色音色或参考音频'
+                                ? '台词 · @ 引用角色或音频'
                                 : purpose === 'sfx'
-                                  ? '描述动作材质与听感音效（如：老式木门缓慢推开的吱呀声，伴随轻微风声）'
-                                  : '描述乐器编配、情绪节奏与音乐风格（如：温暖治愈的吉他与钢琴轻音乐）'
+                                  ? '例如，木门缓缓推开的吱呀声'
+                                  : '例如，轻快的吉他与钢琴合奏'
                 }
                 className={`w-full resize-none bg-transparent text-[13px] leading-relaxed text-fg placeholder:text-fg-faint outline-none ${
                   isDubbingMode ? 'cursor-default opacity-75' : ''
@@ -2610,7 +2610,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                     }
                   }}
                   rows={promptExpanded ? 6 : 2}
-                  placeholder="可选：输入结构化歌词，如 [Verse] ... [Chorus] ..."
+                  placeholder="歌词（可选）"
                   className="w-full resize-none bg-transparent text-[12px] leading-relaxed text-fg placeholder:text-fg-faint outline-none"
                 />
               </div>
@@ -2791,7 +2791,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                                 showToast('已切换模型，请重新核对用途与可用音色。', 'info');
                               } else if (promptSwitch.action === 'extracted') {
                                 showToast(
-                                  '已自动提取纯朗读台词（该语音引擎将直接合成朗读文本）',
+                                  '已提取朗读台词',
                                   'info',
                                 );
                               } else if (promptSwitch.action === 'restored') {
@@ -3112,7 +3112,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                                 使用连入参考音频实时复刻
                               </div>
                               <div className="truncate text-[10px] text-fg-faint">
-                                自动命中 SHA-256 缓存，相同参考音免重复注册
+                                相同参考音可复用
                               </div>
                             </div>
                             {!voiceCloneId && !speakerSlotId && !hasCustomVcVoice && (
@@ -3132,7 +3132,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                           ) : matchingVoiceClones.length === 0 &&
                             otherModelVoiceClones.length === 0 ? (
                             <div className="px-2.5 py-3 text-center text-[11px] leading-relaxed text-fg-faint">
-                              暂无已保存的复刻音色。可在音频工坊点击「选段复刻」，或连入纯音频直接生成自动缓存。
+                              暂无已保存的复刻音色
                             </div>
                           ) : (
                             <div className="space-y-0.5">
@@ -3231,7 +3231,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                               {otherModelVoiceClones.length > 0 && (
                                 <>
                                   <div className="mt-1.5 border-t border-line px-2 pt-1.5 pb-0.5 text-[10px] font-medium text-fg-faint">
-                                    其他模型音色（点击自动切换引擎）
+                                    其他音色（将切换模型）
                                   </div>
                                   {otherModelVoiceClones.map((vc) => {
                                     const targetVcModel = resolveCanonicalNodeModel(
@@ -3537,7 +3537,7 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                                 )}
                                 {isVolcIcl && (
                                   <p className="mt-1 text-[10px] leading-snug text-warn">
-                                    提示：每个 S_... 槽位限 10 次覆写训练，相同参考音自动复用缓存。
+                                    每个 S_... 槽位限 10 次覆写，相同参考音不扣次数。
                                   </p>
                                 )}
                               </div>

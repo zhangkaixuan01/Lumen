@@ -1,3 +1,5 @@
+import { useCopy } from '@/lib/localeText';
+import { TargetThumbnail, targetPreview } from './TargetThumbnail';
 import { captureTurn, imageAxis, imageUseHint, pendingExclusion } from './turnBinding';
 import { useMemo, useState } from 'react';
 import type { CharacterCardItem, LumenNode } from '@/types/canvas';
@@ -61,6 +63,7 @@ export function ComposerScope({ text, nodes, refs, ambient, cards, picked }: {
   text: string; nodes: LumenNode[]; refs: string[]; ambient: string[];
   cards: CharacterCardItem[]; picked: string[];
 }) {
+  const copy = useCopy();
   const [search, setSearch] = useState<string | null>(null);
   const [query, setQuery] = useState('');
   const [literal, setLiteral] = useState('');
@@ -152,7 +155,7 @@ export function ComposerScope({ text, nodes, refs, ambient, cards, picked }: {
     rt.setComposerDraft(spliceAtMention(text, { ...issue, query: issue.token }, title).nextText);
     setSearch(null);
   };
-  return <div className="max-h-36 overflow-y-auto px-3 pt-2 pr-8 text-[11px] leading-5 text-fg-muted"
+  return <div className="max-h-36 overflow-y-auto pr-8 text-caption leading-normal text-fg-muted"
     onClick={e => e.stopPropagation()}>
     {exclusion && <div role="status" className="flex flex-wrap items-center gap-x-2 text-warn">
       <span>“{exclusion.token}”待核对，确认前暂停读取相关素材</span>
@@ -174,17 +177,16 @@ export function ComposerScope({ text, nodes, refs, ambient, cards, picked }: {
       })}
     </div>}
     {summary && <details>
-      <summary className="cursor-pointer truncate text-accent" title={summary}>本轮范围 · {summary}</summary>
+      <summary className="cursor-pointer truncate text-accent" title={summary}>
+        {copy('本轮范围', '本輪範圍', 'Context')} · {summary}
+      </summary>
       <div className="break-words">{summary}</div>
       {[...new Set([...refs, ...ambient])].slice(0, 12).map(id => {
         const n = byId.get(id);
         if (!n) return null;
-        const thumb = n.type === 'mediaNode' && ['video', 'image'].includes(n.data.modality) &&
-          (n.data.modality === 'image' ? n.data.output?.thumbnail_url || n.data.output?.url :
-            n.data.output?.thumbnail_url !== n.data.output?.url && n.data.output?.thumbnail_url);
         return <button type="button" key={id} className="mr-2 inline-flex max-w-full items-center gap-1 text-accent"
           onClick={() => useRuntimeStore.getState().requestViewportFocus({ nodeIds: [id], highlight: true, ts: Date.now(), agent: 'requested' })}>
-          {thumb && <img alt="" src={thumb} loading="lazy" className="h-5 w-5 rounded object-contain" />}
+          {n.type === 'mediaNode' && <TargetThumbnail modality={n.data.modality} src={targetPreview(n.data.modality, n.data.output)} />}
           <span className="truncate">定位 {n.data.title}{disambiguate.get(id)}</span>
         </button>;
       })}
@@ -193,7 +195,8 @@ export function ComposerScope({ text, nodes, refs, ambient, cards, picked }: {
           onClick={() => useRuntimeStore.setState({
             literalCharacterIds: ignored.includes(c.id) ? ignored.filter(id => id !== c.id) : [...ignored, c.id],
           })}>{c.name} · {ignored.includes(c.id) ? '恢复角色引用' : '仅保留文字'}</button>)}
-      <div>引用会随指令发送，选区只提示关注范围。修改对象以指令和执行计划为准。</div>
+      {ambient.length > 0 && refs.length > 0 &&
+        <div>{copy('选区只提示关注范围', '選取只提示關注範圍', 'Selection only indicates the area of interest.')}</div>}
     </details>}
     {issue ? <div className="flex flex-wrap items-center gap-x-2">
       <span role="status" className="break-all font-medium text-fg">@{issue.token} {issue.reason}{missing.length > 1 ? ` 等 ${missing.length} 项` : ''} · 将按文字发送</span>

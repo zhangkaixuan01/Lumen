@@ -1,3 +1,4 @@
+import { motionDuration } from '@/lib/motion';
 import { memo, useEffect, useState, type RefObject } from 'react';
 import { useReactFlow } from '@xyflow/react';
 import { Button } from '@/components/ui';
@@ -165,7 +166,7 @@ export const AgentViewportNavigation = memo(function AgentViewportNavigation({ s
               // A smooth long-distance flight zooms out beyond both endpoints,
               // briefly mounting hundreds of otherwise virtualized cards.
               interpolate: curNodes.length > VIRTUALIZE_ABOVE ? 'linear' : 'smooth',
-              duration: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 420,
+              duration: motionDuration(420),
             });
           }
         }

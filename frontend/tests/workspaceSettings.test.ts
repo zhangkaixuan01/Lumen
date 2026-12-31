@@ -75,7 +75,8 @@ it.each([
 
 it('saves an explicit mode once and retries only a failed canvas sync', async () => {
   const { patch, update } = preferences('smart', 'auto');
-  expect(button('确认后生成').getAttribute('aria-selected')).toBe('true');
+  expect(button('确认后生成').getAttribute('role')).toBe('radio');
+  expect(button('确认后生成').getAttribute('aria-checked')).toBe('true');
   update.mockResolvedValueOnce(false);
   act(() => button('只写参数').click());
   await act(async () => button('保存').click());

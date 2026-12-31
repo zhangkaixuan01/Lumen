@@ -1,3 +1,4 @@
+import { scrollBehavior } from '@/lib/motion';
 import { datasetEmptyState } from './datasetEmptyState';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
@@ -729,7 +730,7 @@ function LaunchEvalModal({
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-[12px] border border-danger/35 bg-danger/10 px-3.5 py-2.5 text-[12px] text-danger">
             <div className="flex min-w-0 items-center gap-2">
               <KeyRound className="h-4 w-4 shrink-0" />
-              <span>未配置评测专用候选模型 API Key，请先在「设置 → 评测配置」中完成配置。</span>
+              <span>未配置评测专用候选模型 API Key，请前往「设置 → 评测配置」。</span>
             </div>
             <Button
               variant="secondary"
@@ -749,7 +750,7 @@ function LaunchEvalModal({
             <div className="flex min-w-0 items-center gap-2">
               <AlertTriangle className="h-4 w-4 shrink-0" />
               <span>
-                当前裁判模型未配置对应密钥（可关闭「启用 LLM 裁判」仅运行 L1 代码断言，或前往配置密钥）。
+                缺少裁判密钥。可关闭裁判，仅运行 L1 代码断言。
               </span>
             </div>
             <Button
@@ -905,14 +906,6 @@ function LaunchEvalModal({
               <span className="flex-1 rounded-[9px] border border-accent/45 bg-accent-soft px-2.5 py-1.5 text-center text-[12px] font-medium text-accent">
                 L1 Mock-Media
               </span>
-              <Tooltip
-                wrapperClassName="flex-1"
-                label="Phase 3 规划中：调用真实媒体生成引擎并进行端到端成片视觉评测"
-              >
-                <span className="flex-1 cursor-not-allowed rounded-[9px] border border-line bg-control/40 px-2.5 py-1.5 text-center text-[11.5px] text-fg-faint opacity-60">
-                  L2 Live-Media (Phase 3)
-                </span>
-              </Tooltip>
             </div>
           </div>
         </div>
@@ -1984,7 +1977,7 @@ export function AdminEvalsPage() {
       });
       window.requestAnimationFrame(() => {
         const rowEl = document.getElementById(`eval-case-row-${target.id}`);
-        rowEl?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        rowEl?.scrollIntoView({ behavior: scrollBehavior(), block: 'center' });
       });
     } else {
       setDatasetSuiteFilter('');
@@ -2454,7 +2447,7 @@ export function AdminEvalsPage() {
                       >
                         <AlertTriangle className="h-3 w-3 shrink-0" />
                         <span>
-                          当前运行代码尚未快照，点击「手动扫描快照」
+                          扫描当前版本快照
                           {liveSpecHash ? ` (#${liveSpecHash.slice(0, 7)})` : ''}
                         </span>
                       </button>
@@ -2501,6 +2494,7 @@ export function AdminEvalsPage() {
           {/* 3-Tab SegmentedControl */}
           <div className="flex flex-wrap items-center justify-between gap-3">
             <SegmentedControl<AdminEvalsTab>
+              ariaLabel="评测视图"
               value={activeTab}
               onChange={handleTabChange}
               options={tabOptions}
@@ -2557,7 +2551,6 @@ export function AdminEvalsPage() {
                     <EmptyState
                       icon={<GitBranch className="h-4 w-4" />}
                       title="暂无 Spec 版本快照"
-                      description="点击右上角「手动扫描快照」记录当前 Prompt / Skills / Tools / Routing 指纹"
                     />
                   ) : (
                     versions.map((ver) => {
@@ -2628,7 +2621,6 @@ export function AdminEvalsPage() {
                     <EmptyState
                       icon={<GitBranch className="h-5 w-5" />}
                       title="请选择一个 Spec 版本"
-                      description="在左侧选择任意版本查看人工变更说明、线上真实 KPI 与四面 Diff。"
                     />
                   </div>
                 ) : (
@@ -2718,6 +2710,7 @@ export function AdminEvalsPage() {
                                 变更说明
                               </span>
                               <SegmentedControl<'edit' | 'preview'>
+                                ariaLabel="变更说明"
                                 size="sm"
                                 value={changelogPreviewMode}
                                 onChange={setChangelogPreviewMode}
@@ -2753,7 +2746,7 @@ export function AdminEvalsPage() {
                               components={MD_COMPONENTS}
                             >
                               {selectedVersion.changelog_md ||
-                                '*暂无人工变更说明，点击右上角「编辑说明」可补充。*'}
+                                '*暂无变更说明*'}
                             </ReactMarkdown>
                           </div>
                         )}
@@ -3221,7 +3214,7 @@ export function AdminEvalsPage() {
                 >
                   <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
                   <div className="min-w-0 flex-1 space-y-0.5">
-                    <div className="font-semibold">对比条件存在差异（以下指标仅供参考，建议在相同配置下复测）</div>
+                    <div className="font-semibold">对比条件不同，指标仅供参考</div>
                     {comparison.comparison_warnings.map((w, i) => (
                       <div key={i} className="text-[12px] opacity-95">
                         • {w}
@@ -3245,8 +3238,7 @@ export function AdminEvalsPage() {
                 <div className="rounded-[16px] border border-line bg-panel p-10 shadow-lm-sm">
                   <EmptyState
                     icon={<FlaskConical className="h-5 w-5" />}
-                    title="尚未发起过评测任务"
-                    description="点击右上角「发起评测」即可在隔离沙盒中运行黄金回归集并查看五维计分卡。"
+                    title="暂无评测任务"
                     action={
                       <Button
                         variant="primary"
@@ -3609,7 +3601,6 @@ export function AdminEvalsPage() {
                       <EmptyState
                         icon={<Activity className="h-4 w-4" />}
                         title="当前筛选条件下无用例记录"
-                        description="尝试切换状态筛选标签或选择已完成的评测运行。"
                       />
                     ) : (
                       <div className="overflow-x-auto">

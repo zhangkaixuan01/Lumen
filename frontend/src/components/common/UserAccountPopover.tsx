@@ -236,6 +236,7 @@ export function UserAccountPopover({ variant = 'bar' }: UserAccountPopoverProps)
       {variant === 'avatar' ? (
         <button
           ref={triggerRef}
+          data-account-trigger=""
           type="button"
           data-topbar-popover="true"
           onClick={() => setOpen((v) => !v)}
@@ -249,6 +250,7 @@ export function UserAccountPopover({ variant = 'bar' }: UserAccountPopoverProps)
       ) : (
         <button
           ref={triggerRef}
+          data-account-trigger=""
           type="button"
           onClick={() => setOpen((v) => !v)}
           aria-expanded={open}
@@ -402,6 +404,7 @@ export function UserAccountPopover({ variant = 'bar' }: UserAccountPopoverProps)
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[12px] text-fg-muted">{t.userMenu.appearance}</span>
                 <SegmentedControl<ThemeMode>
+                  kind="radio" ariaLabel={t.userMenu.appearance}
                   size="sm"
                   value={themeMode}
                   onChange={setThemeMode}
@@ -428,6 +431,7 @@ export function UserAccountPopover({ variant = 'bar' }: UserAccountPopoverProps)
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[12px] text-fg-muted">{t.userMenu.language}</span>
                 <SegmentedControl<LocaleCode>
+                  kind="radio" ariaLabel={t.userMenu.language}
                   size="sm"
                   value={locale}
                   onChange={setLocale}

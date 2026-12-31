@@ -1,5 +1,7 @@
 import { agentSetupHint } from '@/lib/agentSetup';
 import { useCopy } from '@/lib/localeText';
+import { REDUCED_MOTION, prefersReducedMotion } from '@/lib/motion';
+import { keepRemovalFocus } from '@/lib/removalFocus';
 import { Image as ImageIcon } from 'lucide-react';
 import {
   type FormEvent,
@@ -69,7 +71,10 @@ import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
 import { validateMediaUploadFile } from '@/lib/mediaTools';
 import { preloadCanvasStudioChunks, scheduleIdleStudioPreload } from '@/lib/preloadStudio';
-import { clearHomeDraft, draftKey, getHomeFiles, readDraft, remainingAttachmentNames, saveDraft, setHomeFiles } from '@/store/tabDrafts';
+import {
+  clearHomeDraft, draftKey, getHomeFiles, guestHomeKey, readDraft, readGuestDraft,
+  remainingAttachmentNames, saveDraft, saveGuestDraft, setHomeFiles,
+} from '@/store/tabDrafts';
 import { useAuthStore, type PendingIntent } from '@/store/useAuthStore';
 import { useNavigationStore } from '@/store/useNavigationStore';
 import {
@@ -145,9 +150,11 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
     isAuthenticated && currentUserId && cachedHomeRecent?.userId === currentUserId,
   );
 
-  const homeKey = draftKey('home');
-  const [saved] = useState(() => readDraft<Extract<PendingIntent, { type: 'submit_prompt' }> &
-    { fileNames?: string[] }>(homeKey));
+  const homeKey = draftKey('home') || guestHomeKey;
+  const [saved, setSaved] = useState<Partial<Extract<PendingIntent, { type: 'submit_prompt' }>> | null>(() => homeKey === guestHomeKey
+    ? readGuestDraft()
+    : readDraft<Extract<PendingIntent, { type: 'submit_prompt' }>>(homeKey));
+  const [importDraft, setImportDraft] = useState(() => saved?.importOnly === true);
   const [prompt, setPrompt] = useState(() => typeof saved?.prompt === 'string'
     ? saved.prompt : token && live.current?.token === token ? live.current.text : '');
   const [missing, setMissing] = useState<string[]>(() =>
@@ -406,12 +413,18 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
   }, [prompt]);
 
   // Typewriter cycling animation (pauses cleanly on focus so native caret never collides with animated caret)
-  const showTypewriter =
-    !prompt &&
-    !isInputFocused &&
-    !isComposing &&
-    attachedFiles.length === 0 &&
-    selectedStyleRefs.length === 0;
+  const [reducedMotion, setReducedMotion] = useState(prefersReducedMotion);
+  useEffect(() => {
+    const media = window.matchMedia?.(REDUCED_MOTION);
+    if (!media) return;
+    const update = () => setReducedMotion(media.matches);
+    update();
+    media.addEventListener?.('change', update);
+    return () => media.removeEventListener?.('change', update);
+  }, []);
+  const canSuggest = !prompt && !isComposing && !importDraft && !missing.length &&
+    !attachedFiles.length && !selectedStyleRefs.length;
+  const showExample = canSuggest && !isInputFocused;
   const copy = useCopy();
   const [moreScenes, setMoreScenes] = useState(false);
   const starters = useMemo(() => [
@@ -419,18 +432,18 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
     { id: 'audio', label: copy('音频','音訊','Audio'), prompt: copy('为雨夜的车站做一段环境声，保留雨声和远处列车的声音。','為雨夜的車站做一段環境聲，保留雨聲和遠處列車的聲音。','Create a station soundscape with rain and a distant train.') },
     { id: 'video', label: copy('视频','影片','Video'), prompt: copy('做一个雨夜车站的短镜头，镜头缓慢推向亮着灯的窗户。','做一個雨夜車站的短鏡頭，鏡頭緩慢推向亮著燈的窗戶。','Create a short night shot at a rainy station, moving slowly toward a lit window.') },
   ], [copy]);
-  const rotatingPrompts = useMemo(() => starters.map(s => s.prompt), [starters]);
+  const currentExample = starters[phraseIdx % starters.length].prompt;
+  const exampleText = reducedMotion ? currentExample : typedText;
 
   useEffect(() => {
-    if (!showTypewriter || rotatingPrompts.length === 0) return;
+    if (reducedMotion || !showExample) return;
 
-    const currentPhrase = rotatingPrompts[phraseIdx % rotatingPrompts.length];
     let timer: number;
 
     if (phase === 'typing') {
-      if (typedText.length < currentPhrase.length) {
+      if (typedText.length < currentExample.length) {
         timer = window.setTimeout(() => {
-          setTypedText(currentPhrase.slice(0, typedText.length + 1));
+          setTypedText(currentExample.slice(0, typedText.length + 1));
         }, TYPE_SPEED_MS);
       } else {
         timer = window.setTimeout(() => {
@@ -442,7 +455,7 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
     } else if (phase === 'deleting') {
       if (typedText.length > 0) {
         timer = window.setTimeout(() => {
-          setTypedText(currentPhrase.slice(0, typedText.length - 1));
+          setTypedText(currentExample.slice(0, typedText.length - 1));
         }, DELETE_SPEED_MS);
       } else {
         timer = window.setTimeout(() => {
@@ -450,12 +463,12 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
         }, PAUSE_BETWEEN_PROMPTS_MS);
       }
     } else if (phase === 'pausing') {
-      setPhraseIdx((idx) => (idx + 1) % rotatingPrompts.length);
+      setPhraseIdx((idx) => (idx + 1) % starters.length);
       setPhase('typing');
     }
 
     return () => window.clearTimeout(timer);
-  }, [showTypewriter, rotatingPrompts, phraseIdx, typedText, phase]);
+  }, [reducedMotion, showExample, starters.length, currentExample, typedText, phase]);
 
   const activeModelOption =
     AGENT_MODEL_OPTIONS.find((m) => m.id === agentModel) ?? AGENT_MODEL_OPTIONS[0];
@@ -552,6 +565,7 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
     prompt.length > 0 || attachedItems.length > 0 || selectedStyleRefs.length > 0 || missing.length > 0;
   const handleClearHomeComposer = useCallback(() => {
     setMissing([]);
+    setImportDraft(false);
     setDraftMode(undefined);
     setPrompt('');
     setSelectedStyleRefs([]);
@@ -634,13 +648,12 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
   }, [prompt, insertPrompt]);
 
   const adoptCurrentRotatingPrompt = useCallback(() => {
-    if (rotatingPrompts.length === 0) return;
-    const rawPhrase = rotatingPrompts[phraseIdx % rotatingPrompts.length] || '';
-    const cleanPhrase = rawPhrase.replace(/(?:…|\.{2,})\s*$/, '').trim();
+    if (!canSuggest || !currentExample) return;
+    const cleanPhrase = currentExample.replace(/(?:…|\.{2,})\s*$/, '').trim();
     if (!cleanPhrase) return;
     insertPrompt(cleanPhrase);
     setHashMatch(null);
-  }, [phraseIdx, rotatingPrompts, insertPrompt]);
+  }, [canSuggest, currentExample, insertPrompt]);
 
   const appendValidFiles = (incoming: File[], restoring = false) => {
     const valid: { file: File; modality: 'image' | 'video' | 'audio' }[] = [];
@@ -693,6 +706,10 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
 
   // Keep File objects in memory across navigation. A hard reload needs a fresh user selection.
   useEffect(() => {
+    if (homeKey === guestHomeKey && useAuthStore.getState().pendingIntent?.type === 'submit_prompt') {
+      // Browser Back must cancel automatic continuation just like the in-page Back button.
+      setPendingIntent(null);
+    }
     const files = saved ? getHomeFiles(homeKey) : [];
     if (files.length) {
       attachedItemsRef.current = [];
@@ -700,22 +717,34 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
     }
   }, [homeKey]);
   useEffect(() => {
-    if (!homeKey || homeKey !== draftKey('home') || attachedItemsRef.current !== attachedItems) return;
+    if (homeKey !== (draftKey('home') || guestHomeKey) || attachedItemsRef.current !== attachedItems) return;
+    if (homeKey === guestHomeKey && !saved) return;
     if (!prompt && !attachedFiles.length && !missing.length && !selectedStyleRefs.length) {
+      // Clearing the draft ends guest recovery. A fresh prompt is private until submitted.
+      if (saved) setSaved(null);
       clearHomeDraft(homeKey);
       return;
     }
     setHomeFiles(homeKey, attachedFiles);
-    saveDraft(homeKey, { prompt, fileNames: [...attachedFiles.map((f) => f.name), ...missing],
+    const fileNames = [...attachedFiles.map((f) => f.name), ...missing];
+    if (homeKey === guestHomeKey) {
+      saveGuestDraft({ prompt, fileNames, importOnly: importDraft, generationMode }, false);
+      return;
+    }
+    saveDraft(homeKey, { prompt, fileNames, importOnly: importDraft,
       styleRefs: selectedStyleRefs, modelId: agentModel, thinkingEffort: agentThinkingEffort,
       webSearch: agentWebSearch, generationMode });
-  }, [homeKey, prompt, attachedItems, attachedFiles, missing, selectedStyleRefs, agentModel,
+  }, [homeKey, saved, importDraft, prompt, attachedItems, attachedFiles, missing, selectedStyleRefs, agentModel,
     agentThinkingEffort, agentWebSearch, generationMode]);
 
   const executeHomeSubmitRef = useRef<(bypassByok?: boolean) => Promise<void>>(async () => {});
 
-  const executeHomeSubmit = async (bypassByok = false, importOnly = false) => {
+  const executeHomeSubmit = async (bypassByok = false, importOnly = importDraft) => {
     if (submitting) return;
+    if (importOnly && !attachedFiles.length && !missing.length) {
+      useRuntimeStore.getState().showToast(copy('请先添加要导入的素材', '請先加入要匯入的素材', 'Add files to import'), 'warning');
+      return;
+    }
     if (missing.length) {
       useRuntimeStore.getState().showToast('请重新添加缺失的附件，或选择移除引用后继续', 'warning');
       return;
@@ -727,6 +756,8 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
 
     if (!isAuthenticated) {
       if (hasPayload) {
+        setHomeFiles(guestHomeKey, attachedFiles);
+        saveGuestDraft({ prompt, importOnly, generationMode, fileNames: attachedFiles.map(file => file.name) }, true);
         const fallbackAttachmentName =
           attachedFiles[0]?.name ??
           (locale === 'en' ? 'uploaded file' : locale === 'zh-TW' ? '上傳檔案' : '上传文件');
@@ -878,24 +909,10 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
     }
   };
 
-  const focusedPlaceholder = isAuthenticated
-    ? locale === 'en'
-      ? 'Describe what you want to create — type # to attach a style (Tab for example)…'
-      : locale === 'zh-TW'
-        ? '描述你想創作的圖像、音訊、影片或文字，輸入 # 可掛載風格（按 Tab 填入靈感範例）…'
-        : '描述你想创作的图像、音频、视频或文字，输入 # 可挂载风格（按 Tab 填入灵感示例）…'
-    : locale === 'en'
-      ? 'Describe what you want to create (Tab to fill example)…'
-      : locale === 'zh-TW'
-        ? '描述你想創作的圖像、音訊、影片或文字（按 Tab 填入靈感範例）…'
-        : '描述你想创作的图像、音频、视频或文字（按 Tab 填入灵感示例）…';
-
-  const attachedPlaceholder =
-    locale === 'en'
-      ? 'Add instructions, or press Enter to open canvas…'
-      : locale === 'zh-TW'
-        ? '補充創作要求，或直接按 Enter 進入畫布…'
-        : '补充创作要求，或直接回车进入画布…';
+  const focusedPlaceholder = copy('想创作什么？','想創作什麼？','What would you like to create?');
+  const attachedPlaceholder = importDraft
+    ? copy('仅导入素材','僅匯入素材','Import files only')
+    : copy('想用这些素材做什么？','想用這些素材做什麼？','What would you like to make with these files?');
 
   const attachTooltip =
     locale === 'en'
@@ -933,16 +950,13 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
         <main className="mx-auto flex w-full max-w-[780px] shrink-0 flex-col items-center px-4 pt-8 pb-10 sm:px-6">
           {/* Hero Headline */}
           <div className="lm-home-enter flex flex-col items-center text-center">
-            <h1 className="text-[clamp(32px,3.8vw,46px)] leading-[1.14] font-semibold tracking-[-0.03em] text-fg">
+            <h1 className="text-[clamp(2.23rem,4.1vw,4.15rem)] leading-[1.23] text-balance font-semibold tracking-[-0.03em] text-fg">
               {t.home.headline}
             </h1>
-            <p className="mt-3 max-w-lg text-sm leading-relaxed text-fg-muted">
-              {copy('和原生 AI Agent 一起创作图像、音频和视频。在 AI 原生画布上选中作品，告诉它下一步怎么改。','和原生 AI Agent 一起創作圖像、音訊和影片。在 AI 原生畫布上選取作品，告訴它下一步怎麼改。','Create images, audio and video with a native AI agent. Select a result on the AI-native canvas and describe your next edit.')}
-            </p>
           </div>
 
           {/* Two-Tier Solid-Panel Composer */}
-          <div className="lm-home-enter-delay-1 relative z-30 mt-7 w-full max-w-[740px]">
+          <div className="lm-home-enter-delay-1 relative z-30 mt-8 sm:mt-10 w-full max-w-[740px]">
             <input
               ref={homeUploadInputRef}
               type="file"
@@ -955,16 +969,25 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
               }}
             />
 
+            {importDraft && (
+              <div className="mb-2 flex flex-wrap gap-2 text-xs text-fg-muted">
+                {copy('仅导入画布，不发送指令', '僅匯入畫布，不傳送指令', 'Import only. No prompt will be sent.')}
+                <button type="button" className="text-accent" onClick={() => setImportDraft(false)}>
+                  {copy('改为创作', '改為創作', 'Switch to creation')}
+                </button>
+              </div>
+            )}
             {missing.length > 0 ? (
               <div role="alert" className="mb-2 break-words text-xs text-fg-muted">
-                已恢复需求，请重新添加附件「{missing.join('、')}」
-                <button type="button" className="ml-2 text-accent" onClick={() => setMissing([])}>移除缺失引用</button>
+                {copy('请重新添加附件', '請重新加入附件', 'Reattach files ')}「{missing.join('、')}」
+                <button type="button" className="ml-2 text-accent" onClick={() => setMissing([])}>{copy('移除缺失引用', '移除遺失引用', 'Remove missing files')}</button>
               </div>
-            ) : saved && hasHomeClearable ? (
-              <p className="mb-2 text-xs text-fg-muted">已恢复此标签页的草稿 · 尚未发送</p>
+            ) : saved && !importDraft && hasHomeClearable ? (
+              <p className="mb-2 text-xs text-fg-muted">{copy('已恢复草稿，尚未发送','已復原草稿，尚未傳送','Draft recovered. Nothing sent.')}</p>
             ) : null}
             <form
               onSubmit={(e) => void handleSubmit(e)}
+              onClickCapture={e => keepRemovalFocus(e, () => promptInputRef.current?.focus())}
               onDragOver={(e) => {
                 if (e.dataTransfer.types.includes('Files')) {
                   e.preventDefault();
@@ -991,7 +1014,7 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
                   promptInputRef.current?.focus();
                 }
               }}
-              className={`relative z-30 w-full rounded-[24px] border bg-white/74 dark:bg-[#12151f]/76 px-5 pt-4.5 pb-3.5 shadow-[0_20px_56px_-14px_rgba(15,18,28,0.1),0_2px_10px_rgba(15,18,28,0.04),inset_0_1px_0_rgba(255,255,255,0.92)] dark:shadow-lm-lg backdrop-blur-2xl transition-[border-color,box-shadow,background-color] duration-200 cursor-text focus-within:border-accent/45 focus-within:bg-white/88 dark:focus-within:bg-[#151824]/88 focus-within:ring-4 focus-within:ring-accent-ring ${
+              className={`lm-home-editor relative z-30 w-full rounded-[24px] border bg-panel px-4 pt-5 pb-4 sm:px-5 transition-[border-color,box-shadow] cursor-text focus-within:border-accent ${
                 dragOverCard
                   ? 'border-accent ring-4 ring-accent-ring'
                   : 'border-line-strong/80 dark:border-white/12'
@@ -1034,7 +1057,7 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
                   }`}
                 >
                   {attachedItems.map((item, fIdx) => (
-                    <div key={item.id} className="group/att relative shrink-0">
+                    <div key={item.id} className="group/att relative flex max-w-full items-center gap-1.5">
                       {item.modality === 'audio' ? (
                         <button
                           type="button"
@@ -1059,7 +1082,7 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
                           type="button"
                           title={item.file.name}
                           onClick={() => setPreviewIdx(fIdx)}
-                          className="relative block h-14 w-14 overflow-hidden rounded-[12px] border border-line bg-control shadow-2xs transition-all duration-150 hover:border-line-strong hover:shadow-lm-sm cursor-zoom-in"
+                          className="relative block h-14 w-14 shrink-0 overflow-hidden rounded-[12px] border border-line bg-control shadow-2xs transition-all duration-150 hover:border-line-strong hover:shadow-lm-sm cursor-zoom-in"
                         >
                           {item.modality === 'video' ? (
                             <>
@@ -1144,10 +1167,11 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
                           ev.stopPropagation();
                           removeAttachmentById(item.id);
                         }}
-                        aria-label={`Remove ${item.file.name}`}
-                        className="absolute -top-1.5 -right-1.5 z-10 inline-flex h-[18px] w-[18px] items-center justify-center rounded-full border border-white/25 bg-cta text-cta-fg opacity-100 shadow-lm-sm transition-all duration-150 sm:opacity-0 sm:group-hover/att:opacity-100 hover:scale-105 focus-visible:opacity-100 cursor-pointer"
+                        data-remove
+                        aria-label={copy('移除附件 ', '移除附件 ', 'Remove attachment ') + item.file.name}
+                        className="lm-dismiss inline-flex size-[26px] shrink-0 cursor-pointer items-center justify-center rounded-full bg-control text-fg-muted hover:bg-hover hover:text-fg"
                       >
-                        <X className="h-2.5 w-2.5" strokeWidth={2.4} />
+                        <X className="size-[14px]" aria-hidden="true" />
                       </button>
                     </div>
                   ))}
@@ -1180,7 +1204,7 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
                     return (
                       <span
                         key={st.style_id}
-                        className={`inline-flex max-w-[260px] items-center gap-1.5 rounded-full border py-0.5 pr-1.5 pl-2 text-[11px] font-medium shadow-2xs ${
+                        className={`inline-flex max-w-full items-center gap-1.5 rounded-full sm:max-w-[260px] border py-0.5 pr-1.5 pl-2 text-[11px] font-medium shadow-2xs ${
                           isFmt
                             ? 'border-info/30 bg-info/10 text-info'
                             : 'border-accent/30 bg-accent-soft text-accent'
@@ -1199,15 +1223,16 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
                         )}
                         <button
                           type="button"
-                          aria-label={`Remove ${st.title}`}
+                          data-remove
+                          aria-label={copy('移除风格参考 ', '移除風格參考 ', 'Remove style reference ') + st.title}
                           onClick={() =>
                             setSelectedStyleRefs((prev) =>
                               prev.filter((item) => item.style_id !== st.style_id),
                             )
                           }
-                          className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full opacity-70 transition-opacity hover:bg-black/10 dark:hover:bg-white/15 hover:opacity-100 cursor-pointer"
+                          className="lm-dismiss inline-flex size-[26px] shrink-0 cursor-pointer items-center justify-center rounded-full hover:bg-hover"
                         >
-                          <X className="h-2.5 w-2.5" strokeWidth={2.2} />
+                          <X className="size-[14px]" aria-hidden="true" />
                         </button>
                       </span>
                     );
@@ -1217,25 +1242,20 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
 
               {/* Multi-line Textarea + Typewriter Overlay */}
               <div className="group/tw relative w-full">
-                {showTypewriter && (
+                {showExample && (
                   <div
-                    aria-hidden="true"
-                    className="pointer-events-none absolute inset-0 flex items-start justify-between gap-3 overflow-hidden pl-0.5 text-[15px] leading-[1.6] text-fg-faint select-none"
+                    className="pointer-events-none absolute inset-0 flex items-start justify-between gap-3 overflow-hidden pl-0.5 text-[max(16px,1.23rem)] leading-[1.55] text-fg-muted select-none"
                   >
-                    <div className="min-w-0 flex-1">
-                      <span>{typedText}</span>
-                      <span className="lm-typewriter-caret" />
+                    <div aria-hidden="true" className="min-w-0 flex-1">
+                      <span>{exampleText}</span>
+                      {!reducedMotion && <span className="lm-typewriter-caret" />}
                     </div>
-                    {typedText.length >= 14 && (
+                    {exampleText.length >= 14 && (
                       <button
                         type="button"
                         tabIndex={-1}
-                        onMouseDown={(e) => {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          adoptCurrentRotatingPrompt();
-                        }}
-                        className="pointer-events-auto mt-0.5 hidden shrink-0 items-center gap-1 rounded-[6px] border border-line bg-panel/85 px-1.5 py-0.5 text-[11px] font-medium text-fg-muted opacity-0 shadow-2xs transition-all group-hover/tw:opacity-100 hover:border-line-strong hover:text-fg sm:inline-flex cursor-pointer"
+                        onClick={adoptCurrentRotatingPrompt}
+                        className="pointer-events-auto relative z-20 mt-0.5 hidden min-h-[24px] shrink-0 items-center gap-1 rounded-[6px] border border-line bg-panel/85 px-1.5 py-0.5 text-[11px] font-medium text-fg-muted pointer-coarse:min-h-[44px] opacity-0 shadow-2xs transition-all group-hover/tw:opacity-100 pointer-coarse:opacity-100 hover:border-line-strong hover:text-fg sm:inline-flex cursor-pointer"
                       >
                         <span className="rounded-[3px] border border-line bg-control px-1 font-mono text-[10px]">
                           Tab
@@ -1298,10 +1318,8 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
                     }
                     if (
                       e.key === 'Tab' &&
-                      !e.shiftKey &&
-                      !prompt &&
-                      !hashMatch &&
-                      rotatingPrompts.length > 0
+                      !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey &&
+                      canSuggest && !hashMatch && currentExample
                     ) {
                       e.preventDefault();
                       adoptCurrentRotatingPrompt();
@@ -1330,21 +1348,21 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
                     }
                   }}
                   placeholder={
-                    attachedFiles.length > 0 || selectedStyleRefs.length > 0
+                    attachedFiles.length > 0 || selectedStyleRefs.length > 0 || missing.length > 0 || importDraft
                       ? attachedPlaceholder
                       : isInputFocused
                         ? focusedPlaceholder
                         : undefined
                   }
                   aria-label={t.home.inputAria}
-                  className={`relative z-10 block max-h-[168px] min-h-[48px] w-full resize-none overflow-y-auto bg-transparent pl-0.5 pr-0 py-0 text-[15px] leading-[1.6] text-fg outline-none placeholder:text-fg-faint ${
+                  className={`relative z-10 block max-h-[168px] min-h-[48px] w-full resize-none overflow-y-auto bg-transparent pl-0.5 pr-0 py-0 text-[max(16px,1.23rem)] leading-[1.55] text-fg outline-none placeholder:text-fg-muted ${
                     hasHomeClearable ? 'pr-7' : ''
                   }`}
                 />
               </div>
 
               {/* Bottom Composer Toolbar */}
-              <div className="mt-3 flex flex-wrap items-center gap-x-1.5 gap-y-1.5 cursor-default">
+              <div className="lm-home-options relative mt-4 flex flex-wrap items-center gap-x-1.5 gap-y-1.5 cursor-default">
                 {isAuthenticated ? (
                   <>
                   <div ref={plusRef} className="relative">
@@ -1396,7 +1414,7 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
                             ? '新增附件或外部連接器'
                             : '添加附件或外部连接器'
                       }
-                      className={`flex h-7 w-7 items-center justify-center rounded-full border transition-colors cursor-pointer ${
+                      className={`lm-home-option flex h-7 w-7 items-center justify-center rounded-full border transition-colors cursor-pointer ${
                         plusOpen
                           ? 'border-line-strong bg-panel text-fg'
                           : 'border-line bg-control/70 text-fg-muted hover:border-line-strong hover:bg-panel hover:text-fg'
@@ -1422,7 +1440,7 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
                             ? '掛載導演美學或媒介體裁卡 (#)'
                             : '挂载导演美学或媒介体裁卡 (#)'
                       }
-                      className={`inline-flex h-7 items-center gap-1 rounded-full border px-2.5 text-[12px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                      className={`lm-home-option inline-flex h-7 items-center gap-1 rounded-full border px-2.5 text-[12px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
                         selectedStyleRefs.length > 0 || Boolean(hashMatch)
                           ? 'border-accent/35 bg-accent-soft text-accent'
                           : 'border-line bg-control/70 text-fg-muted hover:border-line-strong hover:bg-panel hover:text-fg'
@@ -1439,18 +1457,16 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
                     type="button"
                     onClick={() => homeUploadInputRef.current?.click()}
                     title={attachTooltip}
-                    className="inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-[12px] font-medium text-fg-muted transition-colors hover:bg-control/85 hover:text-fg cursor-pointer"
+                    className="lm-home-option inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-[12px] font-medium text-fg-muted transition-colors hover:bg-control/85 hover:text-fg cursor-pointer"
                   >
                     <Paperclip className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
                     <span className="hidden sm:inline">{t.home.attachLabel}</span>
                   </button>
                 )}
 
-                <div className="flex-1" />
-
-                <div className="ml-auto flex flex-wrap items-center justify-end gap-1.5">
+                <div className="contents">
                   {/* Agent Base Model Dropdown */}
-                  <div ref={modelRef} className="relative">
+                  <div ref={modelRef} className="lm-home-model relative ml-auto min-w-0 max-w-full">
                     <button
                       type="button"
                       aria-haspopup="listbox"
@@ -1469,9 +1485,9 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
                         setMediaTierOpen(false);
                         setGenModeOpen(false);
                       }}
-                      className="inline-flex h-7 items-center gap-1 rounded-full border border-line bg-control/70 px-3 text-[12px] font-medium whitespace-nowrap text-fg-muted transition-colors hover:border-line-strong hover:bg-panel hover:text-fg aria-expanded:border-line-strong aria-expanded:bg-panel aria-expanded:text-fg cursor-pointer"
+                      className="lm-home-option inline-flex h-7 items-center gap-1 rounded-full border border-line bg-control/70 px-3 text-[12px] font-medium whitespace-nowrap text-fg-muted transition-colors hover:border-line-strong hover:bg-panel hover:text-fg aria-expanded:border-line-strong aria-expanded:bg-panel aria-expanded:text-fg cursor-pointer"
                     >
-                      <span>{activeModelOption.displayLabel}</span>
+                      <span className="truncate">{activeModelOption.displayLabel}</span>
                       <ChevronDown
                         className={`h-3.5 w-3.5 shrink-0 opacity-75 transition-transform duration-150 ${
                           modelOpen ? 'rotate-180' : ''
@@ -1575,7 +1591,7 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
                         setMediaTierOpen(false);
                         setGenModeOpen(false);
                       }}
-                      className="inline-flex h-7 items-center gap-1.5 rounded-full border border-line bg-control/70 px-3 text-[12px] font-medium whitespace-nowrap text-fg-muted transition-colors hover:border-line-strong hover:bg-panel hover:text-fg aria-expanded:border-line-strong aria-expanded:bg-panel aria-expanded:text-fg cursor-pointer"
+                      className="lm-home-option inline-flex h-7 items-center gap-1.5 rounded-full border border-line bg-control/70 px-3 text-[12px] font-medium whitespace-nowrap text-fg-muted transition-colors hover:border-line-strong hover:bg-panel hover:text-fg aria-expanded:border-line-strong aria-expanded:bg-panel aria-expanded:text-fg cursor-pointer"
                     >
                       {activeThinkingOption.id === 'auto' ? (
                         <Sparkles className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
@@ -1683,7 +1699,7 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
                             ? `選模策略：${activeMediaTierOption.labelTw}（${activeMediaTierOption.descTw}）`
                             : `选模策略：${activeMediaTierOption.label}（${activeMediaTierOption.desc}）`
                       }
-                      className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-3 text-[12px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                      className={`lm-home-option inline-flex h-7 items-center gap-1.5 rounded-full border px-3 text-[12px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
                         activeMediaTierOption.id === 'economy'
                           ? 'border-ok/35 bg-ok/10 text-ok hover:bg-ok/16'
                           : 'border-line bg-control/70 text-fg-muted hover:border-line-strong hover:bg-panel hover:text-fg aria-expanded:border-line-strong aria-expanded:bg-panel aria-expanded:text-fg'
@@ -1812,7 +1828,7 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
                             ? `新畫布生成方式：${activeGenModeOption.labelTw}（${activeGenModeOption.descTw}）`
                             : `新画布生成方式：${activeGenModeOption.label}（${activeGenModeOption.desc}）`
                       }
-                      className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-[12px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                      className={`lm-home-option inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-[12px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
                         activeGenModeOption.id === 'auto'
                           ? 'border-warn/35 bg-warn/10 text-warn hover:bg-warn/16'
                           : 'border-line bg-control/70 text-fg-muted hover:border-line-strong hover:bg-panel hover:text-fg aria-expanded:border-line-strong aria-expanded:bg-panel aria-expanded:text-fg'
@@ -1889,7 +1905,7 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
                     aria-pressed={agentWebSearch}
                     onClick={() => setAgentWebSearch(!agentWebSearch)}
                     title={webSearchTooltip}
-                    className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-3 text-[12px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
+                    className={`lm-home-option inline-flex h-7 items-center gap-1.5 rounded-full border px-3 text-[12px] font-medium whitespace-nowrap transition-colors cursor-pointer ${
                       agentWebSearch
                         ? 'border-accent/35 bg-accent-soft text-accent'
                         : 'border-line bg-control/70 text-fg-muted hover:border-line-strong hover:bg-panel hover:text-fg'
@@ -1899,12 +1915,12 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
                     <span className="hidden sm:inline">{t.home.smartSearch}</span>
                   </button>
 
-                  {/* Primary Submit Capsule Button (Obsidian Ink / Pure Alabaster) */}
+                  {/* Send or import */}
                   <button
                     type="submit"
                     disabled={submitting}
-                    aria-label={t.home.sendAria}
-                    className="lm-press ml-1 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-cta text-cta-fg shadow-lm-cta transition-all hover:bg-cta-hover disabled:pointer-events-none disabled:opacity-45 cursor-pointer"
+                    aria-label={importDraft ? copy('仅导入画布','僅匯入畫布','Import only') : t.home.sendAria}
+                    className="lm-home-send lm-press ml-auto inline-flex sm:ml-1 size-[38px] shrink-0 items-center justify-center rounded-full bg-cta text-cta-fg shadow-lm-cta transition-all hover:bg-cta-hover disabled:pointer-events-none disabled:opacity-45 cursor-pointer"
                   >
                     <ArrowUp className="h-4 w-4" strokeWidth={2} aria-hidden="true" />
                   </button>
@@ -1912,8 +1928,8 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
               </div>
             </form>
 
-            {/* Floating Capsule Scene Preset Chips */}
-            <div className="relative z-10 mt-4 flex flex-wrap items-center justify-center gap-2">
+            {/* Media and additional starting points */}
+            <div className="lm-home-starters relative z-10 mt-5 flex flex-wrap items-center justify-center gap-2">
               {(moreScenes ? [...starters, ...t.home.presets] : starters).map((preset) => {
                 const isActivePreset = prompt.trim() === preset.prompt.trim();
                 return (
@@ -1922,10 +1938,10 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
                     type="button"
                     aria-pressed={isActivePreset}
                     onClick={() => handleSelectPreset(preset.prompt)}
-                    className={`group/preset inline-flex h-7.5 items-center gap-1.5 rounded-full border px-3.5 text-[12px] font-medium whitespace-nowrap shadow-lm-sm backdrop-blur-md transition-all duration-150 hover:-translate-y-0.5 cursor-pointer ${
+                    className={`group/preset inline-flex min-h-[38px] items-center gap-2 rounded-full border px-3.5 text-body font-medium cursor-pointer ${
                       isActivePreset
-                        ? 'border-accent/45 bg-accent-soft/90 text-accent shadow-xs'
-                        : 'border-line bg-white/78 dark:bg-panel/75 text-fg-muted hover:border-line-strong hover:bg-panel hover:text-fg'
+                        ? 'border-accent bg-chosen text-accent font-semibold'
+                        : 'border-line bg-panel text-fg hover:border-line-strong hover:bg-control'
                     }`}
                   >
                     {renderPresetIcon(preset.id, isActivePreset)}
@@ -1933,19 +1949,20 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
                   </button>
                 );
               })}
-              <button type="button" className="inline-flex h-7.5 items-center gap-1 rounded-full border border-line bg-panel/75 px-3 text-xs"
+              <button type="button" className="inline-flex min-h-[38px] items-center gap-2 rounded-full border border-line bg-panel px-3.5 text-body font-medium hover:bg-control"
                 onClick={() => homeUploadInputRef.current?.click()}><Paperclip className="h-3.5 w-3.5" />{copy('已有素材','已有素材','Use my files')}</button>
-              <button type="button" aria-expanded={moreScenes} className="text-xs text-fg-muted" onClick={() => setMoreScenes(v => !v)}>
+              <button type="button" aria-expanded={moreScenes} className="px-2 text-label text-fg-muted hover:text-fg" onClick={() => setMoreScenes(v => !v)}>
                 {moreScenes ? copy('收起','收合','Less') : copy('更多场景','更多情境','More ideas')}
               </button>
             </div>
             <div className="mt-4 flex flex-wrap items-center justify-center gap-3 text-xs text-fg-muted">
-              <button type="button" disabled={submitting} className="font-medium text-accent" onClick={() => void handleNewProjectCard()}>
+              <button type="button" disabled={submitting} className="lm-action text-label font-medium text-accent"
+                title={copy('导入、整理与修剪无需模型密钥','匯入、整理與修剪無需模型金鑰','Import, organize and trim without model keys')}
+                onClick={() => void handleNewProjectCard()}>
                 {copy('打开空白画布','開啟空白畫布','Open blank canvas')}
               </button>
-              {attachedFiles.length > 0 && <button type="button" disabled={submitting} className="font-medium text-accent"
+              {!importDraft && attachedFiles.length > 0 && <button type="button" disabled={submitting} className="lm-action text-label font-medium text-accent"
                 onClick={() => void executeHomeSubmit(false, true)}>{copy('仅导入画布','僅匯入畫布','Import only')}</button>}
-              <span>{copy('导入、整理与修剪无需模型密钥','匯入、整理與修剪無需模型金鑰','Import, organize and trim without model keys')}</span>
             </div>
           </div>
 
@@ -2050,7 +2067,7 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
                       <div className="mt-2 truncate text-[13px] font-medium text-fg">
                         {cvs.title || t.workspace.untitledCanvas}
                       </div>
-                      <div className="mt-0.5 truncate text-[12px] text-fg-faint tabular-nums">
+                      <div className="mt-0.5 truncate text-caption text-fg-muted tabular-nums">
                         {t.home.editedPrefix} {formatRelativeTime(cvs.updated_at, locale)}
                       </div>
                     </button>

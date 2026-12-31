@@ -487,7 +487,7 @@ export function LeftSidebar({
         zIndex: LAYERS.DOCK_DRAWER,
         contain: sidebarCollapsed ? 'layout paint' : undefined,
       }}
-      className={`h-full shrink-0 overflow-hidden bg-shell text-fg ${
+      className={`h-full shrink-0 overflow-hidden bg-sidebar text-fg ${
         sidebarCollapsed ? 'pointer-events-none border-r-0' : 'border-r border-line'
       } ${
         isResizing
@@ -496,13 +496,14 @@ export function LeftSidebar({
       }`}
     >
       <aside
+        id="canvas-sidebar"
         style={{ width: sidebarWidth }}
-        className={`flex h-full shrink-0 flex-col bg-shell text-[13px] text-fg select-none transition-opacity duration-150 ${
+        className={`flex h-full shrink-0 flex-col bg-sidebar text-label text-fg select-none transition-opacity duration-150 ${
           willCollapse ? 'opacity-45' : 'opacity-100'
         }`}
       >
         {/* Header: Logo + Project/Canvas Switcher + Collapse Button */}
-        <div className="flex h-[48px] shrink-0 items-center justify-between gap-1.5 border-b border-line px-3">
+        <div className="flex min-h-[56px] shrink-0 items-center justify-between gap-1.5 border-b border-line px-3">
           <div className="flex min-w-0 flex-1 items-center gap-1.5">
             <button
               type="button"
@@ -602,7 +603,7 @@ export function LeftSidebar({
         {/* Scoped Canvas List */}
         <div className="mt-3.5 flex min-h-0 flex-1 flex-col">
           <div className="mb-1 flex h-6 items-center justify-between px-3">
-            <span className="truncate text-[12px] font-medium text-fg-faint">
+            <span className="truncate text-caption font-medium text-fg-muted">
               {t.canvas.canvasesSection}
             </span>
             {canCreateCanvasInScope && (
@@ -640,9 +641,9 @@ export function LeftSidebar({
               return (
                 <div
                   key={canvas.id}
-                  className={`group/cvs flex h-8 items-center gap-2 rounded-[8px] pr-1 pl-2.5 transition-colors ${
+                  className={`group/cvs flex h-[38px] items-center gap-2 rounded-[10px] pr-1 pl-2.5 transition-colors ${
                     isActive
-                      ? 'bg-control font-medium text-fg'
+                      ? 'bg-chosen font-semibold text-accent'
                       : 'text-fg-muted hover:bg-control/75 hover:text-fg'
                   }`}
                 >
@@ -713,10 +714,10 @@ export function LeftSidebar({
                           ),
                         });
                       }}
-                      className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-fg-faint transition-opacity hover:bg-panel hover:text-fg cursor-pointer ${
+                      className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-fg-faint hover:bg-panel hover:text-fg cursor-pointer ${
                         isActive || isMenuOpen
                           ? 'opacity-100'
-                          : 'opacity-0 group-hover/cvs:opacity-100'
+                          : 'pointer-events-none opacity-0 group-hover/cvs:pointer-events-auto group-hover/cvs:opacity-100 group-focus-within/cvs:pointer-events-auto group-focus-within/cvs:opacity-100'
                       }`}
                     >
                       <MoreVertical className="h-3.5 w-3.5" />
@@ -742,7 +743,7 @@ export function LeftSidebar({
             }}
             className={`flex h-8 w-full items-center gap-2 rounded-[8px] px-2.5 text-left text-[13px] transition-colors cursor-pointer ${
               isAssetsDrawerActive
-                ? 'bg-control font-medium text-fg'
+                ? 'bg-chosen font-semibold text-accent'
                 : 'text-fg-muted hover:bg-control hover:text-fg'
             }`}
           >

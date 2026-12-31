@@ -47,7 +47,6 @@ interface AppMessages {
   };
   home: {
     headline: string;
-    rotatingPrompts: string[];
     presets: HomeScenePreset[];
     inputAria: string;
     sendAria: string;
@@ -58,7 +57,6 @@ interface AppMessages {
     newProject: string;
     allProjects: string;
     editedPrefix: string;
-    canvasHint: string;
   };
   workspace: {
     personal: string;
@@ -105,9 +103,7 @@ interface AppMessages {
     newFolderInlinePlaceholder: string;
     createShort: string;
     emptyTitle: string;
-    emptyDesc: string;
     noMatchTitle: string;
-    noMatchDesc: string;
     clearFilters: string;
     dropIntoProject: string;
     toastLoadFailed: string;
@@ -172,12 +168,8 @@ interface AppMessages {
   };
   auth: {
     backHome: string;
-    brandTagline: string;
-    brandPoints: string[];
     loginTitle: string;
     registerTitle: string;
-    pendingSubtitle: string;
-    defaultSubtitle: string;
     pendingBannerTitle: string;
     attachmentTag: string;
     tabLogin: string;
@@ -213,7 +205,6 @@ interface AppMessages {
     agentPanelToggle: string;
     noThreads: string;
     notLoggedIn: string;
-    receptionEmptyDesc: string;
     taskBoardTitle: string;
     autoLayout: string;
     nodeText: string;
@@ -256,14 +247,6 @@ const MESSAGES: Record<LocaleCode, AppMessages> = {
     },
     home: {
       headline: '让未知，自然浮现',
-      rotatingPrompts: [
-        '拍一条 15 秒竖屏悬疑短片：统一画布基调与主角形象，生成分镜镜头、对白配音、雨夜音效与带字幕成片…',
-        '做一条美食动画短片：创建胖虎主厨角色卡，连贯生成热油浇葱动态镜头、情绪独白与轻快配乐成片…',
-        '上传一段参考短视频，复刻原片角色形象与原声音色，换成全新搞笑台词并合成口型同步的二创短片…',
-        '上传产品实拍图，延展 3 组不同光影商业海报主视觉，并剪成一条 15 秒带拟音与配乐的品牌广告片…',
-        '把奇幻故事片段改编成 4 镜动态漫剧：固定画风与双角色对白配音，铺设氛围配乐并导出粗剪成片…',
-        '上传现有视频或音频，完成局部改画、智能扩图、镜头原生续拍，或一键多语种字幕翻配与人声伴奏分轨…',
-      ],
       presets: [
         {
           id: 'storyboard',
@@ -311,7 +294,6 @@ const MESSAGES: Record<LocaleCode, AppMessages> = {
       newProject: '新建空白画布',
       allProjects: '全部画布',
       editedPrefix: '更新于',
-      canvasHint: '打开画布继续创作',
     },
     workspace: {
       personal: '个人空间',
@@ -358,9 +340,7 @@ const MESSAGES: Record<LocaleCode, AppMessages> = {
       newFolderInlinePlaceholder: '或输入名称新建项目…',
       createShort: '新建',
       emptyTitle: '还没有画布或项目',
-      emptyDesc: '创建一张空白画布，或新建项目归档系列分镜。',
       noMatchTitle: '未找到匹配内容',
-      noMatchDesc: '换个关键词试试，或清空当前筛选条件。',
       clearFilters: '清空筛选',
       dropIntoProject: '松手移入此项目',
       toastLoadFailed: '加载工作空间失败',
@@ -397,7 +377,7 @@ const MESSAGES: Record<LocaleCode, AppMessages> = {
       joinTeam: '加入团队',
       manageMembers: '成员管理',
       mergeDropHint: '松手合并新建项目',
-      noOtherProjectsHint: '暂无其他可移入的项目，可在下方输入名称新建项目',
+      noOtherProjectsHint: '暂无其他可移入的项目',
       toastShareOwnerOnly: '仅画布创建者可开启公开分享链接',
       toastShareEnableFailed: '开启分享链接失败',
       toastTargetProjectReadOnly: '目标项目为只读，无法移入画布',
@@ -432,16 +412,8 @@ const MESSAGES: Record<LocaleCode, AppMessages> = {
     },
     auth: {
       backHome: '返回首页',
-      brandTagline: '在同一张无限画布上，完成剧本、画面、镜头与声音的协同创作。',
-      brandPoints: [
-        'Agent 理解整张画布拓扑，自动串联首尾帧与角色设定',
-        '支持节点直连精调、局部涂抹重绘与无损音视频修剪',
-        '个人 API 密钥加密隔离，团队权限精细可控',
-      ],
       loginTitle: '登录 Lumen',
       registerTitle: '创建 Lumen 账号',
-      pendingSubtitle: '登录后将自动创建画布并继续刚才的创作指令',
-      defaultSubtitle: '进入你的多模态无限画布工作台',
       pendingBannerTitle: '待继续的创作指令',
       attachmentTag: '[参考素材]',
       tabLogin: '登录',
@@ -477,8 +449,6 @@ const MESSAGES: Record<LocaleCode, AppMessages> = {
       agentPanelToggle: 'Agent 面板',
       noThreads: '暂无会话',
       notLoggedIn: '访客',
-      receptionEmptyDesc:
-        '输入想法、@ 引用节点或框选画面局部，Agent 会在画布上规划分镜并并行生成图文、视频与音频。',
       taskBoardTitle: '任务进度',
       autoLayout: '整理排版',
       nodeText: '文本节点',
@@ -520,14 +490,6 @@ const MESSAGES: Record<LocaleCode, AppMessages> = {
     },
     home: {
       headline: '讓未知，自然浮現',
-      rotatingPrompts: [
-        '拍一條 15 秒直式懸疑短片：統一畫布基調與主角形象，生成分鏡鏡頭、對白配音、雨夜音效與帶字幕成片…',
-        '做一條美食動畫短片：建立胖虎主廚角色卡，連貫生成熱油澆蔥動態鏡頭、情緒獨白與輕快配樂成片…',
-        '上傳一段參考短影片，復刻原片角色形象與原聲音色，換成全新搞笑台詞並合成口型同步的二創短片…',
-        '上傳產品實拍圖，延展 3 組不同光影商業海報主視覺，並剪成一條 15 秒帶擬音與配樂的品牌廣告片…',
-        '把奇幻故事片段改編成 4 鏡動態漫劇：固定畫風與雙角色對白配音，鋪設氛圍配樂並匯出粗剪成片…',
-        '上傳現有影片或音訊，完成局部改畫、智慧擴圖、鏡頭原生續拍，或一鍵多語種字幕翻配與人聲伴奏分軌…',
-      ],
       presets: [
         {
           id: 'storyboard',
@@ -575,7 +537,6 @@ const MESSAGES: Record<LocaleCode, AppMessages> = {
       newProject: '新增空白畫布',
       allProjects: '全部畫布',
       editedPrefix: '更新於',
-      canvasHint: '開啟畫布繼續創作',
     },
     workspace: {
       personal: '個人空間',
@@ -622,9 +583,7 @@ const MESSAGES: Record<LocaleCode, AppMessages> = {
       newFolderInlinePlaceholder: '或輸入名稱新增專案…',
       createShort: '新增',
       emptyTitle: '還沒有畫布或專案',
-      emptyDesc: '建立一張空白畫布，或新增專案歸檔系列分鏡。',
       noMatchTitle: '找不到符合內容',
-      noMatchDesc: '換個關鍵字試試，或清除目前篩選條件。',
       clearFilters: '清除篩選',
       dropIntoProject: '放開移入此專案',
       toastLoadFailed: '載入工作空間失敗',
@@ -661,7 +620,7 @@ const MESSAGES: Record<LocaleCode, AppMessages> = {
       joinTeam: '加入團隊',
       manageMembers: '成員管理',
       mergeDropHint: '放開合併新建專案',
-      noOtherProjectsHint: '尚無其他可移入的專案，可在下方輸入名稱新增專案',
+      noOtherProjectsHint: '尚無其他可移入的專案',
       toastShareOwnerOnly: '僅畫布建立者可開啟公開分享連結',
       toastShareEnableFailed: '開啟分享連結失敗',
       toastTargetProjectReadOnly: '目標專案為唯讀，無法移入畫布',
@@ -696,16 +655,8 @@ const MESSAGES: Record<LocaleCode, AppMessages> = {
     },
     auth: {
       backHome: '返回首頁',
-      brandTagline: '在同一張無限畫布上，完成劇本、畫面、鏡頭與聲音的協同創作。',
-      brandPoints: [
-        'Agent 理解整張畫布拓撲，自動串聯首尾幀與角色設定',
-        '支援節點直連精調、局部塗抹重繪與無損音視訊修剪',
-        '個人 API 金鑰加密隔離，團隊權限精細可控',
-      ],
       loginTitle: '登入 Lumen',
       registerTitle: '建立 Lumen 帳號',
-      pendingSubtitle: '登入後將自動建立畫布並繼續剛才的創作指令',
-      defaultSubtitle: '進入你的多模態無限畫布工作台',
       pendingBannerTitle: '待繼續的創作指令',
       attachmentTag: '[參考素材]',
       tabLogin: '登入',
@@ -741,8 +692,6 @@ const MESSAGES: Record<LocaleCode, AppMessages> = {
       agentPanelToggle: 'Agent 面板',
       noThreads: '暫無會話',
       notLoggedIn: '訪客',
-      receptionEmptyDesc:
-        '輸入想法、@ 引用節點或框選畫面局部，Agent 會在畫布上規劃分鏡並並行生成圖文、影片與音訊。',
       taskBoardTitle: '任務進度',
       autoLayout: '整理排版',
       nodeText: '文字節點',
@@ -784,14 +733,6 @@ const MESSAGES: Record<LocaleCode, AppMessages> = {
     },
     home: {
       headline: 'Let the unseen surface',
-      rotatingPrompts: [
-        'Produce a 15s vertical suspense short: set canvas tone & character anchors, shots, dialogue, rain foley, and subtitled cut...',
-        'Create a gourmet animated short: design a chef character card, dynamic cooking shots, expressive monologue, and upbeat score...',
-        'Upload a reference clip to clone its character look and voice timbre into a lip-synced remake with brand-new dialogue...',
-        'Upload a product photo to design 3 studio-lit commercial posters and a 15s brand ad with foley and background music...',
-        'Adapt a fantasy scene into a 4-shot motion comic with consistent art direction, dual-voice dialogue, and rough-cut export...',
-        'Upload an image, video, or audio to swap elements, AI-outpaint, natively extend shots, dub languages, or split stems...',
-      ],
       presets: [
         {
           id: 'storyboard',
@@ -839,7 +780,6 @@ const MESSAGES: Record<LocaleCode, AppMessages> = {
       newProject: 'New Blank Canvas',
       allProjects: 'All Canvases',
       editedPrefix: 'Updated',
-      canvasHint: 'Open canvas',
     },
     workspace: {
       personal: 'Personal',
@@ -886,9 +826,7 @@ const MESSAGES: Record<LocaleCode, AppMessages> = {
       newFolderInlinePlaceholder: 'Or enter new project name...',
       createShort: 'Create',
       emptyTitle: 'No canvases or projects yet',
-      emptyDesc: 'Start a blank canvas or create a project to organize episodes.',
       noMatchTitle: 'No matching items',
-      noMatchDesc: 'Try another keyword or clear active filters.',
       clearFilters: 'Clear Filters',
       dropIntoProject: 'Drop into project',
       toastLoadFailed: 'Failed to load workspace',
@@ -925,7 +863,7 @@ const MESSAGES: Record<LocaleCode, AppMessages> = {
       joinTeam: 'Join Team',
       manageMembers: 'Members',
       mergeDropHint: 'Drop to group into new project',
-      noOtherProjectsHint: 'No other projects yet — create one below to move into.',
+      noOtherProjectsHint: 'No other projects available',
       toastShareOwnerOnly: 'Only the canvas owner can enable a public share link',
       toastShareEnableFailed: 'Failed to enable share link',
       toastTargetProjectReadOnly: 'Target project is read-only; cannot move canvas into it',
@@ -961,16 +899,8 @@ const MESSAGES: Record<LocaleCode, AppMessages> = {
     },
     auth: {
       backHome: 'Back to Home',
-      brandTagline: 'Script, visuals, motion, and sound — orchestrated together on an infinite canvas.',
-      brandPoints: [
-        'Canvas-aware Agent connects scripts, keyframes, and character cards',
-        'Direct node controls, brush inpainting, and lossless media trimming',
-        'Encrypted personal API keys with granular team collaboration roles',
-      ],
       loginTitle: 'Sign in to Lumen',
       registerTitle: 'Create Lumen Account',
-      pendingSubtitle: 'Sign in to open your canvas and continue your prompt automatically',
-      defaultSubtitle: 'Access your multimodal infinite canvas studio',
       pendingBannerTitle: 'Pending Prompt',
       attachmentTag: '[Reference]',
       tabLogin: 'Sign In',
@@ -1006,8 +936,6 @@ const MESSAGES: Record<LocaleCode, AppMessages> = {
       agentPanelToggle: 'Agent Panel',
       noThreads: 'No sessions yet',
       notLoggedIn: 'Guest',
-      receptionEmptyDesc:
-        'Describe your goal, @mention nodes, or mark a region — the Agent plans shots and generates text, images, video, and audio in parallel.',
       taskBoardTitle: 'Task Progress',
       autoLayout: 'Tidy Layout',
       nodeText: 'Text Node',

@@ -41,6 +41,7 @@ export function CanvasOverflowActions({
     <div className="contents" ref={root}>
       <button
         ref={trigger}
+        data-canvas-more={top || undefined}
         type="button"
         title={label}
         aria-label={label}

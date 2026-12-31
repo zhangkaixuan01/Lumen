@@ -271,5 +271,8 @@ it('distinguishes missing baseline, empty production feedback and filtered-out r
   expect(datasetEmptyState(0, '', 'prod_audit', '').description).not.toContain('YAML');
   const filtered = datasetEmptyState(37, '', '', 'absent');
   expect(filtered.reset).toContain('37');
-  expect(filtered.description).toContain('清除筛选');
+  expect(filtered.title).toBe('没有匹配的评测用例');
+  expect(filtered.reset).toContain('清除筛选');
+  expect(filtered.description).toBeUndefined();
+  expect(datasetEmptyState(37, 'smoke', '', '').description).toBeUndefined();
 });

@@ -3,7 +3,7 @@ import { deliveryName, deliveryStatus, PrintPreview, projectDelivery } from './D
 import { invalidCaption } from './subtitleImport';
 import { audioOverruns, extendLastToFitAudio } from './timelineAudio';
 import { requestTimelineCancel, timelineOrigin } from './useTimelineJobPolling';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
@@ -261,6 +261,7 @@ export function ClipInspectorPanel({
   } = studio;
   const { spec, layout, selection } = state;
 
+  const panelId = useId();
   const [srtImportOpen, setSrtImportOpen] = useState(false);
   const [srtDraft, setSrtDraft] = useState('');
   const [exportingSrt, setExportingSrt] = useState(false);
@@ -1077,7 +1078,7 @@ export function ClipInspectorPanel({
                   {showFramingOffsets && (
                     <div className="space-y-2 border-t border-line/70 pt-2">
                       <div className="flex items-center justify-between text-[11px]">
-                        <span className="font-medium text-fg-muted">构图偏移 (防裁脸/防跑偏)</span>
+                        <span className="font-medium text-fg-muted">构图偏移</span>
                         {(Math.abs(curPosX) > 0.01 || Math.abs(curPosY) > 0.01) && (
                           <button
                             type="button"
@@ -1558,7 +1559,7 @@ export function ClipInspectorPanel({
           </div>
           {spec.voice_clips.length > 0 && bgm.volume_db > -10 && (
             <div className="text-[11px] text-warn">
-              提示：含配音时建议将配乐压在 -14 ~ -18dB，避免盖过人声
+              有配音时，配乐建议设为 −18 至 −14 dB
             </div>
           )}
         </div>
@@ -1882,6 +1883,7 @@ export function ClipInspectorPanel({
             <div>
               <FieldLabel label="清晰度" />
               <SegmentedControl<TimelineResolution>
+                kind="radio" ariaLabel="清晰度"
                 size="sm"
                 fullWidth
                 value={spec.resolution}
@@ -1912,6 +1914,7 @@ export function ClipInspectorPanel({
           <div>
             <FieldLabel label="镜头原声混合" />
             <SegmentedControl<TimelineClipAudioMode>
+              kind="radio" ariaLabel="镜头原声混合"
               size="sm"
               fullWidth
               value={spec.clip_audio_mode}
@@ -1937,6 +1940,7 @@ export function ClipInspectorPanel({
         <div>
           <FieldLabel label="成片保存方式" />
           <SegmentedControl<TimelineSaveMode>
+            ariaLabel="成片保存方式"
             size="sm"
             fullWidth
             value={saveMode}
@@ -2158,7 +2162,7 @@ export function ClipInspectorPanel({
         {/* Secondary Exports: SRT, FCPXML Bundle ZIP, Storyboard PDF & Markdown */}
         <div className="space-y-2 border-t border-line pt-2.5">
           <div className="flex items-center justify-between text-[11px] font-medium text-fg-muted">
-            <span>专业协同与分镜单导出</span>
+            <span>工程与分镜单</span>
             <button
               type="button"
               onClick={() => setSrtImportOpen((v) => !v)}
@@ -2307,6 +2311,7 @@ export function ClipInspectorPanel({
     <aside className="flex min-h-0 w-full flex-col overflow-hidden rounded-[12px] border border-line bg-panel">
       <div className="shrink-0 border-b border-line p-1.5">
         <SegmentedControl<InspectorTab>
+          ariaLabel="时间线面板" panelId={panelId}
           size="sm"
           fullWidth
           value={tab}
@@ -2330,7 +2335,8 @@ export function ClipInspectorPanel({
         />
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto p-3">
+      <div id={panelId} role="tabpanel" aria-labelledby={panelId + '-' + tab}
+        className="min-h-0 flex-1 overflow-y-auto p-3">
         {tab === 'export' ? (
           renderExportPanel()
         ) : hasSelectedClip ? (
@@ -2348,10 +2354,7 @@ export function ClipInspectorPanel({
         ) : (
           <div className="flex h-full flex-col items-center justify-center gap-2 py-8 text-center">
             <SlidersHorizontal className="h-6 w-6 text-fg-faint" />
-            <div className="text-[12px] font-medium text-fg-muted">未选中轨道片段</div>
-            <p className="max-w-[210px] text-[11px] leading-relaxed text-fg-faint">
-              点击下方时间轴上的镜头、配音、音效、配乐或字幕可微调参数；也可切到「成片导出」渲染出片。
-            </p>
+            <div className="text-[12px] font-medium text-fg-muted">未选中片段</div>
             <Button size="sm" onClick={() => onTabChange('export')}>
               前往成片导出
             </Button>

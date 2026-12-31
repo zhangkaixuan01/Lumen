@@ -192,7 +192,7 @@ export function ShareCanvasModal() {
         return;
       }
       if (!isPublicShared) {
-        showToast(labelFor("开启上方公开分享开关后即可复制外部分享链接"), 'warning');
+        showToast(labelFor("请先开启公开分享"), 'warning');
         return;
       }
     }
@@ -292,6 +292,7 @@ export function ShareCanvasModal() {
           </div>
 
           <SegmentedControl<'public' | 'internal'>
+            ariaLabel={copy('分享对象', '分享對象', 'Share with')}
             fullWidth size="md"
             value={effectiveScope === 'share_ro' ? 'public' : 'internal'}
             onChange={v => setScope(v === 'public' ? 'share_ro' : selectedNode ? 'node' : 'thread')}
@@ -306,12 +307,13 @@ export function ShareCanvasModal() {
                 : copy('个人画布仅已有访问权限的账号可见。','個人畫布僅已有存取權的帳號可見。','Only accounts with access can open this canvas. ')}
               {copy('链接只定位，不授予新权限，也不会隐藏其他画布内容。','連結只定位，不授予新權限，也不會隱藏其他畫布內容。','Links navigate within the canvas. They do not grant access or hide other content.')}
             </p>
-            <SegmentedControl<ShareScope> fullWidth size="md" value={effectiveScope}
+            <SegmentedControl<ShareScope>
+              ariaLabel={copy('链接定位', '連結定位', 'Link destination')} fullWidth size="md" value={effectiveScope}
               onChange={setScope} options={scopeOptions} />
           </>}
           {effectiveScope === 'share_ro' && isPublicShared &&
             <a className="block text-xs text-accent" href={shareUrl} target="_blank" rel="noreferrer">
-              {copy('预览公开画布 · 持链接者可查看，登录后可克隆','預覽公開畫布 · 持連結者可查看，登入後可複製','Preview shared canvas · Anyone can view and signed-in users can clone')}
+              {isOwner ? labelFor("预览公开画布") : labelFor("预览公开画布 · 持链接者可查看，登录后可克隆")}
             </a>}
 
           {!canUsePublicShare && (
@@ -333,8 +335,8 @@ export function ShareCanvasModal() {
                   <div className="text-[13px] font-semibold text-fg">{labelFor("开启公开只读分享")}</div>
                   <p className="mt-0.5 text-[12px] leading-relaxed text-fg-muted">
                     {isPublicShared
-                      ? labelFor("已开启：外部访客凭链接可只读浏览画布或克隆副本，关闭后将停止新的访问，已克隆的副本仍保留。")
-                      : labelFor("当前为私密状态：外部访客无法通过链接访问，需手动开启才会公开。")}
+                      ? labelFor("持链接者可查看，登录后可克隆。关闭后停止新访问，已有副本保留。")
+                      : labelFor("开启后，持链接者可查看，登录后可克隆。")}
                   </p>
                 </div>
               </div>
@@ -366,11 +368,6 @@ export function ShareCanvasModal() {
                 {copied ? labelFor("已复制链接") : labelFor("复制分享链接")}
               </Button>
             </div>
-            {effectiveScope === 'share_ro' && !isPublicShared && (
-              <p className="px-0.5 text-[11.5px] text-fg-faint">
-                {labelFor("开启上方公开分享开关后即可复制外部分享链接")}
-              </p>
-            )}
           </div>
 
           {/* Team Transfer Card */}
@@ -382,9 +379,7 @@ export function ShareCanvasModal() {
                 </span>
                 <div className="min-w-0">
                   <div className="truncate text-[13px] font-semibold text-fg">
-                    {activeSpaceType === 'personal'
-                      ? labelFor("移动到团队空间协作")
-                      : labelFor("当前位于团队共享空间")}
+                    {team?.name || labelFor("团队共享空间")}
                   </div>
                 </div>
               </div>

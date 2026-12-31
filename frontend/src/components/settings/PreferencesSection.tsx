@@ -255,6 +255,8 @@ export function PreferencesSection({
 
           <FieldBlock label={labelFor("界面语言")}>
             <SegmentedControl
+              kind="radio"
+              ariaLabel={labelFor("界面语言")}
               fullWidth
               value={locale}
               onChange={setLocale}
@@ -264,6 +266,8 @@ export function PreferencesSection({
 
           <FieldBlock label={labelFor("外观主题")} className="mt-3.5">
             <SegmentedControl
+              kind="radio"
+              ariaLabel={labelFor("外观主题")}
               fullWidth
               value={themeMode}
               onChange={setThemeMode}
@@ -285,7 +289,7 @@ export function PreferencesSection({
             maxLength={8000}
             rows={5}
             onChange={(e) => setInstructions(e.target.value)}
-            placeholder={labelFor("例如：先出分镜脚本，等我确认后再生成视频；商业视觉默认采用 4:5 画幅与克制留白…")}
+            placeholder={labelFor("例如，等我确认分镜后再生成视频")}
             className="flex-1 resize-none"
           />
           <div className="mt-3 flex items-center justify-between">
@@ -310,7 +314,6 @@ export function PreferencesSection({
             label={
               <span className="inline-flex items-center gap-1.5">
                 <span>{labelFor("Agent 主脑模型")}</span>
-                <HelpTip label={labelFor("支持在 DeepSeek（Flash / V4 Pro）与火山方舟 Doubao Seed Evolving 全模态主脑间自由切换")} />
               </span>
             }
             className="mb-4"
@@ -334,6 +337,8 @@ export function PreferencesSection({
             }
           >
             <SegmentedControl
+              kind="radio"
+              ariaLabel={labelFor("Agent 主脑模型")}
               size="sm"
               fullWidth
               value={agentModel}
@@ -356,6 +361,8 @@ export function PreferencesSection({
             ) : undefined}
           >
             <SegmentedControl
+              kind="radio"
+              ariaLabel={labelFor("默认生成方式")}
               fullWidth
               value={genMode}
               onChange={setDraftMode}
@@ -367,12 +374,14 @@ export function PreferencesSection({
             label={
               <span className="inline-flex items-center gap-1.5">
                 <span>{labelFor("默认选模策略")}</span>
-                <HelpTip label={labelFor("智能选择，分镜草稿用 Flash 省钱、角色锚点与精修上旗舰（默认）；优先省钱，默认选用 Flash 模型；优先质量，默认选用旗舰模型")} />
+                <HelpTip label={labelFor("智能选择按任务分配模型。优先省钱用 Flash，优先质量用旗舰模型。")} />
               </span>
             }
             className="mt-4"
           >
             <SegmentedControl
+              kind="radio"
+              ariaLabel={labelFor("默认选模策略")}
               fullWidth
               value={mediaTier}
               onChange={setMediaTier}
@@ -384,12 +393,14 @@ export function PreferencesSection({
             label={
               <span className="inline-flex items-center gap-1.5">
                 <span>{labelFor("默认思考强度")}</span>
-                <HelpTip label={labelFor("自适应：按任务复杂度自动调节推理深度（默认）；关闭：直接输出零思考延迟；低 / 高 / 最大：固定推理深度档位")} />
+                <HelpTip label={labelFor("自适应按任务调整思考深度，也可关闭或选择固定档位。")} />
               </span>
             }
             className="mt-4"
           >
             <SegmentedControl
+              kind="radio"
+              ariaLabel={labelFor("默认思考强度")}
               size="sm"
               fullWidth
               value={defaultThinking}
@@ -402,7 +413,7 @@ export function PreferencesSection({
             label={
               <span className="inline-flex items-center gap-1.5">
                 <span>{labelFor("单次任务预算上限（元）")}</span>
-                <HelpTip label={labelFor("单轮累计费用达到上限 80% 时会发出温和提醒")} />
+                <HelpTip label={labelFor("单轮费用达到预算的 80% 时提醒")} />
               </span>
             }
             className="mt-4"

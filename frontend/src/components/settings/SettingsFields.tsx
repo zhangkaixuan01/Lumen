@@ -1,6 +1,18 @@
+import { Loader2 } from 'lucide-react';
 import { type ReactNode } from 'react';
+import { useCopy } from '@/lib/localeText';
 
 export const PANEL_CLS = 'rounded-[16px] border border-line bg-panel p-5 shadow-lm-sm sm:p-6';
+
+export function SettingsSectionLoading() {
+  const copy = useCopy();
+  return (
+    <div role="status" className={`${PANEL_CLS} flex items-center justify-center py-16 text-fg-faint`}>
+      <Loader2 aria-hidden="true" className="h-5 w-5 animate-spin" />
+      <span className="sr-only">{copy('正在加载设置', '正在載入設定', 'Loading settings')}</span>
+    </div>
+  );
+}
 
 export function FieldBlock({
   label,

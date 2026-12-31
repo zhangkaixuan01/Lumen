@@ -1,3 +1,4 @@
+import { motionDuration } from '@/lib/motion';
 import { labelFor } from '@/lib/collaborationLabels';
 import { flowNodes, VIRTUALIZE_ABOVE } from '@/lib/flowGeometry';
 import {
@@ -120,7 +121,7 @@ const SharedZoomBar = memo(function SharedZoomBar() {
           size="sm"
           aria-label={labelFor("缩小视口")}
           disabled={pct <= 16}
-          onClick={() => void zoomOut({ duration: 160 })}
+          onClick={() => void zoomOut({ duration: motionDuration(160) })}
         >
           <Minus className="h-3.5 w-3.5" />
         </IconButton>
@@ -129,7 +130,7 @@ const SharedZoomBar = memo(function SharedZoomBar() {
       <Tooltip label={labelFor("重置为 100%")} side="top">
         <button
           type="button"
-          onClick={() => void zoomTo(1, { duration: 160 })}
+          onClick={() => void zoomTo(1, { duration: motionDuration(160) })}
           className="h-7 min-w-[46px] rounded-[6px] px-1.5 text-center text-[12px] font-medium text-fg-muted tabular-nums transition-colors hover:bg-hover hover:text-fg cursor-pointer"
         >
           {pct}%
@@ -141,7 +142,7 @@ const SharedZoomBar = memo(function SharedZoomBar() {
           size="sm"
           aria-label={labelFor("放大视口")}
           disabled={pct >= 219}
-          onClick={() => void zoomIn({ duration: 160 })}
+          onClick={() => void zoomIn({ duration: motionDuration(160) })}
         >
           <Plus className="h-3.5 w-3.5" />
         </IconButton>
@@ -152,7 +153,7 @@ const SharedZoomBar = memo(function SharedZoomBar() {
       <Tooltip label={labelFor("适应全部节点")} side="top">
         <button
           type="button"
-          onClick={() => void fitView({ ...SHARED_FIT_VIEW_OPTIONS, duration: 220 })}
+          onClick={() => void fitView({ ...SHARED_FIT_VIEW_OPTIONS, duration: motionDuration(220) })}
           className="inline-flex h-7 items-center gap-1.5 rounded-[6px] px-2 text-[12px] font-medium text-fg-muted transition-colors hover:bg-hover hover:text-fg cursor-pointer"
         >
           <Maximize2 className="h-3.5 w-3.5" />
@@ -372,7 +373,7 @@ function SharedCanvasPage({ sharedCanvasId }: { sharedCanvasId: string | null })
         if (!pStatus.loaded || (!pStatus.deepseekEnabled && !pStatus.arkEnabled)) {
           setComposerBanner({
             kind: 'delivered',
-            agentText: labelFor("已成功克隆画布到你的个人空间，可以自由编辑和继续生成"),
+            agentText: labelFor("已克隆到个人空间"),
           });
         } else {
           let resolvedBrain: string = prefAgentModel;
@@ -396,19 +397,19 @@ function SharedCanvasPage({ sharedCanvasId }: { sharedCanvasId: string | null })
             }
             setComposerBanner({
               kind: 'delivered',
-              agentText: '已克隆到你的个人空间，Agent 正在为你解读画布创作思路...',
+              agentText: '已克隆到个人空间，Agent 正在解读画布…',
             });
           } else {
             setComposerBanner({
               kind: 'delivered',
-              agentText: labelFor("已成功克隆画布到你的个人空间，可以自由编辑和继续生成"),
+              agentText: labelFor("已克隆到个人空间"),
             });
           }
         }
       } else {
         setComposerBanner({
           kind: 'delivered',
-          agentText: labelFor("已成功克隆画布到你的个人空间，可以自由编辑和继续生成"),
+          agentText: labelFor("已克隆到个人空间"),
         });
       }
     } catch (err) {

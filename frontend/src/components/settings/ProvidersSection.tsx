@@ -93,7 +93,7 @@ const PROVIDER_FIELDS: readonly ProviderFieldMeta[] = [
     key: 'volcengine_speech_api_key',
     get title() { return labelFor("火山语音"); },
     get subtitle() { return labelFor("Volcengine Speech · 音频 1.0、语音识别与 ICL 2.0 声音复刻"); },
-    get tip() { return labelFor("未配置时自动启用多模态语音识别兜底；支持展开配置 ICL 2.0 复刻槽位"); },
+    get tip() { return labelFor("未配置时使用多模态语音识别"); },
     get placeholder() { return labelFor("粘贴火山语音 API Key"); },
     apiKeyUrl: 'https://console.volcengine.com/speech/new/setting/apikeys',
     get apiKeyLinkLabel() { return labelFor("获取 Key"); },
@@ -638,7 +638,7 @@ export function ProvidersSection({
                   }}
                   placeholder={
                     isCleared
-                      ? labelFor("点击右下角保存后将删除你的 Key")
+                      ? labelFor("保存后将删除密钥")
                       : st?.configured
                         ? `已配置 ${st.value}（留空保持不变）`
                         : f.placeholder
@@ -769,7 +769,6 @@ export function ProvidersSection({
                       <ChevronDown className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
                     )}
                   </button>
-                  <HelpTip label="每个 S_... 音色槽位限 10 次覆写训练（同音频自动命中缓存不扣次）。仅配 API Key + S_... 可直接合成已训练音色；补填 App ID 与 Access Token 后可在应用内发起训练。" />
                 </div>
 
                 {iclAdvancedOpen && (
@@ -777,7 +776,7 @@ export function ProvidersSection({
                     <div className="text-[11px] leading-relaxed text-fg-faint">
                       每个 <code className="font-mono text-fg-muted">S_...</code> 槽位限{' '}
                       <strong className="font-medium text-warn">10 次覆写训练</strong>
-                      。仅填槽位即可直连合成；填写 App ID + Access Token 后支持在应用内直接上传参考音训练。
+                      ，复用相同音频不扣次数。仅合成需密钥和槽位，训练另需 App ID 和 Access Token。
                     </div>
 
                     <FieldBlock
@@ -816,7 +815,7 @@ export function ProvidersSection({
                           }}
                           placeholder={
                             spkCleared
-                              ? labelFor("点击保存后将清除")
+                              ? labelFor("保存后将清除")
                               : spkSt?.configured
                                 ? `已配置 ${spkSt.value}（留空保持不变）`
                                 : 'S_xxxxxxxx'
@@ -877,7 +876,7 @@ export function ProvidersSection({
                           }}
                           placeholder={
                             appIdCleared
-                              ? labelFor("点击保存后将清除")
+                              ? labelFor("保存后将清除")
                               : appIdSt?.configured
                                 ? `已配置 ${appIdSt.value}（留空保持不变）`
                                 : '粘贴火山语音控制台 App ID'
@@ -962,7 +961,7 @@ export function ProvidersSection({
                             }}
                             placeholder={
                               tokenCleared
-                                ? labelFor("点击保存后将清除")
+                                ? labelFor("保存后将清除")
                                 : tokenSt?.configured
                                   ? `已配置 ${tokenSt.value}（留空保持不变）`
                                   : '粘贴火山语音 Access Token'
@@ -1219,9 +1218,9 @@ export function ProvidersSection({
           <p className="font-semibold">
             {copy('本次 Agent 只需','本次 Agent 只需','This Agent needs only')} {isVolcengineAgentModel(currentAgentModel) ? 'Volcengine Ark' : 'DeepSeek'}
           </p>
-          <p>{copy('保存后由你确认是否继续。媒体生成按实际任务另行配置。上传、整理、裁剪和修剪无需模型密钥。',
-            '儲存後由你確認是否繼續。媒體生成依任務另行設定。上傳、整理、裁剪和修剪無需模型金鑰。',
-            'You decide when to continue after saving. Media generation may need other services. Import, organize, crop and trim without model keys.')}</p>
+          <p>{copy('保存后仍需确认。生成媒体可能另需密钥，上传、整理和裁剪无需密钥。',
+            '儲存後仍需確認。生成媒體可能另需金鑰，上傳、整理和裁剪無需金鑰。',
+            'Confirm after saving. Generation may need other keys. Uploading, organizing and trimming need none.')}</p>
           <div className="flex flex-wrap gap-3">
             {selectedBrainReady && <button type="button" className="font-semibold text-accent disabled:opacity-50" disabled={isDirty}
               onClick={() => {
@@ -1418,7 +1417,7 @@ export function ProvidersSection({
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-[14px] font-semibold text-fg">阿里云百炼</span>
-                  <HelpTip label="仅填 API Key 即可保存并启用百炼双生图、万相 Wan 3.0、口型视频、全模态理解与声音复刻；若需使用 HappyWan（最长 45s），请同时填写同地域的业务空间专属域名" />
+                  <HelpTip label="仅 HappyWan（最长 45 秒）另需同地域的业务空间专属域名。" />
                   <Badge
                     tone={
                       keyDraft.trim() ? 'warn' : keyConfigured
@@ -1557,7 +1556,7 @@ export function ProvidersSection({
                       }}
                       placeholder={
                         keyCleared
-                          ? labelFor("点击右下角保存后将删除你的 Key")
+                          ? labelFor("保存后将删除密钥")
                           : keySt?.configured
                             ? `已配置 ${keySt.value}（留空保持不变）`
                             : '粘贴阿里云百炼 API Key (sk-...)'
@@ -1631,7 +1630,7 @@ export function ProvidersSection({
                     }}
                     placeholder={
                       epCleared
-                        ? '点击右下角保存后将清除'
+                        ? labelFor("保存后将清除")
                         : epSt?.configured
                           ? `当前：${epSt.value}`
                           : '可选，如 llm-xxxx 或 https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com'
@@ -1834,7 +1833,7 @@ export function ProvidersSection({
                         }}
                         placeholder={
                           mmCleared
-                            ? labelFor("点击右下角保存后将删除你的 Key")
+                            ? labelFor("保存后将删除密钥")
                             : mmSt?.configured
                               ? `已配置 ${mmSt.value}（留空保持不变）`
                               : '粘贴 MiniMax API Key'
@@ -2046,6 +2045,7 @@ export function ProvidersSection({
 
                 <div className="mt-3">
                   <SegmentedControl
+                    kind="radio" ariaLabel="可灵鉴权方式"
                     size="sm"
                     fullWidth
                     value={klingAuthMode}
@@ -2113,7 +2113,7 @@ export function ProvidersSection({
                           }}
                           placeholder={
                             klKeyCleared
-                              ? labelFor("点击右下角保存后将删除你的 Key")
+                              ? labelFor("保存后将删除密钥")
                               : klKeySt?.configured
                                 ? `已配置 ${klKeySt.value}（留空保持不变）`
                                 : '粘贴可灵单一 API Key'
@@ -2212,7 +2212,7 @@ export function ProvidersSection({
                           }}
                           placeholder={
                             klAkCleared
-                              ? '点击保存后将删除 AK'
+                              ? '保存后将删除 AK'
                               : klAkSt?.configured
                                 ? `已配置 ${klAkSt.value}（留空保持不变）`
                                 : '粘贴可灵 Access Key'
@@ -2305,7 +2305,7 @@ export function ProvidersSection({
                             }}
                             placeholder={
                               klSkCleared
-                                ? '点击保存后将删除 SK'
+                                ? '保存后将删除 SK'
                                 : klSkSt?.configured
                                   ? `已配置 ${klSkSt.value}（留空保持不变）`
                                   : '粘贴可灵 Secret Key'
@@ -2415,7 +2415,7 @@ export function ProvidersSection({
                 </Badge>
               </div>
               <div className="text-[11px] text-fg-faint">
-                删除百炼音色会尝试释放云端配额。清理失败时可在这里重试。
+                删除百炼音色会尝试释放云端配额。
               </div>
             </div>
           </div>
@@ -2446,7 +2446,7 @@ export function ProvidersSection({
             </div>
           ) : voiceClones.length === 0 ? (
             <div className="rounded-[10px] border border-dashed border-line bg-control/35 px-4 py-5 text-center text-[12px] text-fg-faint">
-              暂无复刻音色。可在画布音频工坊点击「选段复刻为我的音色」，或在角色资产卡中「从画布音频一键复刻」。
+              暂无复刻音色
             </div>
           ) : (
             <div className="space-y-2">

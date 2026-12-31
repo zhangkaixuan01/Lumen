@@ -45,6 +45,12 @@ export async function continueAfterAuth(opts: ContinueAfterAuthOptions = {}): Pr
       const homeKey = draftKey('home');
       const { uploadedFiles = [], ...draft } = intent;
       setHomeFiles(homeKey, uploadedFiles);
+      if (intent.restored) {
+        // setSession has already transferred the verified text and file names. Do not
+        // re-create an expired draft or start uploads, provider checks, or a run here.
+        goHome();
+        return;
+      }
       saveDraft(homeKey, { ...draft, fileNames: uploadedFiles.map((file) => file.name) });
       const runPromptContinuation = async () => {
         const { continuePromptIntoCanvas } = await import('@/lib/continueToCanvas');

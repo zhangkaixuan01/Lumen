@@ -355,7 +355,6 @@ export function NotificationBellPopover({
                 <EmptyState
                   icon={<Bell className="h-4 w-4" />}
                   title={listError ? "通知加载失败" : unreadOnly ? "暂无未读通知" : "暂无通知"}
-                  description="团队邀请、权限申请与审批结果会实时推送到这里"
                 />
               ) : (
                 items.map((item) => {

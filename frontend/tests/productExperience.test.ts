@@ -83,6 +83,86 @@ it.each([0, 1])('keeps positive approval choices across hard reload, excluded in
   }));
 });
 
+it('shows why locked and dependent tasks are skipped, while keeping their prices readable', () => {
+  act(() => useCanvasStore.getState().updateNodeData('blue', { locked: true }));
+  render([tasks[0], { ...tasks[1], dependsOn: ['blue'] }]);
+  expect(checked()).toEqual(['false', 'false']);
+  expect(boxes().every(box => box.disabled)).toBe(true);
+  const rows = host.querySelectorAll('.lm-approval-item');
+  for (const [index, reason] of ['已锁定，无法生成', '随上游一并跳过'].entries()) {
+    expect(rows[index].querySelector('.lm-approval-spec')?.textContent).toContain(reason);
+    expect(rows[index].querySelector('.sr-only')?.textContent).toContain(reason);
+    expect(rows[index].textContent).toContain('¥0.35');
+  }
+  expect(byText('请选择任务').disabled).toBe(true);
+  expect(handlers.onApprove).not.toHaveBeenCalled();
+});
+
+it('does not quote a skipped task or show a partial price as the selected total', () => {
+  render([tasks[0], { ...tasks[1], estimatedCny: 0 }]);
+  expect(checked()).toEqual(['true', 'true']);
+  expect(host.textContent).toContain('已估价部分 ¥0.35');
+  expect(host.textContent).toContain('所选费用待核对');
+  expect(byText('批准所选').textContent).not.toContain('¥');
+  act(() => boxes()[0].click());
+  expect(byText('批准所选').textContent).not.toContain('¥');
+  expect(host.textContent).not.toContain('本次所选预计 ¥0.00');
+  act(() => boxes()[0].click());
+  act(() => boxes()[1].click());
+  expect(byText('批准所选').textContent).toContain('¥0.35');
+  expect(host.textContent).not.toContain('所选费用待核对');
+});
+
+it('does not present partial costs as complete quotes in warnings or tier previews', () => {
+  const mixed = [{ ...tasks[0], estimatedCny: 125.25 }, { ...tasks[1], estimatedCny: 0 }];
+  render(mixed);
+  for (const floating of [false, true]) {
+    if (floating) reload(mixed);
+    expect(checked()).toEqual(['true', 'true']);
+    expect(host.textContent).toContain('已估价部分 ¥125.25');
+    expect(host.textContent).toContain('请核对时长与分辨率后确认');
+    expect(host.textContent).not.toMatch(/高消耗任务提醒（[^）]+） · 约 ¥125\.25/);
+    const tier = byText('调整所选 2 项为 Flash');
+    expect(tier.textContent).not.toContain('省');
+    act(() => tier.click());
+    expect(host.textContent).toContain('应用调整');
+    expect(host.textContent).not.toContain('本批预估 ¥');
+    expect(host.textContent).not.toContain('¥0.00 →');
+    expect(handlers.onApprove).not.toHaveBeenCalled();
+  }
+});
+
+it('keeps the high-cost warning visible outside the details when selecting an expensive task', () => {
+  render([tasks[0], { ...tasks[1], estimatedCny: 125.25 }]);
+  expect(host.textContent).toContain('请核对时长与分辨率后确认');
+  expect(host.querySelector('details')?.textContent ?? '').not.toContain('请核对时长与分辨率后确认');
+  act(() => boxes()[1].click());
+  expect(host.textContent).not.toContain('请核对时长与分辨率后确认');
+  expect(host.querySelector('details')?.textContent).toContain('跳过项估价（未计入） ¥125.25');
+  expect(byText('批准所选').textContent).toContain('¥0.35');
+});
+
+it.each([true, false])('opens setup for missing model credentials without approving (current model: %s)', current => {
+  useRuntimeStore.setState({ providerStatus: { ...rt.providerStatus, loaded: true, arkEnabled: false } });
+  render();
+  const before = useCanvasStore.getState().nodes;
+  const selection = checked();
+  act(() => host.querySelector<HTMLButtonElement>('button[aria-label="模型与参数设置"]')!.click());
+  const configure = Array.from(host.querySelectorAll('button')).find(button =>
+    button.textContent?.includes('前往配置') && (button.getAttribute('aria-current') === 'true') === current,
+  )!;
+  expect(configure).toBeDefined();
+  expect(configure.disabled).toBe(false);
+  expect(configure.getAttribute('aria-haspopup')).toBe('dialog');
+  expect(configure.hasAttribute('aria-disabled')).toBe(false);
+  act(() => configure.click());
+  expect(useRuntimeStore.getState().settingsSection).toBe('providers');
+  expect(useRuntimeStore.getState().settingsModalOpen).toBe(true);
+  expect(useCanvasStore.getState().nodes).toBe(before);
+  expect(checked()).toEqual(selection);
+  expect(handlers.onApprove).not.toHaveBeenCalled();
+});
+
 it('requires choices for missing records, new items, changed prices and new principals', () => {
   reload();
   expect(checked()).toEqual(['false', 'false']);
@@ -108,6 +188,18 @@ it('requires choices for missing records, new items, changed prices and new prin
   reload([]);
   expect(byText('等待同步清单')?.disabled).toBe(true);
   expect(byText('全部跳过')?.disabled).toBe(true);
+});
+
+it('omits empty tier changes for models with a single tier in both approval views', () => {
+  const fixed = 'dashscope:wan2.7-image-pro';
+  useCanvasStore.getState().updateNodeData('blue', { model: fixed });
+  const list = [{ ...tasks[0], modelSpec: fixed }];
+  render(list);
+  expect(checked()).toEqual(['true']);
+  expect(byText('调整所选')).toBeUndefined();
+  reload(list);
+  expect(checked()).toEqual(['true']);
+  expect(byText('调整所选')).toBeUndefined();
 });
 
 it('previews the exact affected tier and restores original resolution without changing the other item', () => {

@@ -428,6 +428,7 @@ export function CanvasCommentsModal({
 
         {/* Filter Tabs */}
         <SegmentedControl<CommentFilterTab>
+          ariaLabel={locale === 'en' ? 'Comment filter' : locale === 'zh-TW' ? '註解篩選' : '批注筛选'}
           fullWidth
           size="sm"
           value={filterTab}
@@ -545,9 +546,8 @@ export function CanvasCommentsModal({
                 ? '暂无待处理的审片批注'
                 : filterTab === 'resolved'
                   ? '暂无已解决的批注记录'
-                  : '当前还没有任何审片批注'
+                  : '暂无审片批注'
             }
-            description="在上方输入修改建议，或右键任意画布节点选择「审片批注」定向挂靠。"
             className="py-10"
           />
         ) : (

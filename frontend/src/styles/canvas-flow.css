@@ -38,8 +38,9 @@
 .react-flow__node.selected .lumen-node-card {
   border-color: var(--lm-accent);
   box-shadow:
-    0 0 0 2.5px var(--lm-accent-ring),
-    var(--lm-shadow-md);
+    0 0 0 2px var(--lm-bg-canvas),
+    0 0 0 4px var(--lm-accent),
+    var(--lm-shadow-sm);
 }
 
 /* Marquee Drag Box & Multi-Node Bounding Frame (14px/18px padding synced with MultiSelectToolbar) */
@@ -126,3 +127,10 @@
 [data-short-stage] .lumen-creation-tools > * { flex-shrink: 0; }
 [data-short-stage] .lumen-creation-tools > .bg-line { display: none; }
 [data-keyboard-stage] [data-creation-rail] { display: none; }
+
+/* A short canvas has room for one entry below the review toolbar. */
+[data-comment-pins] > [data-comment-count] { display: none; }
+[data-short-stage] [data-comment-pins] > [data-comment-count] { display: block; }
+[data-short-stage] [data-comment-pins] > :not([data-comment-count]) { display: none; }
+[data-short-stage] [data-comment-pins] { max-height: none; }
+[data-keyboard-stage] [data-comment-pins] { display: none; }

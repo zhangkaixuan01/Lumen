@@ -1,3 +1,4 @@
+import { prefersReducedMotion } from '@/lib/motion';
 import { useEffect, useRef, useState } from 'react';
 
 /**
@@ -17,6 +18,12 @@ export function usePresence(
   const mountedRef = useRef(isOpen);
 
   useEffect(() => {
+    if (prefersReducedMotion()) {
+      mountedRef.current = isOpen;
+      setKeepMounted(isOpen);
+      setEntered(isOpen);
+      return;
+    }
     let raf1 = 0;
     let raf2 = 0;
     let timer: number | undefined;

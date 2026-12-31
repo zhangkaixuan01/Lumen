@@ -1297,7 +1297,7 @@ export function TimelineTracksPanel() {
           </span>
           <div className="flex-1" />
           {status === 'offline' && (
-            <span className="inline-flex shrink-0 items-center gap-0.5 rounded-[4px] bg-danger px-1.5 py-0.5 text-[10px] font-semibold text-white">
+            <span className="inline-flex shrink-0 items-center gap-0.5 rounded-[4px] bg-danger-fill px-1.5 py-0.5 text-[10px] font-semibold text-white">
               <AlertTriangle className="h-2.5 w-2.5" />
               素材离线
             </span>
@@ -1318,7 +1318,7 @@ export function TimelineTracksPanel() {
             </span>
           )}
           {!isImage && Math.abs((clip.speed || 1) - 1) > 0.01 && (
-            <span className="rounded-[4px] bg-accent/85 px-1 py-0.2 font-semibold text-white">
+            <span className="rounded-[4px] bg-accent px-1 py-0.2 font-semibold text-accent-fg">
               {round2(clip.speed)}x
             </span>
           )}
@@ -1561,7 +1561,7 @@ export function TimelineTracksPanel() {
           <div className="flex-1" />
           {clip.muted && <VolumeX className="h-2.5 w-2.5 shrink-0 text-white/75" />}
           {status === 'offline' && (
-            <span className="shrink-0 rounded-[3px] bg-danger px-1 text-[9px] font-semibold text-white">
+            <span className="shrink-0 rounded-[3px] bg-danger-fill px-1 text-[9px] font-semibold text-white">
               离线
             </span>
           )}
@@ -1851,7 +1851,7 @@ export function TimelineTracksPanel() {
           <div className="flex-1" />
           {bgm.muted && <VolumeX className="h-3 w-3 shrink-0 text-white/75" />}
           {status === 'offline' && (
-            <span className="rounded-[3px] bg-danger px-1 text-[9px] font-semibold text-white">
+            <span className="rounded-[3px] bg-danger-fill px-1 text-[9px] font-semibold text-white">
               素材离线
             </span>
           )}
@@ -2317,7 +2317,7 @@ export function TimelineTracksPanel() {
               {(spec.subtitle?.cues ?? []).map(renderSubtitleCue)}
               {(!spec.subtitle || spec.subtitle.cues.length === 0) && (
                 <div className="pointer-events-none flex h-full items-center pl-3 text-[10px] text-white/25">
-                  双击空白处添加字幕，或从左侧「字幕文本」拖入
+                  双击添加字幕或拖入字幕文本
                 </div>
               )}
             </div>
@@ -2372,7 +2372,7 @@ export function TimelineTracksPanel() {
 
               {spec.video_clips.length === 0 && (
                 <div className="pointer-events-none flex h-full items-center pl-3 text-[11px] text-white/35">
-                  将左侧「视频」或「图片」拖入 V1 主轨道
+                  拖入视频或图片
                 </div>
               )}
             </div>
@@ -2413,7 +2413,7 @@ export function TimelineTracksPanel() {
               ))}
               {spec.voice_clips.length === 0 && (
                 <div className="pointer-events-none flex h-full items-center pl-3 text-[10px] text-white/25">
-                  拖入旁白 / 对白音频（支持磁性锚定镜头）
+                  拖入旁白或对白
                 </div>
               )}
             </div>
@@ -2468,7 +2468,7 @@ export function TimelineTracksPanel() {
                     a2LaneCount > 1 ? 'pl-7' : 'pl-3'
                   }`}
                 >
-                  从左侧「内置音效」或「画布音频」拖入音效卡点
+                  拖入音效
                 </div>
               )}
             </div>
@@ -2501,7 +2501,7 @@ export function TimelineTracksPanel() {
               {renderBgmBar()}
               {!spec.bgm && (
                 <div className="pointer-events-none flex h-full items-center pl-3 text-[10px] text-white/25">
-                  拖入音乐节点作为背景配乐（自动支持对白闪避与循环铺底）
+                  拖入配乐
                 </div>
               )}
             </div>

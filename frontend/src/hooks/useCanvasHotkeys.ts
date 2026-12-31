@@ -162,6 +162,7 @@ export function useCanvasHotkeys(opts: {
       }
     };
 
+    let temporaryPan = false;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       const runtime = useRuntimeStore.getState();
@@ -705,9 +706,12 @@ export function useCanvasHotkeys(opts: {
 
       // Hold Space for temporary hand-panning mode
       if (e.code === 'Space') {
+        if (e.target instanceof Element &&
+            e.target.closest('button, a[href], summary, [role="button"], [role="checkbox"], [role="slider"], audio, video')) return;
         if (!runtime.fullscreenNodeId) {
           e.preventDefault();
           if (!e.repeat && !runtime.spacePanning) {
+            temporaryPan = true;
             runtime.setSpacePanning(true);
           }
         }
@@ -846,17 +850,13 @@ export function useCanvasHotkeys(opts: {
       }
     };
 
-    const handleKeyUp = (e: KeyboardEvent) => {
-      if (e.code === 'Space' && useRuntimeStore.getState().spacePanning) {
-        e.preventDefault();
-        useRuntimeStore.getState().setSpacePanning(false);
-      }
+    const releaseTemporaryPan = () => {
+      if (!temporaryPan) return;
+      temporaryPan = false;
+      useRuntimeStore.getState().setSpacePanning(false);
     };
-
-    const handleWindowBlur = () => {
-      if (useRuntimeStore.getState().spacePanning) {
-        useRuntimeStore.getState().setSpacePanning(false);
-      }
+    const handleKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space') releaseTemporaryPan();
     };
 
     const handleCopy = (e: ClipboardEvent) => {
@@ -991,19 +991,17 @@ export function useCanvasHotkeys(opts: {
     window.addEventListener('keydown', handleCaptureKeyDown, true);
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('keyup', handleKeyUp);
-    window.addEventListener('blur', handleWindowBlur);
+    window.addEventListener('blur', releaseTemporaryPan);
     window.addEventListener('copy', handleCopy);
     window.addEventListener('paste', handlePaste);
     return () => {
       window.removeEventListener('keydown', handleCaptureKeyDown, true);
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
-      window.removeEventListener('blur', handleWindowBlur);
+      window.removeEventListener('blur', releaseTemporaryPan);
       window.removeEventListener('copy', handleCopy);
       window.removeEventListener('paste', handlePaste);
-      if (useRuntimeStore.getState().spacePanning) {
-        useRuntimeStore.getState().setSpacePanning(false);
-      }
+      releaseTemporaryPan();
     };
   }, [getViewportCenter, onFocusNode]);
 }

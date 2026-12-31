@@ -578,8 +578,8 @@ export function StyleCardEditorModal({
 
       showToast(
         res.source_image_count > 0
-          ? `已从 ${res.source_image_count} 张参考画面萃取风格基因，可按需微调后保存`
-          : '已生成结构化风格基因草稿，可按需微调后保存',
+          ? `已从 ${res.source_image_count} 张参考图提取风格`
+          : '已生成风格草稿',
         'success',
       );
     } catch (err) {
@@ -756,8 +756,8 @@ export function StyleCardEditorModal({
 
   const modalSubtitle =
     mode === 'fork'
-      ? '官方内置卡保持只读纯净；你可以基于其参数自由微调或结合参考图二次萃取，保存为个人或团队专属规范。'
-      : '写下名称和想要的风格即可保存。用 # 引用只影响本轮，设为画布基调才会影响后续创作。';
+      ? '将另存为副本，原卡不变。'
+      : '# 引用仅本轮生效，画布基调持续生效。';
 
   return (
     <Dialog
@@ -773,8 +773,8 @@ export function StyleCardEditorModal({
         <div className="flex w-full items-center justify-between gap-3">
           <div className="min-w-0 flex-1 text-[11px] text-fg-faint truncate">
             {spaceType === 'team'
-              ? '保存后团队成员均可在风格库浏览并在创作中引用'
-              : '仅你本人可见，随时可在画布设为基调或单轮引用'}
+              ? '团队成员可查看和引用'
+              : '仅自己可见'}
           </div>
           <div className="flex shrink-0 items-center gap-2">
             <Button
@@ -831,8 +831,6 @@ export function StyleCardEditorModal({
       <div className="rounded-[14px] border border-accent/25 bg-accent-soft/25 p-3.5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 text-[13px] font-semibold text-fg">
-            <Sparkles className="h-3.5 w-3.5 text-accent" />
-            <span>AI 多模态风格基因萃取</span>
             <Badge tone="neutral">
               {totalRefCount}/{MAX_EXTRACT_IMAGES} 参考图
             </Badge>
@@ -892,7 +890,7 @@ export function StyleCardEditorModal({
                   disabled={extracting || saving}
                   onClick={() => handleRemoveUploadedRef(ref.localId)}
                   aria-label="移除参考图"
-                  className="absolute top-1 right-1 flex h-4 w-4 items-center justify-center rounded-full bg-black/65 text-white opacity-85 transition-opacity hover:bg-danger hover:opacity-100 cursor-pointer"
+                  className="absolute top-1 right-1 flex h-4 w-4 items-center justify-center rounded-full bg-black/65 text-white opacity-85 transition-opacity hover:bg-danger-fill hover:opacity-100 cursor-pointer"
                 >
                   <X className="h-2.5 w-2.5" />
                 </button>
@@ -922,7 +920,7 @@ export function StyleCardEditorModal({
                     disabled={extracting || saving}
                     onClick={() => handleToggleCanvasNode(nid)}
                     aria-label="取消选择该节点"
-                    className="absolute top-1 right-1 flex h-4 w-4 items-center justify-center rounded-full bg-black/65 text-white opacity-85 transition-opacity hover:bg-danger hover:opacity-100 cursor-pointer"
+                    className="absolute top-1 right-1 flex h-4 w-4 items-center justify-center rounded-full bg-black/65 text-white opacity-85 transition-opacity hover:bg-danger-fill hover:opacity-100 cursor-pointer"
                   >
                     <X className="h-2.5 w-2.5" />
                   </button>
@@ -936,7 +934,7 @@ export function StyleCardEditorModal({
         {showCanvasPicker && eligibleCanvasNodes.length > 0 && (
           <div className="rounded-[10px] border border-line bg-panel/90 p-2.5">
             <div className="mb-1.5 text-[11px] font-medium text-fg-muted">
-              点击勾选当前画布中的代表画面节点（支持图像与已生成封面的视频节点）：
+              画布图片与视频封面
             </div>
             <div className="grid max-h-36 grid-cols-4 gap-2 overflow-y-auto pr-1 sm:grid-cols-6">
               {eligibleCanvasNodes.map((nd) => {
@@ -962,7 +960,7 @@ export function StyleCardEditorModal({
                     <span
                       className={`absolute top-1 right-1 flex h-4 w-4 items-center justify-center rounded-full border ${
                         picked
-                          ? 'border-accent bg-accent text-white'
+                          ? 'border-accent bg-accent text-accent-fg'
                           : 'border-white/70 bg-black/40 text-transparent'
                       }`}
                     >
@@ -993,14 +991,11 @@ export function StyleCardEditorModal({
             disabled={extracting || saving}
             value={hintText}
             onChange={(e) => setHintText(e.target.value)}
-            placeholder="可选：补充品牌 VI 主辅色、灯光比、目标焦段或留白版式要求（不传图片也可直接用文字规范生成）..."
+            placeholder="描述色彩、光线或构图（可不附图）"
             className="!py-2 !text-[12px]"
           />
 
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] text-fg-faint">
-              自动过滤空泛水词与界面幻觉词，输出纯摄影光学与美术参数
-            </span>
+          <div className="flex justify-end">
             <Button
               variant="primary"
               size="sm"
@@ -1054,8 +1049,8 @@ export function StyleCardEditorModal({
                       ? '保存时将不继承原卡预览缩略图'
                       : '保存时将清除已有的预览缩略图'
                     : mode === 'fork'
-                      ? `默认继承原卡 ${initialCard.preview_image_urls.length} 张预览缩略图（上方重新上传/勾选参考图将自动替换）`
-                      : `当前已保存 ${initialCard.preview_image_urls.length} 张预览缩略图（上方重新上传/勾选参考图将自动更新）`}
+                      ? `沿用原卡 ${initialCard.preview_image_urls.length} 张预览图，选新图将替换`
+                      : `已保存 ${initialCard.preview_image_urls.length} 张预览图，选新图将替换`}
                 </span>
               </div>
               <button
@@ -1080,6 +1075,7 @@ export function StyleCardEditorModal({
               归属空间
             </label>
             <SegmentedControl<'personal' | 'team'>
+              ariaLabel="归属空间"
               fullWidth
               size="sm"
               value={spaceType}
@@ -1128,6 +1124,7 @@ export function StyleCardEditorModal({
               知识卡维度
             </label>
             <SegmentedControl<StyleCardKind>
+              ariaLabel="知识卡维度"
               fullWidth
               size="sm"
               value={kind}
@@ -1261,15 +1258,17 @@ export function StyleCardEditorModal({
               disabled={saving || extracting}
               value={positiveGuardrails}
               onChange={(e) => setPositiveGuardrails(e.target.value)}
-              placeholder="保持自然皮肤毛孔与真实织物纹理，高光平滑衰减不过曝，画面四周干净无杂乱字样..."
+              placeholder="例如，保留织物纹理，避免高光过曝"
               className="min-h-[76px] resize-y !px-3 !py-2 !text-[12px]"
             />
           </div>
-        <div className="rounded-xl bg-control p-3 text-xs leading-relaxed text-fg-muted">
-          <strong className="block text-fg">{title || '风格预览'}</strong>
-          {bibleMediumAnchor || '示例 · 冷蓝基调和一盏暖灯'}
-          {positiveGuardrails && <p>{positiveGuardrails}</p>}
-        </div>
+        {(bibleMediumAnchor.trim() || positiveGuardrails.trim()) && (
+          <div className="rounded-xl bg-control p-3 text-xs leading-relaxed text-fg-muted">
+            <strong className="block text-fg">{title || '风格预览'}</strong>
+            {bibleMediumAnchor}
+            {positiveGuardrails && <p>{positiveGuardrails}</p>}
+          </div>
+        )}
         <details key={kind} open={kind === 'format' || mode === 'edit'} className="space-y-3">
           <summary className="cursor-pointer text-sm font-medium text-fg">专业参数 · 色彩、镜头、声音与版式</summary>
         {/* Row 4: Optical & Color + Camera & Staging */}
@@ -1284,7 +1283,7 @@ export function StyleCardEditorModal({
               disabled={saving || extracting}
               value={opticalAndColor}
               onChange={(e) => setOpticalAndColor(e.target.value)}
-              placeholder="如：70% 深曜黑底色 + 20% 暖琥珀侧逆轮廓光 + 10% 冷银高光，柔光箱漫射渐变..."
+              placeholder="例如，深黑底色、琥珀色轮廓光"
               className="min-h-[84px] resize-y !px-3 !py-2 !text-[12px]"
             />
           </div>
@@ -1299,7 +1298,7 @@ export function StyleCardEditorModal({
               disabled={saving || extracting}
               value={cameraAndStaging}
               onChange={(e) => setCameraAndStaging(e.target.value)}
-              placeholder="如：85mm~100mm 微距浅景深，前景虚化遮挡，单镜极慢速轨道横移或推近..."
+              placeholder="例如，85 mm 浅景深，缓慢推近"
               className="min-h-[84px] resize-y !px-3 !py-2 !text-[12px]"
             />
           </div>
@@ -1317,7 +1316,7 @@ export function StyleCardEditorModal({
               disabled={saving || extracting}
               value={pacingAndSound}
               onChange={(e) => setPacingAndSound(e.target.value)}
-              placeholder="如：单镜 3~5 秒呼吸感慢切，低频环境氛围音配合细腻物理材质同期声..."
+              placeholder="例如，每镜 3–5 秒，保留环境声"
               className="min-h-[76px] resize-y !px-3 !py-2 !text-[12px]"
             />
           </div>
@@ -1333,7 +1332,7 @@ export function StyleCardEditorModal({
               disabled={saving || extracting}
               value={safeZonesAndSpecs}
               onChange={(e) => setSafeZonesAndSpecs(e.target.value)}
-              placeholder="纯几何构图重心与边缘柔焦净空留白规范（切勿写软件界面图标词）..."
+              placeholder="例如，主体靠左，右侧留白"
               className="min-h-[76px] resize-y !px-3 !py-2 !text-[12px]"
             />
           </div>

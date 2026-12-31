@@ -794,7 +794,7 @@ export default function McpConnectorsSection({ onBusyChange }: McpConnectorsSect
               <label htmlFor="mcp-connector-slug">
                 英文标识 (slug) <span className="text-danger">*</span>
               </label>
-              <HelpTip label="Agent 调用连接器时使用的唯一短标识，仅支持小写字母、数字、下划线或连字符。" />
+              <HelpTip label="2–32 位，小写字母开头，可含小写字母、数字、下划线和连字符。" />
             </div>
             <Input
               id="mcp-connector-slug"
@@ -835,6 +835,7 @@ export default function McpConnectorsSection({ onBusyChange }: McpConnectorsSect
           <div>
             <div className="mb-1.5 text-[12px] font-medium text-fg-muted">传输协议</div>
             <SegmentedControl
+              kind="radio" ariaLabel="传输方式"
               value={draft.transport}
               onChange={(val) => setDraft({ ...draft, transport: val })}
               options={TRANSPORT_OPTIONS}
@@ -844,9 +845,10 @@ export default function McpConnectorsSection({ onBusyChange }: McpConnectorsSect
           <div>
             <div className="mb-1.5 flex items-center gap-1.5 text-[12px] font-medium text-fg-muted">
               <span>执行权限</span>
-              <HelpTip label="只读沙箱：禁止一切写入类工具；写入需确认（推荐）：拉取资料自动执行，向外部写入数据时弹出聊天确认卡片；全自动：所有勾选工具免确认执行。" />
+              <HelpTip label="只读禁止写入。写入需确认时，读取自动执行，写入前会询问。全自动允许所有已选工具免确认执行。" />
             </div>
             <SegmentedControl
+              kind="radio" ariaLabel="权限模式"
               value={draft.permissionMode}
               onChange={(mode) =>
                 setDraft((prev) => {
@@ -869,6 +871,7 @@ export default function McpConnectorsSection({ onBusyChange }: McpConnectorsSect
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-[12px] font-medium text-fg-muted">认证方式</span>
             <SegmentedControl
+              kind="radio" ariaLabel="认证方式"
               value={draft.authType}
               onChange={(authType) => setDraft({ ...draft, authType })}
               options={AUTH_OPTIONS}
@@ -1117,7 +1120,6 @@ export default function McpConnectorsSection({ onBusyChange }: McpConnectorsSect
               <span className="font-medium text-fg">
                 可用工具 ({draft.enabledToolNames.length}/{draft.tools.length})
               </span>
-              <span className="text-[11px] text-fg-faint">点击右侧徽章可切换读/写分类</span>
             </div>
             <div className="max-h-48 space-y-1.5 overflow-y-auto pr-1">
               {draft.tools.map((t, tIdx) => {
@@ -1160,7 +1162,7 @@ export default function McpConnectorsSection({ onBusyChange }: McpConnectorsSect
                     </label>
                     <button
                       type="button"
-                      title="点击切换该工具的读取/写入分类"
+                      title="切换读写分类"
                       onClick={() => {
                         const nextKind: McpToolAccessKind =
                           t.access_kind === 'read' ? 'write' : 'read';
@@ -1245,7 +1247,7 @@ export default function McpConnectorsSection({ onBusyChange }: McpConnectorsSect
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <h3 className="text-[14px] font-semibold text-fg">外部连接器 (MCP)</h3>
-            <HelpTip label="仅支持 HTTPS 远端服务（Streamable HTTP / SSE）；凭证经加密存储且严格绑定您个人账号，团队共享画布不会共享您的连接器。开关与聊天输入框 + 菜单实时同步。" />
+            <HelpTip label="仅支持 HTTPS（Streamable HTTP / SSE）。凭证加密保存，连接器仅限本人使用。" />
             <Badge tone={enabledCount > 0 ? 'accent' : 'neutral'}>
               已启用 {enabledCount}/{limits.max_enabled}
             </Badge>
@@ -1328,7 +1330,6 @@ export default function McpConnectorsSection({ onBusyChange }: McpConnectorsSect
             <EmptyState
               icon={<Plug className="h-5 w-5" />}
               title="暂未添加外部连接器"
-              description="点击上方预置胶囊或右上角按钮接入飞书、Notion、Figma、Firecrawl 等远端 MCP 服务"
             />
           ) : (
             <div className="space-y-2.5">
@@ -1422,7 +1423,7 @@ export default function McpConnectorsSection({ onBusyChange }: McpConnectorsSect
                               type="button"
                               disabled={deletingId === item.id}
                               onClick={() => void handleDelete(item.id)}
-                              className="h-6 rounded-[6px] bg-danger px-2 text-[11px] font-medium text-white hover:opacity-90 cursor-pointer"
+                              className="h-6 rounded-[6px] bg-danger-fill px-2 text-[11px] font-medium text-white hover:opacity-90 cursor-pointer"
                             >
                               {deletingId === item.id ? '...' : '确认'}
                             </button>
@@ -1460,7 +1461,7 @@ export default function McpConnectorsSection({ onBusyChange }: McpConnectorsSect
                       <div className="mt-2.5 border-t border-line/80 pt-2.5">
                         {item.tools.length === 0 ? (
                           <div className="py-2 text-center text-[11.5px] text-fg-faint">
-                            暂未同步到工具，请点击右上角刷新图标测试同步
+                            暂无工具，请刷新同步
                           </div>
                         ) : (
                           <div className="max-h-48 space-y-1 overflow-y-auto pr-0.5">
@@ -1513,7 +1514,7 @@ export default function McpConnectorsSection({ onBusyChange }: McpConnectorsSect
                                   <button
                                     type="button"
                                     disabled={toolBusy}
-                                    title="点击切换读取/写入分类"
+                                    title="切换读写分类"
                                     onClick={() =>
                                       void handleFlipSavedToolAccess(item.id, tool.name)
                                     }

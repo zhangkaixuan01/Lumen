@@ -27,7 +27,7 @@ export function StudioSourceNotice({ onContinue, onClose }: { onContinue: () => 
         <p className="text-fg-muted">已重置依赖旧素材的编辑选项。请核对新版本后再继续操作。</p>
         <div className="flex justify-end gap-3">
           <button type="button" className="cursor-pointer px-2" onClick={onClose}>关闭工坊</button>
-          <button type="button" autoFocus className="cursor-pointer rounded-lg bg-accent px-3 py-1.5 text-white"
+          <button type="button" autoFocus className="cursor-pointer rounded-lg bg-accent px-3 py-1.5 text-accent-fg"
             onClick={onContinue}>查看新素材</button>
         </div>
       </div>

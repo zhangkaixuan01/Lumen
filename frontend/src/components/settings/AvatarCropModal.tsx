@@ -1,3 +1,4 @@
+import { useModalFocus } from '@/hooks/useDialogFocus';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { RotateCcw, X, ZoomIn, ZoomOut } from 'lucide-react';
@@ -62,6 +63,7 @@ export function AvatarCropModal({
     originY: number;
   } | null>(null);
 
+  const modal = useModalFocus(true);
   useEscapeLayer(
     true,
     () => {
@@ -151,6 +153,7 @@ export function AvatarCropModal({
 
   return createPortal(
     <div
+      {...modal}
       role="dialog"
       aria-modal="true"
       aria-label="调整头像"

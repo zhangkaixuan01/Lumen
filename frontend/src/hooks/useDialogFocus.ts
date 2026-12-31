@@ -1,4 +1,4 @@
-import { useLayoutEffect, type RefObject } from 'react';
+import { useLayoutEffect, useRef, type RefObject } from 'react';
 
 const selector = 'button, a[href], input, textarea, select, details > summary, [tabindex], [contenteditable="true"], video[controls], audio[controls]';
 
@@ -8,7 +8,7 @@ export function nextTabIndex(index: number, count: number, reverse: boolean) {
   return (index + (reverse ? -1 : 1) + count) % count;
 }
 
-export function useDialogFocus(ref: RefObject<HTMLElement | null>, open: boolean) {
+export function useDialogFocus(ref: RefObject<HTMLElement | null>, open: boolean, restoreSelector?: string) {
   useLayoutEffect(() => {
     const root = ref.current;
     if (!open || !root) return;
@@ -26,16 +26,25 @@ export function useDialogFocus(ref: RefObject<HTMLElement | null>, open: boolean
     };
     const focus = (el?: HTMLElement) => (el ?? root).focus({ preventScroll: true });
     const onTab = (e: KeyboardEvent) => {
-      if (e.key !== 'Tab' || e.defaultPrevented || !ownsFocus()) return;
+      if (e.key !== 'Tab' || e.defaultPrevented || e.isComposing || e.keyCode === 229 || !ownsFocus()) return;
       const items = controls();
-      const current = items.indexOf(document.activeElement as HTMLElement);
+      const active = document.activeElement as HTMLElement;
+      // A manually focused inactive tab occupies its group's single Tab stop.
+      const current = items.findIndex(item => item === active ||
+        (active.matches('[role="tab"]') && item.matches('[role="tab"]') &&
+          item.parentElement === active.parentElement));
       e.preventDefault();
       (items[nextTabIndex(current, items.length, e.shiftKey)] ?? root).focus();
     };
     const onFocus = (e: FocusEvent) => {
       if (e.target instanceof Node && !root.contains(e.target) && ownsFocus()) focus(controls()[0]);
     };
-    if (ownsFocus() && !root.contains(previous)) focus(controls()[0]);
+    if (ownsFocus() && !root.contains(previous)) {
+      const items = controls();
+      const tab = items.find(el => el.matches('[role="tab"][aria-selected="true"][aria-controls]'));
+      focus(tab ?? items[0]);
+      tab?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    }
     document.addEventListener('keydown', onTab, true);
     document.addEventListener('focusin', onFocus, true);
     return () => {
@@ -44,8 +53,16 @@ export function useDialogFocus(ref: RefObject<HTMLElement | null>, open: boolean
       if (!root.contains(document.activeElement) && document.activeElement !== document.body) return;
       if (previous?.isConnected && !previous.closest('[inert]') && !previous.matches(':disabled')) focus(previous);
       if (document.activeElement === document.body || root.contains(document.activeElement)) {
-        document.querySelector<HTMLElement>('[data-canvas-stage]')?.focus({ preventScroll: true });
+        const restore = restoreSelector && Array.from(document.querySelectorAll<HTMLElement>(restoreSelector))
+          .find(el => el.getClientRects().length && !el.closest('[inert]'));
+        (restore || document.querySelector<HTMLElement>('[data-canvas-stage]'))?.focus({ preventScroll: true });
       }
     };
-  }, [open, ref]);
+  }, [open, ref, restoreSelector]);
+}
+
+export function useModalFocus(open: boolean, restoreSelector?: string) {
+  const ref = useRef<HTMLDivElement>(null);
+  useDialogFocus(ref, open, restoreSelector);
+  return { ref, tabIndex: -1, inert: !open || undefined };
 }

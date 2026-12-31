@@ -768,7 +768,10 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
         })),
       setPointAnchor: (anchor) => set({ pointAnchor: anchor }),
       setCanvasToolMode: (mode) =>
-        set({ canvasToolMode: mode === 'circle' ? 'annotate' : mode }),
+        set({
+          canvasToolMode: mode === 'circle' ? 'annotate' : mode,
+          ...(mode !== 'select' ? { spacePanning: false } : {}),
+        }),
 
       setSidebarCollapsed: (collapsed) =>
         set((s) => ({

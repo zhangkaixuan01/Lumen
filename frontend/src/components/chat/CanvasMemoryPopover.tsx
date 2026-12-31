@@ -274,7 +274,6 @@ export interface MemoryTierListEditorProps {
   onChange: (nextOrUpdater: MemoryListUpdater) => Promise<void> | void;
   placeholder?: string;
   emptyTitle?: string;
-  emptyHint?: string;
   compact?: boolean;
   readOnly?: boolean;
   maxListHeightClass?: string;
@@ -283,9 +282,8 @@ export interface MemoryTierListEditorProps {
 export function MemoryTierListEditor({
   memories,
   onChange,
-  placeholder = '输入记忆内容（回车快速添加）...',
+  placeholder = '添加记忆',
   emptyTitle = '暂无记忆条目',
-  emptyHint,
   compact = false,
   readOnly = false,
   maxListHeightClass,
@@ -489,13 +487,10 @@ export function MemoryTierListEditor({
             }`}
           >
             <div className="text-[12px] font-medium text-fg-muted">{emptyTitle}</div>
-            {emptyHint && (
-              <div className="mt-1 text-[11px] text-fg-faint">{emptyHint}</div>
-            )}
           </div>
         ) : filteredMemories.length === 0 ? (
           <div className="rounded-[8px] border border-dashed border-line-strong px-3 py-6 text-center text-[12px] text-fg-faint">
-            <span>该分类下暂无记忆条目</span>
+            <span>此分类暂无记忆</span>
             <button
               type="button"
               onClick={() => setFilterCat('all')}
@@ -904,15 +899,8 @@ function CanvasBibleToneEditor({
   return (
     <div className="space-y-3">
       <div className="flex items-center justify-between gap-2 rounded-[8px] border border-line bg-control/55 px-2.5 py-2">
-        <div className="min-w-0 flex-1">
-          <div className="text-[11px] font-medium text-fg">
-            {presetTitles.length > 0
-              ? `当前预设：${presetTitles.join(' + ')}`
-              : '全画布统一视觉、画幅与声音基调'}
-          </div>
-          <div className="mt-0.5 text-[11px] text-fg-faint">
-            Agent 规划分镜与出片时将自动遵循以下画布基调
-          </div>
+        <div className="min-w-0 flex-1 text-[11px] font-medium text-fg">
+          {presetTitles.length ? presetTitles.join(' + ') : '画布基调'}
         </div>
         <button
           type="button"
@@ -1351,7 +1339,7 @@ export const CanvasMemoryPopover = memo(function CanvasMemoryPopover({
                   readOnly={effectiveCanvasReadOnly}
                   memories={canvasMemories}
                   onChange={updateCanvasMemories}
-                  placeholder="新增本画布设定（如：主角穿深蓝风衣）..."
+                  placeholder="例如，主角穿深蓝风衣"
                   emptyTitle="暂无本画布记忆"
                 />
               </div>
@@ -1372,7 +1360,7 @@ export const CanvasMemoryPopover = memo(function CanvasMemoryPopover({
                       onChange={(nextOrUpdater) =>
                         updateActiveFolderMemories(activeFolderId, nextOrUpdater)
                       }
-                      placeholder="新增项目共享设定（如：固定角色与品牌色）..."
+                      placeholder="例如，品牌色为深蓝色"
                       emptyTitle="暂无项目共享记忆"
                     />
                   </>
@@ -1380,7 +1368,7 @@ export const CanvasMemoryPopover = memo(function CanvasMemoryPopover({
                   <div className="flex flex-col items-center justify-center rounded-[8px] border border-dashed border-line-strong px-4 py-8 text-center">
                     <FolderOpen className="h-6 w-6 text-fg-faint" strokeWidth={1.75} />
                     <div className="mt-2 text-[12px] font-medium text-fg">
-                      归入项目文件夹后可多画布共享记忆
+                      此画布未加入项目
                     </div>
                   </div>
                 )}
@@ -1393,7 +1381,7 @@ export const CanvasMemoryPopover = memo(function CanvasMemoryPopover({
                   compact
                   memories={userMemories}
                   onChange={updateUserMemories}
-                  placeholder="新增个人全局记忆（如：产品图默认 4:5）..."
+                  placeholder="例如，产品图默认 4:5"
                   emptyTitle="暂无个人长期记忆"
                 />
               </div>

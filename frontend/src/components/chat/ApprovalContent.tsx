@@ -67,7 +67,7 @@ export function ApprovalContent({ model, prompt, title, purpose, isVideo, videoH
 }) {
   if (isVideo) {
     return (
-      <p className="mt-1 ml-6 text-[11px] text-fg-muted">
+      <p className="mt-1 ml-6 text-caption text-fg-muted">
         {videoHint}
       </p>
     );
@@ -79,9 +79,9 @@ export function ApprovalContent({ model, prompt, title, purpose, isVideo, videoH
     lengthWarning ? lengthWarning :
     verbatim && prompt === title.trim() ? '内容与节点标题相同，请核对台词' : '';
   return (
-    <div className="mt-1.5 ml-6 rounded-lg bg-control/70 p-2 text-[11px] text-fg-muted">
+    <div className="mt-1.5 ml-6 rounded-lg bg-control/50 p-2 text-caption text-fg-muted">
       <div>{verbatim ? '朗读原文' : '生成提示词'} · {Array.from(prompt ?? '').length} 字符</div>
-      {prompt && <p className="mt-1 max-h-28 overflow-auto whitespace-pre-wrap break-words text-[12px] text-fg">{prompt}</p>}
+      {prompt && <p className="mt-1 max-h-28 overflow-auto whitespace-pre-wrap break-words text-caption text-fg">{prompt}</p>}
       {warning && <strong className="text-warn">{warning}</strong>}
     </div>
   );

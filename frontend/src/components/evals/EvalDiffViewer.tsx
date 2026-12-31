@@ -236,10 +236,7 @@ export function EvalDiffViewer({
         {comparableVersions.length === 0 ? (
           <div className="flex flex-col items-center justify-center rounded-[12px] border border-dashed border-line bg-control/30 px-4 py-10 text-center text-[12.5px] text-fg-faint">
             <FileDiff className="mb-2 h-5 w-5 opacity-60" />
-            <div>当前仅有 1 个 Spec 版本快照（初始基准版）</div>
-            <div className="mt-1 text-[11.5px]">
-              修改提示词、技能卡、工具目录或路由策略并再次扫描快照后，可在此逐行比对差异。
-            </div>
+            <div>至少需要两个版本快照才能对比</div>
           </div>
         ) : loading ? (
           <div className="space-y-3">

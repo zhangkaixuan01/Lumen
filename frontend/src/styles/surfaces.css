@@ -1,0 +1,181 @@
+/* Material belongs to floating controls. With no backdrop support, use an opaque panel. */
+.lm-floating-tools {
+  background: var(--lm-bg-panel);
+  box-shadow: var(--lm-shadow-tool);
+}
+
+@supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .lm-floating-tools {
+    background: var(--lm-tools);
+    -webkit-backdrop-filter: blur(16px);
+    backdrop-filter: blur(16px);
+  }
+}
+
+.lm-segments {
+  display: inline-flex;
+  padding: 3px;
+  gap: 2px;
+  align-items: center;
+  background-color: var(--lm-bg-control);
+  border-radius: 12px;
+}
+
+.lm-segments > button {
+  border-radius: 9px;
+  min-height: 28px;
+  scroll-margin-inline: 3px;
+}
+
+.lm-segments > :is([aria-selected="true"], [aria-current="page"], [aria-checked="true"]) {
+  font-weight: 600;
+  background-color: var(--lm-bg-panel);
+  color: var(--lm-fg);
+  box-shadow: 0 1px 3px #1114211a;
+}
+
+.lm-segments button:focus-visible {
+  outline-offset: -2px;
+}
+
+.lm-segments button:not(:disabled):active,
+.lm-floating-tools button:not(:disabled):active {
+  background-color: var(--lm-bg-active);
+}
+
+@media (pointer: coarse), (max-width: 640px) {
+  .lm-action, .lm-segments > button, .lm-input, .lm-dismiss {
+    min-height: 44px;
+  }
+
+  .lm-segments > button, .lm-dismiss {
+    min-width: 44px;
+  }
+
+  .lm-input {
+    font-size: max(16px, 1.23rem);
+  }
+}
+
+/* Keep tools within the measured stage when the Agent uses the other half. */
+.lumen-creation-tools {
+  max-height: max(44px, calc(var(--lumen-stage-h, 100dvh) - 120px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+}
+.lumen-creation-tools button { min-height: 30px; min-width: 30px; }
+.lumen-creation-tools button:focus-visible { outline-offset: -1px; }
+.lm-floating-tools button > svg { min-width: 14px; min-height: 14px; }
+.lm-studio-layout {
+  gap: 0;
+  padding: 0;
+  background-color: var(--lm-bg-panel);
+}
+.lm-studio-layout > div {
+  border-radius: 0;
+  border: none;
+}
+.lm-studio-layout > div:last-child { min-width: 0; }
+.lm-studio-layout :is(output, input[type="number"]) {
+  font-variant-numeric: tabular-nums;
+}
+@media (pointer: coarse) {
+  .lumen-creation-tools button { min-height: 44px; min-width: 44px; }
+}
+@media not (pointer: coarse) {
+  [data-short-stage] .lumen-creation-tools button { min-height: 26px; min-width: 26px; }
+}
+@media (max-width: 640px) {
+  .lm-settings-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 5px; }
+  .lm-settings-head > div:first-child { display: contents; }
+  .lm-settings-head > .lm-dismiss { grid-column: 2; grid-row: 1; }
+  .lm-settings-head .lm-segments { grid-column: 1 / -1; grid-row: 2; }
+  .lm-studio-layout > div:last-child { padding-inline: 14px; }
+}
+
+
+/* Keep the scrolling approval clear of the creation rail on narrow stages. */
+@container stage (width < 720px) {
+  [data-bottom-composer-stack] > .lm-approval { margin-inline-start: 48px; }
+}
+
+/* One group per approval. Dividers separate rows without dimming skipped work. */
+.lm-approval {
+  overflow-wrap: anywhere;
+  container: approval / inline-size;
+}
+.lm-approval-list {
+  overflow-y: auto;
+  border-block: 1px solid var(--lm-line);
+}
+.lm-approval-item + .lm-approval-item { border-top: 1px solid var(--lm-line); }
+.lm-approval-spec { padding-inline-start: 35px; margin-top: 4px; }
+.lm-approval-spec > button { max-width: 100%; min-height: 28px; }
+.lm-approval-spec [aria-pressed] { min-width: 28px; min-height: 24px; }
+.lm-approval-list button:focus-visible { outline-offset: -2px; }
+.lm-approval-list button { max-width: 100%; }
+.lm-approval-item > div:first-child > button { min-height: 30px; }
+
+@container approval (max-width: 245px) {
+  .lm-approval-spec { padding-inline-start: 0; }
+}
+@media (pointer: coarse) {
+  .lm-approval button, .lm-approval summary, .lm-attachments button:not(.absolute),
+  .lm-approval-spec [aria-pressed], .lm-approval-item > div:first-child > button {
+    min-height: 44px;
+    min-width: 44px;
+  }
+  .lm-approval summary { padding-block: 12px; }
+  .lm-approval-spec { padding-inline-start: 0; }
+}
+/* Size the navigation against the label size, including enlarged text. */
+.lm-top-nav { container: navigation / inline-size; }
+@container navigation (width < 22em) {
+  .lm-top-nav > div:first-child { display: contents; }
+  .lm-top-nav .lm-segments { order: 1; flex: 0 0 100%; }
+  .lm-top-nav .lm-segments > button { flex: 1 0 auto; justify-content: center; }
+}
+@media (pointer: coarse), (max-width: 640px) {
+  .lm-top-nav > div > button { min-width: 44px; min-height: 44px; }
+}
+
+/* Size the buttons, not overlapping invisible hit boxes. */
+.lm-composer-tools {
+  flex-wrap: wrap;
+}
+.lm-composer-tools > div:last-child { margin-left: auto; }
+.lm-composer-tools button:not([role]) > svg:first-child { min-width: 14px; min-height: 14px; }
+.lm-composer-tools > div > button, .lm-composer-tools > div > div > button {
+  min-height: 28px;
+  min-width: 28px;
+}
+.lm-agent-input textarea { min-height: max(40px, 2.6em); }
+.lm-agent-heading > div > button,
+.lm-agent-heading > div > div > button { min-height: 30px; }
+@media (max-width: 640px) {
+  [data-studio-toolbar] > div:first-child { flex-wrap: wrap; row-gap: 2px; }
+}
+[data-studio-toolbar] .lm-segments { max-width: 100%; overflow-x: auto; }
+.lm-studio-layout button { font-variant-numeric: tabular-nums; }
+.lm-floating-tools:not(.lumen-creation-tools) > button { min-height: 26px; }
+@media (min-width: 900px) {
+  .lm-agent-heading { min-height: 58px; }
+  .lm-agent-input { padding: 14px; }
+  .lm-floating-tools:not(.lumen-creation-tools) { min-height: 36px; }
+  .lm-floating-tools:not(.lumen-creation-tools) > button { min-height: 30px; }
+  .lm-floating-tools button > svg { min-width: 15px; min-height: 15px; }
+}
+@media (pointer: coarse) {
+  .lm-composer-tools > div > button, .lm-composer-tools > div > div > button,
+  .lm-studio-layout button, .lm-selection button, .lm-agent-back {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .lm-agent-input textarea { font-size: max(16px, 1.23rem); }
+}
+@media (max-height: 520px) {
+  .lm-agent-heading { min-height: 36px; }
+  .lm-agent-input { padding-block: 5px; gap: 4px; }
+  .lm-agent-input textarea { max-height: 60px; min-height: 26px; }
+}

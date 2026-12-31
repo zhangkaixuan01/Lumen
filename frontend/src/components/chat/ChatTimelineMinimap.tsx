@@ -1,3 +1,4 @@
+import { scrollBehavior } from '@/lib/motion';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ChevronDown, ChevronUp } from 'lucide-react';
@@ -303,11 +304,11 @@ export const ChatTimelineMinimap = memo(function ChatTimelineMinimap({
     const btnTop = activeBtn.offsetTop;
     const btnBottom = btnTop + activeBtn.offsetHeight;
     if (btnTop < container.scrollTop + 12) {
-      container.scrollTo({ top: Math.max(0, btnTop - 16), behavior: 'smooth' });
+      container.scrollTo({ top: Math.max(0, btnTop - 16), behavior: scrollBehavior() });
     } else if (btnBottom > container.scrollTop + container.clientHeight - 12) {
       container.scrollTo({
         top: btnBottom - container.clientHeight + 16,
-        behavior: 'smooth',
+        behavior: scrollBehavior(),
       });
     }
   }, [activeTurnMsgId, items.length]);
@@ -416,7 +417,7 @@ export const ChatTimelineMinimap = memo(function ChatTimelineMinimap({
           tabIndex={canScrollUp ? 0 : -1}
           aria-label="向上滚动导览"
           onClick={() =>
-            railScrollRef.current?.scrollBy({ top: -120, behavior: 'smooth' })
+            railScrollRef.current?.scrollBy({ top: -120, behavior: scrollBehavior() })
           }
           className={`flex h-4 w-4 shrink-0 items-center justify-center rounded text-fg-faint transition-opacity hover:text-fg ${
             canScrollUp ? 'opacity-80 cursor-pointer' : 'pointer-events-none opacity-0'
@@ -514,7 +515,7 @@ export const ChatTimelineMinimap = memo(function ChatTimelineMinimap({
           tabIndex={canScrollDown ? 0 : -1}
           aria-label="向下滚动导览"
           onClick={() =>
-            railScrollRef.current?.scrollBy({ top: 120, behavior: 'smooth' })
+            railScrollRef.current?.scrollBy({ top: 120, behavior: scrollBehavior() })
           }
           className={`flex h-4 w-4 shrink-0 items-center justify-center rounded text-fg-faint transition-opacity hover:text-fg ${
             canScrollDown ? 'opacity-80 cursor-pointer' : 'pointer-events-none opacity-0'

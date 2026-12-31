@@ -1,4 +1,5 @@
 import { labelFor } from '@/lib/collaborationLabels';
+import { navigateSegments } from '@/components/ui/Controls';
 import { useCopy } from '@/lib/localeText';
 import { WorkspaceResume, rememberLocation } from './WorkspaceResume';
 import { agentErrorText } from '@/lib/agentFeedback';
@@ -851,7 +852,7 @@ function WorkspaceContents() {
 
   const handleCopyWorkspaceShareLink = async (canvas: CanvasSummary) => {
     if (!canvas.settings?.shared_public) {
-      showToast(labelFor("开启上方公开分享开关后即可复制外部分享链接"), 'warning');
+      showToast(labelFor("请先开启公开分享"), 'warning');
       return;
     }
     const shareUrl = `${window.location.origin}${window.location.pathname}#share/${canvas.id}`;
@@ -1951,16 +1952,6 @@ function WorkspaceContents() {
           }}
           className="relative min-w-0 flex-1 overflow-y-auto bg-canvas px-5 pt-6 pb-20 md:px-8"
         >
-          {/* Whisper-soft top prismatic wash */}
-          <div
-            aria-hidden="true"
-            style={{
-              background:
-                'radial-gradient(620px 220px at 26% 0%, rgba(110, 175, 254, 0.12), transparent 75%), radial-gradient(560px 200px at 74% 0%, rgba(148, 150, 253, 0.11), transparent 75%)',
-            }}
-            className="pointer-events-none absolute inset-x-0 top-0 h-60"
-          />
-
           <div className="relative z-10 mx-auto max-w-[1440px]">
             {/* Error Banner */}
             {composerBanner?.kind === 'error' && (
@@ -2034,7 +2025,7 @@ function WorkspaceContents() {
                         {workspaceFolder.name}
                       </h1>
                     )}
-                    <span className="shrink-0 text-[12px] text-fg-faint tabular-nums">
+                    <span className="shrink-0 text-caption text-fg-muted tabular-nums">
                       ({pages.total ?? canvases.length})
                     </span>
 
@@ -2236,13 +2227,16 @@ function WorkspaceContents() {
 
                 {/* Grid / List View Switcher */}
                 <div
-                  role="tablist"
-                  className="inline-flex h-8 shrink-0 items-center gap-0.5 rounded-[8px] border border-line bg-control p-0.5"
+                  role="radiogroup"
+                  aria-label={copy('显示方式', '顯示方式', 'View mode')}
+                  onKeyDown={navigateSegments}
+                  className="lm-segments shrink-0"
                 >
                   <button
                     type="button"
-                    role="tab"
-                    aria-selected={viewMode === 'grid'}
+                    role="radio"
+                    tabIndex={viewMode === 'grid' ? 0 : -1}
+                    aria-checked={viewMode === 'grid'}
                     aria-label={t.workspace.gridView}
                     title={t.workspace.gridView}
                     onClick={() => setViewMode('grid')}
@@ -2256,8 +2250,9 @@ function WorkspaceContents() {
                   </button>
                   <button
                     type="button"
-                    role="tab"
-                    aria-selected={viewMode === 'list'}
+                    role="radio"
+                    tabIndex={viewMode === 'list' ? 0 : -1}
+                    aria-checked={viewMode === 'list'}
                     aria-label={t.workspace.listView}
                     title={t.workspace.listView}
                     onClick={() => setViewMode('list')}
@@ -2475,7 +2470,6 @@ function WorkspaceContents() {
                   <EmptyState
                     icon={<Search className="h-5 w-5" />}
                     title={t.workspace.noMatchTitle}
-                    description={t.workspace.noMatchDesc}
                     action={
                       <Button
                         variant="secondary"
@@ -2500,15 +2494,6 @@ function WorkspaceContents() {
                             ? '此專案中還沒有畫布'
                             : '该项目下还没有画布'
                         : t.workspace.emptyTitle
-                    }
-                    description={
-                      workspaceFolder
-                        ? locale === 'en'
-                          ? 'Create a blank canvas inside this project to automatically share project memory and character cards.'
-                          : locale === 'zh-TW'
-                            ? '在此專案內建立一張空白畫布，自動共享專案記憶與角色資產卡。'
-                            : '在该项目内新建一张空白画布，自动共享项目记忆与角色资产卡。'
-                        : t.workspace.emptyDesc
                     }
                     action={
                       !workspaceFolder || activeFolderCanEdit ? (
@@ -2583,12 +2568,12 @@ function WorkspaceContents() {
                           openProject({ id: folder.id, name: folder.name });
                         }
                       }}
-                      className={`group relative flex flex-col rounded-[16px] border p-3 shadow-lm-sm transition-all duration-200 select-none ${
+                      className={`group relative flex flex-col rounded-[18px] border p-3 shadow-lm-sm transition-[border-color,box-shadow] duration-150 select-none ${
                         isDragOver
                           ? 'border-accent bg-accent-soft/30'
                           : isFolderSelected
                             ? 'border-accent bg-accent-soft/15 ring-2 ring-accent-ring'
-                            : 'border-line bg-panel hover:-translate-y-0.5 hover:border-line-strong hover:shadow-lm-md'
+                            : 'border-line bg-panel hover:border-line-strong hover:shadow-lm-md'
                       } ${
                         selectionMode && !folderOwned
                           ? 'cursor-not-allowed opacity-50'
@@ -2680,7 +2665,7 @@ function WorkspaceContents() {
                                 className="h-6 min-w-0 flex-1 rounded-[6px] border border-accent bg-panel px-1.5 text-[13px] font-medium text-fg outline-none ring-2 ring-accent-ring"
                               />
                             ) : (
-                              <span className="truncate text-[13px] font-medium text-fg">
+                              <span className="truncate text-body font-semibold text-fg">
                                 {folder.name}
                               </span>
                             )}
@@ -2714,7 +2699,7 @@ function WorkspaceContents() {
                                 className={
                                   isMenuOpen
                                     ? 'opacity-100'
-                                    : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100'
+                                    : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100'
                                 }
                               >
                                 <MoreVertical className="h-3.5 w-3.5" />
@@ -2723,7 +2708,7 @@ function WorkspaceContents() {
                           )}
                         </div>
 
-                        <div className="mt-0.5 flex items-center justify-between gap-2 text-[12px] text-fg-faint tabular-nums">
+                        <div className="mt-0.5 flex items-center justify-between gap-2 text-caption text-fg-muted tabular-nums">
                           <span className="truncate">
                             {t.workspace.editedPrefix}{' '}
                             {formatRelativeTime(folder.updated_at, locale)}
@@ -2804,12 +2789,12 @@ function WorkspaceContents() {
                           });
                         }
                       }}
-                      className={`group relative flex flex-col rounded-[16px] border p-3 shadow-lm-sm transition-all duration-200 select-none ${
+                      className={`group relative flex flex-col rounded-[18px] border p-3 shadow-lm-sm transition-[border-color,box-shadow] duration-150 select-none ${
                         isDragOverCanvas
                           ? 'border-accent bg-accent-soft/30'
                           : isSelected
                             ? 'border-accent bg-accent-soft/15 ring-2 ring-accent-ring'
-                            : 'border-line bg-panel hover:-translate-y-0.5 hover:border-line-strong hover:shadow-lm-md'
+                            : 'border-line bg-panel hover:border-line-strong hover:shadow-lm-md'
                       } ${
                         selectionMode && !canvasOwned
                           ? 'cursor-not-allowed opacity-50'
@@ -2868,7 +2853,7 @@ function WorkspaceContents() {
                       {/* Canvas Footer */}
                       <div className="mt-2.5">
                         <div className="flex items-center justify-between gap-1.5">
-                          <span className="truncate text-[13px] font-medium text-fg">
+                          <span className="truncate text-body font-semibold text-fg">
                             {canvas.title}
                           </span>
 
@@ -2891,7 +2876,7 @@ function WorkspaceContents() {
                                 className={
                                   isMenuOpen
                                     ? 'opacity-100'
-                                    : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100'
+                                    : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100'
                                 }
                               >
                                 <MoreVertical className="h-3.5 w-3.5" />
@@ -2900,7 +2885,7 @@ function WorkspaceContents() {
                           )}
                         </div>
 
-                        <div className="mt-0.5 truncate text-[12px] text-fg-faint tabular-nums">
+                        <div className="mt-0.5 truncate text-caption text-fg-muted tabular-nums">
                           {t.workspace.editedPrefix}{' '}
                           {formatRelativeTime(canvas.updated_at, locale)}
                         </div>
@@ -3035,7 +3020,7 @@ function WorkspaceContents() {
                             className="h-7 w-48 max-w-full rounded-[6px] border border-accent bg-panel px-2 text-[13px] font-medium text-fg outline-none ring-2 ring-accent-ring"
                           />
                         ) : (
-                          <span className="truncate text-[13px] font-medium text-fg">
+                          <span className="truncate text-body font-semibold text-fg">
                             {folder.name}
                           </span>
                         )}
@@ -3057,7 +3042,7 @@ function WorkspaceContents() {
                         )}
                       </div>
 
-                      <div className="flex shrink-0 items-center gap-3 text-[12px] text-fg-faint tabular-nums">
+                      <div className="flex shrink-0 items-center gap-3 text-caption text-fg-muted tabular-nums">
                         {folderReadOnly &&
                           (folder.pending_request_id ? (
                             <Badge tone="warn">{t.workspace.pendingApproval}</Badge>
@@ -3098,7 +3083,7 @@ function WorkspaceContents() {
                               className={
                                 isMenuOpen
                                   ? 'opacity-100'
-                                  : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100'
+                                  : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100'
                               }
                             >
                               <MoreVertical className="h-3.5 w-3.5" />
@@ -3211,7 +3196,7 @@ function WorkspaceContents() {
                           className="h-8 w-12 shrink-0 rounded-[6px] border border-line"
                         />
 
-                        <span className="truncate text-[13px] font-medium text-fg">
+                        <span className="truncate text-body font-semibold text-fg">
                           {canvas.title}
                         </span>
 
@@ -3232,7 +3217,7 @@ function WorkspaceContents() {
                         )}
                       </div>
 
-                      <div className="flex shrink-0 items-center gap-3 text-[12px] text-fg-faint tabular-nums">
+                      <div className="flex shrink-0 items-center gap-3 text-caption text-fg-muted tabular-nums">
                         <span>
                           {t.workspace.editedPrefix}{' '}
                           {formatRelativeTime(canvas.updated_at, locale)}
@@ -3257,7 +3242,7 @@ function WorkspaceContents() {
                               className={
                                 isMenuOpen
                                   ? 'opacity-100'
-                                  : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100'
+                                  : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100 pointer-coarse:opacity-100'
                               }
                             >
                               <MoreVertical className="h-3.5 w-3.5" />
@@ -3397,7 +3382,7 @@ function WorkspaceContents() {
                     <Folder className="h-3.5 w-3.5 shrink-0 text-accent" />
                     <span className="truncate font-medium">{fld.name}</span>
                   </span>
-                  <span className="shrink-0 text-[12px] text-fg-faint tabular-nums">
+                  <span className="shrink-0 text-caption text-fg-muted tabular-nums">
                     {t.workspace.itemsCount(fld.canvas_count)}
                   </span>
                 </button>
@@ -3547,7 +3532,7 @@ function WorkspaceContents() {
 
                 {targetPublicShared && <a className="block text-xs text-accent" href={shareLinkUrl}
                   target="_blank" rel="noreferrer">
-                  {copy('预览公开画布 · 持链接者可查看，登录后可克隆','預覽公開畫布 · 持連結者可查看，登入後可複製','Preview shared canvas · Anyone can view and signed-in users can clone')}
+                  {targetOwned ? labelFor("预览公开画布") : labelFor("预览公开画布 · 持链接者可查看，登录后可克隆")}
                 </a>}
                 {targetOwned && (
                   <div className="flex items-center justify-between gap-3 rounded-[12px] border border-line bg-panel p-3.5">
@@ -3559,8 +3544,8 @@ function WorkspaceContents() {
                         <div className="text-[13px] font-semibold text-fg">{labelFor("开启公开只读分享")}</div>
                         <p className="mt-0.5 text-[12px] leading-relaxed text-fg-muted">
                           {targetPublicShared
-                            ? labelFor("已开启：外部访客凭链接可只读浏览画布或克隆副本，关闭后将停止新的访问，已克隆的副本仍保留。")
-                            : labelFor("当前为私密状态：外部访客无法通过链接访问，需手动开启才会公开。")}
+                            ? labelFor("持链接者可查看，登录后可克隆。关闭后停止新访问，已有副本保留。")
+                            : labelFor("开启后，持链接者可查看，登录后可克隆。")}
                         </p>
                       </div>
                     </div>
@@ -3597,11 +3582,6 @@ function WorkspaceContents() {
                       {shareUrlCopied ? labelFor("已复制链接") : labelFor("复制分享链接")}
                     </Button>
                   </div>
-                  {!targetPublicShared && (
-                    <p className="px-0.5 text-[11.5px] text-fg-faint">
-                      {labelFor("开启上方公开分享开关后即可复制外部分享链接")}
-                    </p>
-                  )}
                 </div>
               </div>
             )}

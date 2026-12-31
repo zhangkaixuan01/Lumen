@@ -155,22 +155,12 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     const isChunkReloadLoop = isChunkError && recentChunkReload;
     const canDismissModal = variant === 'modal' && Boolean(onReset);
 
-    const title = isChunkReloadLoop
-      ? '资源加载仍未恢复'
-      : isChunkError
-        ? '检测到新版本资源更新'
-        : '页面渲染遇到异常';
+    const title = isChunkError
+      ? isChunkReloadLoop ? '刷新后仍无法加载资源' : '资源加载失败'
+      : variant === 'modal' ? '弹窗显示异常' : variant === 'panel' ? '面板显示异常' : '页面显示异常';
     const description = isChunkReloadLoop
-      ? '刷新后仍无法加载最新资源，请检查网络连接或使用 Ctrl+Shift+R 强制刷新缓存。'
-      : isChunkError
-        ? canDismissModal
-          ? '应用资源已发布更新，当前弹窗模块缓存已失效。你可以先关闭弹窗保留画布状态，或刷新页面加载最新版本。'
-          : '应用资源已发布更新，当前页面缓存的模块已失效。请刷新页面加载最新版本。'
-        : variant === 'modal'
-          ? '当前弹窗视图发生渲染错误，画布数据不受影响。你可以关闭弹窗或刷新页面。'
-          : variant === 'panel'
-            ? '该工作区面板发生渲染错误，你可以尝试重新加载此面板或刷新整个页面。'
-            : '应用遇到了意外的渲染错误，你可以点击重试恢复，或刷新页面重新进入。';
+      ? '请检查网络连接，或强制刷新（⌘/Ctrl + Shift + R）。'
+      : canDismissModal ? '关闭弹窗可保留当前画布状态。' : null;
 
     const detailMessage =
       (!isChunkError || isChunkReloadLoop) && error?.message ? error.message.trim() : '';
@@ -199,7 +189,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
           </div>
           <div className="min-w-0 flex-1">
             <h2 className="text-[14px] font-semibold leading-snug text-fg">{title}</h2>
-            <p className="mt-1 text-[12px] leading-relaxed text-fg-muted">{description}</p>
+            {description && <p className="mt-1 text-[12px] leading-relaxed text-fg-muted">{description}</p>}
           </div>
         </div>
 

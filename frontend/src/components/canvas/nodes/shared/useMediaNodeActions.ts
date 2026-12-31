@@ -43,7 +43,6 @@ export function useMediaNodeActions(id: string, hasContent: boolean, locked?: bo
       window.clearTimeout(resetTimer.current);
       resetTimer.current = window.setTimeout(() => setSavedFlag(false), 1800);
       runtime.showToast('已保存到素材库', 'success');
-      runtime.setComposerBanner({ kind: 'delivered', agentText: '已保存到素材库 (按 L 可随时复用)' });
     } catch (err) {
       if (!isCurrent()) return;
       const msg = err instanceof Error ? err.message : '保存失败';

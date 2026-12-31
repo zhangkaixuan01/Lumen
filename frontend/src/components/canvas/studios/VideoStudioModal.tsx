@@ -1,3 +1,4 @@
+import { useModalFocus } from '@/hooks/useDialogFocus';
 import { mediaSeconds, pixelSize } from '@/lib/mediaFacts';
 import { StudioSourceNotice, useStudioSource } from './studioSource';
 import { clipDuration, clipRange, clipSeconds, updateTail } from './clipRange';
@@ -5,7 +6,7 @@ import { capturedFrameLabels } from '@/lib/mediaLabels';
 import { captureMediaTarget } from '../nodes/shared/mediaTarget';
 import { syncClipResults } from '../nodes/shared/mediaResults';
 import { connectDerivedProvenanceEdge, submitStudioNode, type StudioOperation, markStudioResultDone, useStudioOperation } from './studioActions';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertCircle,
@@ -262,6 +263,8 @@ export function VideoStudioModal() {
   const open = Boolean(node && videoUrl);
   const isOpen = open;
   const presence = usePresence(open, 200);
+  const modal = useModalFocus(open);
+  const panelId = useId();
   const source = useStudioSource(open ? node : undefined);
 
   const lastNodeRef = useRef<LumenMediaNode | null>(null);
@@ -584,7 +587,7 @@ export function VideoStudioModal() {
       await finalizeVideoClipSuccess(
         op,
         res,
-        '零模型消耗 · 已提取选段纯音频节点 (WAV)，可直接连入声音复刻',
+        '已提取音轨（WAV），未调用模型',
       );
     } catch (err) {
       if (!op.current()) return;
@@ -1312,6 +1315,7 @@ export function VideoStudioModal() {
 
   return createPortal(
     <div
+      {...modal}
       role="dialog"
       aria-modal="true"
       aria-label="视频剪辑与制作工坊"
@@ -1332,7 +1336,7 @@ export function VideoStudioModal() {
       }}
       className={`fixed inset-0 flex items-center justify-center p-4 sm:p-6 transition-opacity duration-180 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
         presence.active
-          ? 'bg-scrim opacity-100 backdrop-blur-[6px]'
+          ? 'bg-scrim opacity-100'
           : 'pointer-events-none opacity-0'
       }`}
     >
@@ -1340,16 +1344,16 @@ export function VideoStudioModal() {
       <div
         inert={source.pending}
         onClick={(e) => e.stopPropagation()}
-        className={`flex max-h-[calc(100dvh-32px)] sm:max-h-[calc(100dvh-48px)] w-full flex-col overflow-hidden rounded-[22px] border border-line-strong/80 bg-shell/96 text-fg shadow-lm-lg backdrop-blur-2xl transition-[opacity,transform,max-width] duration-200 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
+        className={`flex max-h-[calc(100dvh-32px)] sm:max-h-[calc(100dvh-48px)] w-full flex-col overflow-hidden rounded-[24px] border border-line bg-panel text-fg shadow-lm-lg transition-[opacity,transform,max-width] duration-200 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
           activeTool === 'breakdown' ? 'max-w-[1100px]' : 'max-w-[940px]'
         } ${presence.active ? 'scale-100 opacity-100' : 'scale-[0.98] opacity-0'}`}
       >
         {/* Top Header Bar */}
-        <header className="flex min-h-[56px] shrink-0 items-center justify-between gap-3 border-b border-line px-5 py-2.5 sm:px-6">
+        <header data-studio-toolbar className="grid min-h-[60px] shrink-0 grid-cols-[minmax(0,1fr)_auto] items-center justify-between gap-x-3 gap-y-1.5 border-b border-line px-5 py-2.5 sm:flex sm:px-6">
           {/* Left: Modality Icon + Source Node Title + Duration/Ratio Spec */}
           <div className="flex min-w-0 items-center gap-2">
             <Video className="h-3.5 w-3.5 shrink-0 text-fg-muted" strokeWidth={1.75} />
-            <span className="max-w-[180px] truncate text-[13px] font-semibold text-fg">
+            <span className="max-w-[180px] truncate text-body font-semibold text-fg">
               {activeNode.data.title || '视频节点'}
             </span>
             <Badge className="tabular-nums">
@@ -1359,8 +1363,10 @@ export function VideoStudioModal() {
           </div>
 
           {/* Center: SegmentedControl switching studio tools */}
-          <div className="min-w-0 overflow-x-auto">
+          <div className="col-span-2 row-start-2 min-w-0 overflow-x-auto">
             <SegmentedControl
+              ariaLabel="视频工具"
+              panelId={panelId}
               size="sm"
               options={VIDEO_TOOL_OPTIONS}
               value={activeTool}
@@ -1377,7 +1383,7 @@ export function VideoStudioModal() {
               if (!busy) openVideoStudio(null);
             }}
             aria-label="关闭视频工坊"
-            className="-mr-1.5"
+            className="lm-dismiss col-start-2 row-start-1 -mr-1.5"
           >
             <X className="h-4 w-4" />
           </IconButton>
@@ -1385,7 +1391,10 @@ export function VideoStudioModal() {
 
         {/* Body */}
         <div
-          className={`grid min-h-0 flex-1 grid-cols-1 gap-5 overflow-y-auto p-5 sm:p-6 md:overflow-hidden ${
+          id={panelId}
+          role="tabpanel"
+          aria-labelledby={panelId + '-' + activeTool}
+          className={`lm-studio-layout grid min-h-0 flex-1 grid-cols-1 overflow-y-auto md:overflow-hidden ${
             activeTool === 'breakdown'
               ? 'md:grid-cols-[minmax(0,1fr)_448px]'
               : 'md:grid-cols-[minmax(0,1fr)_344px]'
@@ -1514,6 +1523,7 @@ export function VideoStudioModal() {
                   <div className="space-y-1.5">
                     <span className="block text-[12px] font-medium text-fg">切镜灵敏度</span>
                     <SegmentedControl
+                      kind="radio" ariaLabel="镜头灵敏度"
                       size="sm"
                       fullWidth
                       value={bdSensitivity}
@@ -1554,7 +1564,7 @@ export function VideoStudioModal() {
                     disabled={busy}
                     value={bdAdaptationHint}
                     onChange={(e) => setBdAdaptationHint(e.target.value)}
-                    placeholder="留空则按原片反推；支持 @角色名，例如：将原片模特替换为 @林晚，手中产品替换为磨砂银无线耳机，保持原片机位构图、卡点节奏与冷暖光影对比..."
+                    placeholder="例如，将主角替换为 @林晚。留空按原片反推。"
                     className="resize-none text-[12px]"
                   />
                 </div>
@@ -1890,8 +1900,8 @@ export function VideoStudioModal() {
                   </div>
 
                   <div className="space-y-1">
-                    <div className="flex items-center justify-between text-[11px] text-fg-muted">
-                      <span>入点起点</span>
+                    <div className="flex items-center justify-between text-caption text-fg-muted">
+                      <span>入点</span>
                       <span className="font-mono text-fg tabular-nums">{clipSeconds(inSec)}s</span>
                     </div>
                     <Slider
@@ -1903,13 +1913,13 @@ export function VideoStudioModal() {
                       onChange={(v) =>
                         setInSec(Math.max(0, Math.min(v, outSec - trimMinGap)))
                       }
-                      ariaLabel="入点起点"
+                      ariaLabel="入点"
                     />
                   </div>
 
                   <div className="space-y-1">
-                    <div className="flex items-center justify-between text-[11px] text-fg-muted">
-                      <span>出点终点</span>
+                    <div className="flex items-center justify-between text-caption text-fg-muted">
+                      <span>出点</span>
                       <span className="font-mono text-fg tabular-nums">{clipSeconds(outSec)}s</span>
                     </div>
                     <Slider
@@ -1921,7 +1931,7 @@ export function VideoStudioModal() {
                       onChange={(v) =>
                         setOutSec(Math.min(trimSliderMax, Math.max(inSec + trimMinGap, v)))
                       }
-                      ariaLabel="出点终点"
+                      ariaLabel="出点"
                     />
                   </div>
 
@@ -1945,6 +1955,7 @@ export function VideoStudioModal() {
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[12px] font-semibold text-fg">多段镜头切分</span>
                     <SegmentedControl
+                      kind="radio" ariaLabel="分段数量"
                       size="sm"
                       value={String(splitCount) as '2' | '3' | '4'}
                       onChange={(v) => {
@@ -2050,6 +2061,7 @@ export function VideoStudioModal() {
                 <div className="space-y-1.5">
                   <span className="block text-[12px] text-fg-muted">景别预设</span>
                   <SegmentedControl
+                    kind="radio" ariaLabel="景别预设"
                     size="sm"
                     fullWidth
                     value={shotScale}
@@ -2071,7 +2083,7 @@ export function VideoStudioModal() {
                     type="text"
                     value={extendPrompt}
                     onChange={(e) => setExtendPrompt(e.target.value)}
-                    placeholder="可选：补充延长部分的动作描述..."
+                    placeholder="延长部分的动作（可选）"
                   />
                   <div className="grid grid-cols-2 gap-2">
                     <Button
@@ -2174,7 +2186,7 @@ export function VideoStudioModal() {
                           rows={2}
                           value={replaceDesc}
                           onChange={(e) => setReplaceDesc(e.target.value)}
-                          placeholder="例如：透亮玻璃琥珀香水瓶、深红色复古长柄雨伞..."
+                          placeholder="例如，深红色长柄伞"
                           className="resize-none"
                         />
                       </div>

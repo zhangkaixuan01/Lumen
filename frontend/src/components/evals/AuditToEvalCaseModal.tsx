@@ -181,7 +181,7 @@ export function AuditToEvalCaseModal({
   const warningList = [
     ...(preview?.canvas_drifted_since_run &&
     !baseWarnings.some((w) => w.includes('后续编辑') || w.includes('漂移'))
-      ? ['画布在本次运行后已发生过后续修改，逆推还原的初始画布可能与当时存在漂移，请重点核对下方 initial_canvas JSON。']
+      ? ['运行后画布有改动，还原结果可能有偏差。请核对 initial_canvas JSON。']
       : []),
     ...(preview?.is_resumed_turn &&
     !baseWarnings.some((w) => w.includes('恢复') || w.includes('续跑'))

@@ -13,19 +13,19 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 
 const VARIANT_CLS: Record<ButtonVariant, string> = {
   primary:
-    'lm-press bg-cta text-cta-fg hover:bg-cta-hover border-transparent shadow-lm-cta font-medium',
+    'lm-press bg-cta text-cta-fg hover:bg-cta-hover border-transparent shadow-lm-cta font-semibold',
   secondary:
     'lm-press bg-panel text-fg border-line-strong/85 shadow-lm-sm hover:border-fg/20 hover:bg-control/75 font-medium',
   ghost:
     'bg-transparent text-fg-muted border-transparent hover:bg-hover hover:text-fg font-medium',
   danger:
-    'lm-press bg-danger hover:opacity-92 text-white border-transparent shadow-lm-sm font-medium',
+    'lm-press bg-danger-fill hover:bg-danger-fill-hover text-white border-transparent shadow-lm-sm font-medium',
 };
 
 const SIZE_CLS: Record<ButtonSize, string> = {
-  sm: 'h-7 px-3 text-[12px] gap-1.5 rounded-full',
-  md: 'h-8 px-4 text-[13px] gap-1.5 rounded-full',
-  lg: 'h-10 px-5 text-[14px] gap-2 rounded-full',
+  sm: 'min-h-[30px] px-3 text-caption gap-1.5 rounded-[9px]',
+  md: 'min-h-[36px] px-4 text-label gap-1.5 rounded-[11px]',
+  lg: 'min-h-[40px] px-5 text-body gap-2 rounded-[12px]',
 };
 
 export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button(
@@ -48,7 +48,7 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
       ref={ref}
       type={type}
       disabled={isDisabled}
-      className={`relative inline-flex shrink-0 items-center justify-center border whitespace-nowrap select-none cursor-pointer disabled:pointer-events-none ${loading ? 'disabled:opacity-85' : 'disabled:opacity-45'} ${VARIANT_CLS[variant]} ${SIZE_CLS[size]} ${className}`}
+      className={`lm-action relative inline-flex shrink-0 items-center justify-center border select-none cursor-pointer disabled:pointer-events-none ${loading ? 'disabled:opacity-85' : 'disabled:opacity-45'} ${VARIANT_CLS[variant]} ${SIZE_CLS[size]} ${className}`}
       {...rest}
     >
       <span className="inline-flex items-center gap-1.5">

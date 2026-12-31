@@ -1,3 +1,5 @@
+import { useModalFocus } from '@/hooks/useDialogFocus';
+import { navigateSegments } from '@/components/ui/Controls';
 import { ImageStudioPlan, imageFileBase } from './ImageStudioPlan';
 import { exportGrid, gridExportMessage, type GridExport } from './gridExport';
 import { StudioSourceNotice, useStudioSource } from './studioSource';
@@ -5,6 +7,7 @@ import { connectDerivedProvenanceEdge, submitStudioNode, type StudioOperation, m
 import {
   type PointerEvent as ReactPointerEvent,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -528,6 +531,8 @@ export function ImageStudioModal() {
   const open = Boolean(node && imgUrl);
   const isOpen = open;
   const presence = usePresence(open, 200);
+  const modal = useModalFocus(open);
+  const panelId = useId();
   const source = useStudioSource(open ? node : undefined);
 
   const lastNodeRef = useRef<LumenMediaNode | null>(null);
@@ -1665,6 +1670,7 @@ export function ImageStudioModal() {
 
   return createPortal(
     <div
+      {...modal}
       role="dialog"
       aria-modal="true"
       aria-label="图像编辑与创作工坊"
@@ -1684,7 +1690,7 @@ export function ImageStudioModal() {
       }}
       className={`fixed inset-0 flex items-center justify-center p-4 sm:p-6 transition-opacity duration-180 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
         presence.active
-          ? 'bg-scrim opacity-100 backdrop-blur-[6px]'
+          ? 'bg-scrim opacity-100'
           : 'pointer-events-none opacity-0'
       }`}
     >
@@ -1692,16 +1698,16 @@ export function ImageStudioModal() {
       <div
         inert={source.pending}
         onClick={(e) => e.stopPropagation()}
-        className={`flex max-h-[calc(100dvh-32px)] sm:max-h-[calc(100dvh-48px)] w-full max-w-[1080px] flex-col overflow-hidden rounded-[22px] border border-line-strong/80 bg-shell/96 text-fg shadow-lm-lg backdrop-blur-2xl transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
+        className={`flex max-h-[calc(100dvh-32px)] sm:max-h-[calc(100dvh-48px)] w-full max-w-[1080px] flex-col overflow-hidden rounded-[24px] border border-line bg-panel text-fg shadow-lm-lg transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
           presence.active ? 'scale-100 opacity-100' : 'scale-[0.98] opacity-0'
         }`}
       >
         {/* Top Header Bar */}
-        <header className="flex min-h-[56px] shrink-0 items-center justify-between gap-3 border-b border-line px-5 py-2.5 sm:px-6">
+        <header data-studio-toolbar className="grid min-h-[60px] shrink-0 grid-cols-[minmax(0,1fr)_auto] items-center justify-between gap-x-3 gap-y-1.5 border-b border-line px-5 py-2.5 sm:flex sm:px-6">
           {/* Left: Modality Icon + Source Node Title + Resolution Spec (hidden until real dimensions are known!) */}
           <div className="flex min-w-0 shrink-0 items-center gap-2">
             <ImageIcon className="h-3.5 w-3.5 shrink-0 text-fg-muted" strokeWidth={1.75} />
-            <span className="max-w-[128px] truncate text-[13px] font-semibold text-fg">
+            <span className="max-w-[128px] truncate text-body font-semibold text-fg">
               {activeNode.data.title || '图片节点'}
             </span>
             {origSizeKnown && (
@@ -1712,11 +1718,12 @@ export function ImageStudioModal() {
           </div>
 
           {/* Center: Compact 10-tab studio switcher */}
-          <div className="min-w-0 max-w-full overflow-x-auto">
+          <div className="col-span-2 row-start-2 min-w-0 max-w-full overflow-x-auto">
             <div
               role="tablist"
+              onKeyDown={navigateSegments}
               aria-label="图像工坊工具切换"
-              className="inline-flex items-center gap-0.5 rounded-full border border-line bg-control/85 p-0.5"
+              className="lm-segments"
             >
               {STUDIO_TOOL_OPTIONS.map((opt) => {
                 const active = opt.value === activeTool;
@@ -1726,12 +1733,15 @@ export function ImageStudioModal() {
                     key={opt.value}
                     type="button"
                     role="tab"
+                    id={panelId + '-' + opt.value}
+                    aria-controls={panelId}
+                    tabIndex={active ? 0 : -1}
                     aria-selected={active}
                     title={isCutoutLocked ? ARK_CUTOUT_EXCLUSIVE_HINT : undefined}
                     onClick={() => {
                       if (!busy) openImageStudio(activeNode.id, opt.value as ImageStudioTool);
                     }}
-                    className={`inline-flex h-6 shrink-0 items-center justify-center gap-1 rounded-full px-2.5 text-[12px] font-medium whitespace-nowrap transition-all duration-150 cursor-pointer ${
+                    className={`inline-flex min-h-[30px] shrink-0 items-center justify-center gap-1 px-2.5 text-caption font-medium whitespace-nowrap transition-colors duration-150 cursor-pointer ${
                       active
                         ? 'bg-panel text-fg shadow-lm-sm'
                         : isCutoutLocked
@@ -1751,14 +1761,18 @@ export function ImageStudioModal() {
           <IconButton
             onClick={handleForceCloseStudio}
             aria-label="关闭图像工坊"
-            className="-mr-1.5"
+            className="lm-dismiss col-start-2 row-start-1 -mr-1.5"
           >
             <X className="h-4 w-4" />
           </IconButton>
         </header>
 
         {/* Interactive Stage + Right Control Inspector */}
-        <div className="grid min-h-0 flex-1 grid-cols-1 gap-5 overflow-y-auto p-5 sm:p-6 md:grid-cols-[minmax(0,1fr)_324px] md:overflow-hidden">
+        <div
+          id={panelId}
+          role="tabpanel"
+          aria-labelledby={panelId + '-' + activeTool}
+          className="lm-studio-layout grid min-h-0 flex-1 grid-cols-1 overflow-y-auto md:grid-cols-[minmax(0,1fr)_324px] md:overflow-hidden">
           {/* Media Preview Well — dark studio backdrop preserved across themes; min-h prevents short right sidebars (split/relight) from collapsing or clipping 16:9 images */}
           <div
             className={`relative flex min-h-[320px] min-w-0 items-center justify-center overflow-hidden rounded-[12px] border border-line p-4 md:min-h-[430px] ${
@@ -2220,7 +2234,7 @@ export function ImageStudioModal() {
 
                   <div className="grid grid-cols-2 gap-2.5">
                     <div className="space-y-1">
-                      <div className="flex items-center justify-between text-[11px] text-fg-muted">
+                      <div className="flex items-center justify-between text-caption text-fg-muted">
                         <span>水平位置</span>
                         <span className="font-mono text-fg tabular-nums">
                           {Math.round(outpaintPosX * 100)}%
@@ -2238,7 +2252,7 @@ export function ImageStudioModal() {
                     </div>
 
                     <div className="space-y-1">
-                      <div className="flex items-center justify-between text-[11px] text-fg-muted">
+                      <div className="flex items-center justify-between text-caption text-fg-muted">
                         <span>垂直位置</span>
                         <span className="font-mono text-fg tabular-nums">
                           {Math.round(outpaintPosY * 100)}%
@@ -2423,6 +2437,7 @@ export function ImageStudioModal() {
                 )}
 
                 <SegmentedControl<'cutout' | 'layers'>
+                  kind="radio" ariaLabel="抠图方式"
                   size="sm"
                   fullWidth
                   value={cutoutSubMode}
@@ -2456,12 +2471,12 @@ export function ImageStudioModal() {
                         value={layerPrompt}
                         disabled={busy}
                         onChange={(e) => setLayerPrompt(e.target.value)}
-                        placeholder="例如：将人物、标题文字、装饰元素与背景分别拆层..."
+                        placeholder="例如，将人物与背景拆层"
                       />
                     </div>
 
                     <div className="space-y-1">
-                      <div className="flex items-center justify-between text-[11px] text-fg-muted">
+                      <div className="flex items-center justify-between text-caption text-fg-muted">
                         <span>最大图层数</span>
                         <span className="font-mono font-medium text-fg tabular-nums">
                           {layerMaxImages} 层
@@ -2582,6 +2597,7 @@ export function ImageStudioModal() {
 
                 {/* Paint vs Eraser Switch */}
                 <SegmentedControl
+                  kind="radio" ariaLabel="画笔模式"
                   size="sm"
                   fullWidth
                   value={brushMode}
@@ -2665,8 +2681,8 @@ export function ImageStudioModal() {
                     onChange={(e) => setEditPrompt(e.target.value)}
                     placeholder={
                       activeTool === 'inpaint'
-                        ? '描述涂抹区域要替换成什么（例如：换成墨镜、增加花束）...'
-                        : '可选：输入按标注生成的说明（留空则仅导出标注参考图）...'
+                        ? '例如，把眼镜换成墨镜'
+                        : '生成要求（留空仅导出标注图）'
                     }
                     className="resize-none"
                   />
@@ -2707,6 +2723,7 @@ export function ImageStudioModal() {
                 <div className="space-y-1.5">
                   <span className="block text-[12px] text-fg-muted">俯仰角度</span>
                   <SegmentedControl
+                    kind="radio" ariaLabel="俯仰角"
                     size="sm"
                     fullWidth
                     value={pitch}
@@ -2722,6 +2739,7 @@ export function ImageStudioModal() {
                 <div className="space-y-1.5">
                   <span className="block text-[12px] text-fg-muted">镜头景别</span>
                   <SegmentedControl
+                    kind="radio" ariaLabel="景别"
                     size="sm"
                     fullWidth
                     value={shotZoom}

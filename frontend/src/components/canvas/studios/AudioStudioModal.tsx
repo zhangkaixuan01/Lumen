@@ -1,3 +1,4 @@
+import { useModalFocus } from '@/hooks/useDialogFocus';
 import { mediaSoundRole, soundNames, type SoundRole } from '@/lib/mediaFacts';
 import { ProcessedAudition } from './ProcessedAudition';
 import { useStudioWaveform } from './useStudioWaveform';
@@ -6,7 +7,7 @@ import { studioSourceKey, StudioSourceNotice, useStudioSource } from './studioSo
 import { clipDuration, clipRange, clipSeconds, updateTail } from './clipRange';
 import { syncClipResults } from '../nodes/shared/mediaResults';
 import { type StudioOperation, markStudioResultDone, useStudioOperation } from './studioActions';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
@@ -132,6 +133,8 @@ export function AudioStudioModal() {
   const audioUrl = node?.data.output?.url || '';
   const open = Boolean(node && audioUrl);
   const presence = usePresence(open, 200);
+  const modal = useModalFocus(open);
+  const panelId = useId();
   const source = useStudioSource(open ? node : undefined);
   const waveform = useStudioWaveform(open ? audioUrl : '', source.key);
 
@@ -469,6 +472,7 @@ export function AudioStudioModal() {
 
   return createPortal(
     <div
+      {...modal}
       role="dialog"
       aria-modal="true"
       aria-label="音频剪辑与字幕提取工坊"
@@ -492,7 +496,7 @@ export function AudioStudioModal() {
       }}
       className={`fixed inset-0 flex items-center justify-center p-4 sm:p-6 transition-opacity duration-180 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
         presence.active
-          ? 'bg-scrim opacity-100 backdrop-blur-[6px]'
+          ? 'bg-scrim opacity-100'
           : 'pointer-events-none opacity-0'
       }`}
     >
@@ -500,24 +504,26 @@ export function AudioStudioModal() {
       <div
         inert={source.pending}
         onClick={(e) => e.stopPropagation()}
-        className={`flex max-h-[calc(100dvh-32px)] sm:max-h-[calc(100dvh-48px)] w-full max-w-[940px] flex-col overflow-hidden rounded-[22px] border border-line-strong/80 bg-shell/96 text-fg shadow-lm-lg backdrop-blur-2xl transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
+        className={`flex max-h-[calc(100dvh-32px)] sm:max-h-[calc(100dvh-48px)] w-full max-w-[940px] flex-col overflow-hidden rounded-[24px] border border-line bg-panel text-fg shadow-lm-lg transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
           presence.active ? 'scale-100 opacity-100' : 'scale-[0.98] opacity-0'
         }`}
       >
         {/* Top Header Bar */}
-        <header className="flex min-h-[56px] shrink-0 items-center justify-between gap-3 border-b border-line px-5 py-2.5 sm:px-6">
+        <header data-studio-toolbar className="grid min-h-[60px] shrink-0 grid-cols-[minmax(0,1fr)_auto] items-center justify-between gap-x-3 gap-y-1.5 border-b border-line px-5 py-2.5 sm:flex sm:px-6">
           {/* Left: Modality Icon + Source Node Title + Duration Spec */}
           <div className="flex min-w-0 items-center gap-2">
             <Music className="h-3.5 w-3.5 shrink-0 text-fg-muted" strokeWidth={1.75} />
-            <span className="max-w-[180px] truncate text-[13px] font-semibold text-fg">
+            <span className="max-w-[180px] truncate text-body font-semibold text-fg">
               {activeNode.data.title || '音频节点'}
             </span>
             <Badge className="tabular-nums">{clipSeconds(audioDuration)}s</Badge>
           </div>
 
           {/* Center: SegmentedControl switching studio tools */}
-          <div className="min-w-0 overflow-x-auto">
+          <div className="col-span-2 row-start-2 min-w-0 overflow-x-auto">
             <SegmentedControl
+              ariaLabel="音频工具"
+              panelId={panelId}
               size="sm"
               options={AUDIO_TOOL_OPTIONS}
               value={activeTool}
@@ -534,16 +540,20 @@ export function AudioStudioModal() {
               if (!busy && !enrollingClone) openAudioStudio(null);
             }}
             aria-label="关闭音频工坊"
-            className="-mr-1.5"
+            className="lm-dismiss col-start-2 row-start-1 -mr-1.5"
           >
             <X className="h-4 w-4" />
           </IconButton>
         </header>
 
         {/* Body */}
-        <div className="grid min-h-0 flex-1 grid-cols-1 gap-5 overflow-y-auto p-5 sm:p-6 md:grid-cols-[1fr_348px] md:overflow-hidden">
+        <div
+          id={panelId}
+          role="tabpanel"
+          aria-labelledby={panelId + '-' + activeTool}
+          className="lm-studio-layout grid min-h-0 flex-1 grid-cols-1 overflow-y-auto auto-rows-max md:auto-rows-[minmax(0,1fr)] md:grid-cols-[minmax(0,1fr)_348px] md:overflow-hidden">
           {/* Left Stage: Dark Studio Waveform & Audio Player */}
-          <div className="flex min-h-0 flex-col items-center justify-between rounded-[12px] border border-line bg-[#0b0c0f] p-6 text-white [color-scheme:dark]">
+          <div className="flex min-w-0 flex-col items-center justify-between rounded-[12px] border border-line bg-[#0b0c0f] p-4 text-white sm:p-6 md:min-h-0 md:overflow-y-auto [&>*]:shrink-0 [color-scheme:dark]">
             <div className="flex w-full items-center justify-between gap-3">
               <div className="flex min-w-0 items-center gap-3">
                 <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[8px] border border-white/12 bg-white/[0.06] text-[var(--lm-mod-audio)]">
@@ -553,13 +563,13 @@ export function AudioStudioModal() {
                   <div className="truncate text-[13px] font-semibold text-white">
                     {activeNode.data.title || '音频片段'}
                   </div>
-                  <div className="mt-0.5 truncate text-[11px] text-white/65 tabular-nums">
+                  <div className="mt-0.5 truncate text-caption text-white/80 tabular-nums">
                     总时长 {clipSeconds(audioDuration)}s · 已选 {clipSeconds(selectedSegmentDur)}s
                   </div>
                 </div>
               </div>
 
-              <span className="rounded-[6px] border border-white/12 bg-white/[0.06] px-2 py-0.5 font-mono text-[11px] text-white/80 tabular-nums">
+              <span className="rounded-[6px] border border-white/12 bg-white/[0.06] px-2 py-0.5 font-mono text-caption text-white/80 tabular-nums">
                 {clipSeconds(playheadSec)}s
               </span>
             </div>
@@ -627,7 +637,7 @@ export function AudioStudioModal() {
                   }
                 }
               }}
-              className="relative my-5 flex h-28 w-full touch-none items-center justify-between gap-px rounded-[8px] py-2 outline-none focus-visible:ring-2 focus-visible:ring-accent/60 cursor-pointer select-none"
+              className="relative my-4 flex h-[clamp(56px,12dvh,112px)] w-full touch-none items-center justify-between gap-px rounded-[8px] py-2 outline-none focus-visible:ring-2 focus-visible:ring-accent/60 cursor-pointer select-none"
             >
               {!waveform.peaks && (
                 <div aria-hidden className="relative h-2 w-full overflow-hidden rounded-full bg-white/15">
@@ -705,7 +715,7 @@ export function AudioStudioModal() {
                 className="w-full"
               />
 
-              <div className="flex items-center justify-between text-[11px] text-white/65">
+              <div className="flex flex-wrap items-center justify-between gap-1 text-[12px] text-white/75">
                 <span className="text-white/65 tabular-nums">
                   选段：{clipSeconds(startSec)}s – {clipSeconds(endSec)}s
                 </span>
@@ -731,16 +741,11 @@ export function AudioStudioModal() {
               {activeTool === 'trim' && <ProcessedAudition key={`processed:${activeNode.id}:${source.key}`} nodeId={activeNode.id}
                 payload={processParams} start={startSec} end={endSec} duration={audioDuration}
                 onStart={setStartSec} onEnd={setEndSec} sourceRef={audioRef} busy={busy || enrollingClone} />}
-              {activeTool === 'trim' && (
-                <p className="text-[11px] leading-relaxed text-white/65">
-                  即时试听包含选段和变速。成品试听和导出会同时应用淡入淡出、增益、响度和音调。
-                </p>
-              )}
             </div>
           </div>
 
           {/* Right Inspector Panel */}
-          <div className="flex min-h-0 flex-col justify-between rounded-[12px] border border-line bg-panel px-5 pt-5 pb-0 md:overflow-y-auto">
+          <div className="flex min-w-0 flex-col justify-between rounded-[12px] border border-line bg-panel px-5 pt-5 pb-0 md:min-h-0 md:overflow-y-auto">
             {activeTool === 'trim' ? (
               <div className="space-y-3.5">
                 <div className="flex items-center justify-between gap-2">
@@ -753,7 +758,7 @@ export function AudioStudioModal() {
                 {/* In / Out Sliders (Unified 0..audioDuration scale) */}
                 <div className="space-y-2.5 rounded-[12px] border border-line bg-elevated p-3">
                   <div className="space-y-1">
-                    <div className="flex justify-between text-[11px] text-fg-muted">
+                    <div className="flex justify-between text-caption text-fg-muted">
                       <span>入点</span>
                       <span className="font-mono font-medium text-fg tabular-nums">
                         {clipSeconds(startSec)}s
@@ -771,12 +776,12 @@ export function AudioStudioModal() {
                         );
                         setCloneOverwriteInfo(null);
                       }}
-                      ariaLabel="入点起点"
+                      ariaLabel="入点"
                     />
                   </div>
 
                   <div className="space-y-1">
-                    <div className="flex justify-between text-[11px] text-fg-muted">
+                    <div className="flex justify-between text-caption text-fg-muted">
                       <span>出点</span>
                       <span className="font-mono font-medium text-fg tabular-nums">
                         {clipSeconds(endSec)}s
@@ -794,7 +799,7 @@ export function AudioStudioModal() {
                         );
                         setCloneOverwriteInfo(null);
                       }}
-                      ariaLabel="出点终点"
+                      ariaLabel="出点"
                     />
                   </div>
                 </div>
@@ -803,7 +808,7 @@ export function AudioStudioModal() {
                 <div className="space-y-2.5 rounded-[12px] border border-line bg-elevated p-3">
                   <div className="grid grid-cols-2 gap-3">
                     <div className="space-y-1">
-                      <div className="flex justify-between text-[11px] text-fg-muted">
+                      <div className="flex justify-between text-caption text-fg-muted">
                         <span>首部淡入</span>
                         <span className="font-mono text-fg tabular-nums">
                           {fadeInSec.toFixed(1)}s
@@ -821,7 +826,7 @@ export function AudioStudioModal() {
                     </div>
 
                     <div className="space-y-1">
-                      <div className="flex justify-between text-[11px] text-fg-muted">
+                      <div className="flex justify-between text-caption text-fg-muted">
                         <span>尾部淡出</span>
                         <span className="font-mono text-fg tabular-nums">
                           {fadeOutSec.toFixed(1)}s
@@ -840,7 +845,7 @@ export function AudioStudioModal() {
                   </div>
 
                   <div className="space-y-1">
-                    <div className="flex items-center justify-between text-[11px] text-fg-muted">
+                    <div className="flex items-center justify-between text-caption text-fg-muted">
                       <span className="inline-flex items-center gap-1">
                         <Volume2 className="h-3 w-3" />
                         <span>音量增益</span>
@@ -863,7 +868,7 @@ export function AudioStudioModal() {
                   {/* Lossless Speed & Pitch Shift Sliders */}
                   <div className="space-y-2 border-t border-line pt-2.5">
                     <div className="space-y-1">
-                      <div className="flex items-center justify-between text-[11px] text-fg-muted">
+                      <div className="flex items-center justify-between text-caption text-fg-muted">
                         <span className="inline-flex items-center gap-1">
                           <Gauge className="h-3 w-3" />
                           <span>音频变速</span>
@@ -896,7 +901,7 @@ export function AudioStudioModal() {
                     </div>
 
                     <div className="space-y-1">
-                      <div className="flex items-center justify-between text-[11px] text-fg-muted">
+                      <div className="flex items-center justify-between text-caption text-fg-muted">
                         <span>音调微调（半音）</span>
                         <div className="flex items-center gap-1.5">
                           {pitchSemitones !== 0 && (
@@ -956,6 +961,7 @@ export function AudioStudioModal() {
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[12px] font-medium text-fg-muted">导出封装格式</span>
                   <SegmentedControl
+                    kind="radio" ariaLabel="输出格式"
                     size="sm"
                     value={outputFormat}
                     onChange={(fmt) => {
@@ -1193,7 +1199,7 @@ export function AudioStudioModal() {
             )}
 
             {/* Sticky Primary CTA Footer */}
-            <div className="sticky bottom-0 mt-4 space-y-2 border-t border-line bg-panel pt-3 pb-5">
+            <div className="md:sticky bottom-0 mt-4 space-y-2 border-t border-line bg-panel pt-3 pb-5">
               {activeTool === 'trim' ? (
                 <Button
                   variant="primary"

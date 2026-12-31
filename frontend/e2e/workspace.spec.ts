@@ -21,6 +21,21 @@ async function login(page: Page, request: APIRequestContext) {
   return { headers: { Authorization: 'Bearer ' + access_token }, user };
 }
 
+test('an empty workspace exposes creation and filter recovery without duplicate instructions', async ({ page, request }) => {
+  await login(page, request);
+  await page.goto('/#workspace');
+  await expect(page.getByText('还没有画布或项目')).toBeVisible();
+  await expect(page.getByText(/创建一张空白画布，或新建项目/)).toHaveCount(0);
+  await expect(page.getByRole('button', { name: '新建画布', exact: true }).last()).toBeEnabled();
+  const search = page.getByPlaceholder('搜索项目或画布…');
+  await search.fill('absent');
+  await expect(page.getByText('未找到匹配内容')).toBeVisible();
+  await expect(page.getByText(/换个关键词试试/)).toHaveCount(0);
+  await page.getByRole('button', { name: '清空筛选', exact: true }).click();
+  await expect(search).toHaveValue('');
+  await expect(page.getByText('还没有画布或项目')).toBeVisible();
+});
+
 test('workspace pages, failure recovery, search, sorting and cross-page selection', async ({
   page,
   request,
@@ -245,6 +260,15 @@ test('media node controls and settings sections survive switching', async ({ pag
   ]) {
     await settings.getByRole('tab', { name: tab, exact: true }).click();
     await expect(settings.getByText(label).first()).toBeVisible();
+    if (tab === '记忆') {
+      await settings.getByText('个人长期记忆', { exact: true }).click();
+      await expect(settings.getByText('暂无个人长期记忆')).toBeVisible();
+      await expect(settings.getByText(/添加常用的画风偏好/)).toHaveCount(0);
+    }
+    if (tab === '连接器') {
+      await expect(settings.getByText('暂未添加外部连接器')).toBeVisible();
+      await expect(settings.getByText(/点击上方预置胶囊/)).toHaveCount(0);
+    }
   }
   await settings.getByRole('button', { name: '关闭设置' }).click();
   await expect(settings).not.toBeVisible();
@@ -604,7 +628,11 @@ test('home style warmup and repeated keyboard selection share the current list',
     await expect(page.getByRole('listbox')).toHaveCount(0);
     if (i === 0) await input.fill('');
   }
-  await expect(page.getByRole('button', { name: 'Remove 低饱和胶片' })).toBeVisible();
+  const remove = page.getByRole('button', { name: '移除风格参考 低饱和胶片' });
+  await expect(remove).toBeVisible();
+  await remove.press('Enter');
+  await expect(remove).toHaveCount(0);
+  await expect(input).toBeFocused();
   expect(reads).toBe(1);
 });
 
@@ -631,7 +659,7 @@ test('home drops selected style cards when hydration changes accounts', async ({
   const input = page.locator('textarea:visible').first();
   await input.fill('#');
   await page.getByRole('option').filter({ hasText: '原账号风格' }).click();
-  const pill = page.getByRole('button', { name: 'Remove 原账号风格' });
+  const pill = page.getByRole('button', { name: '移除风格参考 原账号风格' });
   await expect(pill).toBeVisible();
   await input.fill('保留本次输入');
   resume();
@@ -755,6 +783,9 @@ test('profile saves block overlapping edits and leave the next change saveable',
     hold.resolve();
   }
   await expect(name).toHaveValue('改名一');
+  await expect(dialog.getByRole('status').filter({ hasText: '已保存' })).toBeVisible();
+  await expect(dialog.getByText('已保存', { exact: true })).toHaveCount(1);
+  await expect(save).toBeDisabled();
   await page.route('**/auth/profile', (route) => route.fulfill({
     status: 422, json: { detail: '请调整昵称' },
   }), { times: 1 });

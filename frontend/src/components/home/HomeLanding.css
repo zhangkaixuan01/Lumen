@@ -152,3 +152,56 @@
     animation: none !important;
   }
 }
+
+/* Keep the brand light behind the work, with a solid reading surface. */
+.lm-home-aurora { opacity: .5; }
+.lm-home-editor { box-shadow: 0 13px 42px #15153d11, var(--lm-shadow-sm); }
+.lm-home-editor:focus-within { box-shadow: 0 0 0 3px var(--lm-accent-ring); }
+.lm-home-option {
+  min-height: 32px;
+  max-width: 100%;
+  font-size: var(--text-caption);
+  border-radius: 10px;
+}
+.lm-home-option:not([aria-expanded="true"], [aria-pressed="true"], :hover) {
+  border-color: transparent;
+}
+.lm-home-starters > button { min-height: 38px; }
+
+@media (max-width: 640px), (pointer: coarse) {
+  .lm-home-option, .lm-home-send, .lm-home-starters > button {
+    min-height: 44px;
+    min-width: 44px;
+  }
+  .lm-home-option { padding-inline: 8px; }
+  .lm-home-option > svg { width: 15px; height: 15px; }
+  .lm-home-starters { column-gap: 6px; }
+  .lm-home-starters > button { padding-inline: 11px; }
+}
+
+@media (max-width: 639px) {
+  /* Files and model above, generation choices and send below. */
+  .lm-home-options {
+    display: grid;
+    grid-template-columns: repeat(4, 44px) minmax(44px, 1fr);
+    gap: 4px;
+  }
+  .lm-home-model { grid-column: 3 / -1; }
+  .lm-home-option { justify-content: center; }
+}
+
+/* An open picker must fit the viewport even when its trigger wraps. */
+@media (max-width: 800px) {
+  .lm-home-options div:has(> .lm-home-option) { position: static; }
+  .lm-home-options .lumen-anim-popover {
+    inset-inline: 0;
+    width: 100%;
+    min-width: 0;
+    max-height: min(42dvh, 320px);
+    overflow-y: auto;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
+  .lm-home-aurora { display: none; }
+}

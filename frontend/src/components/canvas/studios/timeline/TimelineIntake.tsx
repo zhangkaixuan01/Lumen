@@ -36,7 +36,7 @@ export function TimelineIntake({ intake, cancel }: { intake: Intake; cancel: () 
   return <div className="w-[min(460px,96vw)] rounded-2xl border border-line bg-panel p-5 text-sm text-fg shadow-lm-lg"
     onClick={e => e.stopPropagation()}>
     <h2 className="font-semibold">确认入剪镜头</h2>
-    <p className="my-2 text-xs text-fg-muted">母片和修剪版同时在候选中，已默认略过母片。可勾选保留两段，或清空后从素材栏重排。</p>
+    <p className="my-2 text-xs text-fg-muted">已有修剪版，默认跳过母片。</p>
     <div className="max-h-[45vh] overflow-auto">
       {plan.videos.map(n => <label key={n.id} className="flex items-center gap-2 py-2">
         <input type="checkbox" checked={!omit.has(n.id)} onChange={() => {
@@ -51,7 +51,7 @@ export function TimelineIntake({ intake, cancel }: { intake: Intake; cancel: () 
     <div className="mt-3 flex flex-wrap justify-end gap-4 text-xs">
       <button autoFocus onClick={cancel}>取消</button>
       <button onClick={() => apply({ videos: [], perClipVoice: [], bgm: null, globalVoice: null, subtitleNode: null })}>清空重排</button>
-      <button className="rounded-lg bg-accent px-3 py-2 text-white" disabled={omit.size >= plan.videos.length}
+      <button className="rounded-lg bg-accent px-3 py-2 text-accent-fg" disabled={omit.size >= plan.videos.length}
         onClick={() => apply(selectShots(plan, omit))}>使用 {plan.videos.length - omit.size} 段</button>
     </div>
   </div>;

@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef } from 'react';
+import { useId, useLayoutEffect, useRef } from 'react';
 import { labelFor } from '@/lib/collaborationLabels';
 import { useCopy } from '@/lib/localeText';
 import {
@@ -168,7 +168,7 @@ export function applySlashDirectorCommand(
     opts.onCloseComposerIfTool?.();
     const rt = useRuntimeStore.getState();
     rt.setCanvasToolMode('circle');
-    rt.showToast(labelFor("已进入框选批注模式，在画面局部框选即可提交重绘说明"), 'info');
+    rt.showToast(labelFor("已进入框选批注模式"), 'info');
     return;
   }
 
@@ -204,6 +204,7 @@ export function SlashCommandMenu({
   className?: string;
 }) {
   const copy = useCopy();
+  const noticeId = useId();
   useEscapeLayer(
     commands.length > 0 && Boolean(onDismiss),
     () => {
@@ -255,7 +256,9 @@ export function SlashCommandMenu({
       className={`lumen-anim-popover-up-left max-h-72 w-80 min-w-0 overflow-y-auto overscroll-contain rounded-[10px] border border-line-strong bg-elevated/98 p-1.5 text-fg shadow-lm-lg backdrop-blur-xl ${className}`}
     >
       <div className="flex items-center justify-between px-2 py-1 text-[11px] text-fg-faint select-none">
-        <span>{labelFor("导演快捷指令 (/)")}</span>
+        <span id={noticeId}>{commands.some(item => item.id !== 'trim')
+          ? copy('发给 Agent 会调用模型', '傳給 Agent 會呼叫模型', 'Sending to Agent calls a model')
+          : labelFor("导演快捷指令 (/)")}</span>
         <Kbd>↑↓ · Enter</Kbd>
       </div>
 
@@ -269,6 +272,7 @@ export function SlashCommandMenu({
               type="button"
               role="option"
               aria-selected={isActive}
+              aria-describedby={item.id === 'trim' ? undefined : noticeId}
               title={item.subtitle}
               onMouseEnter={() => onHoverIndex?.(idx)}
               onClick={() => onSelect(item)}
@@ -290,10 +294,11 @@ export function SlashCommandMenu({
 
               <span className="min-w-0 flex-1 truncate font-medium text-fg">
                 <span className="block truncate">{item.title}</span>
-                <span className="block truncate text-[10px] font-normal text-fg-muted" title={item.subtitle}>
-                  {item.id === 'trim' ? copy('本地工具 · 选中一段音频','本機工具 · 選取一段音訊','Local tool · Select audio')
-                    : copy('发送后调用模型','傳送後呼叫模型','Model call on send')}
-                </span>
+                {item.id === 'trim' && (
+                  <span className="block truncate text-[10px] font-normal text-fg-muted">
+                    {copy('本地工具 · 选中一段音频','本機工具 · 選取一段音訊','Local tool · Select audio')}
+                  </span>
+                )}
               </span>
               <Kbd>{item.command}</Kbd>
             </button>

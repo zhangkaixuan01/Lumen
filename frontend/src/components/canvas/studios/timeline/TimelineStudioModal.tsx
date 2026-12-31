@@ -828,7 +828,7 @@ export function TimelineStudioModal() {
         if (name) rt.addComposerMentionLinkedNode(targetNodeId);
       }
       rt.setComposerDraft(`请在画布上生成一段约 ${sound.durationSec} 秒的纯音效节点：${sound.description}${tail}`);
-      rt.setComposerBanner({ kind: 'delivered', agentText: '已将拟音需求填入对话框，核对后可发送给 Agent' });
+      rt.setComposerBanner({ kind: 'delivered', agentText: '已填入拟音需求，尚未发送' });
     } else if (targetNodeId) {
       if (otherRefs && !window.confirm('精剪将替换输入框中的节点引用，保留原有文字。继续吗？')) return;
       const detail = [`播放头 ${formatTimecode(time)}`,
@@ -1221,10 +1221,7 @@ export function TimelineStudioModal() {
             <div className="flex h-11 w-11 items-center justify-center rounded-[14px] border border-line bg-panel text-accent shadow-lm-sm">
               <Monitor className="h-5 w-5" />
             </div>
-            <div className="text-[15px] font-semibold text-fg">当前窗口宽度较窄（&lt; 960px）</div>
-            <p className="max-w-md text-[12px] leading-relaxed text-fg-muted">
-              多轨分镜剪辑台包含素材库、实时预览监看器、属性检查器与 5 条音视频时间轨道，建议将浏览器窗口拉宽至 960px 以上获得最佳精剪体验。
-            </p>
+            <div className="text-[15px] font-semibold text-fg">剪辑台建议使用 960 px 以上的窗口</div>
             <div className="flex items-center gap-2 pt-1">
               <Button size="sm" variant="secondary" onClick={requestClose}>
                 返回画布
@@ -1298,7 +1295,7 @@ export function TimelineStudioModal() {
             >
               <div className="text-[15px] font-semibold text-fg">有未保存的时间轴改动</div>
               <p className="text-[12px] leading-relaxed text-fg-muted">
-                当前时间轴有尚未保存到画布节点的编辑内容，关闭前是否先保存草稿？
+                关闭前保存草稿吗？
               </p>
               <div className="flex items-center justify-end gap-2 pt-2">
                 <Button size="sm" variant="ghost" onClick={() => setConfirmCloseOpen(false)}>

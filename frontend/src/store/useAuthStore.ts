@@ -1,4 +1,4 @@
-import { clearTabDrafts } from './tabDrafts';
+import { clearHomeDraft, clearTabDrafts, draftKey, guestHomeKey, readGuestDraft, saveDraft } from './tabDrafts';
 import { create } from 'zustand';
 import { invalidateStyleMentionCache } from '@/store/styleMentionCache';
 import { type AuthUser, fetchCurrentUser, storedSessionToken, TOKEN_STORAGE_KEY } from '@/lib/api';
@@ -57,6 +57,9 @@ export type PendingIntent =
       prompt: string;
       attachedName?: string | null;
       uploadedFiles?: File[];
+      // Recovery never grants permission to resume a request automatically.
+      restored?: boolean;
+      fileNames?: string[];
       modelId?: string;
       modelLabel?: string;
       thinkingEffort?: DeepSeekThinkingEffort | 'off' | 'fast' | 'expert';
@@ -64,6 +67,12 @@ export type PendingIntent =
       generationMode?: GenerationModeSpec;
       styleRefs?: SelectedStyleRef[];
     };
+
+function recoverGuestIntent(): PendingIntent | null {
+  if (typeof window === 'undefined' || !['#login', '#register'].includes(window.location.hash)) return null;
+  const draft = readGuestDraft(true);
+  return draft ? { type: 'submit_prompt', ...draft, restored: true } : null;
+}
 
 function readInitialUser(): AuthUser | null {
   try {
@@ -137,7 +146,7 @@ export const useAuthStore = getOrCreateDevSingleton('useAuthStore', () =>
   user: initialUser,
   authMode:
     typeof window !== 'undefined' && window.location.hash === '#register' ? 'register' : 'login',
-  pendingIntent: null,
+  pendingIntent: initialUser ? null : recoverGuestIntent(),
   completingPostAuth: false,
 
   setAuthMode: (mode) => set({ authMode: mode }),
@@ -171,6 +180,12 @@ export const useAuthStore = getOrCreateDevSingleton('useAuthStore', () =>
       usePreferencesStore.getState().hydrateUserGenerationMode(user.preferences.generation_mode);
     }
     set(isAccountSwitch ? { token, user, pendingIntent: null } : { token, user });
+    if (!prevUser) {
+      // Claim the backup for this account before a mandatory password change can interrupt login.
+      const guest = readGuestDraft(true);
+      if (guest && get().pendingIntent?.type === 'submit_prompt') saveDraft(draftKey('home'), guest);
+      clearHomeDraft(guestHomeKey);
+    }
   },
 
   logout: () => {

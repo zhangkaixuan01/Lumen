@@ -739,7 +739,7 @@ export function CharacterCardsModal() {
         showToast(
           existing
             ? `已更新角色资产卡「@${cleanName}」`
-            : `已创建角色资产卡「@${cleanName}」，输入 @${cleanName} 即可一键锁定一致性`,
+            : `已创建角色资产卡「@${cleanName}」`,
           'success',
         );
       }
@@ -969,6 +969,7 @@ export function CharacterCardsModal() {
           {/* Left Column */}
           <div className="flex min-h-0 flex-col border-b border-line bg-panel/60 p-5 sm:p-6 md:border-r md:border-b-0">
             <SegmentedControl<CardScopeTab>
+              ariaLabel="角色卡范围"
               fullWidth
               size="md"
               value={scope}
@@ -1039,8 +1040,7 @@ export function CharacterCardsModal() {
                 <div className="flex h-full flex-col justify-center rounded-[12px] border border-dashed border-line">
                   <EmptyState
                     icon={<FolderOpen className="h-5 w-5" />}
-                    title="当前为独立单张画布"
-                    description="请切换到「当前画布」创建角色；当画布归入项目后，项目共享角色卡将跨分集自动生效。"
+                    title="此画布未加入项目"
                     action={
                       <Button
                         variant="primary"
@@ -1054,7 +1054,7 @@ export function CharacterCardsModal() {
                           })
                         }
                       >
-                        切换到当前画布角色卡
+                        查看画布角色卡
                       </Button>
                     }
                     className="py-8"
@@ -1070,7 +1070,6 @@ export function CharacterCardsModal() {
                   <EmptyState
                     icon={<UserRound className="h-5 w-5" />}
                     title={`暂无${scope === 'project' ? '项目共享' : '当前画布'}角色卡`}
-                    description="新建角色或在任意图片节点上右键「存为角色资产卡」，即可锁定人物外观与配音。"
                     action={
                       canEditCurrentTab ? (
                         <Button
@@ -1254,8 +1253,7 @@ export function CharacterCardsModal() {
               <div className="flex h-full flex-col justify-center">
                 <EmptyState
                   icon={<Sparkles className="h-5 w-5 text-accent" />}
-                  title="选择左侧角色卡查看编辑，或新建角色资产卡"
-                  description="创建后，在画布任意生图/生视频节点的提示词或主对话中输入 @角色名，即可自动带入参考图锚点、外貌服装特征与配音设定。"
+                  title={currentCards.length ? '选择角色卡' : '角色详情'}
                   action={
                     canEditCurrentTab && !(scope === 'project' && !activeFolderId) ? (
                       <Button
@@ -1389,7 +1387,7 @@ export function CharacterCardsModal() {
                       disabled={!canEditCurrentTab}
                       value={draft.description}
                       onChange={(e) => setDraft((d) => ({ ...d, description: e.target.value }))}
-                      placeholder="描述发型发色、五官气质、标志性服装配饰等跨镜头保持不变的视觉锚点..."
+                      placeholder="例如，银色短发、深蓝风衣"
                       className="resize-none"
                     />
                   </label>
@@ -1439,7 +1437,7 @@ export function CharacterCardsModal() {
 
                     {draft.reference_image_urls.length === 0 ? (
                       <div className="rounded-[10px] border border-dashed border-line bg-panel/60 px-4 py-4 text-center text-[12px] text-fg-faint">
-                        上传角色三视图/定妆照，或从画布现有图片节点中选择作为跨镜头视觉参考
+                        暂无参考图
                       </div>
                     ) : (
                       <div className="flex flex-wrap gap-2">
@@ -1470,7 +1468,7 @@ export function CharacterCardsModal() {
                                     type="button"
                                     title="移除该参考图"
                                     onClick={() => handleToggleCanvasImageUrl(url)}
-                                    className="absolute top-1 right-1 flex h-5 w-5 items-center justify-center rounded-[6px] bg-elevated/85 text-fg opacity-0 transition group-hover/rimg:opacity-100 hover:bg-danger hover:text-white cursor-pointer"
+                                    className="absolute top-1 right-1 flex h-5 w-5 items-center justify-center rounded-[6px] bg-elevated/85 text-fg opacity-0 transition group-hover/rimg:opacity-100 hover:bg-danger-fill hover:text-white cursor-pointer"
                                   >
                                     <X className="h-2.5 w-2.5" />
                                   </button>
@@ -1604,7 +1602,7 @@ export function CharacterCardsModal() {
                               });
                             }}
                           >
-                            从画布音频一键复刻
+                            从画布音频复刻
                           </Button>
                         )}
                       </div>
@@ -1698,7 +1696,7 @@ export function CharacterCardsModal() {
                               )}
                             {readyVoiceClones.length === 0 && !draft.voice_clone_id && (
                               <option value="" disabled>
-                                暂无复刻音色（可点右上角从画布音频一键复刻）
+                                暂无复刻音色
                               </option>
                             )}
                           </optgroup>
@@ -1791,7 +1789,7 @@ export function CharacterCardsModal() {
                         <div className="mt-2.5 space-y-2.5 rounded-[10px] border border-line bg-elevated p-3">
                           {canvasAudioNodes.length === 0 ? (
                             <div className="text-[11px] leading-relaxed text-fg-faint">
-                              当前画布暂无可用的纯音频节点。请先上传音频，或在视频节点打开工坊点击「提取选段音轨 (WAV)」。
+                              暂无音频节点。可上传音频或从视频提取音轨。
                             </div>
                           ) : (
                             <>

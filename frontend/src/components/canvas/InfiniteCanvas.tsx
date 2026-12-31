@@ -1,3 +1,4 @@
+import { motionDuration } from '@/lib/motion';
 import { TimelineJobMonitor } from './studios/timeline/useTimelineJobPolling';
 import {
   AgentViewportNavigation,
@@ -103,6 +104,7 @@ import { useReviewDispatch } from '@/components/common/useReviewDispatch';
 import { immovable } from '@/lib/canvasLayout';
 import { getCanvasEpoch } from '@/store/canvasSession';
 import { layoutGraphWithElk } from '@/lib/elkLayout';
+import { localeText } from '@/lib/localeText';
 import { useI18n } from '@/lib/i18n';
 import { LAYERS } from '@/lib/layers';
 import { validateMediaUploadFile } from '@/lib/mediaTools';
@@ -1362,7 +1364,7 @@ function CanvasInner() {
 
   const user = useAuthStore((s) => s.user);
   const resolvedTheme = usePreferencesStore((s) => s.resolvedTheme);
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const isDark = resolvedTheme === 'dark';
 
   useCanvasStream(activeCanvasId);
@@ -1629,7 +1631,7 @@ function CanvasInner() {
         effectiveShiftScreenPx > 0 ? effectiveShiftScreenPx / DEFAULT_CANVAS_ZOOM : 0;
       void setCenter(target.position.x + w / 2, target.position.y + h / 2 + shiftFlowY, {
         zoom: DEFAULT_CANVAS_ZOOM,
-        duration: 340,
+        duration: motionDuration(340),
       });
     },
     [setCenter],
@@ -1891,7 +1893,7 @@ function CanvasInner() {
       rt.pauseFollowing();
       requestAnimationFrame(() => {
         if (epoch === getCanvasEpoch() && useCanvasStore.getState().activeCanvasId === before.activeCanvasId) {
-          void fitView({ padding: 0.26, maxZoom: DEFAULT_CANVAS_ZOOM, duration: 300 });
+          void fitView({ padding: 0.26, maxZoom: DEFAULT_CANVAS_ZOOM, duration: motionDuration(300) });
         }
       });
     } catch {
@@ -2604,24 +2606,22 @@ function CanvasInner() {
           <div className="pointer-events-none absolute inset-0 z-10 flex flex-col items-center justify-center px-6 pb-12 select-none">
             {!canEditActiveCanvas ? (
               <div className="pointer-events-auto rounded-[10px] border border-line bg-panel/90 px-4 py-2.5 text-[12px] text-fg-faint shadow-lm-sm backdrop-blur-sm">
-                当前画布暂无节点（只读浏览模式）
+                {localeText(locale, '暂无节点 · 只读', '暫無節點 · 唯讀', 'No nodes · Read only')}
               </div>
             ) : (
-              <div className="pointer-events-auto inline-flex flex-wrap items-center justify-center gap-2 rounded-[10px] border border-warn/30 bg-panel/90 px-3.5 py-2 text-[12px] font-medium text-warn shadow-lm-sm backdrop-blur-sm">
-                <Sparkles className="h-3.5 w-3.5 shrink-0" />
+              <button
+                type="button"
+                onClick={() => openSettingsModal(true, 'providers')}
+                className="pointer-events-auto inline-flex min-h-[44px] max-w-full cursor-pointer items-center justify-center gap-2 rounded-[10px] border border-warn/30 bg-panel/90 px-3.5 py-2 text-[12px] font-semibold text-warn shadow-lm-sm backdrop-blur-sm hover:bg-panel"
+              >
+                <Sparkles aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
                 <span>
                   {isVolcengineAgentModel(agentModel)
-                    ? '尚未配置火山方舟 API Key'
-                    : '尚未配置 DeepSeek API Key'}
+                    ? localeText(locale, '配置火山方舟 API Key', '設定火山方舟 API Key', 'Set up Volcengine Ark API key')
+                    : localeText(locale, '配置 DeepSeek API Key', '設定 DeepSeek API Key', 'Set up DeepSeek API key')}
                 </span>
-                <button
-                  type="button"
-                  onClick={() => openSettingsModal(true, 'providers')}
-                  className="font-semibold underline underline-offset-2 hover:opacity-85 cursor-pointer"
-                >
-                  配置 API Key →
-                </button>
-              </div>
+                <span aria-hidden="true">→</span>
+              </button>
             )}
           </div>
         )}
@@ -2657,22 +2657,38 @@ function CanvasInner() {
         <div
           data-canvas-popover="true"
           style={{ zIndex: activeComment ? LAYERS.INLINE_POPOVER : LAYERS.CANVAS_CHROME }}
-          className="pointer-events-auto absolute top-14 left-16 flex max-w-[280px] flex-col gap-1.5"
+          data-comment-pins=""
+          className={`pointer-events-auto absolute top-14 left-16 flex max-h-[calc(100%-9rem)] w-max max-w-[min(280px,calc(100%-5rem))] flex-col gap-1.5 overflow-y-auto overscroll-contain ${
+            canEditActiveCanvas ? '' : '@max-[900px]/stage:top-24 @max-[900px]/stage:max-h-[calc(100%-12rem)]'
+          }`}
         >
+          <button
+            type="button"
+            data-comment-count
+            className="rounded-full border border-line bg-elevated px-3 py-1.5 text-[12px] text-fg shadow-lm-sm"
+            onClick={() => {
+              setActiveCommentId(null);
+              useRuntimeStore.getState().openCommentsModal(true, null);
+            }}
+          >
+            {localeText(locale, '批注', '註解', 'Comments')} · {unresolvedGlobalComments.length}
+          </button>
           {unresolvedGlobalComments.slice(-5).map((cmt) => (
-            <div
+            <button
+              type="button"
               key={cmt.id}
+              aria-expanded={activeCommentId === cmt.id}
               onClick={() => {
                 if (cmt.x !== 0 || cmt.y !== 0) {
                   useRuntimeStore.getState().pauseFollowing();
-                  void setCenter(cmt.x, cmt.y, { zoom: 1.05, duration: 280 });
+                  void setCenter(cmt.x, cmt.y, { zoom: 1.05, duration: motionDuration(280) });
                 }
                 setActiveCommentId((cur) => (cur === cmt.id ? null : cmt.id));
               }}
-              className="group flex items-center justify-between gap-2 rounded-[8px] border border-line bg-elevated/95 px-2.5 py-1.5 text-[12px] text-fg shadow-lm-sm backdrop-blur-md hover:border-line-strong cursor-pointer"
+              className="group flex shrink-0 items-center justify-between gap-2 rounded-[8px] border border-line bg-elevated/95 px-2.5 py-1.5 text-[12px] text-fg shadow-lm-sm backdrop-blur-md hover:border-line-strong cursor-pointer"
             >
-              <div className="flex min-w-0 items-center gap-1.5 truncate">
-                <div className="min-w-0 truncate">
+              <span className="flex min-w-0 items-center gap-1.5 truncate">
+                <span className="min-w-0 truncate">
                   <span className="font-medium text-fg">{cmt.author}：</span>
                   <span className="text-fg-muted">{cmt.text}</span>
                   {(cmt.replies?.length ?? 0) > 0 && (
@@ -2680,14 +2696,14 @@ function CanvasInner() {
                       ({cmt.replies!.length} 回复)
                     </span>
                   )}
-                </div>
-              </div>
+                </span>
+              </span>
               <MoreHorizontal className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
-            </div>
+            </button>
           ))}
 
           {activeComment && (
-            <div className="lumen-anim-popover-tl mt-1 w-72 rounded-[12px] border border-line-strong bg-elevated p-3 text-[12px] text-fg shadow-lm-lg">
+            <div className="lumen-anim-popover-tl mt-1 w-72 max-w-full shrink-0 rounded-[12px] border border-line-strong bg-elevated p-3 text-[12px] text-fg shadow-lm-lg">
               <div className="flex items-center justify-between border-b border-line pb-2">
                 <div className="flex items-center gap-2 min-w-0">
                   <Avatar

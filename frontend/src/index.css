@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@import "./styles/surfaces.css";
 
 @custom-variant dark (&:where(.dark, .dark *));
 
@@ -41,33 +42,34 @@
   );
 
   /* Light Theme (Default) — Crisp Gallery Porcelain */
-  --lm-bg-canvas: #f8f9fc;
+  --lm-bg-canvas: #f5f6f9;
   --lm-bg-shell: #ffffff;
   --lm-bg-panel: #ffffff;
   --lm-bg-elevated: #ffffff;
-  --lm-bg-control: #f1f3f8;
+  --lm-bg-control: #eceef4;
   --lm-bg-hover: rgba(15, 18, 28, 0.048);
   --lm-bg-active: rgba(15, 18, 28, 0.08);
   --lm-line: rgba(15, 18, 28, 0.072);
   --lm-line-strong: rgba(15, 18, 28, 0.13);
-  --lm-fg: #0f1117;
-  --lm-fg-muted: #555b6b;
-  --lm-fg-faint: #878e9f;
+  --lm-fg: #16181f;
+  --lm-fg-muted: #545b6b;
+  --lm-fg-faint: #626a7b;
+  --lm-chosen: #e9ebfe;
+  --lm-tools: rgb(255 255 255 / 90%);
+  --lm-sidebar: #fafafc;
+  --lm-shadow-tool: 0 5px 15px #1720400b, 0 1px 3px #1720400b;
   --lm-cover-start: #f4f6fc;
   --lm-cover-end: #eceff8;
 
-  /* High-Contrast Monochrome Primary CTA (Obsidian Ink Pill on Light) */
-  --lm-cta: #111318;
-  --lm-cta-hover: #242833;
+  /* Primary action fill and its paired foreground */
+  --lm-cta: #4e52d8;
+  --lm-cta-hover: #4146c3;
   --lm-cta-fg: #ffffff;
-  --lm-cta-shadow:
-    0 4px 14px -2px rgba(15, 18, 28, 0.18),
-    0 1px 2px rgba(15, 18, 28, 0.1),
-    inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  --lm-cta-shadow: 0 1px 3px rgba(22, 24, 31, .12);
 
-  /* Interactive Highlight — Crystalline Iris-Periwinkle */
-  --lm-accent: #5e63f0;
-  --lm-accent-hover: #4e53e3;
+  /* Interactive text and focus */
+  --lm-accent: #4549c8;
+  --lm-accent-hover: #393db3;
   --lm-accent-fg: #ffffff;
   --lm-accent-soft: rgba(94, 99, 240, 0.1);
   --lm-accent-ring: rgba(94, 99, 240, 0.22);
@@ -79,13 +81,13 @@
   --lm-mod-audio: #19b890;
 
   /* Semantic Status */
-  --lm-ok: #159972;
-  --lm-warn: #c47f17;
-  --lm-danger: #e5484d;
-  --lm-info: #3b82f6;
+  --lm-ok: #0d704f;
+  --lm-warn: #8a4c08;
+  --lm-danger: #b12b3a;
+  --lm-info: #285eb8;
 
   /* Canvas & Multi-Layered Ambient Elevations */
-  --lm-canvas-dot: rgba(15, 18, 28, 0.105);
+  --lm-canvas-dot: #d8dce6;
   --lm-canvas-edge: #c3c8d4;
   --lm-scrim: rgba(15, 18, 28, 0.26);
   --lm-shadow-sm: 0 1px 2px rgba(15, 18, 28, 0.04), 0 2px 6px rgba(15, 18, 28, 0.025);
@@ -104,33 +106,35 @@
   color-scheme: dark;
 
   /* Dark Theme — Deep Space Obsidian */
-  --lm-bg-canvas: #06070a;
-  --lm-bg-shell: #0c0e14;
-  --lm-bg-panel: #11141c;
-  --lm-bg-elevated: #161923;
-  --lm-bg-control: #1d212d;
+  --lm-bg-canvas: #12141a;
+  --lm-bg-shell: #171920;
+  --lm-bg-panel: #1c1e25;
+  --lm-bg-elevated: #22252e;
+  --lm-bg-control: #282b35;
   --lm-bg-hover: rgba(255, 255, 255, 0.055);
   --lm-bg-active: rgba(255, 255, 255, 0.095);
   --lm-line: rgba(255, 255, 255, 0.075);
   --lm-line-strong: rgba(255, 255, 255, 0.135);
-  --lm-fg: #f4f6fb;
-  --lm-fg-muted: #9ba1b2;
-  --lm-fg-faint: #6f7688;
+  --lm-fg: #f6f7fa;
+  --lm-fg-muted: #bec3d1;
+  --lm-fg-faint: #a8afc1;
+  --lm-chosen: #2d3151;
+  --lm-tools: rgb(28 30 37 / 92%);
+  --lm-sidebar: #171920;
+  --lm-shadow-tool: 0 6px 16px #0003, inset 0 1px 0 #ffffff0a;
   --lm-cover-start: #141824;
   --lm-cover-end: #0d0f17;
 
-  /* High-Contrast Monochrome Primary CTA (Pure Alabaster Pill on Dark) */
-  --lm-cta: #f5f7fc;
-  --lm-cta-hover: #ffffff;
-  --lm-cta-fg: #0a0c10;
-  --lm-cta-shadow:
-    0 4px 16px rgba(0, 0, 0, 0.45),
-    inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  /* Primary action fill and its paired foreground */
+  --lm-cta: #a9aeff;
+  --lm-cta-hover: #bdc1ff;
+  --lm-cta-fg: #131627;
+  --lm-cta-shadow: 0 1px 3px rgba(22, 24, 31, .12);
 
-  /* Interactive Highlight — Luminous Iris (#9496FD) */
-  --lm-accent: #9496fd;
-  --lm-accent-hover: #a7a9ff;
-  --lm-accent-fg: #0b0c14;
+  /* Interactive text and focus */
+  --lm-accent: #b2b7ff;
+  --lm-accent-hover: #c4c8ff;
+  --lm-accent-fg: #131627;
   --lm-accent-soft: rgba(148, 150, 253, 0.15);
   --lm-accent-ring: rgba(148, 150, 253, 0.28);
 
@@ -141,13 +145,13 @@
   --lm-mod-audio: #68e9c3;
 
   /* Semantic Status */
-  --lm-ok: #50d8ad;
-  --lm-warn: #f0b856;
-  --lm-danger: #ff6f78;
-  --lm-info: #6eaffe;
+  --lm-ok: #73dbb6;
+  --lm-warn: #ffd08a;
+  --lm-danger: #ff9ea4;
+  --lm-info: #89bfff;
 
   /* Canvas & Elevations */
-  --lm-canvas-dot: rgba(255, 255, 255, 0.08);
+  --lm-canvas-dot: #2e313b;
   --lm-canvas-edge: #363b48;
   --lm-scrim: rgba(4, 5, 8, 0.66);
   --lm-shadow-sm: inset 0 1px 0 rgba(255, 255, 255, 0.045);
@@ -159,6 +163,14 @@
 }
 
 @theme inline {
+  /* Relative to Lumen's 13px default. Do not rescale canvas coordinates. */
+  --text-caption: calc(12rem / 13);
+  --text-label: 1rem;
+  --text-body: calc(14rem / 13);
+  --text-input: calc(15rem / 13);
+  --text-heading: calc(17rem / 13);
+  --color-chosen: var(--lm-chosen);
+  --color-sidebar: var(--lm-sidebar);
   --color-canvas: var(--lm-bg-canvas);
   --color-shell: var(--lm-bg-shell);
   --color-panel: var(--lm-bg-panel);
@@ -186,12 +198,22 @@
   --color-ok: var(--lm-ok);
   --color-warn: var(--lm-warn);
   --color-danger: var(--lm-danger);
+  --color-danger-fill: #b12b3a;
+  --color-danger-fill-hover: #92202e;
+  --color-ok-fill: #0d704f;
   --color-info: var(--lm-info);
   --color-scrim: var(--lm-scrim);
   --shadow-lm-sm: var(--lm-shadow-sm);
   --shadow-lm-md: var(--lm-shadow-md);
   --shadow-lm-lg: var(--lm-shadow-lg);
   --shadow-lm-cta: var(--lm-cta-shadow);
+}
+
+/* Keep the default 13px scale while honoring the browser's preferred text
+   size. Tool gaps and the canvas viewport use fixed CSS pixel measurements. */
+html {
+  font-size: 81.25%;
+  --spacing: 3.25px;
 }
 
 html,
@@ -213,7 +235,6 @@ body,
     "HarmonyOS Sans SC",
     "Microsoft YaHei UI",
     sans-serif;
-  font-size: 13px;
   line-height: 1.5;
   font-feature-settings: "cv11" 1, "ss01" 1;
   -webkit-font-smoothing: antialiased;
@@ -229,7 +250,7 @@ body,
    Accessible Focus Ring & Restrained Tactile Controls (No Toy Bounce)
    ========================================================================== */
 :where(button, a, [role="button"], [role="tab"], [role="switch"], [role="option"], select):focus-visible {
-  outline: 2px solid var(--lm-accent);
+  outline: 3px solid var(--lm-accent);
   outline-offset: 2px;
 }
 
@@ -802,9 +823,67 @@ button:not(:disabled) {
   *,
   *::before,
   *::after {
+    animation-delay: 0s !important;
+    transition-delay: 0s !important;
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+/* Keep the selected canvas mode distinguishable even without the accent fill. */
+.lumen-creation-tools [aria-pressed="true"] {
+  border: 2px solid currentColor;
+}
+
+:where([role="tab"], [role="radio"], [role="checkbox"], [data-comment-pins] button):focus-visible {
+  outline: 2px solid var(--lm-accent);
+  outline-offset: -2px;
+}
+
+@media (hover: none), (any-pointer: coarse) {
+  [data-sidebar-canvas-menu="true"] {
+    pointer-events: auto;
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
+  .lm-floating-tools,
+  [class*="backdrop-blur"] {
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+  }
+
+  .lm-floating-tools { background-color: var(--lm-bg-panel); }
+  :is([class^="bg-elevated/"], [class*=" bg-elevated/"]) { background-color: var(--lm-bg-elevated); }
+  :is([class^="bg-shell/"], [class*=" bg-shell/"]) { background-color: var(--lm-bg-shell); }
+  :is([class^="bg-panel/"], [class*=" bg-panel/"]) { background-color: var(--lm-bg-panel); }
+  :is([class^="bg-canvas/"], [class*=" bg-canvas/"]) { background-color: var(--lm-bg-canvas); }
+  [class*="backdrop-blur"]:is([class^="bg-black/"], [class*=" bg-black/"]) { background-color: #0b0c0f; }
+  [class*="backdrop-blur"][class~="bg-scrim"] { background-color: var(--lm-bg-canvas); }
+}
+
+@media (prefers-contrast: more) {
+  :root, .dark {
+    --lm-fg-muted: var(--lm-fg);
+    --lm-fg-faint: var(--lm-fg);
+    --lm-line: var(--lm-fg);
+    --lm-line-strong: var(--lm-fg);
+  }
+}
+
+@media (forced-colors: active) {
+  .lumen-creation-tools [aria-pressed="true"],
+  [role="radio"][aria-checked="true"], [role="tab"][aria-selected="true"],
+  .lm-segments [aria-current="page"], .lm-approval [aria-pressed="true"] {
+    border: 2px solid Highlight;
+  }
+}
+
+/* A file can finish importing just before the studio opens. Keep its status
+   and dismiss control clear of the focused tools and the review entry. */
+body:has([data-studio-toolbar], [data-review-toolbar]) [data-global-toast] {
+  top: clamp(112px, 8.5rem, 34dvh);
 }
