@@ -70,6 +70,7 @@ import {
 } from '@/lib/api';
 import { resolveActiveCanvasUploadSpace } from '@/lib/canvasUpload';
 import { LAYERS } from '@/lib/layers';
+import { useCopy } from '@/lib/localeText';
 import { captureVideoFrameToFile } from '@/lib/mediaTools';
 import { placeImageCopy } from './imageCopy';
 import { revisionDetails, staleTimelineNotice } from '@/lib/mediaFacts';
@@ -104,6 +105,7 @@ function isVideoResource(url: string, mime?: string): boolean {
 }
 
 export function FullscreenMediaModal() {
+  const copy = useCopy();
   const beginOperation = useStudioOperation('fullscreenNodeId');
   const fullscreenNodeId = useRuntimeStore((s) => s.fullscreenNodeId);
   const fullscreenStartEdit = useRuntimeStore((s) => s.fullscreenStartEdit);
@@ -206,6 +208,9 @@ export function FullscreenMediaModal() {
   const nodeVersions = node?.data.output?.versions ?? EMPTY_VERSIONS;
   const nodeVersionsTrimmed = Boolean(node?.data.output?.versions_trimmed);
   const nodeVersionsCount = node?.data.output?.versions_count ?? 0;
+  const historyIncomplete = nodeVersionsTrimmed || nodeVersionsCount > nodeVersions.length;
+  const [historyFailed, setHistoryFailed] = useState(false);
+  const [historyAttempt, setHistoryAttempt] = useState(0);
   const activeVerObj = activeMediaVersion(node?.data.output);
   const nodeActiveVer = activeVerObj?.version ?? node?.data.output?.active_version ?? nodeVersions.length;
 
@@ -268,11 +273,14 @@ export function FullscreenMediaModal() {
 
   // Lazy-load full version history when opening a node whose versions were trimmed at bootstrap
   useEffect(() => {
-    if (!isModalOpen || !nodeId) return;
-    if (nodeVersionsTrimmed || nodeVersionsCount > nodeVersions.length) {
-      void useCanvasStore.getState().loadNodeVersions(nodeId).catch(() => {});
-    }
-  }, [isModalOpen, nodeId, nodeVersionsTrimmed, nodeVersionsCount, nodeVersions.length]);
+    setHistoryFailed(false);
+    if (!isModalOpen || !nodeId || !historyIncomplete) return;
+    let current = true;
+    void useCanvasStore.getState().loadNodeVersions(nodeId).catch(() => {
+      if (current) setHistoryFailed(true);
+    });
+    return () => { current = false; };
+  }, [isModalOpen, nodeId, historyIncomplete, nodeVersionsCount, nodeVersions.length, historyAttempt]);
 
   const previewMediaUrl = node
     ? node.data.output?.url || node.data.output?.thumbnail_url || ''
@@ -548,6 +556,8 @@ export function FullscreenMediaModal() {
 
   const canCompareVersions =
     versions.length >= 2 && (node.data.modality === 'image' || node.data.modality === 'video');
+  // A compact bootstrap may carry only the active version of a multi-version node.
+  const awaitingPair = historyIncomplete && !canCompareVersions;
   const isComparing = compareOpen && canCompareVersions;
 
   const leftVerObj =
@@ -631,13 +641,13 @@ export function FullscreenMediaModal() {
     node.data.modality === 'image'
       ? [
           { value: 'single', label: '单画面' },
-          { value: 'slider', label: '滑块对比' },
-          { value: 'side_by_side', label: '并排对比' },
+          { value: 'slider', label: '滑块对比', disabled: awaitingPair },
+          { value: 'side_by_side', label: '并排对比', disabled: awaitingPair },
         ]
       : node.data.modality === 'video'
         ? [
             { value: 'single', label: '单画面' },
-            { value: 'side_by_side', label: '并排对比', icon: <Columns2 className="h-3.5 w-3.5" /> },
+            { value: 'side_by_side', label: '并排对比', disabled: awaitingPair, icon: <Columns2 className="h-3.5 w-3.5" /> },
           ]
         : [{ value: 'single', label: '单画面' }];
 
@@ -1019,6 +1029,21 @@ export function FullscreenMediaModal() {
 
         {/* Center: View/Diff SegmentedControl + Hold-\ Hint */}
         <div className="flex min-w-0 items-center gap-1.5 overflow-x-auto sm:gap-2">
+          {historyIncomplete && (historyFailed ? (
+            <Button size="sm" variant="ghost" onClick={() => {
+              // The retry button disappears immediately. Keep keyboard navigation in the viewer.
+              const root = loupeRootRef.current;
+              (root?.querySelector<HTMLElement>('header [role="tab"][aria-selected="true"]') ?? root)?.focus();
+              setHistoryAttempt(n => n + 1);
+            }}>
+              {copy('重新加载版本', '重新載入版本', 'Reload versions')}
+            </Button>
+          ) : (
+            <span role="status" className="shrink-0">
+              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+              <span className="sr-only">{copy('正在加载版本', '正在載入版本', 'Loading versions')}</span>
+            </span>
+          ))}
           {viewModeOptions.length > 1 && (
             <SegmentedControl
               ariaLabel="预览模式"

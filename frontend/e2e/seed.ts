@@ -2,8 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { expect, type Page, type APIRequestContext } from '@playwright/test';
 
 export async function seed(page: Page, request: APIRequestContext) {
+  // Keep short-lived setup writes off pooled proxy connections. Never retry a
+  // create on timeout, since it may already have committed on the server.
+  const setup = { timeout: 12_000, headers: { Connection: 'close' } };
   const newUser = async (nick: string) => {
     const s = await request.post('/api/v1/auth/register', {
+      ...setup,
       data: { username: 'rc' + nick + randomUUID().replaceAll('-', '').slice(0, 13), nickname: nick, password: 'TestReviewFixture2026' },
     });
     expect(s.ok()).toBeTruthy();
@@ -16,13 +20,14 @@ export async function seed(page: Page, request: APIRequestContext) {
     localStorage.setItem('lumen_access_token', access_token);
     localStorage.setItem('lumen_auth_user', JSON.stringify(user));
   }, me);
-  const { id } = await (
-    await request.post('/api/v1/canvases', { headers, data: { title: 'Review' } })
-  ).json();
+  const write = { ...setup, headers: { ...setup.headers, ...headers } };
+  const canvas = await request.post('/api/v1/canvases', { ...write, data: { title: 'Review' } });
+  expect(canvas.ok()).toBeTruthy();
+  const { id } = await canvas.json();
   const route = '/api/v1/canvases/' + id;
   const create = async (data: Record<string, unknown>) => {
     const response = await request.post(route + '/nodes', {
-      headers,
+      ...write,
       data: { node_type: 'text', position_x: 120, position_y: 120, status: 'done', ...data },
     });
     expect(response.ok()).toBeTruthy();

@@ -562,18 +562,42 @@ test('media review keeps a preview local until main-version confirmation', async
     width: 1440, height: 900, mime_type: 'image/png', prompt: '试稿' + version }));
   const item = await create({ node_type: 'image', title: '山林',
     output: { ...versions[1], active_version: 2, active_version_id: 'img2', versions } });
+  const history = Promise.withResolvers<void>();
+  await page.route('**/nodes/' + item.id + '/versions', async r => {
+    await history.promise;
+    await r.fulfill({ status: 503, json: { detail: '暂时无法读取历史' } });
+  }, { times: 1 });
   await go();
   await card(item.id).click();
   const open = page.getByRole('button', { name: '全屏查看', exact: true });
   await open.click({ timeout: 5000 });
   const dialog = page.getByRole('dialog', { name: /全屏审片/ });
-  await dialog.getByText('滑块对比', { exact: true }).click();
+  const slider = dialog.getByRole('tab', { name: '滑块对比' });
+  const sideBySide = dialog.getByRole('tab', { name: '并排对比' });
+  try {
+    await expect(slider).toBeDisabled();
+    await expect(sideBySide).toBeDisabled();
+    await expect(dialog.getByRole('status').filter({ hasText: '正在加载版本' })).toBeAttached();
+    await expect(dialog.getByRole('tab', { name: '单画面' })).toHaveAttribute('aria-selected', 'true');
+  } finally {
+    history.resolve();
+  }
+  const retry = dialog.getByRole('button', { name: '重新加载版本' });
+  await expect(retry).toBeVisible();
+  await expect(slider).toBeDisabled();
+  await retry.press('Enter');
+  await expect(slider).toBeEnabled();
+  await expect(sideBySide).toBeEnabled();
+  await expect(retry).toHaveCount(0);
+  await expect(dialog.getByRole('tab', { name: '单画面' })).toBeFocused();
+  await slider.click();
+  await expect(slider).toHaveAttribute('aria-selected', 'true');
   await dialog.getByTitle('左右互换对比版本').click();
   await expect(dialog.getByText('下载 v1', { exact: true })).toBeVisible();
   await expect(dialog.getByText('另存 v1 为新节点', { exact: true })).toBeVisible();
   await expect(dialog.getByTitle('点击复制提示词')).toHaveText('试稿1');
   await expect(dialog.getByText('打开工坊', { exact: true })).toHaveCount(0);
-  await dialog.getByText('并排对比', { exact: true }).click();
+  await sideBySide.click();
   await expect(dialog.getByText('当前主版本')).toHaveCount(1);
   await dialog.getByText('单画面', { exact: true }).click();
   await expect(dialog.getByText('打开工坊', { exact: true })).toBeVisible();
@@ -2117,11 +2141,9 @@ for (const [width, height] of [
   [1280, 720],
   [1440, 900],
 ]) {
-  test(
-    'canvas 3E preview and search keep focus, cancel without writes and undo one batch at ' + width,
-    async ({ page, request }) => {
-      await page.setViewportSize({ width, height });
-      await page.emulateMedia({ reducedMotion: 'reduce' });
+  test.describe('canvas 3E layout at ' + width, () => {
+    test.use({ viewport: { width, height }, reducedMotion: 'reduce', actionTimeout: 12_000, navigationTimeout: 15_000 });
+    test('preview and search keep focus, cancel without writes and undo one batch', async ({ page, request }) => {
       const { go, create, card, route, headers } = await seed(page, request);
       const fixed = await create({
         title: '保留位置',
@@ -2140,9 +2162,9 @@ for (const [width, height] of [
         config: { is_group: true, member_node_ids: [fixed.id, a.id, b.id] },
       });
       await go();
-      // The top-left corner overlaps a member at narrow fit-to-view zoom.
-      const rect = (await card(group.id).boundingBox())!;
-      await card(group.id).click({ position: { x: rect.width - 15, y: rect.height - 10 } });
+      // Select through the keyboard so fit-to-view cannot move the click onto a member or the rail.
+      await card(group.id).press('Enter');
+      await expect(card(group.id)).toHaveClass(/\bselected\b/);
       const arrange = page.getByRole('button', { name: '整理布局' });
       await expect(arrange).toBeVisible();
       const run = page.getByRole('button', { name: '整组执行', exact: true });
@@ -2219,7 +2241,7 @@ for (const [width, height] of [
       await expect.poll(position).toBe(initial);
       await page.reload();
       await expect(card(a.id)).toBeVisible();
-      const data = await (await request.get(route, { headers })).json();
+      const data = await (await request.get(route, { headers, timeout: 12_000 })).json();
       for (const original of [a, b, group, fixed]) {
         expect(data.nodes.find((n: { id: string }) => n.id === original.id)).toMatchObject({
           position_x: original.position_x,
@@ -2229,8 +2251,8 @@ for (const [width, height] of [
         });
       }
       expect(batches).toHaveLength(4);
-    },
-  );
+    });
+  });
 }
 
 test('canvas 3E separates review, failure and this-turn receipts, and returns to the previous viewport', async ({
