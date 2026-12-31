@@ -22,7 +22,7 @@ from app.agents.ops.spatial import (
 )
 from app.agents.ops.timeline_rules import _restore_version_timeline_snapshot
 from app.core.canvas_values import _as_str_list, _safe_int
-from app.core.media_versions import activate_version
+from app.core.media_versions import activate_version, split_version_snapshot, unique_version
 from app.models.base import generate_id
 from app.models.canvas import CanvasNode
 
@@ -45,8 +45,7 @@ async def dispatch_set_active_version(batch: BatchContext, idx: int, raw_op: dic
         batch.results_lines.append(f"#{idx + 1} set_active_version 拒绝: {err}")
         return
     out = dict(target.output or {})
-    versions = list(out.get("versions") or [])
-    chosen = next((v for v in versions if _safe_int(v.get("version"), 0) == ver_num), None)
+    chosen = unique_version(out, ver_num)
     if chosen is None:
         batch.results_lines.append(f"#{idx + 1} set_active_version 失败: 节点无 v{ver_num} 版本")
         return
@@ -99,8 +98,7 @@ def dispatch_split_version(batch: BatchContext, idx: int, raw_op: dict[str, Any]
         )
         batch.results_lines.append(f"#{idx + 1} split_version 失败: 未找到目标节点{hint}")
         return
-    versions = list(dict(target.output or {}).get("versions") or [])
-    chosen = next((v for v in versions if _safe_int(v.get("version"), 0) == ver_num), None)
+    chosen = unique_version(target.output, ver_num)
     if chosen is None:
         batch.results_lines.append(f"#{idx + 1} split_version 失败: 未找到 v{ver_num}")
         return
@@ -117,19 +115,7 @@ def dispatch_split_version(batch: BatchContext, idx: int, raw_op: dict[str, Any]
         node_w=sv_w,
         node_h=sv_h,
     )
-    sv_new_cfg = {
-        **copy.deepcopy(dict(target.config or {})),
-        "prompt": str(chosen.get("prompt") or ""),
-        "locked": False,
-    }
-    if isinstance(chosen.get("timeline_spec"), dict):
-        sv_new_cfg["timeline_spec"] = {
-            **copy.deepcopy(chosen["timeline_spec"]),
-            "revision": 1,
-        }
-    else:
-        sv_new_cfg.pop("timeline_spec", None)
-    sv_top_out = {k: v for k, v in copy.deepcopy(chosen).items() if k != "timeline_spec"}
+    sv_out, sv_new_cfg = split_version_snapshot(target.id, chosen, ver_num, target.config)
     new_nd = CanvasNode(
         id=generate_id("nod"),
         canvas_id=batch.deps.canvas_id,
@@ -142,15 +128,10 @@ def dispatch_split_version(batch: BatchContext, idx: int, raw_op: dict[str, Any]
         width=sv_w,
         height=sv_h,
         config=sv_new_cfg,
-        output={
-            **sv_top_out,
-            "active_version": 1,
-            "versions": [{**copy.deepcopy(chosen), "version": 1}],
-        },
+        output=sv_out,
         summary=f"拆分自 {target.title} v{ver_num}",
         version=1,
     )
-    new_nd.config = activate_version(new_nd.output, chosen, 1, sv_new_cfg)
     batch.db.add(new_nd)
     batch.all_nodes.append(new_nd)
     batch.by_id[new_nd.id] = new_nd

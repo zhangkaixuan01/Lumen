@@ -4,7 +4,7 @@ import { resolveShotAspectRatio } from '@/components/canvas/studios/timeline/can
 import { afterEach, expect, it, vi } from 'vitest';
 import { layoutMediaBatch, placeGraphCopies } from '@/lib/viewportGeometry';
 import { assetDescription, assetEntries, fromAsset, mediaSoundRole, resultSource, revisionDetails, staleTimelineNotice } from '@/lib/mediaFacts';
-import { versionOutput } from '@/lib/mediaNodeRules';
+import { versionLineage, versionOutput } from '@/lib/mediaNodeRules';
 import { withTimelineTarget } from '@/lib/timelineTarget';
 import { frameCandidates, frameShape } from '@/components/canvas/FrameCandidates';
 import { switchAudioDraft } from '@/components/canvas/nodes/audioDrafts';
@@ -69,7 +69,7 @@ it('keeps measured metadata and a negative track probe through library reuse and
   const v = versionOutput(patch.output!.versions![0]);
   expect(v).toMatchObject({ width: 320, height: 180, duration: 4.08, fps: 24, has_audio: false, operation: '视频修剪' });
   expect(resultSource(media('saved', { output: v, model: 'planned' }).data)).toBe('本地素材 · 视频修剪');
-  expect(versionOutput({ version: 2, url: '/other.mp4' }, v).has_audio).toBeUndefined();
+  expect(versionOutput({ version: 2, url: '/other.mp4', prompt: '', created_at: '' }, v).has_audio).toBeUndefined();
 });
 
 it('does not infer narration from a file name or the next model', () => {
@@ -263,4 +263,10 @@ it('only shows a revision warning when both the displayed render and draft are i
   expect(staleTimelineNotice(render, 3)).toBe('');
   expect(staleTimelineNotice(render, undefined)).toBe('');
   expect(staleTimelineNotice(undefined, 4)).toBe('');
+});
+
+it('does not substitute an earlier source or disclose missing IDs when the direct parent is unavailable', () => {
+  const output = { origin_node_id: 'private', origin_version: 2, ancestor_node_id: 'earlier', ancestor_version: 7 };
+  expect(versionLineage(output, [media('earlier')])).toBe('原来源不可用');
+  expect(versionLineage(output, [media('private', { title: '初稿' })])).toBe('来源「初稿」 v2 · 更早来源不可用');
 });

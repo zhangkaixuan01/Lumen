@@ -2,7 +2,7 @@ import { requestVersionChange } from '@/store/versionReview';
 import { type MouseEvent, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useStore, useStoreApi } from '@xyflow/react';
-import { ExternalLink, type LucideIcon, Lock, MessageSquare } from 'lucide-react';
+import { type LucideIcon, Lock, MessageSquare } from 'lucide-react';
 import {
   NodeHeaderAgentBadge,
   NodeHeaderWaitingBadge,
@@ -65,7 +65,6 @@ export interface NodeHeaderBarProps {
   activeVersion: number;
   versionMenuOpen: boolean;
   setVersionMenuOpen: (updater: boolean | ((prev: boolean) => boolean)) => void;
-  versionMenuWidthClass?: string;
   extraBadge?: ReactNode;
   renderVersionContent?: (v: NodeVersionItem) => ReactNode;
   onContextMenu?: (e: MouseEvent<HTMLDivElement>) => void;
@@ -93,7 +92,6 @@ export function NodeHeaderBar({
   activeVersion,
   versionMenuOpen,
   setVersionMenuOpen,
-  versionMenuWidthClass = 'w-44',
   extraBadge,
   renderVersionContent,
   onContextMenu,
@@ -180,7 +178,7 @@ export function NodeHeaderBar({
       if (!btn) return;
       const rect = btn.getBoundingClientRect();
       const menuRect = versionMenuRef.current?.getBoundingClientRect();
-      const estW = menuRect?.width || 224;
+      const estW = menuRect?.width || 264;
       const estH = Math.min(menuRect?.height || 232, 240);
       const vw = window.innerWidth;
       const vh = window.innerHeight;
@@ -357,7 +355,7 @@ export function NodeHeaderBar({
                 e.stopPropagation();
                 setVersionMenuOpen((v) => !v);
               }}
-              title={`切换历史版本 (共 ${effectiveVersionCount} 版)`}
+              title={`查看与切换历史版本 (共 ${effectiveVersionCount} 版)`}
               className="nodrag inline-flex items-center rounded-[6px] px-1 py-0.5 text-[12px] font-medium tabular-nums text-fg-faint transition-colors hover:bg-control hover:text-fg cursor-pointer"
             >
               · v{activeVersion}
@@ -377,7 +375,7 @@ export function NodeHeaderBar({
                     left: versionMenuPos.left,
                     zIndex: LAYERS.CONTEXT_PORTAL,
                   }}
-                  className={`lumen-anim-popover nodrag nowheel max-h-56 overflow-y-auto ${versionMenuWidthClass} rounded-[10px] border border-line-strong bg-elevated p-1 shadow-lm-md`}
+                  className="lumen-anim-popover nodrag nowheel max-h-56 w-[264px] max-w-[calc(100vw-16px)] overflow-y-auto rounded-[10px] border border-line-strong bg-elevated p-1 shadow-lm-md"
                 >
                   {versions.map((v) => {
                     const isCurr = v.version === activeVersion;
@@ -392,33 +390,46 @@ export function NodeHeaderBar({
                       >
                         <button
                           type="button"
+                          aria-label={`只看 v${v.version}`}
+                          title={`只看 v${v.version}，不更改主版`}
                           onClick={() => {
-                            if (!canEditActiveCanvas || locked || lockedByAgent) {
-                              useRuntimeStore.getState().openFullscreenNode(nodeId, false, v.version);
-                            } else {
-                              if (!isCurr) requestVersionChange(nodeId, v.version, 'header');
-                            }
+                            useRuntimeStore.getState().openFullscreenNode(nodeId, false, v.version);
                             setVersionMenuOpen(false);
                           }}
                           className="flex min-w-0 flex-1 items-center gap-1.5 truncate text-left cursor-pointer"
                         >
+                          <span className="shrink-0 text-fg-muted">只看</span>
                           {renderVersionContent ? (
                             renderVersionContent(v)
                           ) : (
                             <span className="truncate">v{v.version}</span>
                           )}
                         </button>
+                        {isCurr ? (
+                          <span className="px-1 text-fg-muted">主版</span>
+                        ) : canEditActiveCanvas && !locked && !lockedByAgent && (
+                          <button
+                            type="button"
+                            aria-label={`将 v${v.version} 设为主版`}
+                            onClick={() => {
+                              setVersionMenuOpen(false);
+                              requestVersionChange(nodeId, v.version, 'header');
+                            }}
+                            className="cursor-pointer rounded-[5px] px-1.5 py-1 hover:bg-panel hover:text-fg"
+                          >设为主版</button>
+                        )}
                         {canEditActiveCanvas && (
                           <button
                             type="button"
-                            title={`将 v${v.version} 拆为新节点`}
+                            aria-label={`另存 v${v.version} 为新节点`}
+                            title={`另存 v${v.version} 为新节点`}
                             onClick={() => {
                               splitVersionToNewNode(nodeId, v);
                               setVersionMenuOpen(false);
                             }}
-                            className="rounded-[5px] p-0.5 text-fg-faint hover:bg-panel hover:text-fg cursor-pointer"
+                            className="rounded-[5px] px-1.5 py-1 text-fg-muted hover:bg-panel hover:text-fg cursor-pointer"
                           >
-                            <ExternalLink className="h-3 w-3" strokeWidth={1.75} />
+                            另存
                           </button>
                         )}
                       </div>

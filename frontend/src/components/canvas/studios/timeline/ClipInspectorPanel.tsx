@@ -2,7 +2,7 @@ import { useAuthStore } from '@/store/useAuthStore';
 import { deliveryName, deliveryStatus, PrintPreview, projectDelivery } from './Delivery';
 import { invalidCaption } from './subtitleImport';
 import { audioOverruns, extendLastToFitAudio } from './timelineAudio';
-import { useTimelineJobPolling } from './useTimelineJobPolling';
+import { requestTimelineCancel, timelineOrigin } from './useTimelineJobPolling';
 import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
@@ -31,7 +31,6 @@ import {
 } from 'lucide-react';
 import { downloadMediaFile } from '@/api/library';
 import {
-  cancelTimelineRenderJobApi,
   exportTimelineBundleApi,
   exportTimelineSrtApi,
   isTerminalTimelineJobStatus,
@@ -262,7 +261,6 @@ export function ClipInspectorPanel({
   } = studio;
   const { spec, layout, selection } = state;
 
-  const upsertJob = useRuntimeStore((s) => s.upsertTimelineRenderJob);
   const [srtImportOpen, setSrtImportOpen] = useState(false);
   const [srtDraft, setSrtDraft] = useState('');
   const [exportingSrt, setExportingSrt] = useState(false);
@@ -281,12 +279,12 @@ export function ClipInspectorPanel({
   const [downloadingZip, setDownloadingZip] = useState(false);
   const [startedBundleId, setBundleJobId] = useState<string | null>(null);
   const [bundleStarting, setBundleStarting] = useState(false);
-  const bundleJob = useMemo(() => startedBundleId ? jobs[startedBundleId] :
-    projectDelivery(jobs, canvasId, state.nodeId, userId, 'bundle'),
-    [startedBundleId, jobs, canvasId, state.nodeId, userId]);
-  const bundleJobId = bundleJob?.job_id ?? null;
-
-  useTimelineJobPolling(canvasId, bundleJobId, bundleJob?.status, 'bundle');
+  const bundleJob = useMemo(() => {
+    const local = startedBundleId ? jobs[startedBundleId] : undefined;
+    if (local && local.canvas_id === canvasId && local.user_id === userId &&
+        local.client_timeline_node_id === state.nodeId) return local;
+    return projectDelivery(jobs, canvasId, state.nodeId, userId, 'bundle');
+  }, [startedBundleId, jobs, canvasId, state.nodeId, userId]);
 
   const { offlineList, updatedList } = useMemo(() => {
     const off: { key: string; label: string }[] = [];
@@ -393,6 +391,9 @@ export function ClipInspectorPanel({
     if (offlineList.length > 0) {
       notify('存在离线片段，将在 FCPXML 中以 <gap> 空隙占位导出', 'info');
     }
+    const origin = timelineOrigin(canvasId);
+    const session = state.getSessionEpoch();
+    const current = () => origin.current() && state.getSessionEpoch() === session;
     setBundleStarting(true);
     try {
       const res = await exportTimelineBundleApi(
@@ -400,10 +401,12 @@ export function ClipInspectorPanel({
         normalizeSpecClient(spec),
         timelineTitle.trim() || undefined,
       );
-      upsertJob({
+      const tracked = origin.track({
         job_id: res.job_id,
         canvas_id: canvasId,
         kind: 'bundle',
+        quality: 'final',
+        save_mode: 'export_only',
         status: 'queued',
         progress: 0,
         stage: '打包媒体与 FCPXML…',
@@ -412,32 +415,11 @@ export function ClipInspectorPanel({
         client_timeline_node_id: state.nodeId,
         client_revision_label: revision,
       });
-      setBundleJobId(res.job_id);
+      if (tracked && current()) setBundleJobId(res.job_id);
     } catch (err) {
-      notify(err instanceof Error ? err.message : '提交工程包导出失败', 'warning');
+      if (current()) notify(err instanceof Error ? err.message : '提交工程包导出失败', 'warning');
     } finally {
-      setBundleStarting(false);
-    }
-  };
-
-  const handleCancelBundle = async () => {
-    if (!canvasId || !bundleJobId) return;
-    try {
-      await cancelTimelineRenderJobApi(canvasId, bundleJobId);
-      upsertJob({
-        ...(bundleJob ?? {
-          job_id: bundleJobId,
-          canvas_id: canvasId,
-          kind: 'bundle',
-          progress: 0,
-          result: null,
-          error: null,
-        }),
-        status: 'cancelled',
-        stage: '已取消',
-      });
-    } catch (err) {
-      notify(err instanceof Error ? err.message : '取消失败', 'warning');
+      if (current()) setBundleStarting(false);
     }
   };
 
@@ -2040,7 +2022,7 @@ export function ClipInspectorPanel({
               <button
                 type="button"
                 onClick={onCancelRender}
-                disabled={renderStarting}
+                disabled={renderStarting || renderJob?.client_cancelling}
                 className="font-medium text-danger hover:underline cursor-pointer"
               >
                 取消渲染
@@ -2289,7 +2271,8 @@ export function ClipInspectorPanel({
               </span>
               <button
                 type="button"
-                onClick={() => void handleCancelBundle()}
+                disabled={bundleJob.client_cancelling}
+                onClick={() => void requestTimelineCancel(bundleJob)}
                 className="text-danger hover:underline cursor-pointer"
               >
                 <X className="inline h-3 w-3" /> 取消

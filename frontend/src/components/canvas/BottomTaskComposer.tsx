@@ -1,3 +1,4 @@
+import { submitApproval } from '@/store/approvalReceipt';
 import { captureTurn } from '@/components/chat/turnBinding';
 import { agentSetupHint } from '@/lib/agentSetup';
 import { useAgentOptions } from '@/hooks/useAgentOptions';
@@ -49,11 +50,9 @@ import {
   Zap,
 } from 'lucide-react';
 import {
-  approveRunGenerationsApi,
   confirmAgentActionApi,
   downloadBatchZipApi,
   fetchCanvasRuntimeSnapshot,
-  rejectRunGenerationsApi,
   revertReceptionRunApi,
   stopReceptionRunApi,
   triggerCanvasReceptionRun as triggerReceptionRun,
@@ -2203,10 +2202,8 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     const isCurrent = captureApprovalGuard(originCanvasId, runId, targetTid, [...opts.approvedTaskIds, ...(opts.skippedTaskIds ?? [])]);
     setApprovingRunId(runId);
     try {
-      await flushPendingNodeMutations();
-      if (!isCurrent()) return;
-      const res = await approveRunGenerationsApi(originCanvasId, runId, opts);
-      if (!isCurrent()) return;
+      const res = await submitApproval(originCanvasId, runId, { approve: opts }, isCurrent);
+      if (!res || !isCurrent()) return;
       const rt = useRuntimeStore.getState();
       setWaitingApprovalMinimized(false);
       for (const tk of rt.taskBoard) {
@@ -2252,10 +2249,8 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
     const isCurrent = captureApprovalGuard(originCanvasId, runId, targetTid, taskIds);
     setRejectingRunId(runId);
     try {
-      await flushPendingNodeMutations();
-      if (!isCurrent()) return;
-      await rejectRunGenerationsApi(originCanvasId, runId, taskIds);
-      if (!isCurrent()) return;
+      const res = await submitApproval(originCanvasId, runId, { skip: taskIds }, isCurrent);
+      if (!res || !isCurrent()) return;
       const rt = useRuntimeStore.getState();
       setWaitingApprovalMinimized(false);
       for (const tk of rt.taskBoard) {

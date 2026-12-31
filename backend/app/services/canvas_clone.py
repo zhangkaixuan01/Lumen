@@ -107,13 +107,30 @@ async def copy_canvas_media(
     return copied
 
 
-def remap_derived_links(output: dict[str, Any], nodes: dict[str, str], edges: dict[str, str]) -> None:
+def remap_media_sources(output: dict[str, Any], nodes: dict[str, str]) -> None:
+    # Clones and public reads may share nested JSON with the source ORM object.
     versions = output.get("versions")
-    for media in [output, *(versions if isinstance(versions, list) else [])]:
-        if isinstance(media, dict):
-            source = str(media.pop("origin_node_id", "") or "")
+    if isinstance(versions, list):
+        output["versions"] = [dict(v) if isinstance(v, dict) else v for v in versions]
+    for media in [output, *(output["versions"] if isinstance(versions, list) else [])]:
+        if not isinstance(media, dict):
+            continue
+        for prefix in ("origin", "ancestor"):
+            field = f"{prefix}_node_id"
+            source = str(media.pop(field, "") or "")
             if source in nodes:
-                media["origin_node_id"] = nodes[source]
+                media[field] = nodes[source]
+                media.pop(f"{prefix}_unavailable", None)
+            elif source:
+                media.pop(f"{prefix}_version", None)
+                media[f"{prefix}_unavailable"] = True
+
+
+def remap_derived_links(
+    output: dict[str, Any], nodes: dict[str, str], edges: dict[str, str], *, include_sources: bool = True
+) -> None:
+    if include_sources:
+        remap_media_sources(output, nodes)
     subtitle_edge = str(output.pop("spawned_subtitle_edge_id", "") or "")
     if subtitle_edge in edges:
         output["spawned_subtitle_edge_id"] = edges[subtitle_edge]

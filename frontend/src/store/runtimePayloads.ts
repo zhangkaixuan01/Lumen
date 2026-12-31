@@ -457,7 +457,7 @@ export function parseClientAction(raw: unknown): AgentClientAction | null {
   return {
     action,
     nodeIds: rawNodeIds ? rawNodeIds.map(String) : undefined,
-    ...(action === 'present_deliverables' || action === 'download_zip'
+    ...(action === 'present_deliverables' || action === 'download_zip' || action === 'compare_candidates'
       ? deliveryMetadata(r, (rawNodeIds ?? []).map(String)) : {}),
     label: typeof r.label === 'string' && r.label.trim() ? r.label.trim() : fallbackLabel,
     ...(questions ? { questions } : {}),

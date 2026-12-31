@@ -2563,7 +2563,14 @@ async def test_unresolved_virt_guard_op_key_compat_and_split_version_timeline_st
                     "active_version": 2,
                     "versions": [
                         # v1 was a plain generated video BEFORE Timeline Studio (no `timeline_spec`)
-                        {"version": 1, "url": st_v.public_url, "prompt": "纯生成旧版"},
+                        {
+                            "version": 1,
+                            "id": "history-id",
+                            "origin_node_id": "nod_p212_clip",
+                            "origin_version": 4,
+                            "url": st_v.public_url,
+                            "prompt": "纯生成旧版",
+                        },
                         {
                             "version": 2,
                             "url": st_v.public_url,
@@ -2665,6 +2672,11 @@ async def test_unresolved_virt_guard_op_key_compat_and_split_version_timeline_st
             sv_nd = await db.get(CanvasNode, sv_nid)
             assert sv_nd is not None
             assert "timeline_spec" not in (sv_nd.config or {})
+            for entry in (sv_nd.output, sv_nd.output["versions"][0]):
+                assert (entry["origin_node_id"], entry["origin_version"]) == (tl_nd.id, 1)
+                assert (entry["ancestor_node_id"], entry["ancestor_version"]) == ("nod_p212_clip", 4)
+                assert "id" not in entry and entry["operation"] == "版本拆分"
+            assert tl_nd.output["versions"][0]["id"] == "history-id"
     finally:
         await engine.dispose()
 

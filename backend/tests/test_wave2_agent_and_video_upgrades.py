@@ -923,7 +923,11 @@ async def test_ui_action_compare_candidates_group_expansion_and_dedup(
             assert "共 3 项候选方案" in out_msg
             cmp_actions = [a for a in deps.client_actions if a.get("action") == "compare_candidates"]
             assert len(cmp_actions) == 1
+            receipts = cmp_actions[0]["receipts"]
+            assert list(receipts) == [c1.id, c2.id, c3.id]
+            assert all(r["version"] == 1 and r["preview_checksum"] for r in receipts.values())
             assert cmp_actions[0] == {
+                "receipts": receipts,
                 "run_id": "run_cmp_1",
                 "action": "compare_candidates",
                 "node_ids": [c1.id, c2.id, c3.id],

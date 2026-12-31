@@ -2759,7 +2759,8 @@ async def _execute_ui_action_locked(
         if kind == "compare_candidates":
             from app.agents.delivery import candidate_targets
 
-            cand_ids, unready = await candidate_targets(deps, resolved_ids, max_items=6)
+            receipts, unready = await candidate_targets(deps, resolved_ids, max_items=6)
+            cand_ids = list(receipts)
             if len(resolved_ids) < len(_as_str_list(targets)):
                 unready.append("候选节点不存在")
             if unready:
@@ -2784,6 +2785,7 @@ async def _execute_ui_action_locked(
                 "run_id": deps.run_id,
                 "action": "compare_candidates",
                 "node_ids": cand_ids,
+                **({"receipts": receipts} if deps.db is not None else {}),
                 "label": eff_label,
                 **({"options": clean_notes} if any(clean_notes) else {}),
             }

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import zlib
 from typing import TYPE_CHECKING, Any
 
 from app.core.media_versions import effective_version
@@ -74,3 +75,27 @@ def derived_ids(output: Any) -> set[str]:
         if isinstance(items := output.get(field), list):
             ids.extend(items)
     return {item for item in ids if isinstance(item, str) and item}
+
+
+def preview_checksum(node: CanvasNode) -> int:
+    """Fast UI change detector only. Downloads always verify the full content key."""
+    field = "text" if node.node_type == "text" else "url"
+    return zlib.adler32(node.output[field].encode())
+
+
+def candidate_matches(node: CanvasNode | None, choice: dict[str, Any]) -> bool:
+    if node is None or node.id != choice.get("node_id") or output_problem(node):
+        return False
+    out = node.output or {}
+    version = choice.get("version")
+    draft = (node.config or {}).get("timeline_spec") if node.node_type == "video" else None
+    return (
+        (
+            version == effective_version(out, node.version)
+            or (version is None and not out.get("versions") and not out.get("active_version"))
+        )
+        and choice.get("version_id") == (out.get("active_version_id") or None)
+        and choice.get("preview_checksum") == preview_checksum(node)
+        and choice.get("draft") == (draft.get("revision") if isinstance(draft, dict) else None)
+        and (not choice.get("content") or choice["content"] == content_key(node))
+    )

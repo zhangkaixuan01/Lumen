@@ -207,6 +207,7 @@ export interface TimelineRenderJob {
   /** Frontend-only: timeline node this job was started from (not part of server payload). */
   client_timeline_node_id?: string | null;
   client_revision_label?: string;
+  client_cancelling?: boolean;
 }
 
 export function isTerminalTimelineJobStatus(status: TimelineJobStatus | string | undefined): boolean {
@@ -347,10 +348,11 @@ export async function startTimelineRenderApi(
 export async function fetchTimelineRenderJobApi(
   canvasId: string,
   jobId: string,
+  signal?: AbortSignal,
 ): Promise<TimelineRenderJob> {
   const res = await fetch(
     `${canvasPath(canvasId)}/render-jobs/${encodeURIComponent(jobId)}`,
-    { headers: authHeaders() },
+    { headers: authHeaders(), signal },
   );
   if (!res.ok) await throwTimelineError(res, '查询渲染任务失败');
   return res.json();

@@ -1129,7 +1129,6 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
         activeVersion={activeVersion}
         versionMenuOpen={versionMenuOpen}
         setVersionMenuOpen={setVersionMenuOpen}
-        versionMenuWidthClass="w-40"
         onContextMenu={(e) => {
           e.preventDefault();
           e.stopPropagation();

@@ -1,6 +1,6 @@
 import { resetKnownStyleMeta } from './styleReferences';
 import { create } from 'zustand';
-import type { TimelineRenderJob } from '@/api/timeline';
+import { isSettled, mergeTimelineJob } from './timelineJobs';
 import { registerAgentProviderStatusGetter } from '@/config/agentPreferences';
 import { getCanvasStoreState } from '@/store/canvasStoreRegistry';
 import { getOrCreateDevSingleton } from '@/store/devSingleton';
@@ -251,6 +251,7 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
       storyboardInitialNodeIds: [],
       storyboardTimelineNodeId: null, storyboardFocus: undefined,
       timelineRenderJobs: {},
+      timelineSubscriptions: {},
       characterModalOpen: false,
       characterModalDraftFromNodeId: null,
       saveTemplateModalNodeIds: null,
@@ -874,23 +875,20 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
       upsertTimelineRenderJob: (job) => {
         if (!job || typeof job.job_id !== 'string' || !job.job_id) return;
         const prev = get().timelineRenderJobs[job.job_id];
-        const merged: TimelineRenderJob = {
-          ...(prev ?? {}),
-          ...job,
-          client_timeline_node_id: job.client_timeline_node_id ?? prev?.client_timeline_node_id ?? null,
-        };
-        // Never regress a terminal job back to running (late/out-of-order SSE frames)
-        const prevTerminal =
-          prev && (prev.status === 'done' || prev.status === 'failed' || prev.status === 'cancelled');
-        if (prevTerminal && merged.status !== prev.status && !(merged.status === 'done' || merged.status === 'failed' || merged.status === 'cancelled')) {
-          return;
-        }
-        if (prev && !prevTerminal && merged.status === prev.status && merged.progress < prev.progress) {
-          merged.progress = prev.progress;
-        }
-        set((s) => ({ timelineRenderJobs: { ...s.timelineRenderJobs, [job.job_id]: merged } }));
+        const ticket = get().timelineSubscriptions[job.job_id];
+        const merged = mergeTimelineJob(prev, job, ticket);
+        if (!merged) return;
+        const prevTerminal = prev && isSettled(prev);
+        set((s) => {
+          let timelineSubscriptions = s.timelineSubscriptions;
+          if (ticket && isSettled(merged)) {
+            timelineSubscriptions = { ...timelineSubscriptions };
+            delete timelineSubscriptions[job.job_id];
+          }
+          return { timelineRenderJobs: { ...s.timelineRenderJobs, [job.job_id]: merged }, timelineSubscriptions };
+        });
         // Toast only for jobs this client is tracking (started here) when they settle
-        if (prev && !prevTerminal && merged.quality !== 'proxy') {
+        if (ticket && !prevTerminal && merged.quality !== 'proxy') {
           if (merged.status === 'done') {
             get().showToast(
               merged.kind === 'bundle'
@@ -1160,6 +1158,7 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
           storyboardTimelineNodeId: null, storyboardFocus: undefined,
           versionReview: undefined,
           timelineRenderJobs: {},
+          timelineSubscriptions: {},
           characterModalOpen: false,
           characterModalDraftFromNodeId: null,
           saveTemplateModalNodeIds: null,

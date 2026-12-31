@@ -398,3 +398,59 @@ it('a mixed node and edge deletion compares the remaining frame against post-cas
   });
   expect(requests.filter(r => r.url.endsWith('/edges')).map(r => r.body.id)).toEqual(['cb']);
 });
+
+it('rebases both levels of version provenance and drops inaccessible ancestors from pasted files', async () => {
+  const entry = { version: 1, prompt: 'one', created_at: '', text: 'one', origin_node_id: 'a', origin_version: 3,
+    ancestor_node_id: 'gone', ancestor_version: 1 };
+  graph([node('a'), node('b', { output: { ...entry, active_version: 1, versions: [entry] } })]);
+  canvas().copyNodes(['a', 'b'], { clearOsClipboard: false });
+  const [parent, copy] = canvas().pasteClipboardNodes();
+  await flushPendingNodeMutations();
+  const output = requests.find(r => r.body.id === copy)!.body.output as NonNullable<MediaNodeData['output']>;
+  for (const file of [output, output.versions![0]]) {
+    expect(file).toMatchObject({ origin_node_id: parent, origin_version: 3, ancestor_unavailable: true });
+    expect(file).not.toHaveProperty('ancestor_node_id');
+    expect(file).not.toHaveProperty('ancestor_version');
+  }
+  expect(entry.ancestor_node_id).toBe('gone');
+  expect(entry.origin_node_id).toBe('a');
+});
+
+it('cannot save a stale or ambiguous version into another node', async () => {
+  const old = { version: 1, prompt: 'one', created_at: '', text: 'one' };
+  const updated = { ...old, text: 'two' };
+  graph([node('a', { output: { versions: [updated] } })]);
+  expect(canvas().splitVersionToNewNode('a', old)).toBeNull();
+  graph([node('a', { output: { versions: [old, updated] } })]);
+  expect(canvas().splitVersionToNewNode('a', old)).toBeNull();
+  const one = { ...old, id: 'same' };
+  graph([node('a', { output: { versions: [one, { ...one, version: 2 }] } })]);
+  expect(canvas().splitVersionToNewNode('a', one)).toBeNull();
+  expect(await canvas().switchNodeActiveVersion('a', 1)).toBe(false);
+  expect(requests).toHaveLength(0);
+});
+
+it('receives only the selected historical timeline and preserves a local rename while saving a copy', async () => {
+  const v = { id: 'original', version: 2, prompt: 'clip', url: '/cut.mp4', created_at: '',
+    has_timeline_spec: true, rendered_revision: 7 };
+  graph([node('a', { title: '🌊'.repeat(200), modality: 'video', timelineSpec: { revision: 10 }, output: { versions: [v] } })]);
+  const saved = Promise.withResolvers<Response>();
+  const post = vi.fn<typeof fetch>().mockReturnValue(saved.promise);
+  vi.stubGlobal('fetch', post);
+  expect(canvas().splitVersionToNewNode('a', { ...v, rendered_revision: 5 })).toBeNull();
+  const id = canvas().splitVersionToNewNode('a', v);
+  const copy = () => canvas().nodes.find(n => n.id === id) as LumenMediaNode;
+  expect(copy().data.timelineSpec).toBeUndefined();
+  useCanvasStore.setState(s => { s.nodes.find(n => n.id === id)!.data.title = '本地标题'; });
+  saved.resolve(Response.json({ id, title: '旧标题', config: { timeline_spec: { revision: 1, fps: 30 } } }));
+  await flushPendingNodeMutations();
+  expect(post).toHaveBeenCalledOnce();
+  const sent = JSON.parse(String(post.mock.calls[0][1]?.body));
+  expect(Array.from(sent.title)).toHaveLength(200);
+  expect(sent.title.endsWith(' · v2')).toBe(true);
+  expect(sent.timeline_split).toEqual({ node_id: 'a', version: 2, version_id: 'original', rendered_revision: 7 });
+  expect(sent.config.timeline_spec).toBeUndefined();
+  expect(copy().data).toMatchObject({ title: '本地标题', timelineSpec: { revision: 1, fps: 30 } });
+  expect(copy().data.output?.versions?.[0].rendered_revision).toBe(1);
+  expect(v.rendered_revision).toBe(7);
+});

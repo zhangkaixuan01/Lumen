@@ -1,3 +1,4 @@
+import { TimelineJobMonitor } from './studios/timeline/useTimelineJobPolling';
 import {
   AgentViewportNavigation,
   computePureCanvasBottomClearancePx,
@@ -259,6 +260,7 @@ const DeferredCanvasModals = memo(function DeferredCanvasModals({
 
   return (
     <>
+      <TimelineJobMonitor />
       {mountAnnotate && (
         <Suspense fallback={null}>
           <CircleToAgentOverlay getViewportCenter={getViewportCenter} />

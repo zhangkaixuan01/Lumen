@@ -1,4 +1,4 @@
-import { useTimelineJobPolling } from './useTimelineJobPolling';
+import { requestTimelineCancel, timelineOrigin } from './useTimelineJobPolling';
 import {
   type ReactNode,
   type RefObject,
@@ -22,7 +22,6 @@ import {
   X,
 } from 'lucide-react';
 import {
-  cancelTimelineRenderJobApi,
   isTerminalTimelineJobStatus,
   startTimelineRenderApi,
   type TimelineRenderJob,
@@ -255,11 +254,22 @@ export function PreviewStage({
   const [showSubs, setShowSubs] = useState(true);
   const [cueText, setCueText] = useState('');
   const lastCueText = useRef('');
-  const [proxyJobId, setProxyJobId] = useState<string | null>(null);
+  const [proxy, setProxy] = useState<{ id: string; session: number; seq: number } | null>(null);
+  const proxyJobId = proxy?.id;
+  const proxyCurrent = proxy && proxy.session === state.getSessionEpoch() && proxy.seq === state.getSeq();
+  const openedProxy = useRef<string | null>(null);
   const [proxyStarting, setProxyStarting] = useState(false);
   const [proxyOpen, setProxyOpen] = useState(false);
-  const proxyJob = useRuntimeStore((s) => (proxyJobId ? s.timelineRenderJobs[proxyJobId] : undefined));
-  const upsertJob = useRuntimeStore((s) => s.upsertTimelineRenderJob);
+  const proxyJob = useRuntimeStore(s => {
+    const local = proxyJobId ? s.timelineRenderJobs[proxyJobId] : undefined;
+    if (local && local.canvas_id === canvasId) return local;
+    // Reopening the project can expose progress and cancellation, never an
+    // auto-playing file from a previous editing session.
+    const restoredId = state.nodeId ? Object.values(s.timelineSubscriptions).find(t =>
+      t.canvas_id === canvasId && t.client_timeline_node_id === state.nodeId && t.quality === 'proxy'
+    )?.job_id : undefined;
+    return restoredId ? s.timelineRenderJobs[restoredId] : undefined;
+  });
   const showToast = useRuntimeStore((s) => s.showToast);
 
   const ratio = useMemo(() => parseRatio(previewRatio), [previewRatio]);
@@ -392,64 +402,27 @@ export function PreviewStage({
     return () => observer.disconnect();
   }, [videoARef, videoBRef, playback, syncVideoZoomTransforms]);
 
-  useTimelineJobPolling(canvasId, proxyJobId, proxyJob?.status, 'render');
-
-  // Auto-close proxy overlay whenever live playback starts or spec edits occur
   useEffect(() => {
-    if (playback.isPlaying) {
-      setProxyOpen(false);
-    }
-  }, [playback.isPlaying]);
+    if (playback.isPlaying || !proxyCurrent) setProxyOpen(false);
+  }, [playback.isPlaying, proxyCurrent]);
 
-  const prevSpecRef = useRef(spec);
+  // Opening is a one-time transition. Re-renders, closing the overlay, or
+  // changing the edit while a proxy is running cannot reopen an older cut.
   useEffect(() => {
-    if (prevSpecRef.current !== spec) {
-      prevSpecRef.current = spec;
-      setProxyOpen(false);
-    }
-  }, [spec]);
-
-  // Proxy job completion → open proxy player
-  useEffect(() => {
-    if (!proxyJob) return;
-    if (proxyJob.status === 'done' && proxyJob.result?.url) {
-      setProxyOpen(true);
+    if (!proxyJob || !isTerminalTimelineJobStatus(proxyJob.status) ||
+        openedProxy.current === proxyJob.job_id) return;
+    openedProxy.current = proxyJob.job_id;
+    if (proxyCurrent && proxyJob.status === 'done' && proxyJob.result?.url) {
       playback.pause();
-    } else if (proxyJob.status === 'failed') {
-      showToast(proxyJob.error || '精确预览渲染失败', 'warning');
-      setProxyJobId(null);
-    } else if (proxyJob.status === 'cancelled') {
-      setProxyJobId(null);
+      setProxyOpen(true);
+    } else {
+      if (proxyCurrent && proxyJob.status === 'failed') showToast(proxyJob.error || '精确预览渲染失败', 'warning');
+      setProxy(null);
     }
-  }, [proxyJob, playback, showToast]);
+  }, [proxyJob, proxyCurrent, playback, showToast]);
 
   const proxyBusy =
     proxyStarting || Boolean(proxyJob && !isTerminalTimelineJobStatus(proxyJob.status));
-
-  const cancelProxy = async () => {
-    if (!canvasId || !proxyJobId) return;
-    try {
-      await cancelTimelineRenderJobApi(canvasId, proxyJobId);
-      upsertJob({
-        ...(proxyJob ?? {
-          job_id: proxyJobId,
-          canvas_id: canvasId,
-          kind: 'render',
-          quality: 'proxy',
-          save_mode: 'export_only',
-          progress: 0,
-          result: null,
-          error: null,
-        }),
-        status: 'cancelled',
-        stage: '已取消',
-      });
-      setProxyJobId(null);
-      setProxyOpen(false);
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : '取消预览失败', 'warning');
-    }
-  };
 
   const startProxy = async () => {
     if (!canvasId || proxyBusy) return;
@@ -458,6 +431,10 @@ export function PreviewStage({
       showToast(issues[0], 'warning');
       return;
     }
+    const origin = timelineOrigin(canvasId);
+    const session = state.getSessionEpoch();
+    const seq = state.getSeq();
+    const current = () => origin.current() && session === state.getSessionEpoch();
     setProxyStarting(true);
     try {
       const res = await startTimelineRenderApi(canvasId, {
@@ -477,14 +454,15 @@ export function PreviewStage({
         result: null,
         error: null,
         client_timeline_node_id: state.nodeId,
+        client_revision_label: 'r' + state.baseRevision + (state.dirty ? '-编辑中' : ''),
       };
-      upsertJob(job);
-      setProxyJobId(res.job_id);
+      if (!origin.track(job) || !current()) return;
+      setProxy({ id: res.job_id, session, seq });
       setProxyOpen(false);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : '精确预览提交失败', 'warning');
+      if (current()) showToast(err instanceof Error ? err.message : '精确预览提交失败', 'warning');
     } finally {
-      setProxyStarting(false);
+      if (current()) setProxyStarting(false);
     }
   };
 
@@ -501,7 +479,7 @@ export function PreviewStage({
 
   const preset = spec.subtitle?.style_preset ?? 'cinema_clean';
   const subsVisible = showSubs && Boolean(spec.subtitle?.enabled) && Boolean(cueText);
-  const proxyUrl = proxyOpen && proxyJob?.status === 'done' ? proxyJob.result?.url : '';
+  const proxyUrl = proxyCurrent && proxyOpen && proxyJob?.status === 'done' ? proxyJob.result?.url : '';
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-2">
@@ -658,35 +636,32 @@ export function PreviewStage({
           </Chip>
           <Button
             size="sm"
-            onClick={() => void startProxy()}
+            onClick={() => {
+              if (proxyCurrent && proxyJob?.status === 'done' && proxyJob.result?.url && !proxyOpen) {
+                playback.pause();
+                setProxyOpen(true);
+              } else void startProxy();
+            }}
             disabled={!isAuthenticated || !canvasId || spec.video_clips.length === 0 || proxyBusy}
             title="服务端快速渲染 480P 代理预览：转场、增益、字幕与成片完全一致"
             icon={proxyBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
           >
             {proxyBusy
               ? `渲染中 ${Math.round(proxyJob?.progress ?? 0)}%`
-              : proxyJob?.status === 'done' && !proxyOpen
+              : proxyCurrent && proxyJob?.status === 'done' && !proxyOpen
                 ? '重看精确预览'
                 : '精确预览(480P)'}
           </Button>
-          {proxyBusy && proxyJobId && !proxyStarting && (
+          {proxyBusy && proxyJob && !proxyStarting && (
             <button
               type="button"
-              onClick={() => void cancelProxy()}
+              disabled={proxyJob?.client_cancelling}
+              onClick={() => void requestTimelineCancel(proxyJob)}
               title="取消精确预览渲染"
               className="inline-flex items-center gap-0.5 text-[11px] text-danger hover:underline cursor-pointer"
             >
               <X className="h-3 w-3" />
-              取消
-            </button>
-          )}
-          {proxyJob?.status === 'done' && !proxyOpen && proxyJob.result?.url && (
-            <button
-              type="button"
-              className="text-[11px] text-accent hover:underline cursor-pointer"
-              onClick={() => setProxyOpen(true)}
-            >
-              打开
+              {proxyJob?.client_cancelling ? '取消中…' : '取消'}
             </button>
           )}
         </div>

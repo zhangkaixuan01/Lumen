@@ -76,11 +76,19 @@ class FolderRead(BaseModel):
     updated_at: datetime
 
 
+class TimelineSplit(BaseModel):
+    node_id: str = Field(min_length=1, max_length=64)
+    version: int = Field(ge=1, strict=True)
+    version_id: str | None = Field(default=None, max_length=256)
+    rendered_revision: int | None = Field(default=None, ge=0, strict=True)
+
+
 class NodeCreate(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False)
 
     id: str | None = None
     node_type: NodeType
+    timeline_split: TimelineSplit | None = None
     title: str = Field(default="", max_length=200)
     status: NodeStatus = "idle"
     execution_mode: ExecutionMode = "manual"

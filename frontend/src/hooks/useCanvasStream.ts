@@ -14,6 +14,7 @@ import { createReconciler } from './canvasStream/reconcile';
 import { canvasOrigin } from '@/api/canvasElements';
 import { useEffect } from 'react';
 import type { TimelineRenderJob } from '@/api/timeline';
+import { needsTimelineEdit } from '@/store/timelineJobs';
 import { fetchCanvasDetail, subscribeCanvasEvents } from '@/lib/api';
 import { getClientId } from '@/lib/clientId';
 import { formatTokens } from '@/lib/formatters';
@@ -506,13 +507,9 @@ export function useCanvasStream(canvasId: string) {
           }
         } else if (evt.type === 'timeline.render_progress') {
           const job = evt.data as unknown as TimelineRenderJob | undefined;
-          if (job?.user_id && currentUserId && job.user_id !== currentUserId) return;
-          if (job && typeof job.job_id === 'string' && job.job_id) {
-            runtime.upsertTimelineRenderJob({
-              ...job,
-              canvas_id: typeof job.canvas_id === 'string' && job.canvas_id ? job.canvas_id : originCanvasId,
-            });
-          }
+          if (!job?.user_id || job.user_id !== currentUserId || job.canvas_id !== originCanvasId) return;
+          if (needsTimelineEdit(job) && !canvasStore.canEditActiveCanvas) return;
+          runtime.upsertTimelineRenderJob(job);
         } else if (evt.type === 'canvas.remove') {
           const nodeIds = Array.isArray(evt.data.node_ids) ? evt.data.node_ids.map(String) : [];
           const edgeIds = Array.isArray(evt.data.edge_ids) ? evt.data.edge_ids.map(String) : [];

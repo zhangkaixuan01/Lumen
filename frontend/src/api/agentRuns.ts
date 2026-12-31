@@ -323,7 +323,7 @@ export async function triggerReceptionRun(
   // must retain both subjects without turning them into media attachments.
   const binding = options?.turnBinding;
   const pair = binding?.ambiguous_pair ? Object.keys(binding.image_versions ?? {}) : binding?.image_order;
-  const focusedIds = resolveRunFocus(selectedIds, pair?.length
+  const focusedIds = binding?.candidate ? [] : resolveRunFocus(selectedIds, pair?.length
     ? [...pair.filter(id => !selectedIds.includes(id)), ...(options?.focusedNodeIds ?? [])]
     : options?.focusedNodeIds, prefs);
   const cleanStyleCardIds = Array.from(
@@ -462,7 +462,7 @@ export async function rejectRunGenerationsApi(
   canvasId: string,
   runId: string,
   expectedTaskIds: string[],
-): Promise<{ status?: string; run_id?: string }> {
+): Promise<{ status: string; run_id: string; rejected_task_ids: string[] }> {
   const res = await fetch(`${API_BASE}/canvases/${canvasId}/runs/${runId}/reject-approval`, {
     method: 'POST',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
@@ -470,13 +470,7 @@ export async function rejectRunGenerationsApi(
   });
   if (!res.ok) throw new Error(await parseErrorMessage(res, '跳过生成失败'));
   markGeneration('approval-left', runId);
-  const text = await res.text();
-  if (!text) return { status: 'running', run_id: runId };
-  try {
-    return JSON.parse(text) as { status?: string; run_id?: string };
-  } catch {
-    return { status: 'running', run_id: runId };
-  }
+  return res.json();
 }
 
 export async function revertReceptionRunApi(

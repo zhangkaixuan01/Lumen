@@ -109,6 +109,12 @@ it('keeps a locked text version in a read-only preview without mutating the node
   useRuntimeStore.getState().openFullscreenNode('n', false, 1);
   await act(async () => root.render(createElement(FullscreenMediaModal)));
   expect(document.querySelector('[contenteditable=false]')?.textContent).toContain('first');
+  expect(document.body.textContent).not.toContain('设为主版');
+  expect(document.body.textContent).toContain('另存 v1 为新节点');
+  await act(async () => useCanvasStore.setState({ canEditActiveCanvas: false }));
+  expect(document.body.textContent).not.toContain('另存 v1 为新节点');
+  expect(document.body.textContent).not.toContain('设为主版');
+  expect(useCanvasStore.getState().splitVersionToNewNode('n', n.data.output!.versions![0])).toBeNull();
   expect(useCanvasStore.getState().nodes[0].data).toEqual(n.data);
   expect(fetch).not.toHaveBeenCalled();
 });
@@ -172,7 +178,7 @@ it('identifies the exact toolbar target when the image comparison opens', async 
   await act(async () => compare!.click());
   expect(document.body.textContent).toContain('v7 (当前主版)');
   expect(document.body.textContent).toContain('下载 v7');
-  expect(document.body.textContent).toContain('拆分 v7 为新节点');
+  expect(document.body.textContent).toContain('另存 v7 为新节点');
 });
 
 it('reverts a rejected version choice without reporting a false success', async () => {

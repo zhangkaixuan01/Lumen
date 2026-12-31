@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 from datetime import UTC, datetime
 from typing import Any
 
@@ -24,7 +23,7 @@ from app.agents.ops.serializers import (
 from app.agents.ops.source_urls import _infer_direct_url_mime_type, _validate_create_node_direct_url
 from app.agents.ops.timeline_rules import _restore_version_timeline_snapshot
 from app.core.canvas_values import _as_str_list, _safe_float, _safe_int
-from app.core.media_versions import activate_version
+from app.core.media_versions import activate_version, split_version_snapshot, unique_version
 from app.models.asset import Asset
 from app.models.canvas import Canvas
 from app.models.task import TaskItem
@@ -177,32 +176,10 @@ async def plan_node(plan: MediaPlan, idx: int, raw_op: dict[str, Any], op_name: 
         src_sp = plan.resolve(str(raw_op.get("target") or ""))
         ver_num = _safe_int(raw_op.get("version"), 1)
         if src_sp is not None and not src_sp["is_group"]:
-            versions_sv = list((src_sp.get("output") or {}).get("versions") or [])
-            chosen_sv = next(
-                (v for v in versions_sv if _safe_int(v.get("version"), 0) == ver_num),
-                None,
-            )
+            chosen_sv = unique_version(src_sp.get("output"), ver_num)
             if isinstance(chosen_sv, dict):
                 ref = str(raw_op.get("ref") or "").strip() or None
-                sv_top_chosen = {k: v for k, v in copy.deepcopy(chosen_sv).items() if k != "timeline_spec"}
-                sv_out = {
-                    **sv_top_chosen,
-                    "active_version": 1,
-                    "versions": [{**copy.deepcopy(chosen_sv), "version": 1}],
-                }
-                sv_cfg = {
-                    **copy.deepcopy(dict(src_sp.get("config") or {})),
-                    "prompt": str(chosen_sv.get("prompt") or ""),
-                    "locked": False,
-                }
-                if isinstance(chosen_sv.get("timeline_spec"), dict):
-                    sv_cfg["timeline_spec"] = {
-                        **copy.deepcopy(chosen_sv["timeline_spec"]),
-                        "revision": 1,
-                    }
-                else:
-                    sv_cfg.pop("timeline_spec", None)
-                sv_cfg = activate_version(sv_out, chosen_sv, 1, sv_cfg)
+                sv_out, sv_cfg = split_version_snapshot(src_sp["id"], chosen_sv, ver_num, src_sp.get("config"))
                 sv_sp = {
                     "id": f"virt_{idx}",
                     "ref": ref,
@@ -236,11 +213,7 @@ async def plan_node(plan: MediaPlan, idx: int, raw_op: dict[str, Any], op_name: 
         if tsp_v is not None and not tsp_v["is_group"]:
             if tsp_v.get("orm_node") is not None and (await _check_node_writable(tsp_v["orm_node"], deps) is not None):
                 return
-            versions_av = list((tsp_v.get("output") or {}).get("versions") or [])
-            chosen_av = next(
-                (v for v in versions_av if _safe_int(v.get("version"), 0) == ver_num),
-                None,
-            )
+            chosen_av = unique_version(tsp_v.get("output"), ver_num)
             if isinstance(chosen_av, dict):
                 upd_av = clone_spec(tsp_v)
                 out_av = upd_av["output"]

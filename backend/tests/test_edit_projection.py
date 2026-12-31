@@ -139,4 +139,35 @@ def test_subtitle_links_remap_and_drop_missing_groups():
 def test_media_origin_links_are_rebased_for_cloned_versions():
     out = {"origin_node_id": "parent", "versions": [{"origin_node_id": "parent"}, {"origin_node_id": "other"}]}
     remap_derived_links(out, {"parent": "local"}, {})
-    assert out == {"origin_node_id": "local", "versions": [{"origin_node_id": "local"}, {}]}
+    assert out == {"origin_node_id": "local", "versions": [{"origin_node_id": "local"}, {"origin_unavailable": True}]}
+
+
+def test_version_selection_rejects_ambiguous_numbers_and_stable_ids():
+    from app.core.media_versions import unique_version
+
+    base = {"version": 2, "id": "second"}
+    assert unique_version({"versions": [base, {"version": 3}]}, 2) == base
+    for row in (
+        {"version": 2},
+        {"version": "2"},
+        {"version": "02"},
+        {"version": 3, "id": "second"},
+        {"version": 3, "id": " second "},
+    ):
+        assert unique_version({"versions": [base, row]}, 2) is None
+    assert unique_version({"versions": [None, False]}, 1) is None
+
+
+def test_repeated_split_keeps_one_parent_and_the_earliest_known_source():
+    from app.core.media_versions import activate_version, split_version_snapshot
+
+    original = {"version": 2, "id": "source", "url": "/a", "origin_node_id": "earliest", "origin_version": 4}
+    first, _ = split_version_snapshot("a", original, 2, {})
+    second, _ = split_version_snapshot("b", first["versions"][0], 1, {})
+    assert (second["origin_node_id"], second["origin_version"]) == ("b", 1)
+    assert (second["ancestor_node_id"], second["ancestor_version"]) == ("earliest", 4)
+    activate_version(second, {"version": 2, "url": "/other"}, 2, {})
+    assert not any(k.startswith(("origin_", "ancestor_")) for k in second)
+    activate_version(second, second["versions"][0], 1, {})
+    assert (second["origin_node_id"], second["ancestor_node_id"]) == ("b", "earliest")
+    assert original["id"] == "source"

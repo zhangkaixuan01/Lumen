@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import zlib
 from typing import Any
 
 from sqlalchemy import select
@@ -11,16 +10,10 @@ from app.agents.aliases import is_group_node
 from app.agents.deps import AgentDeps
 from app.agents.execution_scope import current_scope
 from app.agents.result_review import edited_result, evidence_for, matches_receipt
-from app.core.media_receipt import content_key, derived_ids, output_problem
+from app.core.media_receipt import content_key, derived_ids, output_problem, preview_checksum
 from app.core.media_versions import effective_version
 from app.models.canvas import CanvasNode
 from app.models.task import TaskItem
-
-
-def preview_checksum(node: CanvasNode) -> int:
-    """Fast UI change detector only. Downloads always verify the full content key."""
-    field = "text" if node.node_type == "text" else "url"
-    return zlib.adler32(node.output[field].encode())
 
 
 def project_revisions(node: CanvasNode, version: int) -> tuple[int | None, int | None]:
@@ -175,12 +168,10 @@ async def candidate_targets(
     resolved_ids: list[str],
     *,
     max_items: int = 6,
-) -> tuple[list[str], list[str]]:
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
     """Expand `group` nodes into `member_node_ids` and verify every target has completed deliverable content."""
     if not resolved_ids:
-        return [], []
+        return {}, []
     if deps.db is None:
-        return list(dict.fromkeys(resolved_ids))[:max_items], []
-
-    receipts, missing = await delivery_items(deps, resolved_ids, limit=max_items)
-    return list(receipts), missing
+        return {nid: {} for nid in list(dict.fromkeys(resolved_ids))[:max_items]}, []
+    return await delivery_items(deps, resolved_ids, limit=max_items)

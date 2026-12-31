@@ -36,7 +36,12 @@ from app.models.thread import Thread
 from app.models.user import User
 from app.models.voice_clone import UserVoiceClone
 from app.schemas.canvas import CanvasRead, EdgeRead, NodeRead, ThreadRead
-from app.services.canvas_clone import copy_canvas_media, public_team_asset_keys, remap_derived_links
+from app.services.canvas_clone import (
+    copy_canvas_media,
+    public_team_asset_keys,
+    remap_derived_links,
+    remap_media_sources,
+)
 from app.services.timeline_spec import remap_timeline_node_ids, strip_timeline_snapshots
 from app.storage import StoredObject, get_storage_provider
 from app.storage.auth import (
@@ -118,9 +123,11 @@ async def get_shared_canvas_readonly(
         raise HTTPException(status_code=404, detail="分享画布不存在或未开启公开分享")
 
     out = CanvasRead.model_validate(canvas)
+    visible = {nd.id: nd.id for nd in out.nodes}
     for nd in out.nodes:
         if isinstance(nd.output, dict):
             nd.output = strip_timeline_snapshots(nd.output)
+            remap_media_sources(nd.output, visible)
         scrub_cross_user_private_bindings(nd, strip_personal_voice_clone_urls=True)
     out.owner_id = canvas.user_id
     if canvas.user_id:
@@ -557,8 +564,8 @@ async def clone_canvas_to_personal(
                     comments.append(comment)
             cloned_settings["comments"] = comments
 
-        def _remap_derivatives(output: dict[str, Any]) -> None:
-            remap_derived_links(output, id_map, edge_map)
+        def _remap_derivatives(output: dict[str, Any], *, version: bool = False) -> None:
+            remap_derived_links(output, id_map, edge_map, include_sources=not version)
             for field in _DERIVED_MEDIA:
                 url = str(output.get(field) or "").strip()
                 if not url:
@@ -805,7 +812,7 @@ async def clone_canvas_to_personal(
                         new_versions.append(ver)
                         continue
                     v_copy = _scrub_same_owner_team_output_dict(ver) if is_same_owner_team_clone else dict(ver)
-                    _remap_derivatives(v_copy)
+                    _remap_derivatives(v_copy, version=True)
                     v_url = str(v_copy.get("url") or "").strip()
                     v_key = str(v_copy.get("object_key") or "").strip() or None
                     if v_url or v_key:

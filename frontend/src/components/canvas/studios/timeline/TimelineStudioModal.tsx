@@ -8,7 +8,7 @@ import { originalClips, TimelineIntake, type Intake } from './TimelineIntake';
 import { audioOverruns } from './timelineAudio';
 import { SubtitleImportError } from './subtitleImport';
 import { getCanvasEpoch, getCanvasSessionGeneration } from '@/store/canvasSession';
-import { useTimelineJobPolling } from './useTimelineJobPolling';
+import { requestTimelineCancel, timelineOrigin } from './useTimelineJobPolling';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -27,7 +27,6 @@ import {
 } from 'lucide-react';
 import { fetchCanvasDetail } from '@/api/workspace';
 import {
-  cancelTimelineRenderJobApi,
   fetchTimelineSnapshotApi,
   isTerminalTimelineJobStatus,
   isTimelineConflictError,
@@ -88,7 +87,6 @@ export function TimelineStudioModal() {
   const closeStoryboardPlayer = useRuntimeStore((s) => s.closeStoryboardPlayer);
   const setStoryboardTimelineNodeId = useRuntimeStore((s) => s.setStoryboardTimelineNodeId);
   const showToast = useRuntimeStore((s) => s.showToast);
-  const upsertJob = useRuntimeStore((s) => s.upsertTimelineRenderJob);
   const pulseHighlightNode = useRuntimeStore((s) => s.pulseHighlightNode);
   const requestViewportFocus = useRuntimeStore((s) => s.requestViewportFocus);
 
@@ -141,6 +139,8 @@ export function TimelineStudioModal() {
     canvasId: string;
     sessionEpoch: number;
     nodeId: string | null;
+    projectId: string | null;
+    submittedTitle: string;
     submittedRevision: number;
     submittedSeq: number;
     submittedSpec: TimelineSpec;
@@ -154,7 +154,8 @@ export function TimelineStudioModal() {
   }, []);
 
   const renderJob = useRuntimeStore((s) =>
-    finalJobId ? s.timelineRenderJobs[finalJobId] : undefined,
+    finalJobId && s.timelineRenderJobs[finalJobId]?.canvas_id === activeCanvasId &&
+      s.timelineRenderJobs[finalJobId]?.user_id === user?.id ? s.timelineRenderJobs[finalJobId] : undefined,
   );
   const renderBusy =
     renderStarting || Boolean(renderJob && !isTerminalTimelineJobStatus(renderJob.status));
@@ -392,6 +393,7 @@ export function TimelineStudioModal() {
         resizeCleanupRef.current = null;
         playback.pause();
         setIntake(null);
+        setRenderStarting(false);
         state.unload();
         setTrackedNodeId(null);
         latestNodeIdRef.current = null;
@@ -532,7 +534,7 @@ export function TimelineStudioModal() {
     const liveFinal = jobs.find(
       (j) =>
         j.canvas_id === cs.activeCanvasId &&
-        (!j.user_id || !currentUserId || j.user_id === currentUserId) &&
+        j.user_id === currentUserId &&
         j.kind === 'render' &&
         j.quality !== 'proxy' &&
         !isTerminalTimelineJobStatus(j.status) &&
@@ -554,7 +556,15 @@ export function TimelineStudioModal() {
 
   /* -------------------------- Final MP4 Render Controller -------------------------- */
 
-  useTimelineJobPolling(activeCanvasId, finalJobId, renderJob?.status, 'render');
+  // A late submission or resumed ticket can arrive after the editor opens.
+  const pendingFinal = useRuntimeStore(s => storyboardOpen && trackedNodeId
+    ? Object.values(s.timelineRenderJobs).find(j => j.canvas_id === activeCanvasId &&
+      j.user_id === user?.id && j.kind === 'render' && j.quality !== 'proxy' &&
+      j.client_timeline_node_id === trackedNodeId && !isTerminalTimelineJobStatus(j.status))?.job_id
+    : undefined);
+  useEffect(() => {
+    if (pendingFinal) setFinalJobId(pendingFinal);
+  }, [pendingFinal]);
 
   // Sync canvas store and session node/revision when final render job finishes
   useEffect(() => {
@@ -580,14 +590,16 @@ export function TimelineStudioModal() {
       Boolean(renderJob.result?.target_deleted_fallback);
 
     if (shouldAdoptNode) {
-      if (isSameSubmittedSession) {
+      if (isSameSubmittedSession && state.getSeq() === submitted.submittedSeq &&
+          state.getNodeId() === submitted.projectId && state.getBaseRevision() === submitted.submittedRevision &&
+          (!submitted.projectId || timelineTitle.trim() === submitted.submittedTitle)) {
         const adoptedRev =
           typeof renderJob.result?.revision === 'number' ? renderJob.result.revision : 1;
-        const untouchedSinceSubmit =
-          !state.dirty || state.getSeq() === submitted.submittedSeq;
         state.adoptRenderedNode(resultNodeId, adoptedRev, {
-          markClean: untouchedSinceSubmit,
-          title: timelineTitle,
+          markClean: true,
+          // An unbound project can be renamed during its first render.
+          // Only the submitted title was saved. Keep a newer one dirty.
+          title: submitted.submittedTitle,
         });
         handleNodeCreated(resultNodeId);
       }
@@ -662,6 +674,10 @@ export function TimelineStudioModal() {
         ? 'new_node'
         : saveMode;
 
+    const origin = timelineOrigin(activeCanvasId);
+    const sessionEpoch = state.getSessionEpoch();
+    const edit = state.getEditKey();
+    const current = () => origin.current() && sessionEpoch === state.getSessionEpoch();
     setRenderStarting(true);
     try {
       if (
@@ -670,10 +686,16 @@ export function TimelineStudioModal() {
         (state.dirty || state.saveState === 'saving')
       ) {
         const ok = await state.saveNow();
+        if (!current()) return;
         if (!ok) {
           showToast('保存时间轴草稿失败，请先解决冲突或重试后再导出成片', 'warning');
           return;
         }
+      }
+      if (!current() || (effMode !== 'export_only' && !useCanvasStore.getState().canEditActiveCanvas)) return;
+      if (edit !== state.getEditKey()) {
+        showToast('保存期间工程已变化，请核对后重新导出', 'warning');
+        return;
       }
       const postSaveNodeId = state.getNodeId();
       const postSaveRev = state.getBaseRevision();
@@ -683,26 +705,17 @@ export function TimelineStudioModal() {
         over.map(item => item.message).join('\n') + '\n按当前片长继续导出吗？取消后可在导出面板延长末镜。',
       )) return;
       const postSaveSeq = state.getSeq();
-      const sessionEpoch = state.getSessionEpoch();
       const targetId =
         effMode === 'update_node' && postSaveNodeId ? postSaveNodeId : undefined;
+      const submittedTitle = timelineTitle.trim() || `${canvasTitle || '分镜'} · 成片工程`;
 
       const res = await startTimelineRenderApi(activeCanvasId, {
         timeline_spec: { ...normalizeSpecClient(postSaveSpec), revision: postSaveRev },
         ...(targetId ? { target_node_id: targetId, expected_revision: postSaveRev } : {}),
         save_mode: effMode,
         quality: 'final',
-        title: targetId ? undefined : timelineTitle.trim() || `${canvasTitle || '分镜'} · 成片工程`,
+        title: targetId ? undefined : submittedTitle,
       });
-      submittedRenderRef.current = {
-        jobId: res.job_id,
-        canvasId: activeCanvasId,
-        sessionEpoch,
-        nodeId: targetId ?? null,
-        submittedRevision: postSaveRev,
-        submittedSeq: postSaveSeq,
-        submittedSpec: postSaveSpec,
-      };
       const initialJob: TimelineRenderJob = {
         job_id: res.job_id,
         canvas_id: activeCanvasId,
@@ -715,10 +728,24 @@ export function TimelineStudioModal() {
         result: null,
         error: null,
         client_timeline_node_id: postSaveNodeId,
+        client_revision_label: (postSaveRev ? 'r' + postSaveRev : '草稿') +
+          (effMode !== 'update_node' && state.dirty ? '-编辑中' : ''),
       };
-      upsertJob(initialJob);
+      if (!origin.track(initialJob) || !current()) return;
+      submittedRenderRef.current = {
+        jobId: res.job_id,
+        canvasId: activeCanvasId,
+        sessionEpoch,
+        nodeId: targetId ?? null,
+        projectId: postSaveNodeId,
+        submittedTitle,
+        submittedRevision: postSaveRev,
+        submittedSeq: postSaveSeq,
+        submittedSpec: postSaveSpec,
+      };
       setFinalJobId(res.job_id);
     } catch (err) {
+      if (!current()) return;
       if (isTimelineConflictError(err)) {
         showToast(
           `版本冲突：云端已更新${err.currentRevision != null ? `至 r${err.currentRevision}` : ''}，请先同步或覆盖保存`,
@@ -728,7 +755,7 @@ export function TimelineStudioModal() {
         showToast(err instanceof Error ? err.message : '提交成片渲染失败', 'warning');
       }
     } finally {
-      setRenderStarting(false);
+      if (current()) setRenderStarting(false);
     }
   }, [
     activeCanvasId,
@@ -740,32 +767,10 @@ export function TimelineStudioModal() {
     saveMode,
     timelineTitle,
     canvasTitle,
-    upsertJob,
     showToast,
   ]);
 
-  const handleCancelFinalRender = useCallback(async () => {
-    if (!activeCanvasId || !finalJobId) return;
-    try {
-      await cancelTimelineRenderJobApi(activeCanvasId, finalJobId);
-      upsertJob({
-        ...(renderJob ?? {
-          job_id: finalJobId,
-          canvas_id: activeCanvasId,
-          kind: 'render',
-          quality: 'final',
-          progress: 0,
-          result: null,
-          error: null,
-        }),
-        status: 'cancelled',
-        stage: '已取消',
-      });
-      showToast('已发送取消渲染指令', 'info');
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : '取消渲染失败', 'warning');
-    }
-  }, [activeCanvasId, finalJobId, renderJob, showToast, upsertJob]);
+  const handleCancelFinalRender = useCallback(() => void requestTimelineCancel(renderJob), [renderJob]);
 
   /* -------------------------- AI Assist & Close Guards -------------------------- */
 

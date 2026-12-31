@@ -677,3 +677,37 @@ async def test_implicit_references_and_style_follow_reviewed_context_only(sessio
         await db.commit()
         with pytest.raises(ValueError, match="引用版本"):
             await verify_generation_inputs(db, canvas.id, [item])
+
+
+async def test_manual_batch_is_not_widened_by_auto_mode_or_a_second_approval(sessions):
+    run, (a, b, c, d) = await seed(sessions, count=4)
+    async with sessions() as db:
+        parent = await db.get(AgentRun, run.id)
+        parent.state = {
+            **parent.state,
+            "run_config": {"generation_mode": "auto"},
+            "cost": {**parent.state["cost"], "reserved_cny": 0.09},
+        }
+        ongoing = await db.get(TaskItem, c.id)
+        ongoing.status = "running"
+        old = {
+            **ongoing.result_payload,
+            "provider_task_id": "paid-before",
+            "estimated_cny": 0.09,
+            "awaiting_approval": False,
+        }
+        ongoing.result_payload = old
+        await db.commit()
+        args = {"db": db, "run": parent, "approved_task_ids": [b.id], "skipped_task_ids": [a.id, d.id]}
+        assert await approvals.approve_run_pending_generations(**args) == [b.id]
+        assert await approvals.approve_run_pending_generations(**args) == []
+    async with sessions() as db:
+        for task in (a, d):
+            skipped = await db.get(TaskItem, task.id)
+            assert skipped.status == "cancelled" and "dispatch_key" not in skipped.result_payload
+        assert (await db.get(TaskItem, b.id)).status == "ready"
+        ongoing = await db.get(TaskItem, c.id)
+        assert ongoing.status == "running" and ongoing.result_payload == old
+        # Pending B and previously accepted C each count once. A/D cost nothing.
+        reserved = (await db.get(AgentRun, run.id)).state["cost"]["reserved_cny"]
+        assert reserved == pytest.approx(0.09 + b.result_payload["estimated_cny"])

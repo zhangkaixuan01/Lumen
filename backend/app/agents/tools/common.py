@@ -733,27 +733,29 @@ async def _drain_steers_suffix(deps: AgentDeps) -> str:
             )
         ).all()
         binding = getattr(deps, "turn_binding", None) or {}
-        # Position-only rows have no output identity. Fetch both bound images
-        # before comparing versions, including on a mid-run instruction.
-        if pair_ids := binding.get("image_order"):
+        # A mid-run choice and a spatial pair both require full output
+        # identity before binding. Position-only rows cannot verify content.
+        identity_ids = set(binding.get("image_order") or ())
+        if candidate_id := (binding.get("candidate") or {}).get("node_id"):
+            identity_ids.add(candidate_id)
+        if identity_ids:
             full = {
                 n.id: n
                 for n in await deps.db.scalars(
                     select(CanvasNode)
-                    .where(CanvasNode.canvas_id == deps.canvas_id, CanvasNode.id.in_(pair_ids))
+                    .where(CanvasNode.canvas_id == deps.canvas_id, CanvasNode.id.in_(identity_ids))
                     .execution_options(populate_existing=True)
                 )
             }
             live = [full.get(n.id, n) for n in live]
         updated_scope = bind_scope(deps.latest_user_text, live, focus_ids, deps.spatial_annotations, binding)
-        if updated_scope.versions:
+        if remaining := updated_scope.versions.keys() - identity_ids:
             for nd in await deps.db.scalars(
                 select(CanvasNode)
-                .where(CanvasNode.canvas_id == deps.canvas_id, CanvasNode.id.in_(updated_scope.versions))
+                .where(CanvasNode.canvas_id == deps.canvas_id, CanvasNode.id.in_(remaining))
                 .execution_options(populate_existing=True)
             ):
-                if nd.id not in (binding.get("image_order") or ()):
-                    updated_scope.versions[nd.id] = updated_scope.identity(nd)
+                updated_scope.versions[nd.id] = updated_scope.identity(nd)
         if updated_scope.frame_only and deps.execution_scope:
             updated_scope.frames_created = deps.execution_scope[1].frames_created
         deps.execution_scope = (deps.latest_user_text, updated_scope)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import re
 from typing import Any
 
@@ -34,6 +35,10 @@ VERSIONED_MEDIA_OUTPUT_KEYS = (
     "image_revision",
     "origin_version",
     "origin_node_id",
+    "origin_unavailable",
+    "ancestor_node_id",
+    "ancestor_version",
+    "ancestor_unavailable",
     "size_bytes",
     "seed",
     "vendor_task_id",
@@ -202,3 +207,49 @@ def effective_version(output: dict[str, Any], row_number: int | None) -> int | N
     if row.get(key) and output.get(key) and row[key] != output[key]:
         return None
     return number
+
+
+def unique_version(output: dict[str, Any] | None, number: int) -> dict[str, Any] | None:
+    history = (output or {}).get("versions")
+    if not isinstance(history, list) or number < 1:
+        return None
+    # Older writers normalized numeric strings and trimmed stable IDs. A
+    # second matching pointer must not become selectable via that fallback.
+    matches = [row for row in history if isinstance(row, dict) and _safe_int(row.get("version"), 0) == number]
+    if len(matches) != 1 or str(matches[0].get("version")) != str(number):
+        return None
+    stable_id = str(matches[0].get("id") or "").strip()
+    if (
+        stable_id
+        and sum(isinstance(row, dict) and str(row.get("id") or "").strip() == stable_id for row in history) != 1
+    ):
+        return None
+    return matches[0]
+
+
+def split_version_snapshot(
+    source_id: str, chosen: dict[str, Any], number: int, config: dict[str, Any] | None
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """A new history starts at v1. Its parent is the actual selection, even on a second split."""
+    entry = copy.deepcopy(chosen)
+    entry.pop("id", None)
+    if not (entry.get("ancestor_node_id") or entry.get("ancestor_unavailable")):
+        parent = entry.get("origin_node_id")
+        if parent and parent != source_id:
+            entry["ancestor_node_id"] = parent
+            if entry.get("origin_version"):
+                entry["ancestor_version"] = entry["origin_version"]
+        elif entry.get("origin_unavailable"):
+            entry["ancestor_unavailable"] = True
+    entry.pop("origin_unavailable", None)
+    entry.update(version=1, operation="版本拆分", origin_node_id=source_id, origin_version=number)
+    cfg = {**copy.deepcopy(config or {}), "prompt": str(entry.get("prompt") or ""), "locked": False}
+    if isinstance(entry.get("timeline_spec"), dict):
+        # The independent project and its matching render both start at r1.
+        entry["timeline_spec"]["revision"] = 1
+        cfg["timeline_spec"] = copy.deepcopy(entry["timeline_spec"])
+    else:
+        cfg.pop("timeline_spec", None)
+    output = {k: v for k, v in entry.items() if k not in ("timeline_spec", "version")}
+    output["versions"] = [entry]
+    return output, activate_version(output, entry, 1, cfg)

@@ -148,7 +148,8 @@ export function versionOutput(item: NodeVersionItem, history?: MediaNodeData['ou
     'dubbed_video_url', 'output_format', 'seed', 'last_frame_url', 'transcript',
     'subtitle_srt', 'subtitle_source_srt', 'subtitle_text', 'duration', 'ratio',
     'image_revision', 'frame_request', 'frame_sample', 'pause_edit',
-    'resolution', 'width', 'height', 'fps', 'purpose', 'has_audio', 'operation', 'origin_node_id', 'origin_version', 'extra_image_urls', 'is_draft', 'reasoning',
+    'resolution', 'width', 'height', 'fps', 'purpose', 'has_audio', 'operation', 'origin_node_id', 'origin_version',
+    'origin_unavailable', 'ancestor_node_id', 'ancestor_version', 'ancestor_unavailable', 'extra_image_urls', 'is_draft', 'reasoning',
   ]) {
     if (Object.hasOwn(item, key)) metadata[key] = (item as unknown as Record<string, unknown>)[key];
   }
@@ -162,4 +163,45 @@ export function versionOutput(item: NodeVersionItem, history?: MediaNodeData['ou
     active_version_id: item.id || null,
     versions: history?.versions ?? [item],
   };
+}
+
+export function uniqueMediaVersion(output: MediaNodeData['output'], number: number) {
+  const history = output?.versions;
+  if (!Number.isSafeInteger(number) || number < 1 || !Array.isArray(history)) return;
+  const matches = history.filter(row => row && Number(row.version) === number);
+  if (matches.length !== 1 || String(matches[0].version) !== String(number)) return;
+  const [item] = matches;
+  const stableId = String(item.id || '').trim();
+  if (stableId && history.filter(row => String(row?.id || '').trim() === stableId).length !== 1) return;
+  return item;
+}
+
+export function splitVersionOutput(sourceId: string, item: NodeVersionItem) {
+  const { id: _id, origin_unavailable, ...snapshot } = item;
+  if (item.has_timeline_spec) snapshot.rendered_revision = 1;
+  if (!snapshot.ancestor_node_id && !snapshot.ancestor_unavailable) {
+    if (item.origin_node_id && item.origin_node_id !== sourceId) {
+      snapshot.ancestor_node_id = item.origin_node_id;
+      snapshot.ancestor_version = item.origin_version;
+    } else if (origin_unavailable) {
+      snapshot.ancestor_unavailable = true;
+    }
+  }
+  return versionOutput({ ...snapshot, version: 1, origin_node_id: sourceId,
+    origin_version: item.version, operation: '版本拆分' });
+}
+
+export function versionLineage(item: MediaNodeData['output'] | NodeVersionItem, nodes: LumenNode[]) {
+  if (!item) return '';
+  const describe = (id?: string, version?: number) => {
+    const node = id && nodes.find(n => n.id === id);
+    return node && node.type === 'mediaNode' ? `「${node.data.title}」${version ? ' v' + version : ''}` : '';
+  };
+  const direct = describe(item.origin_node_id, item.origin_version);
+  if (item.origin_unavailable || (item.origin_node_id && !direct)) return '原来源不可用';
+  const earlier = describe(item.ancestor_node_id, item.ancestor_version);
+  return [
+    direct && '来源' + direct,
+    (item.ancestor_node_id || item.ancestor_unavailable) && '更早来源' + (earlier || '不可用'),
+  ].filter(Boolean).join(' · ');
 }

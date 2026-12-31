@@ -9,7 +9,7 @@ import type { LumenMediaNode } from '@/types/canvas';
 
 function node(id: string, version = 1): LumenMediaNode {
   return { id, type: 'mediaNode', position: { x: 0, y: 0 }, data: {
-    modality: 'text', title: '返航', executionMode: 'agent', output: { text: '灯塔', active_version: version },
+    modality: 'text', title: '返航', prompt: '', executionMode: 'agent', output: { text: '灯塔', active_version: version },
   } };
 }
 
@@ -52,7 +52,9 @@ it('chooses locally, keeps unsent notes, and requires a new selection after a ve
     expect(el.textContent).toContain('版本已变化');
     act(() => option().click());
     await act(async () => submit().click());
-    expect(send).toHaveBeenCalledWith(expect.stringContaining('只调整光线'), ['b']);
+    expect(send).toHaveBeenCalledWith(expect.stringContaining('只调整光线'), ['b'], expect.objectContaining({
+      turnBinding: expect.objectContaining({ candidate: expect.objectContaining({ slot: 'B', version: 2, confirm_only: false }) }),
+    }));
     expect(input.value).toBe('只调整光线');
     await act(async () => submit().click());
     expect(send).toHaveBeenCalledTimes(2);
@@ -128,10 +130,71 @@ it('confirms a candidate without implying permission for another media task', as
     act(() => el.querySelector<HTMLButtonElement>('[aria-label="选择方案 B"]')!.click());
     const submit = Array.from(el.querySelectorAll('button')).find(b => b.textContent === '确认选稿')!;
     await act(async () => submit.click());
-    expect(send).toHaveBeenCalledWith(expect.stringContaining('方案 B [返航]，仅确认'), ['b']);
+    expect(send).toHaveBeenCalledWith(expect.stringContaining('方案 B [返航]，仅确认'), ['b'], expect.objectContaining({
+      turnBinding: expect.objectContaining({ candidate: expect.objectContaining({ slot: 'B', version: 1, confirm_only: true }) }),
+    }));
     expect(send.mock.calls[0][0]).toContain('不要改动画布或启动生成');
   } finally {
     act(() => root.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
+it('restores the exact candidate and distinguishes the original review, accepted version and later same-number change', async () => {
+  const { parseClientAction } = await import('@/store/runtimePayloads');
+  const { previewChecksum } = await import('@/lib/delivery');
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const original = useCanvasStore.getState();
+  const host = document.createElement('div');
+  const root = createRoot(host);
+  const candidate = { slot: 'B', node_id: 'b', evaluation_version: 1, version: 2, version_id: null,
+    draft: null, source_run_id: 'run', preview_checksum: previewChecksum('灯塔'), confirm_only: true };
+  const action = parseClientAction({
+    action: 'compare_candidates', node_ids: ['a', 'b', 'c'], run_id: 'run', options: ['', '原短评', ''],
+    receipts: { b: { content: '1'.repeat(64), version: 1, preview_checksum: previewChecksum('评稿') } },
+  })!;
+  const show = (id: string, text: string, version: number | null) => {
+    const selected = node(id, version ?? undefined);
+    if (version === null) delete selected.data.output!.active_version;
+    selected.data.output!.text = text;
+    const other = node('c');
+    other.position.x = -400;
+    act(() => {
+      useCanvasStore.setState({ nodes: [other, selected], graphMetaVersion: useCanvasStore.getState().graphMetaVersion + 1 });
+      root.render(createElement(CandidateComparisonCard, {
+        action, nodesById: new Map([[id, selected], ['c', other]]),
+        isRunBusy: false, nextMessageContent: '我选定方案 B [返航]', nextChoice: candidate,
+        onFocusNode: vi.fn(), onPreviewNode: vi.fn(), onSendPrompt: vi.fn(),
+      }));
+    });
+  };
+  try {
+    show('b', '灯塔', 2);
+    expect(host.textContent).toContain('评价基于 v1 · 当前 v2');
+    expect(host.textContent).toContain('原短评');
+    expect(host.querySelector('[aria-pressed="true"]')?.getAttribute('aria-label')).toBe('选择方案 B');
+    show('b', '同版本不同正文', 2);
+    expect(host.textContent).toContain('确认时 v2 · 当前内容已变化');
+    expect(host.querySelector('[aria-pressed="true"]')).toBeNull();
+    show('b', '灯塔', 3);
+    expect(host.textContent).toContain('当前 v3');
+    expect(host.querySelector('[aria-pressed="true"]')).toBeNull();
+    // The server can resolve a row number even if a legacy client snapshot
+    // has no version pointers. A missing number is not proof of a change.
+    show('b', '灯塔', null);
+    expect(host.textContent).toContain('当前版本未编号');
+    expect(host.textContent).not.toContain('当前内容已变化');
+    expect(host.textContent).toContain('已选方案');
+    show('b', '新内容', null);
+    expect(host.textContent).toContain('当前内容已变化');
+    show('b', '灯塔', 2);
+    expect(host.querySelector('[aria-pressed="true"]')?.getAttribute('aria-label')).toBe('选择方案 B');
+    show('d', '灯塔', 2);
+    expect(host.querySelector('[aria-pressed="true"]')).toBeNull();
+    expect(host.textContent).not.toContain('原短评');
+  } finally {
+    act(() => root.unmount());
+    useCanvasStore.setState(original, true);
     vi.unstubAllGlobals();
   }
 });

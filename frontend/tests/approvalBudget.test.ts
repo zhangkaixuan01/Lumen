@@ -18,9 +18,9 @@ it('requotes an open approval when driving audio lands, changes length or is dis
   const update = (duration?: number) => act(() => useCanvasStore.setState({
     nodes: [
       { id: 'driver', type: 'mediaNode', position: { x: 0, y: 0 },
-        data: { title: '音频', modality: 'audio', executionMode: 'agent', output: { duration } } },
+        data: { title: '音频', prompt: '', modality: 'audio', executionMode: 'agent', output: { duration } } },
       { id: 'video', type: 'mediaNode', position: { x: 100, y: 0 },
-        data: { title: '视频', modality: 'video', executionMode: 'agent', model, params } },
+        data: { title: '视频', prompt: '', modality: 'video', executionMode: 'agent', model, params } },
     ],
   }));
   try {
@@ -65,6 +65,8 @@ it('shows the budget of the current run and updates the difference after selecti
     }));
     expect(el.textContent).toContain('本轮预算 ¥10.00');
     expect(el.textContent).toContain('预计剩余 ¥1.00');
+    expect(el.textContent).toContain('本次所选预计 ¥6.00');
+    expect(el.textContent).toContain('其他预留 ¥2.00');
     render(7);
     expect(el.textContent).toContain('预计剩余 ¥0.00');
     render(9);

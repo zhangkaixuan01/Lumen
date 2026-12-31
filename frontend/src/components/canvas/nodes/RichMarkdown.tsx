@@ -716,6 +716,7 @@ export function FullscreenTextEditor({
   initialMarkdown,
   version,
   versionId,
+  versionActions,
   readOnly = false,
   title,
   onSave,
@@ -726,6 +727,7 @@ export function FullscreenTextEditor({
   title?: string;
   version?: number;
   versionId?: string | null;
+  versionActions?: ReactNode;
   onSave: (markdown: string, baseline: TextBaseline) => Promise<TextBaseline | void>;
   onClose: () => void;
 }) {
@@ -1017,6 +1019,7 @@ export function FullscreenTextEditor({
           </div>
         </div>
 
+        {versionActions}
         {saveError && (
           <div role="alert" className="flex min-w-0 items-center gap-2 text-xs text-red-500">
             <span className="truncate" title={saveError}>{saveError}</span>

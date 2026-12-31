@@ -51,6 +51,8 @@ from app.core.client_ip import get_current_client_ip
 from app.core.config import get_settings
 from app.core.database import get_db, get_session_factory
 from app.core.events import CanvasEvent
+from app.core.media_receipt import candidate_matches, content_key
+from app.core.media_versions import effective_version
 from app.core.model_catalog import format_node_model_label, normalize_node_model_spec
 from app.core.redis import (
     clear_run_cancelled,
@@ -601,7 +603,21 @@ def _sanitize_focused_node_ids(raw: Any) -> list[str]:
     return cleaned
 
 
+class CandidateChoice(BaseModel):
+    node_id: str = Field(min_length=1, max_length=64)
+    slot: str = Field(pattern="^[A-F]$")
+    version: int | None = Field(default=None, ge=1, strict=True)
+    version_id: str | None = Field(default=None, max_length=256)
+    evaluation_version: int | None = Field(default=None, ge=1, strict=True)
+    draft: int | None = Field(default=None, ge=0, strict=True)
+    preview_checksum: int = Field(ge=0, le=4294967295, strict=True)
+    confirm_only: bool = Field(strict=True)
+    content: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
+    source_run_id: str | None = Field(default=None, max_length=64)
+
+
 class TurnBinding(BaseModel):
+    candidate: CandidateChoice | None = None
     ambiguous_pair: bool = False
     image_order: list[str] = Field(default_factory=list, max_length=2)
     image_versions: dict[str, str] = Field(default_factory=dict, max_length=2)
@@ -798,7 +814,7 @@ async def start_reception_run(
             )
 
     turn_binding = getattr(payload, "turn_binding", None)
-    binding = turn_binding.model_dump() if turn_binding else {}
+    binding = turn_binding.model_dump(exclude_none=True) if turn_binding else {}
     if payload.retry_of_run_id:
         previous = await db.get(AgentRun, payload.retry_of_run_id)
         if (
@@ -821,6 +837,28 @@ async def start_reception_run(
             # current viewport selection, and must not promote it to an attachment.
             clean_focused_node_ids = _sanitize_focused_node_ids(prior_config.get("focused_node_ids"))
     if binding:
+        if choice := binding.get("candidate"):
+            nid = choice["node_id"]
+            selected = await db.scalar(
+                select(CanvasNode)
+                .where(CanvasNode.id == nid, CanvasNode.canvas_id == canvas_id)
+                .execution_options(populate_existing=True)
+            )
+            if (
+                effective_selected_node_ids != [nid]
+                or clean_focused_node_ids
+                or selected is None
+                or not candidate_matches(selected, choice)
+            ):
+                raise HTTPException(409, "候选内容或版本已变化，请重新选择方案")
+            binding = {
+                **binding,
+                "candidate": {
+                    **choice,
+                    "version": effective_version(selected.output or {}, selected.version),
+                    "content": content_key(selected),
+                },
+            }
         order = binding.get("image_order") or []
         versions = binding.get("image_versions") or {}
         candidates = set(effective_selected_node_ids + clean_focused_node_ids)

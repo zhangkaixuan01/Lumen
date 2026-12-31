@@ -135,7 +135,18 @@ test('text versions edit survives', async ({ page, request }) => {
   for (const [version, text] of [[1, 'first'], [2, 'EditedText']] as const) {
     await target.hover();
     await target.getByTitle(/切换历史版本/).click();
-    const button = page.getByRole('button', { name: new RegExp('^v' + version + ' ·') });
+    if (version === 1) {
+      await page.getByRole('button', { name: '只看 v1' }).click();
+      const dialog = page.getByRole('dialog').filter({ hasText: '只读预览 v1' });
+      await expect(dialog).toContainText('first');
+      await expect(dialog.getByText('另存 v1 为新节点')).toBeVisible();
+      await page.keyboard.press('Escape');
+      await expect(dialog).toBeHidden();
+      await expect(target).toContainText('EditedText');
+      await target.hover();
+      await target.getByTitle(/切换历史版本/).click();
+    }
+    const button = page.getByRole('button', { name: '将 v' + version + ' 设为主版' });
     await expect(button).toBeVisible();
     const [res] = await Promise.all([
       page.waitForResponse((r) => r.request().method() === 'PATCH' &&
@@ -576,7 +587,7 @@ test('media review keeps a preview local until main-version confirmation', async
   await dialog.getByText('滑块对比', { exact: true }).click();
   await dialog.getByTitle('左右互换对比版本').click();
   await expect(dialog.getByText('下载 v1', { exact: true })).toBeVisible();
-  await expect(dialog.getByText('拆分 v1 为新节点', { exact: true })).toBeVisible();
+  await expect(dialog.getByText('另存 v1 为新节点', { exact: true })).toBeVisible();
   await expect(dialog.getByTitle('点击复制提示词')).toHaveText('试稿1');
   await expect(dialog.getByText('打开工坊', { exact: true })).toHaveCount(0);
   await dialog.getByText('并排对比', { exact: true }).click();
@@ -1575,17 +1586,20 @@ test('canvas 3C counts wired and unwired uses and opens the exact cut without wr
   await promote.click();
   await review.getByRole('button', { name: /V1 镜头 2 乙片尾/ }).click();
   const editor = page.getByRole('dialog', { name: /Timeline Studio/ });
-  await expect(editor.getByPlaceholder(/成片工程/)).toHaveValue('纸船工程乙');
+  // Focusing a clip switches to its inspector, where the export form is unmounted.
   await expect(editor.locator('[data-selected-clip="last"]')).toBeVisible();
+  await expect(editor.locator('header').getByText('· 纸船工程乙', { exact: true })).toBeVisible();
   await expect(editor.getByText('00:03.00', { exact: true }).first()).toBeVisible();
   await expect(editor.getByRole('button', { name: '撤销', exact: true })).toBeDisabled();
+  await editor.getByText('成片导出', { exact: true }).click();
+  await expect(editor.getByPlaceholder(/成片工程/)).toHaveValue('纸船工程乙');
   const nodes = async () => (await (await request.get(route, { headers })).json()).nodes;
   expect((await nodes()).find((n: { id: string }) => n.id === src.id).output.active_version).toBe(1);
 
   await page.keyboard.press('Escape');
   await expect(editor).toBeHidden();
   await card(src.id).getByTitle(/切换历史版本/).click();
-  await page.locator('[data-lumen-popover="version"]').getByText(/v2/).first().click();
+  await page.locator('[data-lumen-popover="version"]').getByRole('button', { name: '将 v2 设为主版' }).click();
   await expect(review).toContainText('使用于 2 个工程 · 4 处');
   await review.getByRole('button', { name: '设为主版本' }).click();
   await expect.poll(async () => (await nodes()).find((n: { id: string }) => n.id === src.id).output.active_version).toBe(2);
@@ -1595,7 +1609,7 @@ test('canvas 3C counts wired and unwired uses and opens the exact cut without wr
     expect(snapshot.video_clips.map((clip: { source_version: number }) => clip.source_version)).toEqual([1, 1]);
   }
   await card(src.id).getByTitle(/切换历史版本/).click();
-  await page.locator('[data-lumen-popover="version"]').getByText(/v1/).first().click();
+  await page.locator('[data-lumen-popover="version"]').getByRole('button', { name: '将 v1 设为主版' }).click();
   await expect(review.getByText('记录 v1 · 切换后匹配')).toHaveCount(4);
 });
 
@@ -1757,7 +1771,7 @@ test('canvas 3C separates references, derived copies and conditional downstream 
   await go();
   await card(src.id).click();
   await card(src.id).getByTitle(/切换历史版本/).click();
-  await page.locator('[data-lumen-popover="version"]').getByText(/v1/).first().click();
+  await page.locator('[data-lumen-popover="version"]').getByRole('button', { name: '将 v1 设为主版' }).click();
   const review = page.getByRole('dialog', { name: /设为主版本/ });
   await expect(review).toContainText('后续参考 1');
   await expect(review.getByRole('button', { name: 'Close' })).toBeFocused();
@@ -1773,4 +1787,301 @@ test('canvas 3C separates references, derived copies and conditional downstream 
   await review.getByRole('button', { name: '查看可能的间接影响' }).click();
   await expect(review.getByText('「下一镜」更新后，可能影响「海报」')).toBeVisible();
   await review.getByRole('button', { name: '取消' }).click();
+});
+
+test('canvas 3D header previews without writing and saves the exact displayed file with both sources', async ({ page, request }) => {
+  const { go, create, card, route, headers } = await seed(page, request);
+  const img = await page.screenshot();
+  await page.route('**/edition-*.png', r => r.fulfill({ body: img, contentType: 'image/png' }));
+  const ancestor = await create({ title: '故事起点', position_x: 620, output: { text: '起点' } });
+  const versions = [1, 2].map(version => ({ id: 'file' + version, version, url: '/edition-' + version + '.png',
+    width: 1440, height: 900, mime_type: 'image/png', prompt: '构图' + version,
+    origin_node_id: ancestor.id, origin_version: 3 }));
+  const source = await create({ node_type: 'image', title: '山路', config: { prompt: '构图2' },
+    output: { ...versions[1], active_version: 2, active_version_id: 'file2', versions } });
+  const edits: string[] = [];
+  page.on('request', req => {
+    if (req.method() === 'PATCH' && req.url().endsWith('/nodes/' + source.id) &&
+        req.postDataJSON().output) edits.push(req.postData()!);
+  });
+  await go();
+  const preview = async () => {
+    await card(source.id).hover();
+    await card(source.id).getByTitle(/切换历史版本/).click();
+    await expect(page.getByRole('button', { name: '将 v1 设为主版' })).toBeVisible();
+    await page.getByRole('button', { name: '只看 v1' }).click();
+  };
+  await preview();
+  const dialog = page.getByRole('dialog', { name: /全屏审片/ });
+  await expect(dialog.getByTitle('点击复制提示词')).toHaveText('构图1');
+  await expect(dialog.getByText('来源「故事起点」 v3')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await preview();
+  const saved = page.waitForResponse(r => r.url().endsWith(route + '/nodes') && r.request().method() === 'POST');
+  await dialog.getByRole('button', { name: '另存 v1 为新节点' }).click();
+  const response = await saved;
+  expect(response.ok()).toBeTruthy();
+  const copy = await response.json();
+  const nodes = (await (await request.get(route, { headers })).json()).nodes;
+  const original = nodes.find((n: { id: string }) => n.id === source.id);
+  expect(original.output).toMatchObject({ active_version: 2, url: '/edition-2.png' });
+  expect(original.config.prompt).toBe('构图2');
+  expect(edits).toEqual([]);
+  expect(copy.id).not.toBe(source.id);
+  const result = nodes.find((n: { id: string }) => n.id === copy.id).output;
+  expect(result.active_version).toBe(1);
+  expect(result.versions).toHaveLength(1);
+  for (const file of [result, result.versions[0]]) {
+    expect(file).toMatchObject({ url: '/edition-1.png', origin_node_id: source.id,
+      origin_version: 1, ancestor_node_id: ancestor.id, ancestor_version: 3, operation: '版本拆分' });
+    expect(file.id).not.toBe('file1');
+  }
+});
+
+test('canvas 3D reopening a saved historical render restores its own cut, not the source draft', async ({ page, request }) => {
+  const { go, create, card, headers, route } = await seed(page, request);
+  const still = await create({ node_type: 'image', title: '站台', position_x: -400,
+    output: { url: '/platform.png', width: 1280, height: 720 } });
+  const spec = { revision: 7, fps: 30, video_clips: [
+    { node_id: still.id, media_type: 'image', clip_id: 'opening', out_sec: 3 },
+  ] };
+  const source = await create({ node_type: 'video', title: '列车', config: { timeline_spec: { ...spec, revision: 10, fps: 24 } },
+    output: { active_version: 2, url: '/second.mp4', versions: [
+      { id: 'first', version: 1, url: '/first.mp4', timeline_spec: spec },
+      { id: 'second', version: 2, url: '/second.mp4' },
+    ] } });
+  await go();
+  await card(source.id).hover();
+  await card(source.id).getByTitle(/切换历史版本/).click();
+  const created = page.waitForResponse(r => r.url().endsWith(route + '/nodes') && r.request().method() === 'POST');
+  await page.getByRole('button', { name: '另存 v1 为新节点' }).click();
+  const copy = await (await created).json();
+  expect(copy.config.timeline_spec).toMatchObject({ ...spec, revision: 1 });
+  expect(copy.output.versions[0]).toMatchObject({ version: 1, rendered_revision: 1, origin_node_id: source.id });
+  const again = await request.get(route + '/nodes/' + copy.id + '/timeline?version=1', { headers });
+  expect((await again.json()).timeline_spec).toMatchObject({ ...spec, revision: 1 });
+  await page.reload();
+  await card(copy.id).click({ position: { x: 24, y: 18 } });
+  await page.getByTitle('打开多轨分镜剪辑台精修此成片工程').click({ timeout: 8000 });
+  const editor = page.getByRole('dialog', { name: /Timeline Studio/ });
+  await expect(editor.getByLabel('输出帧率')).toHaveValue('30');
+  await expect(editor.getByText('已保存 r1', { exact: true })).toBeVisible();
+  const original = await request.get(route + '/nodes/' + source.id + '/timeline', { headers });
+  expect((await original.json()).timeline_spec).toMatchObject({ revision: 10, fps: 24 });
+});
+
+test('canvas 3D a rename during render survives completion and is persisted to the new project', async ({ page, request }) => {
+  const { go, me, create, headers, route } = await seed(page, request);
+  const img = await page.screenshot();
+  await page.route('**/dawn.png', r => r.fulfill({ body: img, contentType: 'image/png' }));
+  await create({ node_type: 'image', title: '天光', output: { url: '/dawn.png', width: 1280, height: 720 } });
+  const release = Promise.withResolvers<void>();
+  let project = '';
+  await page.route('**/timeline-render', async r => {
+    const payload = r.request().postDataJSON();
+    const saved = await create({ node_type: 'video', title: payload.title, position_x: 580,
+      config: { timeline_spec: { ...payload.timeline_spec, revision: 1 } } });
+    project = saved.id;
+    await r.fulfill({ json: { job_id: 'slow', status: 'queued' } });
+  });
+  await page.route('**/render-jobs/slow', async r => {
+    await release.promise;
+    await r.fulfill({ json: { job_id: 'slow', kind: 'render', quality: 'final', save_mode: 'new_node',
+      status: 'done', progress: 100, error: null, user_id: me.user.id, canvas_id: route.split('/').at(-1),
+      result: { node_id: project, revision: 1, url: '/cut.mp4' } } });
+  });
+  await go();
+  await page.getByTitle(/分镜剪辑台 · 多轨/).click();
+  const editor = page.getByRole('dialog', { name: /Timeline Studio/ });
+  const title = editor.getByPlaceholder(/· 成片工程/);
+  await editor.getByRole('button', { name: '导出成片 MP4', exact: true }).first().click();
+  try {
+    await expect.poll(() => project).not.toBe('');
+    await title.fill('最新片名');
+  } finally {
+    release.resolve();
+  }
+  await expect.poll(async () => {
+    const doc = await (await request.get(route + '/nodes/' + project + '/timeline', { headers })).json();
+    return doc.title;
+  }).toBe('最新片名');
+  await expect(title).toHaveValue('最新片名');
+});
+
+test('canvas 3D compares the original slots and plays one real WAV at a time with byte-exact download', async ({ page, request }) => {
+  const { go, create, card, route } = await seed(page, request);
+  const files: Buffer[] = [];
+  const ids: string[] = [];
+  const calls: Record<string, unknown>[] = [];
+  await page.route('**/settings/providers', r =>
+    r.fulfill({ json: { fields: {}, deepseek_enabled: true, ark_enabled: false } }));
+  await page.route('**/canvases/*/runs', r => {
+    if (r.request().method() !== 'POST') return r.continue();
+    calls.push(r.request().postDataJSON());
+    return r.fulfill({ json: { run_id: 'choices', status: 'queued' } });
+  });
+  for (const [index, seconds] of [4, 6].entries()) {
+    const url = '/audition-' + index + '.wav';
+    const body = execFileSync('.venv/bin/python', ['-c', 'import io,wave,sys; b=io.BytesIO(); w=wave.open(b,"wb"); w.setparams((1,2,8000,0,"NONE","")); w.writeframes(bytes(16000*int(sys.argv[1]))); w.close(); sys.stdout.buffer.write(b.getvalue())',
+      String(seconds)], { cwd: '../backend' });
+    files.push(body);
+    await page.route('**' + url, r => r.fulfill({ body, contentType: 'audio/wav' }));
+    ids.push((await create({ title: '旁白', node_type: 'audio', position_x: 120 + index * 490,
+      output: { url, mime_type: 'audio/wav', duration: seconds, active_version: 2 - index } })).id);
+  }
+  execFileSync('.venv/bin/python', ['-c', `
+import asyncio, sys
+from sqlalchemy import select
+from app.core.database import get_session_factory
+from app.models.thread import Thread, Message
+from app.models.canvas import CanvasNode
+from app.core.media_receipt import content_key, preview_checksum
+async def seed_choices():
+    async with get_session_factory()() as db:
+        thread = await db.scalar(select(Thread).where(Thread.canvas_id==sys.argv[1]))
+        receipts={}
+        for nid in sys.argv[2:]:
+            n=await db.get(CanvasNode,nid)
+            receipts[nid]=dict(version=1,content=content_key(n),preview_checksum=preview_checksum(n))
+        action=dict(action="compare_candidates",label="旁白比稿",node_ids=["removed",*sys.argv[2:]],
+            options=["已移除","停顿短","停顿长"],receipts=receipts)
+        db.add(Message(thread_id=thread.id,sender_role="assistant",content="请试听",
+            metadata_json={"client_actions":[action]}))
+        await db.commit()
+asyncio.run(seed_choices())`, route.split('/').at(-1)!, ...ids], { cwd: '../backend' });
+  await go();
+  const panel = page.getByRole('button', { name: 'Agent 面板', exact: true });
+  await expect(panel).toBeVisible();
+  if (await panel.getAttribute('aria-pressed') === 'false') await panel.click();
+  await expect(page.getByText('旁白比稿', { exact: true }).first()).toBeVisible();
+  const choice = (letter: string) => page.getByRole('button', { name: '选择方案 ' + letter }).first();
+  await expect(choice('A')).toHaveCount(0);
+  await expect(choice('B')).toBeVisible();
+  await expect(page.getByText(/评价基于 v1 · 当前 v2/).first()).toBeVisible();
+  const clip = (i: number) => page.locator('audio[src$="audition-' + i + '.wav"]:visible').first();
+  for (const i of [0, 1, 0]) {
+    await clip(i).evaluate((a: HTMLAudioElement) => a.play());
+    await expect.poll(() => clip(i).evaluate((a: HTMLAudioElement) => a.currentTime)).toBeGreaterThan(0.05);
+    expect(await clip(i).evaluate((a: HTMLAudioElement) => a.duration)).toBe(4 + i * 2);
+    expect(await clip(1 - i).evaluate((a: HTMLAudioElement) => a.paused && a.currentTime === 0)).toBe(true);
+  }
+  await card(ids[1]).getByRole('button', { name: '播放', exact: true }).click();
+  await expect.poll(() => clip(0).evaluate((a: HTMLAudioElement) => a.paused && a.currentTime === 0)).toBe(true);
+  await card(ids[1]).click({ position: { x: 24, y: 18 } });
+  const downloadButton = page.getByRole('button', { name: '下载音频' }).first();
+  await expect(downloadButton).toBeVisible();
+  const download = page.waitForEvent('download');
+  await downloadButton.click();
+  const { readFile } = await import('node:fs/promises');
+  const bytes = await readFile(await (await download).path());
+  expect(bytes.equals(files[1])).toBe(true);
+  await choice('B').click();
+  expect(calls).toEqual([]);
+  await page.getByRole('button', { name: '确认选稿' }).first().click();
+  await expect.poll(() => calls.length).toBe(1);
+  expect(calls[0]).toMatchObject({
+    selected_node_ids: [ids[0]], message: expect.stringContaining('仅确认此版 v2'),
+    turn_binding: { candidate: { slot: 'B', node_id: ids[0], version: 2, evaluation_version: 1, confirm_only: true } },
+  });
+  expect(calls[0]).not.toHaveProperty('focused_node_ids');
+});
+
+test('canvas 3D tracks a render after close, suspends away, resumes only at home and retires it', async ({ page, request }) => {
+  const { go, create, route, me, headers } = await seed(page, request);
+  const other: string[] = [];
+  for (const title of ['空白甲', '空白乙']) other.push((await (await request.post('/api/v1/canvases',
+    { headers, data: { title } })).json()).id);
+  const png = await page.screenshot();
+  await page.route('**/still.png', r => r.fulfill({ body: png, contentType: 'image/png' }));
+  const image = await create({ node_type: 'image', title: '窗外', output: { url: '/still.png',
+    width: 1440, height: 900, active_version: 1, mime_type: 'image/png' } });
+  await create({ node_type: 'video', title: '晨光', status: 'idle', position_x: 650,
+    config: { timeline_spec: { revision: 4, video_clips: [
+      { node_id: image.id, media_type: 'image', source_version: 1, out_sec: 3, clip_id: 'opener' },
+    ] } } });
+  let done = false;
+  const reads: string[] = [];
+  const posts: string[] = [];
+  const id = route.split('/').at(-1)!;
+  const job = { job_id: 'render-original', canvas_id: id, user_id: me.user.id, kind: 'render', quality: 'final',
+    save_mode: 'update_node', progress: 40, status: 'running', result: null, error: null };
+  await page.route('**/timeline-render', r => {
+    posts.push(new URL(r.request().url()).pathname);
+    job.save_mode = r.request().postDataJSON().save_mode;
+    return r.fulfill({ json: { job_id: job.job_id, status: 'queued' } });
+  });
+  await page.route('**/render-jobs/*', r => {
+    reads.push(new URL(r.request().url()).pathname);
+    return r.fulfill({ json: done ? { ...job, status: 'done', result: { url: '/cut.mp4' }, progress: 100 } : job });
+  });
+  const navigate = async (cid: string, title: string) => {
+    await page.evaluate(id => { window.location.hash = '#canvas/' + id; }, cid);
+    await expect(page.getByRole('main').getByRole('button', { name: title, exact: true })).toBeVisible();
+  };
+  await go();
+  await page.getByTitle(/分镜剪辑台 · 多轨/).click();
+  const editor = page.getByRole('dialog', { name: /Timeline Studio/ });
+  await editor.getByRole('button', { name: '导出成片 MP4', exact: true }).first().click();
+  await expect.poll(() => posts.length).toBe(1);
+  await editor.getByRole('button', { name: '关闭剪辑台' }).click();
+  await expect(editor).toBeHidden();
+  await expect.poll(() => reads.length).toBe(1);
+  await navigate(other[0], '空白甲');
+  const away = reads.length;
+  // Wait past the 2.5 s poll interval, with the original component still mounted.
+  await page.waitForTimeout(2850);
+  expect(reads).toHaveLength(away);
+  done = true;
+  await navigate(id, 'Review');
+  await expect.poll(() => reads.length).toBe(away + 1);
+  await navigate(other[1], '空白乙');
+  await page.waitForTimeout(2850);
+  await navigate(id, 'Review');
+  await page.waitForTimeout(2850);
+  expect(reads).toHaveLength(away + 1);
+  expect([...new Set(reads)]).toEqual([route + '/render-jobs/' + job.job_id]);
+  expect(posts).toEqual([route + '/timeline-render']);
+});
+
+test('canvas 3D an older proxy stays closed after editing while the package completes independently', async ({ page, request }) => {
+  const { create, go, me, route } = await seed(page, request);
+  const img = await page.screenshot();
+  await page.route('**/pines.png', r => r.fulfill({ body: img, contentType: 'image/png' }));
+  await create({ node_type: 'image', title: '松林', output: { url: '/pines.png', width: 1440, height: 900 } });
+  const reads: string[] = [];
+  const release = Promise.withResolvers<void>();
+  const job = { canvas_id: route.split('/').at(-1), user_id: me.user.id, save_mode: 'export_only',
+    status: 'done', error: null, progress: 100 };
+  await page.route('**/timeline-render', r => r.fulfill({ json: { job_id: 'small', status: 'queued' } }));
+  await page.route('**/timeline-export-project', r => r.fulfill({ json: { job_id: 'package' } }));
+  await page.route('**/render-jobs/*', async r => {
+    const id = new URL(r.request().url()).pathname.split('/').at(-1)!;
+    reads.push(id);
+    if (id === 'small') await release.promise;
+    await r.fulfill({ json: { ...job, job_id: id, kind: id === 'small' ? 'render' : 'bundle',
+      quality: id === 'small' ? 'proxy' : 'final', result: { url: id === 'small' ? '/preview.mp4' : '/package.zip' } } });
+  });
+  await go();
+  await page.getByTitle(/分镜剪辑台 · 多轨/).click();
+  const editor = page.getByRole('dialog', { name: /Timeline Studio/ });
+  const start = editor.getByText('精确预览(480P)', { exact: true });
+  const playback: string[] = [];
+  page.on('request', r => { if (r.url().endsWith('/preview.mp4')) playback.push(r.url()); });
+  await start.click();
+  try {
+    await expect.poll(() => reads).toContain('small');
+    const fps = editor.getByLabel('输出帧率');
+    const changed = await fps.inputValue() === '24' ? '30' : '24';
+    await fps.selectOption(changed);
+    await expect(fps).toHaveValue(changed);
+  } finally {
+    release.resolve();
+  }
+  await expect(start).toBeEnabled();
+  await editor.getByText('工程包 ZIP', { exact: true }).click();
+  await expect(editor.getByText(/FCPXML 工程包已就绪/)).toBeVisible();
+  expect(reads).toEqual(['small', 'package']);
+  expect(playback).toEqual([]);
+  await expect(editor.getByText('重看精确预览', { exact: true })).toHaveCount(0);
 });

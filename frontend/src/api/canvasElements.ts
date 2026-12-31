@@ -77,6 +77,7 @@ export async function createCanvasNodeApi(
   canvasId: string,
   payload: {
     id?: string;
+    timeline_split?: { node_id: string; version: number; version_id?: string; rendered_revision?: number };
     node_type: NodeModality;
     title: string;
     status?: NodeStatus;

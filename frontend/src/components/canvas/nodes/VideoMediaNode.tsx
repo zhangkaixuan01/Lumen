@@ -2325,7 +2325,6 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         activeVersion={activeVersion}
         versionMenuOpen={versionMenuOpen}
         setVersionMenuOpen={setVersionMenuOpen}
-        versionMenuWidthClass="w-44"
         onContextMenu={(e) => {
           e.preventDefault();
           e.stopPropagation();

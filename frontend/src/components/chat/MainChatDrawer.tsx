@@ -1,3 +1,4 @@
+import { submitApproval } from '@/store/approvalReceipt';
 import { captureTurn } from './turnBinding';
 import { agentSetupHint } from '@/lib/agentSetup';
 import { shortcut } from '@/lib/canvasShortcuts';
@@ -22,7 +23,6 @@ import {
   Plus, Sparkles, Trash2, X
 } from 'lucide-react';
 import {
-  approveRunGenerationsApi,
   buildUploadedNodeOutput,
   compactThreadMemoryApi,
   confirmAgentActionApi,
@@ -30,7 +30,6 @@ import {
   downloadBatchZipApi,
   fetchCanvasRuntimeSnapshot,
   fetchThreadMessagesApi,
-  rejectRunGenerationsApi,
   revertReceptionRunApi,
   stopReceptionRunApi,
   triggerCanvasReceptionRun as triggerReceptionRun
@@ -1535,10 +1534,8 @@ export function MainChatDrawer({
     const isCurrent = captureApprovalGuard(originCanvasId, runId, targetTid, [...opts.approvedTaskIds, ...(opts.skippedTaskIds ?? [])]);
     setApprovingRunId(runId);
     try {
-      await flushPendingNodeMutations();
-      if (!isCurrent()) return;
-      const res = await approveRunGenerationsApi(originCanvasId, runId, opts);
-      if (!isCurrent()) return;
+      const res = await submitApproval(originCanvasId, runId, { approve: opts }, isCurrent);
+      if (!res || !isCurrent()) return;
       const rt = useRuntimeStore.getState();
       rt.setWaitingApprovalMinimized(false);
       for (const tk of rt.taskBoard) {
@@ -1581,10 +1578,8 @@ export function MainChatDrawer({
     const isCurrent = captureApprovalGuard(originCanvasId, runId, targetTid, taskIds);
     setRejectingRunId(runId);
     try {
-      await flushPendingNodeMutations();
-      if (!isCurrent()) return;
-      await rejectRunGenerationsApi(originCanvasId, runId, taskIds);
-      if (!isCurrent()) return;
+      const res = await submitApproval(originCanvasId, runId, { skip: taskIds }, isCurrent);
+      if (!res || !isCurrent()) return;
       const rt = useRuntimeStore.getState();
       rt.setWaitingApprovalMinimized(false);
       for (const tk of rt.taskBoard) {

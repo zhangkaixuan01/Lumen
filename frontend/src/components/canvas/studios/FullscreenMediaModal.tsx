@@ -1,7 +1,7 @@
 import { requestVersionChange } from '@/store/versionReview';
 import { studioSourceKey } from './studioSource';
 import { mediaExtension } from '@/lib/mediaFileRules';
-import { activeMediaVersion, versionOutput } from '@/lib/mediaNodeRules';
+import { activeMediaVersion, uniqueMediaVersion, versionLineage, versionOutput } from '@/lib/mediaNodeRules';
 import { capturedFrameLabels, formatMediaTime } from '@/lib/mediaLabels';
 import { connectDerivedProvenanceEdge, submitStudioNode, markStudioResultDone, useStudioOperation } from './studioActions';
 import {
@@ -169,12 +169,18 @@ export function FullscreenMediaModal() {
   const primaryVersion = activeMediaVersion(source?.data.output)?.version ?? source?.data.output?.active_version;
   const node = useMemo<LumenMediaNode | null>(() => {
     if (!source || previewVersion == null) return source;
-    const item = source.data.output?.versions?.find((v) => v.version === previewVersion);
-    if (!item) return source;
+    const item = uniqueMediaVersion(source.data.output, previewVersion);
+    if (!item) return null;
     return { ...source, data: {
       ...source.data, prompt: item.prompt ?? '', output: versionOutput(item, source.data.output),
     } };
   }, [source, previewVersion]);
+  useEffect(() => {
+    if (source && previewVersion != null && !node) {
+      openFullscreenNode(null);
+      showToast('预览版本已不可用，请重新选择', 'warning');
+    }
+  }, [node, source, previewVersion, openFullscreenNode, showToast]);
   const canPromote = canWriteCanvas && !node?.data.locked && !nodeLockedByAgent;
   const canEditPrimary = canPromote && previewVersion == null;
   const canEditActiveCanvas = canEditPrimary && !comparingPrev &&
@@ -505,9 +511,24 @@ export function FullscreenMediaModal() {
         useRuntimeStore.getState().nodeRuntime[node.id]?.lockedByAgent,
     );
     const isTextReadOnly = !canEditActiveCanvas || isNodeLocked;
+    const lineage = versionLineage(activeVerObj ?? node.data.output, nodes);
     return (
       <FullscreenTextEditor
-        key={node.id}
+        key={node.id + ':' + (previewVersion ?? 'edit')}
+        versionActions={(lineage || previewVersion != null) && (
+          <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs text-fg-muted">
+            {lineage && <span className="max-w-[300px] truncate" title={lineage}>{lineage}</span>}
+            {previewVersion != null && <span>只读预览 v{previewVersion}</span>}
+            {previewVersion != null && canPromote && previewVersion !== primaryVersion && (
+              <Chip onClick={() => requestVersionChange(node.id, previewVersion, 'fullscreen')}>将 v{previewVersion} 设为主版</Chip>
+            )}
+            {previewVersion != null && activeVerObj && canWriteCanvas && (
+              <Chip onClick={() => {
+                if (splitVersionToNewNode(node.id, activeVerObj)) openFullscreenNode(null);
+              }}>另存 v{previewVersion} 为新节点</Chip>
+            )}
+          </div>
+        )}
         initialMarkdown={node.data.output?.text ?? ''}
         readOnly={isTextReadOnly}
         version={node.data.output?.active_version}
@@ -538,6 +559,7 @@ export function FullscreenMediaModal() {
     null;
 
   const displayedVersion = isComparing ? rightVerObj : comparingPrev && prevVer ? prevVer : activeVerObj;
+  const lineage = versionLineage(displayedVersion ?? node.data.output, nodes);
   const receipt = node.data.modality === 'video'
     ? staleTimelineNotice(displayedVersion, node.data.timelineSpec?.revision)
     : revisionDetails(displayedVersion ?? node.data.output);
@@ -868,7 +890,7 @@ export function FullscreenMediaModal() {
   const handleApplyToCanvas = () => {
     if (displayedVersion && splitVersionToNewNode(node.id, displayedVersion)) {
       openFullscreenNode(null);
-      setComposerBanner({ kind: 'delivered', agentText: '已将当前版本作为独立节点应用到画布' });
+      setComposerBanner({ kind: 'delivered', agentText: '已另存为独立节点' });
     }
   };
 
@@ -1034,8 +1056,7 @@ export function FullscreenMediaModal() {
               onClick={handleApplyToCanvas}
               icon={<ExternalLink className="h-3.5 w-3.5" />}
             >
-              {isComparing || comparingPrev || previewVersion != null
-                ? `拆分 v${displayedVersion.version} 为新节点` : '拆分为新节点'}
+              另存 v{displayedVersion.version} 为新节点
             </Button>
           )}
 
@@ -1622,6 +1643,7 @@ export function FullscreenMediaModal() {
                 </div>
               ))}
 
+            {lineage && <p className="my-1 max-w-full truncate text-center text-xs text-fg-muted" title={lineage}>{lineage}</p>}
             {receipt && <p className="my-2 text-center text-xs text-fg-muted tabular-nums">{receipt}</p>}
             {node.data.modality === 'audio' && displayUrl && (
               <div className="flex w-[460px] max-w-full flex-col items-center gap-4 rounded-[16px] border border-line-strong bg-panel p-6 shadow-lm-lg">

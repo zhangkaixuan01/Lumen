@@ -1061,6 +1061,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
                   />
                 ) : act.action === 'compare_candidates' ? (
                   <CandidateComparisonCard
+                    nextChoice={nextMessage?.role === 'user' ? nextMessage.turnBinding?.candidate : undefined}
                     key={`${m.id}_cmp_${act.label ?? ''}_${rIdx}`}
                     action={act}
                     nodesById={nodesById}

@@ -43,7 +43,7 @@ export function downloadReceipts(action: AgentClientAction, ids: string[]) {
 
 // Adler-32 over the exact UTF-8 preview, including unsaved text edits. Only
 // the server can authorize a download using the full delivery receipt.
-function previewChecksum(value: string) {
+export function previewChecksum(value: string) {
   let a = 1;
   let b = 0;
   for (const byte of new TextEncoder().encode(value)) {

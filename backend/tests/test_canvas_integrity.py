@@ -315,6 +315,10 @@ async def test_clone_remaps_comments_derivatives_and_history(graph, tmp_path, mo
         canvas.title = "画" * title_len
         canvas.settings = {"comments": [{"id": "cm", "node_id": audio, "text": "play this"}], "shared_public": True}
         aud = {
+            "origin_node_id": video,
+            "origin_version": 3,
+            "ancestor_node_id": "gone",
+            "ancestor_version": 8,
             "derived_dubbed_video_node_id": video,
             "dubbed_video_url": source.public_url,
             "subtitle_srt_url": subtitles.public_url,
@@ -349,6 +353,11 @@ async def test_clone_remaps_comments_derivatives_and_history(graph, tmp_path, mo
             ]
         )
         await db.commit()
+    shared = (await c.get(base + "/shared")).raise_for_status().json()
+    shared_audio = next(n for n in shared["nodes"] if n["id"] == audio)["output"]
+    for file in (shared_audio, shared_audio["versions"][0]):
+        assert file["origin_node_id"] == video
+        assert file["ancestor_unavailable"] and "ancestor_node_id" not in file and "ancestor_version" not in file
     clone = (await c.post(base + "/clone")).raise_for_status().json()
     assert clone["title"] == "画" * 195 + " (副本)"
     assert len(clone["edges"]) == 1
@@ -359,6 +368,8 @@ async def test_clone_remaps_comments_derivatives_and_history(graph, tmp_path, mo
     assert v["output"]["derived_from_audio_node_id"] == a["id"]
     assert v["output"]["url"] != source.public_url
     for item in (a["output"], a["output"]["versions"][0]):
+        assert item["origin_node_id"] == v["id"] and item["origin_version"] == 3
+        assert item["ancestor_unavailable"] and "ancestor_node_id" not in item and "ancestor_version" not in item
         assert item["derived_dubbed_video_node_id"] == v["id"]
         assert item["dubbed_video_url"] == v["output"]["url"]
         assert item["subtitle_srt_url"] != subtitles.public_url
@@ -366,6 +377,11 @@ async def test_clone_remaps_comments_derivatives_and_history(graph, tmp_path, mo
     await _canvas(c)
     cross = (await c.post(base + "/clone")).raise_for_status().json()
     assert "comments" not in cross["settings"]
+    other_a, other_v = sorted(cross["nodes"], key=lambda n: n["node_type"])
+    assert other_a["output"]["versions"][0]["origin_node_id"] == other_v["id"]
+    async with factory() as db:
+        original = (await db.get(CanvasNode, audio)).output["versions"][0]
+        assert original["origin_node_id"] == video and original["ancestor_node_id"] == "gone"
     async with factory() as db:
         await db.delete(await db.get(Canvas, cid))
         await db.commit()

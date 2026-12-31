@@ -23,7 +23,7 @@ from app.api.deps import (
 )
 from app.core.database import get_db
 from app.core.events import CanvasEvent
-from app.core.media_versions import activate_version
+from app.core.media_versions import activate_version, split_version_snapshot, unique_version
 from app.core.model_catalog import normalize_node_model_spec
 from app.core.security import get_current_user
 from app.models.asset import Asset
@@ -487,13 +487,13 @@ def _apply_node_patch_updates(node: CanvasNode, updates: dict[str, Any]) -> bool
                         and (not selected_id or str(v.get("id") or "").strip() == selected_id)
                         and (selected_num is None or _coerce_int_version(v.get("version")) == selected_num)
                     ]
-                    if not candidates:
+                    if len(candidates) != 1:
                         raise HTTPException(409, "目标版本已不可用，请同步后重试")
+                    number = _coerce_int_version(candidates[0].get("version"))
+                    if number is None or unique_version(prev_out, number) is not candidates[0]:
+                        raise HTTPException(409, "目标版本信息冲突，请同步后重试")
                     raw_out = dict(raw_out)
-                    if selected_num is None:
-                        selected_num = _coerce_int_version(candidates[-1].get("version"))
-                        if selected_num is not None:
-                            raw_out["active_version"] = selected_num
+                    raw_out["active_version"] = number
             merged_out = {} if undo_upload else _merge_node_output(node.output, raw_out)
             next_active_ver = _coerce_int_version(merged_out.get("active_version"))
             next_active_vid = str(merged_out.get("active_version_id") or "").strip() or None
@@ -784,6 +784,32 @@ async def create_node(
             clean_cfg["timeline_spec"],
         )
     clean_out = dict(payload.output or {})
+    if split := payload.timeline_split:
+        # Version lists sent to the browser omit timeline snapshots. Resolve
+        # this one under the canvas lock, independently of the current draft.
+        parent = await db.scalar(
+            select(CanvasNode)
+            .where(CanvasNode.id == split.node_id, CanvasNode.canvas_id == canvas_id, CanvasNode.node_type == "video")
+            .with_for_update()
+        )
+        chosen = unique_version(parent.output, split.version) if parent else None
+        spec = chosen.get("timeline_spec") if chosen else None
+        if (
+            payload.node_type != "video"
+            or not chosen
+            or not isinstance(spec, dict)
+            or not spec
+            or (chosen.get("id") or None) != split.version_id
+            or not chosen.get("url")
+            or chosen["url"] != clean_out.get("url")
+            or chosen.get("object_key") != clean_out.get("object_key")
+            or spec.get("revision") != split.rendered_revision
+        ):
+            raise HTTPException(409, "原成片版本或工程已变化，请重新选择")
+        validated = _normalize_validated_timeline_spec_dict(payload.node_type, spec)
+        clean_out, clean_cfg = split_version_snapshot(
+            split.node_id, {**chosen, "timeline_spec": validated}, split.version, clean_cfg
+        )
     if isinstance(clean_out.get("versions"), list):
         clean_out["versions"] = [
             _sanitize_unmatched_version_entry(v) if isinstance(v, dict) else v for v in clean_out["versions"]

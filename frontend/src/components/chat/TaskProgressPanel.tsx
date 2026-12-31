@@ -1674,7 +1674,7 @@ export const FloatingAgentReplyCard = memo(function FloatingAgentReplyCard({
   onClientAction: (act: AgentClientAction, key: string) => void;
   onSelectSuggestion: (suggestion: string) => void;
 }) {
-  const storeNextUserContent = useRuntimeStore((s) => {
+  const storeNextUser = useRuntimeStore((s) => {
     const tid = card.threadId;
     if (!tid) return null;
     const list = s.messagesByThread[tid];
@@ -1692,15 +1692,16 @@ export const FloatingAgentReplyCard = memo(function FloatingAgentReplyCard({
           const cand = list[j];
           if (cand.role === 'system_compacted' || cand.role === 'system_stopped') continue;
           if (cand.role === 'user') {
-            return cand.content.trim() || formatQueuedSteerLabel(cand);
+            return cand;
           }
           break;
         }
       }
     }
     const steer = s.queuedSteers.find((q) => !q.threadId || q.threadId === tid);
-    return steer ? steer.content.trim() || formatQueuedSteerLabel(steer) : null;
+    return steer ?? null;
   });
+  const storeNextUserContent = storeNextUser ? storeNextUser.content.trim() || formatQueuedSteerLabel(storeNextUser) : null;
 
   const resolvedNextMessageContent =
     nextMessageContent !== undefined ? nextMessageContent : storeNextUserContent;
@@ -1879,6 +1880,8 @@ export const FloatingAgentReplyCard = memo(function FloatingAgentReplyCard({
                   isRunBusy={isRunBusy}
                   readOnly={readOnly}
                   nextMessageContent={resolvedNextMessageContent}
+                  nextChoice={resolvedNextMessageContent === storeNextUserContent && storeNextUser && 'turnBinding' in storeNextUser
+                    ? storeNextUser.turnBinding?.candidate : undefined}
                   onFocusNode={onFocusNode}
                   onPreviewNode={onPreviewNode}
                   onSendPrompt={onSendPrompt}

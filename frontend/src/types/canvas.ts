@@ -36,9 +36,14 @@ export interface MediaFacts {
   operation?: string;
   origin_node_id?: string;
   origin_version?: number;
+  origin_unavailable?: boolean;
+  ancestor_node_id?: string;
+  ancestor_version?: number;
+  ancestor_unavailable?: boolean;
 }
 
 export interface NodeVersionItem extends MediaFacts {
+  has_timeline_spec?: boolean;
   rendered_revision?: number;
   asset_id?: string;
   generation_provider?: string;
@@ -622,7 +627,21 @@ export interface SearchSourceItem {
   snippet?: string;
 }
 
+export interface CandidateChoice {
+  node_id: string;
+  slot: string;
+  version: number | null;
+  version_id: string | null;
+  evaluation_version: number | null;
+  draft: number | null;
+  preview_checksum: number;
+  confirm_only: boolean;
+  source_run_id?: string;
+  content?: string;
+}
+
 export interface TurnBinding {
+  candidate?: CandidateChoice;
   ambiguous_pair?: boolean;
   image_order: string[];
   image_versions: Record<string, string>;

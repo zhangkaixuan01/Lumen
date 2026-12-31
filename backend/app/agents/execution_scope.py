@@ -500,6 +500,17 @@ def bind_scope(
         for n in nodes
         if (n.id in selected or n.id == scope.restart_base) and n.id not in scope.excluded
     }
+    if choice := binding.get("candidate"):
+        from app.core.media_receipt import candidate_matches
+
+        nid = choice.get("node_id")
+        chosen = next((n for n in nodes if n.id == nid), None)
+        if selected != {nid} or not candidate_matches(chosen, choice):
+            scope.clarify = "选定方案的内容、版本或工程修订已变化，请重新选稿。"
+            scope.read_only = True
+            scope.excluded.update(selected)
+            return scope
+        scope.read_only |= bool(choice.get("confirm_only"))
     if scope.restart_base:
         if any(n.id == scope.restart_base and n.node_type == "image" for n in nodes):
             scope.local_edit = True
@@ -569,6 +580,8 @@ def current_scope(deps: Any) -> ExecutionScope:
     if saved and saved[0] == raw:
         return saved[1]
     scope = instruction_scope(raw)
+    if ((getattr(deps, "turn_binding", None) or {}).get("candidate") or {}).get("confirm_only"):
+        scope.read_only = True
     scope.focused = set(getattr(deps, "selected_node_ids", ()) or getattr(deps, "focused_node_ids", ()) or ())
     titles = getattr(getattr(deps, "aliases", None), "id_to_title", {})
     _bind_turns(scope, titles, scope.focused, raw)

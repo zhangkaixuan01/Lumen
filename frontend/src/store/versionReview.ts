@@ -1,4 +1,4 @@
-import { canEditMediaNode, versionOutput } from '@/lib/mediaNodeRules';
+import { canEditMediaNode, uniqueMediaVersion, versionOutput } from '@/lib/mediaNodeRules';
 import { indirectUses, versionImpact } from '@/lib/versionImpact';
 import { extractRawTimelineSpec, sourceVersion } from '@/lib/timelineReferences';
 import { studioSourceKey } from '@/lib/mediaIdentity';
@@ -32,9 +32,8 @@ function inspect(nodeId: string, version: number, entry: Entry): VersionReview |
   if (node?.type !== 'mediaNode' || node.hidden ||
       !canEditMediaNode(cs.canEditActiveCanvas, node.data.locked, rt.nodeRuntime[nodeId]?.lockedByAgent)) return;
   const out = node.data.output;
-  const choices = out?.versions?.filter(v => v.version === version);
-  if (!sourceVersion(version) || choices?.length !== 1 || out?.active_version === version) return;
-  const picked = choices[0];
+  const picked = uniqueMediaVersion(out, version);
+  if (!sourceVersion(version) || !picked || out?.active_version === version) return;
   return {
     nodeId, version, entry, canvasId: cs.activeCanvasId, epoch: getCanvasEpoch(),
     preview: rt.fullscreenPreviewVersion, title: node.data.title,

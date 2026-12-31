@@ -17,10 +17,8 @@ export function projectDelivery(
     j.canvas_id === canvasId && j.kind === kind && j.quality !== 'proxy' &&
     (j.user_id ? j.user_id === userId : !!j.client_timeline_node_id) &&
     (j.result?.node_id || j.client_timeline_node_id) === nodeId);
-  if (kind === 'bundle') {
-    const active = candidates.find(j => j.status === 'queued' || j.status === 'running');
-    if (active) return active;
-  }
+  const active = candidates.find(j => j.status === 'queued' || j.status === 'running');
+  if (active) return active;
   return candidates.find(j => j.status === 'done' && j.result?.url);
 }
 

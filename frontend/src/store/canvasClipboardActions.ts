@@ -145,10 +145,18 @@ export function createCanvasClipboardActions(context: CanvasActionContext): Acti
         const out = item.node.data.output;
         if (out) {
           for (const file of [out, ...(out.versions || [])]) {
-            if (!file.origin_node_id) continue;
-            const local = idMap.get(file.origin_node_id);
-            if (local) file.origin_node_id = local;
-            else if (!get().nodes.some(n => n.id === file.origin_node_id)) delete file.origin_node_id;
+            for (const prefix of ['origin', 'ancestor'] as const) {
+              const field = `${prefix}_node_id` as const;
+              const source = file[field];
+              if (!source) continue;
+              const local = idMap.get(source);
+              if (local) file[field] = local;
+              else if (!get().nodes.some(n => n.id === source)) {
+                delete file[field];
+                delete file[`${prefix}_version`];
+                file[`${prefix}_unavailable`] = true;
+              }
+            }
           }
           item.apiPayload.output = { ...out };
         }

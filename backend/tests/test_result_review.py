@@ -894,3 +894,34 @@ async def test_rework_does_not_mask_an_inflight_task_or_merge_independent_failur
     previous.status = "completed"
     assert "停止" in rework_decision([previous], request, "不要重新生成")[1]
     assert rework_decision([previous], request, "重新生成一个不同的版本") == (True, "")
+
+
+@pytest.mark.parametrize("switched", [False, True])
+async def test_live_steer_binds_the_selected_candidate_before_tools_resume(scene, switched):
+    from app.agents.tools.common import _drain_steers_suffix
+    from app.core.media_receipt import preview_checksum
+
+    n = scene.photo
+    choice = {
+        "node_id": n.id,
+        "slot": "B",
+        "version": 2,
+        "evaluation_version": 1,
+        "confirm_only": True,
+        "preview_checksum": preview_checksum(n),
+        "content": content_key(n),
+    }
+    scene.run.state = {
+        "queued_steers": [
+            {"content": "我选定方案 B", "selected_node_ids": [n.id], "turn_binding": {"candidate": choice}}
+        ]
+    }
+    if switched:
+        n.output = {**n.output, "active_version": 3}
+    await scene.db.commit()
+    await _drain_steers_suffix(scene.deps)
+    _, scope = scene.deps.execution_scope
+    assert scope.read_only
+    assert bool(scope.clarify) == switched
+    assert (n.id in scope.excluded) == switched
+    assert scope.versions[n.id][0] == (3 if switched else 2)

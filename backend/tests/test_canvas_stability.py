@@ -371,6 +371,63 @@ async def test_edge_and_active_version_stale_edits_are_rejected(graph):
     assert (await c.patch(base + "/nodes/" + a, json=change)).status_code == 409
 
 
+@pytest.mark.parametrize("duplicate", [{"id": "v1", "version": 3}, {"id": "other", "version": 1}])
+async def test_version_pointer_rejects_ambiguous_server_history(graph, duplicate):
+    c, base, _, _, _ = graph
+    history = [{"version": 1, "id": "v1", "text": "one"}, {"version": 2, "id": "v2", "text": "two"}]
+    output = {"versions": [*history, {**duplicate, "text": "wrong"}], "active_version": 2, "text": "two"}
+    node = await _node(c, base, output=output)
+    for select_version in ({"active_version": 1, "active_version_id": "v1"}, {"active_version_id": "v1"}):
+        response = await c.patch(base + "/nodes/" + node["id"], json={"output": select_version})
+        assert response.status_code == 409
+    assert (await c.get(base)).json()["nodes"][0]["output"]["text"] == "two"
+
+
+async def test_split_video_restores_the_selected_server_snapshot_only(graph):
+    c, base, factory, _, _ = graph
+    spec = {"revision": 7, "video_clips": [{"clip_id": "shot", "node_id": "img", "media_type": "image", "out_sec": 3}]}
+    old = {"id": "first", "version": 1, "url": "/old.mp4", "timeline_spec": spec}
+    newer = {"id": "second", "version": 2, "url": "/new.mp4"}
+    original = await _node(
+        c,
+        base,
+        node_type="video",
+        config={"timeline_spec": {**spec, "revision": 10}},
+        output={"versions": [old, newer], "active_version": 2, "url": "/new.mp4"},
+    )
+    assert original["output"]["versions"][0]["has_timeline_spec"]
+    binding = {"node_id": original["id"], "version": 1, "version_id": "first", "rendered_revision": 7}
+    preview = {
+        **original["output"]["versions"][0],
+        "origin_node_id": original["id"],
+        "origin_version": 1,
+        "operation": "版本拆分",
+    }
+    del preview["id"]
+    data = {
+        "node_type": "video",
+        "output": {**preview, "active_version": 1, "versions": [preview]},
+        "timeline_split": binding,
+    }
+    saved = await _node(c, base, **data)
+    result = saved["output"]
+    assert result["origin_node_id"] == original["id"] and result["origin_version"] == 1
+    assert result["active_version"] == 1 and len(result["versions"]) == 1
+    assert "timeline_spec" not in result["versions"][0] and result["versions"][0]["rendered_revision"] == 1
+    draft = saved["config"]["timeline_spec"]
+    assert draft["revision"] == 1 and draft["video_clips"][0]["clip_id"] == "shot"
+    async with factory() as db:
+        source = await db.get(CanvasNode, original["id"])
+        assert source.output["versions"][0] == old and source.config["timeline_spec"]["revision"] == 10
+        copy = await db.get(CanvasNode, saved["id"])
+        assert copy.output["versions"][0]["timeline_spec"] == copy.config["timeline_spec"]
+    for change in ({"node_id": "missing"}, {"version": 2}, {"version_id": "gone"}, {"rendered_revision": 8}):
+        bad = {**data, "timeline_split": {**binding, **change}}
+        assert (await c.post(base + "/nodes", json=bad)).status_code == 409
+    _, other = await _canvas(c)
+    assert (await c.post(other + "/nodes", json=data)).status_code == 409
+
+
 async def test_reconnect_and_slot_swap_rollback_on_conflict(graph):
     from app.models.canvas import CanvasEdge
 
@@ -2820,3 +2877,68 @@ async def test_group_plan_racing_submissions_and_expiry_preserve_accepted_receip
         assert (await submit(c)).status_code == 409
         assert (await submit(a)).json() == attempts[0].json()
         assert m.pool.enqueue_job.await_count == 2
+
+
+async def test_compare_choice_requires_the_same_live_content_before_and_after_queueing(graph, monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+
+    from app.agents.execution_scope import bind_scope
+    from app.api.v1 import runs
+    from app.core.media_receipt import content_key, preview_checksum
+    from app.models.thread import Message
+
+    c, base, factory, _, _ = graph
+    queue = AsyncMock()
+    monkeypatch.setattr(runs, "get_arq_pool", AsyncMock(return_value=queue))
+    monkeypatch.setattr(runs, "clear_run_cancelled", AsyncMock())
+    monkeypatch.setattr(runs, "schedule_auto_title_generation", Mock())
+    monkeypatch.setattr(runs, "_safe_publish", AsyncMock())
+    (await c.put("settings/providers", json={"deepseek_api_key": "dummy-local-test-only"})).raise_for_status()
+    async with factory() as db:
+        node = CanvasNode(
+            canvas_id=base.split("/")[-1],
+            node_type="text",
+            title="返航",
+            status="done",
+            version=2,
+            output={"active_version": 2, "active_version_id": "b2", "text": "灯塔"},
+        )
+        db.add(node)
+        await db.commit()
+        choice = {
+            "slot": "B",
+            "node_id": node.id,
+            "evaluation_version": 1,
+            "version": 2,
+            "version_id": "b2",
+            "preview_checksum": preview_checksum(node),
+            "confirm_only": True,
+        }
+    params = {"message": "我选定方案 B", "selected_node_ids": [node.id]}
+    for change in (
+        {"version": 1},
+        {"node_id": "deleted"},
+        {"version_id": "b3"},
+        {"preview_checksum": 123},
+        {"draft": 9},
+    ):
+        denied = await c.post(base + "/runs", json={**params, "turn_binding": {"candidate": {**choice, **change}}})
+        assert denied.status_code == 409, denied.text
+    queue.enqueue_job.assert_not_awaited()
+    accepted = await c.post(base + "/runs", json={**params, "turn_binding": {"candidate": choice}})
+    assert accepted.status_code == 202, accepted.text
+    queue.enqueue_job.assert_awaited_once()
+    async with factory() as db:
+        msg = await db.get(Message, accepted.json()["message_id"])
+        binding = msg.metadata_json["turn_binding"]
+        assert binding["candidate"] == {**choice, "content": content_key(node)}
+        run = await db.get(AgentRun, accepted.json()["run_id"])
+        assert run.state["run_config"]["turn_binding"] == binding
+        scope = bind_scope("方案 B", [node], [node.id], binding=binding)
+        assert scope.read_only and not scope.clarify
+        binding["candidate"]["confirm_only"] = False
+        assert not bind_scope("方案 B", [node], [node.id], binding=binding).read_only
+        node.output = {**node.output, "text": "内容已替换"}
+        for nodes in ([], [node]):
+            stale = bind_scope("调整配色", nodes, [node.id], binding=binding)
+            assert stale.read_only and stale.clarify and node.id in stale.excluded

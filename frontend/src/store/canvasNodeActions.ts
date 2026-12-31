@@ -1,5 +1,6 @@
 import { fromAsset } from '@/lib/mediaFacts';
-import { canEditMediaNode, versionOutput, versionSource } from '@/lib/mediaNodeRules';
+import { studioSourceKey } from '@/lib/mediaIdentity';
+import { canEditMediaNode, splitVersionOutput, uniqueMediaVersion, versionOutput, versionSource } from '@/lib/mediaNodeRules';
 import { confirmVersionSelection, versionBaseline, mediaEdit } from './canvasHistory';
 import { isSeedAudio15Model } from '@/config/models/names';
 import { NODE_MODEL_LISTS, tryNormalizeNodeModel } from '@/config/models/normalization';
@@ -45,7 +46,10 @@ export function createCanvasNodeActions(context: CanvasActionContext): Actions {
     connectBranch,
   } = context;
   function createNode(
-    selectCopy: boolean,
+    { selectCopy = false, timelineSplit }: {
+      selectCopy?: boolean;
+      timelineSplit?: Parameters<typeof createCanvasNodeApi>[1]['timeline_split'];
+    },
     ...[modality, position, initialPatch]: Parameters<Actions['addNode']>
   ) {
     if (!get().canEditActiveCanvas) return '';
@@ -77,12 +81,25 @@ export function createCanvasNodeActions(context: CanvasActionContext): Actions {
     }
     const canvasId = get().activeCanvasId;
     if (canvasId) {
-      void enqueueNodeMutation(nodeId, () => createCanvasNodeApi(canvasId, apiPayload));
+      const epoch = getCanvasEpoch();
+      void enqueueNodeMutation(nodeId, async () => {
+        const saved = await createCanvasNodeApi(canvasId, { ...apiPayload, timeline_split: timelineSplit });
+        if (!timelineSplit || getCanvasEpoch() !== epoch || get().activeCanvasId !== canvasId || saved.id !== nodeId) return;
+        const spec = saved.config?.timeline_spec as Record<string, unknown> | undefined;
+        const live = get().nodes.find(n => n.id === nodeId);
+        if (!spec || live?.type !== 'mediaNode' || live.data.timelineSpec || live.data.output !== node.data.output) return;
+        // The full snapshot stays on the server until creation. Merge only
+        // the missing draft so a concurrent local title or position survives.
+        runWithoutTemporalHistory(() => set(state => {
+          const copy = state.nodes.find(n => n.id === nodeId);
+          if (copy?.type === 'mediaNode') copy.data.timelineSpec = spec;
+        }));
+      });
     }
     return nodeId;
   }
   return {
-    addNode: (...args) => createNode(false, ...args),
+    addNode: (...args) => createNode({}, ...args),
 
     insertAssets: (items, center) => {
       const { canEditActiveCanvas, activeCanvasId, nodes } = get();
@@ -346,7 +363,7 @@ export function createCanvasNodeActions(context: CanvasActionContext): Actions {
         );
       }
       return createNode(
-        true,
+        { selectCopy: true },
         target.data.modality,
         { x: target.position.x + nodeSize(target).width + 56, y: target.position.y },
         {
@@ -360,11 +377,18 @@ export function createCanvasNodeActions(context: CanvasActionContext): Actions {
       );
     },
 
-    splitVersionToNewNode: (nodeId, versionItem) => {
+    splitVersionToNewNode: (nodeId, requested) => {
       if (!get().canEditActiveCanvas) return null;
       const target = get().nodes.find((n) => n.id === nodeId);
       if (!target || target.type !== 'mediaNode') return null;
-      const { id: _oldVersionId, ...snapshot } = versionItem;
+      const versionItem = uniqueMediaVersion(target.data.output, requested.version);
+      if (!versionItem || versionItem.text !== requested.text || versionItem.prompt !== requested.prompt ||
+          versionItem.has_timeline_spec !== requested.has_timeline_spec ||
+          versionItem.rendered_revision !== requested.rendered_revision ||
+          studioSourceKey(versionOutput(versionItem)) !== studioSourceKey(versionOutput(requested))) {
+        useRuntimeStore.getState().showToast('版本已变化，请重新选择要另存的版本', 'warning');
+        return null;
+      }
       const normVersionModel = tryNormalizeNodeModel(target.data.modality, versionItem.model_id);
       const validModels = NODE_MODEL_LISTS[target.data.modality];
       const resolvedModel =
@@ -373,19 +397,23 @@ export function createCanvasNodeActions(context: CanvasActionContext): Actions {
           /^volcengine:ep-/i.test(normVersionModel))
           ? normVersionModel
           : target.data.model;
+      const suffix = ` · v${versionItem.version}`;
       const placement = placeUploadedNode(
         { x: target.position.x + nodeSize(target).width + 56, y: target.position.y },
         get().nodes, target.data.modality, {
           modality: target.data.modality,
-          title: `${target.data.title} · v${versionItem.version}`,
+          title: Array.from(target.data.title).slice(0, 200 - suffix.length).join('') + suffix,
           executionMode: 'manual',
           prompt: versionItem.prompt,
           model: resolvedModel,
-          output: versionOutput({ ...snapshot, version: 1, origin_node_id: target.id,
-            origin_version: versionItem.version, operation: '版本拆分' }),
+          output: splitVersionOutput(target.id, versionItem),
         },
       );
-      const newId = get().addNode(target.data.modality, placement.position, placement.patch);
+      const timelineSplit = target.data.modality === 'video' && versionItem.has_timeline_spec
+        ? { node_id: nodeId, version: versionItem.version, version_id: versionItem.id || undefined,
+            rendered_revision: versionItem.rendered_revision }
+        : undefined;
+      const newId = createNode({ timelineSplit }, target.data.modality, placement.position, placement.patch);
       if (newId) {
         useRuntimeStore.getState().setNodeRuntime(newId, { status: 'done', progress: 100 });
       }
@@ -398,7 +426,7 @@ export function createCanvasNodeActions(context: CanvasActionContext): Actions {
       if (prior?.type !== 'mediaNode' || !canEditMediaNode(
         canEditActiveCanvas, prior.data.locked, useRuntimeStore.getState().nodeRuntime[nodeId]?.lockedByAgent,
       )) return false;
-      const picked = prior.data.output?.versions?.find((v) => v.version === versionNumber);
+      const picked = uniqueMediaVersion(prior.data.output, versionNumber);
       if (!picked || prior.data.output?.active_version === versionNumber) return false;
       const pickedPrompt = picked.prompt || undefined;
       const source = versionSource(picked);

@@ -1913,7 +1913,6 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         activeVersion={activeVersion}
         versionMenuOpen={versionMenuOpen}
         setVersionMenuOpen={setVersionMenuOpen}
-        versionMenuWidthClass="w-40"
         onContextMenu={(e) => {
           e.preventDefault();
           e.stopPropagation();

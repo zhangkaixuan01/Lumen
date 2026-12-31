@@ -11,6 +11,9 @@ import { getModalityIcon } from '@/components/chat/chatHelpers';
 import { MediaThumbPreview } from '@/components/common/MediaThumbPreview';
 import { useAudioPlaybackStore } from '@/store/useAudioPlaybackStore';
 import { useCopy } from '@/lib/localeText';
+import { activeMediaVersion } from '@/lib/mediaNodeRules';
+import { deliveryProblem, previewChecksum } from '@/lib/delivery';
+import type { SendPromptOptions } from './ChatMessageCard';
 import { composerFactsKey } from '@/lib/mediaFacts';
 import { resolveEffectiveGenerationMode } from '@/lib/generationModeSync';
 import { useAuthStore } from '@/store/useAuthStore';
@@ -18,6 +21,7 @@ import { usePreferencesStore } from '@/store/usePreferencesStore';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import type {
   AgentClientAction,
+  CandidateChoice,
   LumenMediaNode,
   LumenNode,
   NodeModality,
@@ -31,8 +35,59 @@ const MODALITY_LABELS: Record<NodeModality, string> = {
 };
 
 function choiceKey(node: LumenMediaNode) {
-  return JSON.stringify([node.data.title, node.data.output?.url, node.data.output?.text,
+  return JSON.stringify([node.data.output?.object_key, node.data.output?.url, node.data.output?.text,
     node.data.prompt, composerFactsKey(node)]);
+}
+
+function currentChoice(node: LumenMediaNode, slot: string, action: AgentClientAction, confirmOnly: boolean): CandidateChoice {
+  const { output, modality, timelineSpec, params } = node.data;
+  const spec = timelineSpec ?? params?.timeline_spec;
+  const revision = spec && typeof spec === 'object' ? (spec as { revision?: number }).revision : null;
+  return {
+    node_id: node.id, slot, source_run_id: action.runId,
+    version: output?.active_version ?? activeMediaVersion(output)?.version ?? null,
+    version_id: output?.active_version_id || null,
+    evaluation_version: action.receipts?.[node.id]?.version ?? null,
+    preview_checksum: previewChecksum((modality === 'text' ? output?.text : output?.url) || ''),
+    draft: modality === 'video' ? revision ?? null : null,
+    confirm_only: confirmOnly,
+  };
+}
+
+// Native controls retain seeking and volume. Only the currently playing clip
+// subscribes to the canvas player, across live and historical cards.
+let stopCandidate: (() => void) | undefined;
+function CandidateAudio({ url }: { url: string }) {
+  const ref = useRef<HTMLAudioElement>(null);
+  useEffect(() => {
+    const audio = ref.current!;
+    let unsubscribe: (() => void) | undefined;
+    const release = () => {
+      unsubscribe?.();
+      unsubscribe = undefined;
+      if (stopCandidate === stop) stopCandidate = undefined;
+    };
+    const stop = () => {
+      release();
+      audio.pause();
+      audio.currentTime = 0;
+    };
+    const play = () => {
+      if (stopCandidate === stop) return;
+      stopCandidate?.();
+      useAudioPlaybackStore.getState().stop();
+      stopCandidate = stop;
+      unsubscribe = useAudioPlaybackStore.subscribe(s => { if (s.isPlaying) stop(); });
+    };
+    audio.addEventListener('play', play);
+    audio.addEventListener('ended', release);
+    return () => {
+      audio.removeEventListener('play', play);
+      audio.removeEventListener('ended', release);
+      if (stopCandidate === stop) stop();
+    };
+  }, [url]);
+  return <audio ref={ref} controls preload="metadata" src={url} className="h-7 w-full max-w-[220px]" />;
 }
 
 export interface CandidateComparisonCardProps {
@@ -41,11 +96,13 @@ export interface CandidateComparisonCardProps {
   isRunBusy: boolean;
   readOnly?: boolean;
   nextMessageContent?: string | null;
+  nextChoice?: CandidateChoice;
   onFocusNode: (nodeId: string) => void;
   onPreviewNode: (nodeId: string) => void;
   onSendPrompt: (
     prompt: string,
     selectedNodeIds?: string[],
+    opts?: SendPromptOptions,
   ) => Promise<boolean | void> | boolean | void;
 }
 
@@ -55,11 +112,14 @@ export const CandidateComparisonCard = memo(function CandidateComparisonCard({
   isRunBusy,
   readOnly = false,
   nextMessageContent,
+  nextChoice,
   onFocusNode,
   onPreviewNode,
   onSendPrompt,
 }: CandidateComparisonCardProps) {
-  const [clickedNodeId, setClickedNodeId] = useState<string | null>(null);
+  const [confirmed, setConfirmed] = useState<CandidateChoice | null>(null);
+  const bound = nextChoice ?? confirmed;
+  const hasCanvas = useCanvasStore(s => Boolean(s.activeCanvasId));
   const [tweakNote, setTweakNote] = useState('');
   const [pending, setPending] = useState<{ id: string; key: string; fromCanvas: boolean } | null>(null);
   const copy = useCopy();
@@ -70,10 +130,10 @@ export const CandidateComparisonCard = memo(function CandidateComparisonCard({
   );
   const [submitting, setSubmitting] = useState(false);
   const prevNextMsgRef = useRef(nextMessageContent);
-  const slots = JSON.stringify(action.nodeIds);
+  const slots = JSON.stringify([action.runId, action.nodeIds, action.receipts]);
   useEffect(() => {
     setPending(null);
-    setClickedNodeId(null);
+    setConfirmed(null);
     setTweakNote('');
   }, [slots]);
 
@@ -82,7 +142,7 @@ export const CandidateComparisonCard = memo(function CandidateComparisonCard({
     const hasNext = Boolean(nextMessageContent?.trim());
     prevNextMsgRef.current = nextMessageContent;
     if (hadNext && !hasNext) {
-      setClickedNodeId(null);
+      setConfirmed(null);
     }
   }, [nextMessageContent]);
 
@@ -154,7 +214,7 @@ export const CandidateComparisonCard = memo(function CandidateComparisonCard({
         let sig = '';
         for (const n of s.nodes) {
           if (n.type === 'mediaNode' && targetNodeIds.has(n.id)) {
-            sig += `${n.id}:${choiceKey(n)}|`;
+            sig += JSON.stringify([n.id, n.data.title, n.data.output?.thumbnail_url, choiceKey(n)]);
           }
         }
         lastSigCacheRef.current = { ver: s.graphMetaVersion, ids: targetNodeIds, sig };
@@ -164,45 +224,45 @@ export const CandidateComparisonCard = memo(function CandidateComparisonCard({
     ),
   );
 
-  const liveTextById = useMemo(() => {
+  const liveById = useMemo(() => {
     void liveTextSig;
-    const map = new Map<string, { text: string; prompt: string; key: string }>();
-    if (targetNodeIds.size === 0) return map;
+    const map = new Map<string, LumenMediaNode>();
     for (const n of useCanvasStore.getState().nodes) {
-      if (n.type === 'mediaNode' && targetNodeIds.has(n.id)) {
-        map.set(n.id, {
-          key: choiceKey(n),
-          text: String(n.data.output?.text ?? ''),
-          prompt: String(n.data.prompt ?? ''),
-        });
-      }
+      if (n.type === 'mediaNode' && targetNodeIds.has(n.id)) map.set(n.id, n);
     }
     return map;
   }, [liveTextSig, targetNodeIds]);
 
+  // Keep UTF-8 checksums off the keystroke path when typing an adjustment.
+  const views = useMemo(() => candidates.map(({ node, originalIndex }) => {
+    const live = liveById.get(node.id) ?? node;
+    const letter = String.fromCharCode(65 + originalIndex);
+    const current = currentChoice(live, letter, action, false);
+    return { nd: live, originalIndex, letter, current,
+      problem: current.evaluation_version ? deliveryProblem(live, action) : '' };
+  }), [candidates, liveById, action]);
+
   const settledChoice = useMemo(() => {
-    if (clickedNodeId) return clickedNodeId;
+    if (bound) {
+      if (bound.source_run_id && action.runId && bound.source_run_id !== action.runId) return null;
+      return candidates.find(c => c.node.id === bound.node_id &&
+        bound.slot === String.fromCharCode(65 + c.originalIndex))?.node.id ?? null;
+    }
     const reply = (nextMessageContent ?? '').trim();
     if (!reply) return null;
     // Duplicate titles are common. An explicit choice retains its original slot
     // even if an earlier candidate has since been deleted.
     const slot = /^(?:(?:我)?(?:就)?(?:选定|选择|选|用)\s*方案\s*([A-Z])(?![A-Za-z])|方案\s*([A-Z])\s*[。！!]?$)/i.exec(reply);
-    if (slot) {
+    if (slot && !action.nodeIds?.some(id => nodesById.get(id)?.type === 'groupNode')) {
       const letter = (slot[1] || slot[2]).toUpperCase();
       return candidates.find(c => c.originalIndex === letter.charCodeAt(0) - 65)?.node.id ?? null;
     }
-    if (!/^(?:我)?(?:就)?(?:选定|选择|选|用)\s*\[/.test(reply)) return null;
-    const matches = candidates.filter(({ node }) => {
-      const title = node.data.title?.trim();
-      return title && reply.includes('[' + title + ']');
-    });
-    return matches.length === 1 ? matches[0].node.id : null;
-  }, [candidates, clickedNodeId, nextMessageContent]);
+    return null;
+  }, [candidates, bound, action.runId, action.nodeIds, nodesById, nextMessageContent]);
 
-  const currentKey = (node: LumenMediaNode) => liveTextById.get(node.id)?.key ?? choiceKey(node);
   const choice = candidates.find(c => c.node.id === pending?.id);
   const changed = !!pending && (
-    !choice || (pending.fromCanvas && !liveTextById.has(pending.id)) || currentKey(choice.node) !== pending.key
+    !choice || (pending.fromCanvas && !liveById.has(pending.id)) || choiceKey(liveById.get(pending.id) ?? choice.node) !== pending.key
   );
   const proceed = async () => {
     if (!choice || !pending || changed || readOnly || isRunBusy || submitting || settledChoice) return;
@@ -211,12 +271,18 @@ export const CandidateComparisonCard = memo(function CandidateComparisonCard({
     if ((pending.fromCanvas && !current) || (current && (current.type !== 'mediaNode' || choiceKey(current) !== pending.key))) return;
     const letter = String.fromCharCode(65 + originalIndex);
     const instruction = tweakNote.trim();
-    const prompt = `我选定方案 ${letter} [${node.data.title}]，` +
-      (instruction ? `仅按以下要求处理此版，保留其他方案。\n${instruction}` : '仅确认此版为后续参考。只回答已选方向，不要改动画布或启动生成，等待我的具体要求。');
+    const selected = current ?? node;
+    const candidate = currentChoice(selected, letter, action, !instruction);
+    const version = candidate.version ? ` v${candidate.version}` : '';
+    const prompt = `我选定方案 ${letter} [${selected.data.title}]，` +
+      (instruction ? `仅按以下要求处理此版${version}，保留其他方案。\n${instruction}` : `仅确认此版${version} 为后续参考。只回答已选方向，不要改动画布或启动生成，等待我的具体要求。`);
     setSubmitting(true);
     try {
-      if (await onSendPrompt(prompt, [node.id]) !== false) {
-        setClickedNodeId(node.id);
+      if (await onSendPrompt(prompt, [node.id], {
+        focusedNodeIds: [], characterIds: [],
+        turnBinding: { image_order: [], image_versions: {}, literal_character_ids: [], candidate },
+      }) !== false) {
+        setConfirmed(candidate);
         setTweakNote('');
         setPending(null);
       }
@@ -258,8 +324,7 @@ export const CandidateComparisonCard = memo(function CandidateComparisonCard({
 
       {/* Container-Responsive Comparison Grid */}
       <div className="grid grid-cols-1 gap-2.5 @[360px]/copilot:grid-cols-2">
-        {candidates.map(({ node: nd, originalIndex }) => {
-          const letter = String.fromCharCode(65 + originalIndex);
+        {views.map(({ nd, originalIndex, letter, current, problem }) => {
           const modality = nd.data.modality;
           const ModIcon = getModalityIcon(modality);
           const mediaUrl = nd.data.output?.url || '';
@@ -268,15 +333,20 @@ export const CandidateComparisonCard = memo(function CandidateComparisonCard({
             modality === 'video' ? mediaUrl || rawThumb : rawThumb || mediaUrl;
           const videoPoster =
             modality === 'video' && rawThumb && rawThumb !== mediaUrl ? rawThumb : undefined;
-          const liveInfo = liveTextById.get(nd.id);
-          const liveOutputText = liveInfo ? liveInfo.text : (nd.data.output?.text || '');
-          const livePrompt = liveInfo ? liveInfo.prompt : (nd.data.prompt || '');
-          const textExcerpt = (liveOutputText || livePrompt).trim();
-          const optionNote = (action.options?.[originalIndex] || livePrompt).trim();
-          const isSelectedCard = (settledChoice || (!changed && pending?.id)) === nd.id;
-          const isOtherDimmed = Boolean(settledChoice && !isSelectedCard);
-          const removed = !liveInfo && (liveTextById.size > 0 || (pending?.id === nd.id && pending.fromCanvas));
-          const ctaDisabled = readOnly || isRunBusy || submitting || Boolean(settledChoice) || removed;
+          const textExcerpt = (nd.data.output?.text || nd.data.prompt || '').trim();
+          const optionNote = (action.options?.[originalIndex] || '').trim();
+          const evaluation = current.evaluation_version;
+          const selectedBefore = settledChoice === nd.id && bound && (
+            (bound.version != null && current.version != null && bound.version !== current.version) ||
+            (bound.version_id ?? null) !== current.version_id ||
+            (bound.draft ?? null) !== current.draft || bound.preview_checksum !== current.preview_checksum
+          );
+          const isOtherDimmed = Boolean(settledChoice && settledChoice !== nd.id);
+          const removed = !liveById.has(nd.id) && (hasCanvas || liveById.size > 0 || (pending?.id === nd.id && pending.fromCanvas));
+          const isSelectedCard = !removed && !selectedBefore && (settledChoice || (!changed && pending?.id)) === nd.id;
+          const legacyChoice = isSelectedCard && settledChoice && (!bound || current.version == null);
+          const ctaDisabled = originalIndex >= 6 || readOnly || isRunBusy || submitting || Boolean(settledChoice) || removed || !!nd.data.output?.error ||
+            !(modality === 'text' ? nd.data.output?.text : mediaUrl)?.trim();
 
           return (
             <div
@@ -314,13 +384,7 @@ export const CandidateComparisonCard = memo(function CandidateComparisonCard({
                   >
                     <Music className="h-5 w-5 text-mod-audio" strokeWidth={1.75} />
                     {mediaUrl ? (
-                      <audio
-                        controls
-                        preload="metadata"
-                        src={mediaUrl}
-                        onPlay={() => useAudioPlaybackStore.getState().stop()}
-                        className="h-7 w-full max-w-[220px]"
-                      />
+                      <CandidateAudio url={mediaUrl} />
                     ) : (
                       <span className="text-[11px] text-fg-faint">音频方案</span>
                     )}
@@ -350,7 +414,13 @@ export const CandidateComparisonCard = memo(function CandidateComparisonCard({
                 )}
               </div>
 
-              {/* Optional Style / Angle Note */}
+              <div className={`px-2.5 pt-2 text-[11px] tabular-nums ${problem || removed ? 'text-warn' : 'text-fg-muted'}`}>
+                {evaluation ? `评价基于 v${evaluation}` : '原评价版本未知'}
+                {' · '}{removed ? '候选已移除' : current.version ? `当前 v${current.version}` : '当前版本未编号'}
+                {problem && !removed && <div>{problem}</div>}
+                {legacyChoice && <div>{bound?.version ? `确认时 v${bound.version}` : '确认版本未知'}</div>}
+                {selectedBefore && <div>确认时{bound?.version ? ` v${bound.version}` : ''} · 当前内容已变化</div>}
+              </div>
               {optionNote && (
                 <div className="border-b border-line px-2.5 py-1.5">
                   <p
@@ -398,7 +468,7 @@ export const CandidateComparisonCard = memo(function CandidateComparisonCard({
                   onClick={() => {
                     if (ctaDisabled) return;
                     onFocusNode(nd.id);
-                    setPending(isSelectedCard ? null : { id: nd.id, key: currentKey(nd), fromCanvas: liveTextById.has(nd.id) });
+                    setPending(isSelectedCard ? null : { id: nd.id, key: choiceKey(nd), fromCanvas: liveById.has(nd.id) });
                   }}
                   className={`inline-flex h-7 w-full items-center justify-center gap-1.5 rounded-full text-[12px] font-medium transition-colors cursor-pointer disabled:cursor-not-allowed ${
                     isSelectedCard
@@ -407,7 +477,7 @@ export const CandidateComparisonCard = memo(function CandidateComparisonCard({
                   }`}
                 >
                   <Check className="h-3.5 w-3.5" strokeWidth={2} />
-                  <span>{isSelectedCard ? copy('已选此版','已選此版','Selected') : copy('选择此版','選擇此版','Select')}</span>
+                  <span>{legacyChoice ? copy('已选方案','已選方案','Option chosen') : isSelectedCard ? copy('已选此版','已選此版','Selected') : copy('选择此版','選擇此版','Select')}</span>
                 </button>
               </div>
             </div>
