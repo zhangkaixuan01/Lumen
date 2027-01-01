@@ -23,17 +23,25 @@ export async function disableCanvasShareApi(
   return res.json();
 }
 
-export async function fetchSharedCanvasApi(canvasId: string): Promise<CanvasSummary> {
-  const res = await fetch(`${API_BASE}/canvases/${canvasId}/shared`);
-  if (!res.ok) throw new Error(await parseErrorMessage(res, '无法打开该分享画布'));
+export class ShareRequestError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
+export async function fetchSharedCanvasApi(canvasId: string, signal?: AbortSignal): Promise<CanvasSummary> {
+  const res = await fetch(`${API_BASE}/canvases/${encodeURIComponent(canvasId)}/shared`, {
+    signal, cache: 'no-store',
+  });
+  if (!res.ok) throw new ShareRequestError(res.status, await parseErrorMessage(res, '无法打开该分享画布'));
   return res.json();
 }
 
-export async function cloneCanvasApi(canvasId: string): Promise<CanvasSummary> {
-  const res = await fetch(`${API_BASE}/canvases/${canvasId}/clone`, {
+export async function cloneCanvasApi(canvasId: string, requirePublic = false): Promise<CanvasSummary> {
+  const res = await fetch(`${API_BASE}/canvases/${encodeURIComponent(canvasId)}/clone`, {
     method: 'POST',
-    headers: authHeaders(),
+    headers: authHeaders(requirePublic ? { 'X-Lumen-Require-Public': 'true' } : undefined),
   });
-  if (!res.ok) throw new Error(await parseErrorMessage(res, '克隆画布失败'));
+  if (!res.ok) throw new ShareRequestError(res.status, await parseErrorMessage(res, '克隆画布失败'));
   return res.json();
 }

@@ -211,6 +211,17 @@ async def test_judge_fallback_counts_all_billable_responses():
     )
 
 
+def test_eval_sample_counts_keep_rare_tool_calls_and_unpriced_cases_distinct():
+    data = [dict(case_key_snapshot="a", status="completed") for _ in range(250)]
+    data.append(dict(case_key_snapshot="b", status="completed", tool_call_count=1, has_unpriced_cost=True))
+    result = compute_run_summary_metrics(data, trials_per_case=1)
+    health = result["scorecard"]["trajectory_health"]
+    assert health["avg_tool_calls"] == 0
+    assert health["total_tool_calls"] == 1
+    assert not result["per_case"]["a"]["has_unpriced_cost"]
+    assert result["per_case"]["b"]["has_unpriced_cost"]
+
+
 def test_incomplete_samples_are_not_strict_passes_and_tokens_include_judge():
     data = [
         dict(

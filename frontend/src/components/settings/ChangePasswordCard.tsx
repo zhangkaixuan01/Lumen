@@ -112,7 +112,6 @@ export function ChangePasswordCard() {
                   if (errorMsg) setErrorMsg('');
                   if (successMsg) setSuccessMsg('');
                 }}
-                placeholder={labelFor("输入当前密码")}
                 className="pr-8"
               />
               <button
@@ -190,7 +189,6 @@ export function ChangePasswordCard() {
                   if (errorMsg) setErrorMsg('');
                   if (successMsg) setSuccessMsg('');
                 }}
-                placeholder={labelFor("再次输入新密码")}
                 className="pr-8"
               />
               <button

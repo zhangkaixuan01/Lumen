@@ -43,7 +43,7 @@ export async function continueAfterAuth(opts: ContinueAfterAuthOptions = {}): Pr
     const intent = consumePendingIntent();
     if (intent?.type === 'submit_prompt') {
       const homeKey = draftKey('home');
-      const { uploadedFiles = [], ...draft } = intent;
+      const { uploadedFiles = [] } = intent;
       setHomeFiles(homeKey, uploadedFiles);
       if (intent.restored) {
         // setSession has already transferred the verified text and file names. Do not
@@ -51,7 +51,11 @@ export async function continueAfterAuth(opts: ContinueAfterAuthOptions = {}): Pr
         goHome();
         return;
       }
-      saveDraft(homeKey, { ...draft, fileNames: uploadedFiles.map((file) => file.name) });
+      saveDraft(homeKey, {
+        prompt: intent.prompt, fileNames: uploadedFiles.map(file => file.name),
+        importOnly: intent.importOnly, generationMode: intent.generationMode, modelId: intent.modelId,
+        thinkingEffort: intent.thinkingEffort, webSearch: intent.webSearch, styleRefs: intent.styleRefs,
+      });
       const runPromptContinuation = async () => {
         const { continuePromptIntoCanvas } = await import('@/lib/continueToCanvas');
         if (!current()) return;

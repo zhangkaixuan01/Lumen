@@ -1,3 +1,5 @@
+import { evalText, getCaseStatusBadge } from './evalRunLabels';
+import { observedCost, perSample } from './evalSamples';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import ReactMarkdown from 'react-markdown';
@@ -85,28 +87,6 @@ function getTrialPassTone(t: EvalTrialResultItem): 'ok' | 'danger' | 'warn' | 's
     return 'warn';
   }
   return 'ok';
-}
-
-function getComparisonStatusBadge(status: string): {
-  label: string;
-  tone: 'ok' | 'danger' | 'warn' | 'info' | 'neutral';
-} {
-  switch (status) {
-    case 'regressed':
-      return { label: '退化 Regressed', tone: 'danger' };
-    case 'fixed':
-      return { label: '提升 Fixed', tone: 'ok' };
-    case 'flaky':
-      return { label: '不稳定 Flaky', tone: 'warn' };
-    case 'still_passing':
-      return { label: '持续通过', tone: 'ok' };
-    case 'still_failing':
-      return { label: '持续失败', tone: 'danger' };
-    case 'error':
-      return { label: '运行异常', tone: 'warn' };
-    default:
-      return { label: status || '单次结果', tone: 'neutral' };
-  }
 }
 
 function formatPct(val: number | null | undefined): string {
@@ -213,6 +193,8 @@ function TrialColumnView({
   const [showCanvasJson, setShowCanvasJson] = useState(false);
 
   const trial = trials[selectedIdx] ?? trials[0] ?? null;
+  const trialCost = trial?.candidate_cost_cny != null && trial.judge_cost_cny != null
+    ? observedCost(trial.candidate_cost_cny + trial.judge_cost_cny, trial.has_unpriced_cost) : null;
 
   useEffect(() => {
     setShowRawReply(false);
@@ -263,16 +245,16 @@ function TrialColumnView({
             {summary && (
               <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-fg-muted tabular-nums">
                 <span>
-                  通过 <strong className="text-fg">{summary.passed_count}/{summary.trials}</strong>
+                  {evalText('通过')} <strong className="text-fg">{summary.passed_count}/{summary.trials}</strong>
                 </span>
                 {(summary.skipped_budget_count ?? 0) > 0 && (
                   <span className="inline-flex items-center rounded-full border border-warn/35 bg-warn/10 px-1.5 py-0.5 text-[10.5px] font-medium text-warn">
-                    跳过 {summary.skipped_budget_count}
+                    {evalText('跳过')} {summary.skipped_budget_count}
                   </span>
                 )}
-                <span>pass@{summary.k}: {formatPct(summary.pass_at_k)}</span>
-                <span>pass^{summary.k}: {formatPct(summary.pass_pow_k)}</span>
-                {summary.avg_judge_score !== null && (
+                <span>pass@{summary.k}: {formatPct(perSample(summary.pass_at_k, summary.trials))}</span>
+                <span>pass^{summary.k}: {formatPct(perSample(summary.pass_pow_k, summary.trials))}</span>
+                {summary.trials > 0 && summary.avg_judge_score != null && (
                   <span>Judge: {summary.avg_judge_score.toFixed(2)}</span>
                 )}
               </div>
@@ -289,7 +271,7 @@ function TrialColumnView({
                   <button
                     key={t.id || idx}
                     type="button"
-                    title={tone === 'skipped' ? '触达熔断上限已跳过' : undefined}
+                    title={tone === 'skipped' ? evalText('熔断跳过') : undefined}
                     onClick={() => onSelectIdx(idx)}
                     className={`inline-flex h-6 items-center gap-1 rounded-full border px-2 font-mono text-[11px] font-medium transition-colors cursor-pointer ${
                       active
@@ -334,7 +316,7 @@ function TrialColumnView({
           </div>
         ) : !trial ? (
           <div className="rounded-[10px] border border-dashed border-line p-6 text-center text-[12px] text-fg-faint">
-            该运行中无此用例的试跑记录
+            {evalText('没有试跑记录')}
           </div>
         ) : (
           <>
@@ -350,7 +332,7 @@ function TrialColumnView({
                 }
               >
                 {trial.status === 'skipped_budget'
-                  ? '熔断跳过'
+                  ? evalText('熔断跳过')
                   : trial.overall_passed === true
                     ? 'PASS'
                     : trial.overall_passed === false
@@ -363,36 +345,38 @@ function TrialColumnView({
               {trial.final_run_status && (
                 <Badge tone="neutral">run: {trial.final_run_status}</Badge>
               )}
-              <span className="inline-flex items-center gap-1 text-fg-muted">
-                <Clock className="h-3 w-3 text-fg-faint" />
-                {formatLatency(trial.latency_ms)}
-                {trial.ttft_ms !== null && (
-                  <span className="text-fg-faint">(TTFT {formatLatency(trial.ttft_ms)})</span>
+              {trial.status !== 'skipped_budget' && <>
+                <span className="inline-flex items-center gap-1 text-fg-muted">
+                  <Clock className="h-3 w-3 text-fg-faint" />
+                  {formatLatency(trial.latency_ms)}
+                  {trial.ttft_ms !== null && (
+                    <span className="text-fg-faint">(TTFT {formatLatency(trial.ttft_ms)})</span>
+                  )}
+                </span>
+                <span className="inline-flex items-center gap-1 font-mono text-fg-muted">
+                  <Coins className="h-3 w-3 text-fg-faint" />
+                  {trialCost == null ? '—' : formatCostCny(trialCost)}
+                </span>
+                <span className="inline-flex items-center gap-1 text-fg-faint">
+                  <Cpu className="h-3 w-3" />
+                  {trial.steps_count ?? '—'} {evalText('步')} · {trial.tool_call_count ?? '—'} {evalText('工具')}
+                  {(trial.tool_error_count ?? 0) > 0 && (
+                    <span className="text-danger">({trial.tool_error_count}{evalText(' 错')})</span>
+                  )}
+                </span>
+                {trial.has_unpriced_cost && (
+                  <Badge tone="warn">{evalText('含估算或缺失用量')}</Badge>
                 )}
-              </span>
-              <span className="inline-flex items-center gap-1 font-mono text-fg-muted">
-                <Coins className="h-3 w-3 text-fg-faint" />
-                {formatCostCny(trial.candidate_cost_cny + trial.judge_cost_cny)}
-              </span>
-              <span className="inline-flex items-center gap-1 text-fg-faint">
-                <Cpu className="h-3 w-3" />
-                {trial.steps_count} 步 · {trial.tool_call_count} 工具
-                {trial.tool_error_count > 0 && (
-                  <span className="text-danger">({trial.tool_error_count} 错)</span>
-                )}
-              </span>
-              {trial.has_unpriced_cost && (
-                <Badge tone="warn">含未定价估算</Badge>
-              )}
+              </>}
             </div>
 
             {trial.status === 'skipped_budget' ? (
               <div className="flex items-start gap-2.5 rounded-[12px] border border-warn/40 bg-warn/10 px-3.5 py-3 text-[12px] text-warn">
                 <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
                 <div className="min-w-0 space-y-1">
-                  <div className="font-semibold">熔断跳过（未执行）</div>
+                  <div className="font-semibold">{evalText('预算已达上限')}</div>
                   <div className="leading-relaxed opacity-95">
-                    该试跑因触发本次评测的费用 / Token 熔断上限而跳过，未计入通过率统计。
+                    {evalText('本次未执行，不计入通过率。')}
                   </div>
                   {trial.error_message && (
                     <div className="mt-1.5 rounded-[8px] border border-warn/25 bg-panel/60 px-2.5 py-1.5 font-mono text-[11px] whitespace-pre-wrap break-words text-fg-muted">
@@ -1047,7 +1031,7 @@ export function EvalCompareDrawer({
 
   if (!presence.mounted || typeof document === 'undefined') return null;
 
-  const statusMeta = getComparisonStatusBadge(comparisonItem?.status ?? '');
+  const statusMeta = getCaseStatusBadge(comparisonItem?.status ?? '', comparisonItem?.candidate?.trials);
   const displayTitle = reviewContext?.meta?.title || caseTitle;
   const effSuite = reviewContext?.meta?.suite || suite || comparisonItem?.suite || '';
   const effSeverity = reviewContext?.meta?.severity || severity || comparisonItem?.severity || comparisonItem?.candidate?.severity || '';

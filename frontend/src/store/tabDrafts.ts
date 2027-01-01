@@ -61,18 +61,27 @@ export function saveDraft(key: string, value: unknown) {
   }
 }
 
-export function readDraft<T>(key: string): T | null {
+function readRecord<T>(key: string): { at: number; value: T } | null {
   if (!key) return null;
   try {
     const raw = fallback.get(key) ?? sessionStorage.getItem(key);
     if (!raw) return null;
     const record = JSON.parse(raw);
     const age = Date.now() - record?.at;
-    if (Number.isFinite(record?.at) && age >= 0 && age < maxAge) return record.value ?? null;
+    if (Number.isFinite(record?.at) && age >= 0 && age < maxAge) return record;
   } catch { /* unreadable or expired */ }
   dropDraft(key);
   if (homeFiles?.key === key) homeFiles = null;
   return null;
+}
+
+export function readDraft<T>(key: string): T | null {
+  return readRecord<T>(key)?.value ?? null;
+}
+
+// A reload or initial password change must not renew an automatic action.
+export function guestIntentDeadline() {
+  return (readRecord(guestHomeKey)?.at ?? Date.now()) + maxAge;
 }
 
 export function pruneExpiredDrafts() {

@@ -685,3 +685,76 @@ async def test_cloned_layer_manifest_remaps_images_and_keeps_ocr_without_private
     assert cloned["text_recognition"]["lines"][0]["runs"] == [{"text": "夜色"}]
     assert cloned["url"] != layer.public_url
     assert await storage.get_bytes(cloned["url"].split("/static/storage/", 1)[1]) == b"layer"
+
+
+async def test_public_clone_requires_a_live_share_even_for_owner(graph):
+    c, base, *_ = graph
+    public = {"X-Lumen-Require-Public": "true"}
+    (await c.post(base + "/share")).raise_for_status()
+    shared = (await c.get(base + "/shared")).raise_for_status()
+    assert shared.headers["cache-control"] == "no-store"
+    (await c.delete(base + "/share")).raise_for_status()
+    closed = await c.get(base + "/shared")
+    assert closed.status_code == 404 and closed.headers["cache-control"] == "no-store"
+    assert (await c.post(base + "/clone", headers=public)).status_code == 404
+    assert (await c.post(base + "/clone")).status_code == 201
+    (await c.post(base + "/share")).raise_for_status()
+    assert (await c.post(base + "/clone", headers=public)).status_code == 201
+
+
+async def test_team_clone_rechecks_membership_after_media_copy(graph, monkeypatch):
+    from app.models.team import Team, TeamMember
+
+    c, base, factory, _, owner = graph
+    member, _ = await _canvas(c)
+    async with factory() as db:
+        team = Team(name="Review", owner_id=owner)
+        db.add(team)
+        await db.flush()
+        grant = TeamMember(team_id=team.id, user_id=member, role="member")
+        db.add(grant)
+        source = await db.get(Canvas, base.split("/")[-1])
+        source.space_type, source.team_id = "team", team.id
+        await db.commit()
+
+    async def revoke_membership(storage, new_id, authorized, uploaded):
+        async with factory() as db:
+            await db.delete(await db.get(TeamMember, grant.id))
+            await db.commit()
+        return {}
+
+    monkeypatch.setattr(shares, "copy_canvas_media", revoke_membership)
+    result = await c.post(base + "/clone")
+    assert result.status_code == 403
+    async with factory() as db:
+        assert await db.scalar(select(func.count()).select_from(Canvas).where(Canvas.user_id == member)) == 1
+
+
+async def test_batch_delete_receipt_only_identifies_rows_actually_deleted(graph):
+    c, base, *_ = graph
+    cid = base.split("/")[-1]
+    payload = {"action": "delete", "canvas_ids": [cid, str(uuid.uuid4())]}
+    deleted = (await c.post("canvases/batch", json=payload)).raise_for_status()
+    assert deleted.json() == {"affected": 1, "deleted_ids": [cid]}
+    repeated = (await c.post("canvases/batch", json=payload)).raise_for_status()
+    assert repeated.json() == {"affected": 0, "deleted_ids": []}
+
+
+async def test_public_share_closed_during_copy_cleans_up_before_commit(graph, monkeypatch):
+    c, base, factory, _, uid = graph
+    (await c.post(base + "/share")).raise_for_status()
+    clean = AsyncMock()
+
+    async def revoke_while_copying(storage, new_id, authorized, uploaded):
+        uploaded.append("test-copy")
+        (await c.delete(base + "/share")).raise_for_status()
+        return {}
+
+    monkeypatch.setattr(shares, "copy_canvas_media", revoke_while_copying)
+    monkeypatch.setattr(shares, "cleanup_orphan_storage_keys", clean)
+    result = await c.post(base + "/clone", headers={"X-Lumen-Require-Public": "true"})
+    assert result.status_code == 404
+    clean.assert_awaited_once()
+    assert clean.await_args.args[1] == ["test-copy"]
+    async with factory() as db:
+        assert await db.scalar(select(func.count()).select_from(Canvas).where(Canvas.user_id == uid)) == 1

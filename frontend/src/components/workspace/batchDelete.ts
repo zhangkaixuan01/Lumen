@@ -11,13 +11,15 @@ export interface BatchDeleteProgress {
   failedFolders: { id: string; message: string }[];
   failedCanvases: number;
   canvasError?: string;
+  // Undefined for legacy count-only receipts. Never guess IDs from selection order.
+  unconfirmedIds?: string[];
 }
 
 /** Stopping only cancels work that has not started. A sent DELETE may already be committed. */
 export async function runBatchDelete(plan: BatchDeletePlan, options: {
   signal: AbortSignal;
   deleteFolder: (id: string) => Promise<void>;
-  deleteCanvases: (ids: string[]) => Promise<{ affected: number }>;
+  deleteCanvases: (ids: string[]) => Promise<{ affected: number; deleted_ids?: string[] }>;
   onProgress: (progress: BatchDeleteProgress) => void;
 }) {
   const folders = [...new Set(plan.folderIds)];
@@ -45,7 +47,11 @@ export async function runBatchDelete(plan: BatchDeletePlan, options: {
   await Promise.all(Array.from({ length: Math.min(4, folders.length) }, worker));
   if (!options.signal.aborted && canvases.length) {
     try {
-      const { affected } = await options.deleteCanvases(canvases);
+      const { affected, deleted_ids } = await options.deleteCanvases(canvases);
+      if (deleted_ids) {
+        const confirmed = new Set(deleted_ids);
+        progress.unconfirmedIds = canvases.filter(id => !confirmed.has(id));
+      }
       progress.deleted += affected;
       progress.failedCanvases = canvases.length - affected;
     } catch (error) {

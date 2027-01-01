@@ -80,6 +80,8 @@ export function SettingsModal() {
   }, []);
 
   const handleSectionDirtyChange = useCallback((dirty: boolean) => {
+    if (dirty && !dirtyRef.current) setSaved(false);
+    if (!dirty) setSaveError('');
     dirtyRef.current = dirty;
     setSectionDirty(dirty);
   }, []);
@@ -87,7 +89,7 @@ export function SettingsModal() {
   const handleNavigateSection = useCallback(
     async (targetSection: SettingsSection, memoryScope?: MemoryScope | null) => {
       if (targetSection === section && memoryScope === undefined) return;
-      if (saving || connectorBusy) return;
+      if (saving || connectorBusy || (dirtyRef.current && !saveRef.current)) return;
       if (
         (section === 'profile' ||
           section === 'preferences' ||
@@ -335,7 +337,7 @@ export function SettingsModal() {
                     <span>{labelFor("已保存")}</span>
                   </span>
                 ) : sectionDirty ? (
-                  <span className="inline-flex items-center gap-2 text-[12px] text-fg-muted">
+                  <span role="status" className="inline-flex items-center gap-2 text-[12px] text-fg-muted">
                     <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />
                     <span>{labelFor("未保存 · 切换分区时自动保存")}</span>
                   </span>

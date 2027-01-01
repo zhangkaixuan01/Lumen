@@ -1,4 +1,4 @@
-import { clearHomeDraft, clearTabDrafts, draftKey, guestHomeKey, readGuestDraft, saveDraft } from './tabDrafts';
+import { clearHomeDraft, clearTabDrafts, draftKey, guestHomeKey, guestIntentDeadline, readGuestDraft, saveDraft } from './tabDrafts';
 import { create } from 'zustand';
 import { invalidateStyleMentionCache } from '@/store/styleMentionCache';
 import { type AuthUser, fetchCurrentUser, storedSessionToken, TOKEN_STORAGE_KEY } from '@/lib/api';
@@ -59,6 +59,7 @@ export type PendingIntent =
       uploadedFiles?: File[];
       // Recovery never grants permission to resume a request automatically.
       restored?: boolean;
+      expiresAt?: number;
       fileNames?: string[];
       modelId?: string;
       modelLabel?: string;
@@ -71,7 +72,7 @@ export type PendingIntent =
 function recoverGuestIntent(): PendingIntent | null {
   if (typeof window === 'undefined' || !['#login', '#register'].includes(window.location.hash)) return null;
   const draft = readGuestDraft(true);
-  return draft ? { type: 'submit_prompt', ...draft, restored: true } : null;
+  return draft ? { type: 'submit_prompt', ...draft, restored: true, expiresAt: guestIntentDeadline() } : null;
 }
 
 function readInitialUser(): AuthUser | null {
@@ -151,11 +152,18 @@ export const useAuthStore = getOrCreateDevSingleton('useAuthStore', () =>
 
   setAuthMode: (mode) => set({ authMode: mode }),
 
-  setPendingIntent: (intent) => set({ pendingIntent: intent }),
+  setPendingIntent: (intent) => set({
+    pendingIntent: intent?.type === 'submit_prompt' && !get().user
+      ? { ...intent, expiresAt: intent.expiresAt ?? guestIntentDeadline() } : intent,
+  }),
 
   consumePendingIntent: () => {
     const current = get().pendingIntent;
     set({ pendingIntent: null });
+    if (current?.type === 'submit_prompt' && current.expiresAt != null && current.expiresAt <= Date.now()) {
+      clearHomeDraft(guestHomeKey);
+      return null;
+    }
     return current;
   },
 
@@ -183,7 +191,14 @@ export const useAuthStore = getOrCreateDevSingleton('useAuthStore', () =>
     if (!prevUser) {
       // Claim the backup for this account before a mandatory password change can interrupt login.
       const guest = readGuestDraft(true);
-      if (guest && get().pendingIntent?.type === 'submit_prompt') saveDraft(draftKey('home'), guest);
+      const pending = get().pendingIntent;
+      if (pending?.type === 'submit_prompt') {
+        if ((pending.expiresAt != null && pending.expiresAt <= Date.now()) || (pending.restored && !guest)) {
+          set({ pendingIntent: null });
+        } else if (guest) {
+          saveDraft(draftKey('home'), guest);
+        }
+      }
       clearHomeDraft(guestHomeKey);
     }
   },

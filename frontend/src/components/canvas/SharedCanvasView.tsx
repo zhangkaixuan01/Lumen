@@ -1,3 +1,5 @@
+import { useCopy } from '@/lib/localeText';
+import { useSharedAccess } from './useSharedAccess';
 import { motionDuration } from '@/lib/motion';
 import { labelFor } from '@/lib/collaborationLabels';
 import { flowNodes, VIRTUALIZE_ABOVE } from '@/lib/flowGeometry';
@@ -6,7 +8,9 @@ import {
   lazy,
   memo,
   Suspense,
+  useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -39,7 +43,7 @@ import { MediaNode } from '@/components/canvas/nodes/MediaNode';
 import { LumenLogo } from '@/components/common/LumenLogo';
 import { Badge, Button, IconButton, Tooltip } from '@/components/ui';
 import { isAgentProviderConfigured } from '@/config/agentPreferences';
-import { cloneCanvasApi, fetchSharedCanvasApi, triggerReceptionRun } from '@/lib/api';
+import { cloneCanvasApi, triggerReceptionRun } from '@/lib/api';
 import { LAYERS } from '@/lib/layers';
 import { isPlayableCanvasVideoNode } from '@/lib/mediaTools';
 import { normalizeCanvasShiftWheel } from '@/lib/viewportGeometry';
@@ -82,8 +86,22 @@ const SHARED_FIT_VIEW_OPTIONS = {
   maxZoom: DEFAULT_SHARED_ZOOM,
 };
 
-const SharedZoomVarSync = memo(function SharedZoomVarSync() {
+const SharedViewportSync = memo(function SharedViewportSync() {
   const rfStore = useStoreApi();
+  const width = useStore(s => s.width);
+  const height = useStore(s => s.height);
+  const { getViewport, setViewport } = useReactFlow();
+  const previousSize = useRef<{ width: number; height: number } | null>(null);
+  useLayoutEffect(() => {
+    if (!width || !height) return;
+    const prev = previousSize.current;
+    previousSize.current = { width, height };
+    // Leave initial fitView alone. Keep the current world point centered on resize.
+    if (!prev || (prev.width === width && prev.height === height)) return;
+    const { x, y, zoom } = getViewport();
+    void setViewport({ x: x + (width - prev.width) / 2, y: y + (height - prev.height) / 2, zoom });
+  }, [width, height, getViewport, setViewport]);
+
   useEffect(() => {
     let nodesEl: HTMLElement | null = null;
     let lastZoom = -1;
@@ -170,7 +188,7 @@ export function SharedCanvasView() {
 }
 
 function SharedCanvasPage({ sharedCanvasId }: { sharedCanvasId: string | null }) {
-  const [attempt, setAttempt] = useState(0);
+  const copy = useCopy();
   const storeNodes = useCanvasStore((s) => s.nodes);
   const storeEdges = useCanvasStore((s) => s.edges);
   const onNodesChange = useCanvasStore((s) => s.onNodesChange);
@@ -192,8 +210,6 @@ function SharedCanvasPage({ sharedCanvasId }: { sharedCanvasId: string | null })
   const isDark = resolvedTheme === 'dark';
   const isAuthenticated = Boolean(token && user);
 
-  const [detail, setDetail] = useState<CanvasSummary | null>(null);
-  const [error, setError] = useState<string | null>(null);
   const [cloning, setCloning] = useState(false);
 
   const stageWrapRef = useRef<HTMLDivElement | null>(null);
@@ -209,7 +225,6 @@ function SharedCanvasPage({ sharedCanvasId }: { sharedCanvasId: string | null })
 
   useEffect(() => {
     if (!sharedCanvasId) return;
-    let cancelled = false;
     useRuntimeStore.getState().openFullscreenNode(null);
     useRuntimeStore.getState().closeStoryboardPlayer();
     const snap = useCanvasStore.getState();
@@ -226,21 +241,25 @@ function SharedCanvasPage({ sharedCanvasId }: { sharedCanvasId: string | null })
     runWithoutTemporalHistory(() => {
       useCanvasStore.setState({ nodes: [], edges: [] });
     });
-    setError(null);
-    setDetail(null);
-    fetchSharedCanvasApi(sharedCanvasId)
-      .then((res) => {
-        if (!cancelled) setDetail(res);
-      })
-      .catch((err) => {
-        if (!cancelled) {
-          setError(err instanceof Error ? err.message : labelFor("无法加载分享画布"));
-        }
+  }, [sharedCanvasId]);
+
+  const clearPreview = useCallback(() => {
+    const prev = prevStoreSnapRef.current;
+    if (!prev || prev.generation !== getSessionGeneration()) return;
+    useAudioPlaybackStore.getState().stop();
+    useRuntimeStore.getState().openFullscreenNode(null);
+    useRuntimeStore.getState().closeStoryboardPlayer();
+    hydratedSharedIdRef.current = null;
+    runWithoutTemporalHistory(() => {
+      useCanvasStore.setState({
+        activeCanvasId: '', nodes: [], edges: [], canvases: prev.canvases,
+        canvasSettings: { memories: [], comments: [] },
+        canEditActiveCanvas: false, activeCanvasAccessRole: 'viewer',
       });
-    return () => {
-      cancelled = true;
-    };
-  }, [sharedCanvasId, attempt]);
+    });
+    useCanvasStore.getState().syncUnresolvedCommentCounts();
+  }, []);
+  const { detail, failure, checking, verify, handleCloneError } = useSharedAccess(sharedCanvasId, clearPreview);
 
   const roNodes = useMemo(
     () => (detail ? mapApiNodes(detail.nodes).map((n) => ({ ...n, draggable: false })) : []),
@@ -331,7 +350,7 @@ function SharedCanvasPage({ sharedCanvasId }: { sharedCanvasId: string | null })
   }, []);
 
   const handleClone = async (explainWorkflow: boolean) => {
-    if (!sharedCanvasId) return;
+    if (!sharedCanvasId || checking || cloning || !detail) return;
     if (!isAuthenticated) {
       setPendingIntent({ type: 'open_share', canvasId: sharedCanvasId });
       setAuthMode('login');
@@ -347,9 +366,11 @@ function SharedCanvasPage({ sharedCanvasId }: { sharedCanvasId: string | null })
         current.currentView === 'shared' && current.sharedCanvasId === sharedCanvasId;
     };
     setCloning(true);
+    const permitted = await verify();
     try {
-      const cloned = await cloneCanvasApi(sharedCanvasId);
-      if (!atSource()) return;
+      if (!permitted?.() || !atSource()) return;
+      const cloned = await cloneCanvasApi(sharedCanvasId, true);
+      if (!permitted() || !atSource()) return;
       await openCanvasInWorkspace(cloned.id);
       const destNav = getNavigationSeq();
       const atCopy = () => {
@@ -413,7 +434,7 @@ function SharedCanvasPage({ sharedCanvasId }: { sharedCanvasId: string | null })
         });
       }
     } catch (err) {
-      if (!atSource()) return;
+      if (!atSource() || !permitted?.() || handleCloneError(err)) return;
       useRuntimeStore.getState().showToast(err instanceof Error ? err.message : labelFor("克隆画布失败"), 'warning');
     } finally {
       setCloning(false);
@@ -425,13 +446,15 @@ function SharedCanvasPage({ sharedCanvasId }: { sharedCanvasId: string | null })
   const displayNodes = useMemo(() => flowNodes(effectiveNodes), [effectiveNodes]);
   const effectiveEdges = hydrated && storeEdges.length > 0 ? storeEdges : roEdges;
 
-  if (error) {
+  if (failure) {
     return (
       <div className="flex h-screen w-screen flex-col items-center justify-center gap-4 bg-canvas px-4 text-fg">
-        <div className="rounded-[12px] border border-danger/30 bg-danger/10 px-4 py-2.5 text-[13px] text-danger">
-          {error}
+        <div role="status" className="text-sm font-semibold">
+          {failure === 'denied'
+            ? copy('公开分享不可用', '公開分享無法使用', 'Public sharing unavailable')
+            : copy('无法确认访问权限', '無法確認存取權限', 'Unable to verify access')}
         </div>
-        <Button onClick={() => setAttempt((n) => n + 1)}>{labelFor("重新加载")}</Button>
+        <Button loading={checking} onClick={() => void verify()}>{labelFor("重新加载")}</Button>
         <Button variant="secondary" onClick={goHome}>
           {labelFor("返回首页")}
         </Button>
@@ -453,7 +476,7 @@ function SharedCanvasPage({ sharedCanvasId }: { sharedCanvasId: string | null })
     <div className="relative flex h-screen w-screen flex-col overflow-hidden bg-canvas text-fg">
       <header
         style={{ zIndex: LAYERS.CANVAS_CHROME }}
-        className="flex h-13 shrink-0 items-center justify-between gap-3 border-b border-line bg-shell/90 px-5 backdrop-blur-md"
+        className="flex min-h-13 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-shell/90 px-3 py-2 backdrop-blur-md sm:px-5"
       >
         <div className="flex min-w-0 items-center gap-2.5">
           <button
@@ -477,7 +500,7 @@ function SharedCanvasPage({ sharedCanvasId }: { sharedCanvasId: string | null })
           </Badge>
         </div>
 
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {playableVideoCount >= 2 && (
             <Button
               variant="secondary"
@@ -492,7 +515,7 @@ function SharedCanvasPage({ sharedCanvasId }: { sharedCanvasId: string | null })
           <Button
             variant="secondary"
             size="md"
-            disabled={cloning}
+            disabled={cloning || checking}
             icon={<Sparkles className="h-3.5 w-3.5 text-accent" />}
             onClick={() => void handleClone(true)}
           >
@@ -503,7 +526,7 @@ function SharedCanvasPage({ sharedCanvasId }: { sharedCanvasId: string | null })
             variant="primary"
             size="md"
             loading={cloning}
-            disabled={cloning}
+            disabled={cloning || checking}
             icon={<Copy className="h-3.5 w-3.5" />}
             onClick={() => void handleClone(false)}
           >
@@ -549,7 +572,7 @@ function SharedCanvasPage({ sharedCanvasId }: { sharedCanvasId: string | null })
             maxZoom={2.2}
             proOptions={{ hideAttribution: true }}
           >
-            <SharedZoomVarSync />
+            <SharedViewportSync />
             <Background
               variant={BackgroundVariant.Dots}
               gap={20}

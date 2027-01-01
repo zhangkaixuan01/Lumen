@@ -383,19 +383,29 @@ export async function batchCanvasesApi(payload: {
   target_folder_id?: string | null;
   target_space_type?: SpaceType;
   target_team_id?: string | null;
-}): Promise<{ affected: number }> {
+}): Promise<{ affected: number; deleted_ids?: string[] }> {
   const res = await fetch(`${API_BASE}/canvases/batch`, {
     method: 'POST',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload),
   });
   if (!res.ok) throw new Error(await parseErrorMessage(res, '批量操作失败'));
-  const data: { affected: number } = await res.json();
+  const data: { affected: number; deleted_ids?: string[] } = await res.json();
   const expected = new Set(payload.canvas_ids).size;
   const affected = Number.isSafeInteger(data?.affected) && data.affected >= 0 && data.affected <= expected
     ? data.affected : 0;
   if (payload.action !== 'delete' && affected !== expected) {
     throw new PartialCanvasMoveError(affected, expected);
+  }
+  if (payload.action === 'delete' && data?.deleted_ids !== undefined) {
+    if (!Array.isArray(data.deleted_ids)) return { affected: 0 };
+    const ids = new Set(data.deleted_ids);
+    if (ids.size === affected && ids.size === data.deleted_ids.length &&
+        data.deleted_ids.every(id => payload.canvas_ids.includes(id))) {
+      return { affected, deleted_ids: data.deleted_ids };
+    }
+    // Contradictory receipts do not establish that any specific item was deleted.
+    return { affected: 0 };
   }
   return { affected };
 }

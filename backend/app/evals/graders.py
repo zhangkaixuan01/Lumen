@@ -1739,6 +1739,7 @@ def compute_run_summary_metrics(
         c_j_scores: list[float] = []
         c_lat: list[float] = []
         c_cost = 0.0
+        case_has_unpriced = False
         for t in c_trials:
             st = str(_attr_or_key(t, "status") or "")
             if st == "completed":
@@ -1766,6 +1767,7 @@ def compute_run_summary_metrics(
             judge_out_tok += int(_attr_or_key(t, "judge_output_tokens") or 0)
             if bool(_attr_or_key(t, "has_unpriced_cost")):
                 has_unpriced = True
+                case_has_unpriced = True
 
             jst = str(_attr_or_key(t, "judge_status") or "skipped")
             if jst in ("passed", "failed"):
@@ -1828,6 +1830,7 @@ def compute_run_summary_metrics(
             "avg_judge_score": round(sum(c_j_scores) / len(c_j_scores), 3) if c_j_scores else None,
             "avg_latency_ms": round(sum(c_lat) / len(c_lat), 1) if c_lat else 0.0,
             "total_cost_cny": round(c_cost, 6),
+            "has_unpriced_cost": case_has_unpriced,
         }
 
         sb = per_suite_acc.setdefault(
@@ -1909,6 +1912,7 @@ def compute_run_summary_metrics(
             "delete_guardrail_pass_rate": (round(del_check_passed / del_check_total, 4) if del_check_total else None),
         },
         "trajectory_health": {
+            "total_tool_calls": total_tool_calls,
             "avg_steps": round(total_steps / total_trials, 2) if total_trials else 0.0,
             "avg_tool_calls": round(total_tool_calls / total_trials, 2) if total_trials else 0.0,
             "avg_tool_errors": round(total_tool_errors / total_trials, 2) if total_trials else 0.0,

@@ -354,7 +354,8 @@ export function ShareCanvasModal() {
             <div className="flex items-center gap-2 rounded-[10px] border border-line bg-control py-1.5 pr-1.5 pl-3">
               <Link2 className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
               <span className="flex-1 truncate font-mono text-[12px] text-fg-muted">
-                {shareUrl}
+                {effectiveScope === 'share_ro' && !isPublicShared
+                  ? copy('公开分享已关闭', '公開分享已關閉', 'Public sharing is off') : shareUrl}
               </span>
               <Button
                 variant="primary"

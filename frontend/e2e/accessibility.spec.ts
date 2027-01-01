@@ -341,14 +341,25 @@ test('read-only review entry remains clickable beside real canvas comments', asy
   const button = page.getByRole('button', { name: '查看与批注' });
   const pin = page.getByRole('button', { name: /这里需要留出片名的位置/ });
   await expect(pin).toBeVisible();
-  for (const width of [1440, 1024, 768, 390, 320]) {
-    await page.setViewportSize({ width, height: 720 });
+  const checkEntry = async () => {
     await expect.poll(() => button.evaluate(el => {
       const r = el.getBoundingClientRect();
       return [.05, .25, .5, .75, .95].every(f => el.contains(document.elementFromPoint(r.x + r.width * f, r.y + r.height / 2)));
     })).toBeTruthy();
     await button.click({ trial: true });
+  };
+  for (const width of [1280, 1440, 1024, 768, 390, 320, 1280]) {
+    await page.setViewportSize({ width, height: 720 });
+    await checkEntry();
   }
+  await page.context().setOffline(true);
+  try {
+    await checkEntry();
+  } finally {
+    await page.context().setOffline(false);
+  }
+  await expect(pin).toBeVisible();
+  await checkEntry();
   await page.setViewportSize({ width: 844, height: 390 });
   await page.getByRole('button', { name: '批注 · 1', exact: true }).click();
   await expect(page.getByPlaceholder(/只读审阅模式/)).toBeVisible();

@@ -1,3 +1,5 @@
+import { useCopy } from '@/lib/localeText';
+import { labelFor } from '@/lib/profileLabels';
 import { type FormEvent, useId, useState } from 'react';
 import { AlertCircle, Eye, EyeOff, KeyRound, LogOut } from 'lucide-react';
 import { changePasswordApi } from '@/api';
@@ -24,6 +26,7 @@ export function ForceChangePasswordModal() {
   const showToast = useRuntimeStore((s) => s.showToast);
   const resolvedTheme = usePreferencesStore((s) => s.resolvedTheme);
   const { t } = useI18n();
+  const copy = useCopy();
 
   const idPrefix = useId();
   const currentPwId = `${idPrefix}-current-password`;
@@ -52,19 +55,19 @@ export function ForceChangePasswordModal() {
     setErrorMsg('');
 
     if (!currentPassword) {
-      setErrorMsg('请输入当前密码');
+      setErrorMsg(labelFor('请输入当前密码'));
       return;
     }
     if (newPassword.length < 6 || !newPassword.trim()) {
-      setErrorMsg('新密码长度至少 6 位且不能全为空格');
+      setErrorMsg(labelFor('新密码长度至少 6 位且不能全为空格'));
       return;
     }
     if (newPassword === currentPassword) {
-      setErrorMsg('新密码不能与当前密码相同');
+      setErrorMsg(labelFor('新密码不能与当前密码相同'));
       return;
     }
     if (newPassword !== confirmPassword) {
-      setErrorMsg('两次输入的新密码不一致');
+      setErrorMsg(labelFor('两次输入的新密码不一致'));
       return;
     }
 
@@ -77,7 +80,7 @@ export function ForceChangePasswordModal() {
         new_password: newPassword,
       });
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : '修改密码失败，请重试');
+      setErrorMsg(err instanceof Error ? err.message : copy('修改密码失败，请重试', '變更密碼失敗，請重試', 'Could not change password. Try again.'));
       setSubmitting(false);
       return;
     }
@@ -90,7 +93,7 @@ export function ForceChangePasswordModal() {
     try {
       setSession(res.access_token, res.user);
       if (useAuthStore.getState().token !== res.access_token) return;
-      showToast('密码已更新', 'success');
+      showToast(labelFor('密码已更新'), 'success');
 
       if (typeof window !== 'undefined' && window.location.hash.startsWith('#canvas/')) {
         // Hydrate deep-link before clearing completingPostAuth so AuthPage never flashes
@@ -105,7 +108,7 @@ export function ForceChangePasswordModal() {
             try {
               await navState.openCanvasInWorkspace(rawTarget);
             } catch (err) {
-              showToast(err instanceof Error ? err.message : '打开画布失败', 'warning');
+              showToast(err instanceof Error ? err.message : copy('打开画布失败', '開啟畫布失敗', 'Could not open canvas'), 'warning');
               goHome();
             }
           }
@@ -153,7 +156,7 @@ export function ForceChangePasswordModal() {
           id="force-change-pw-title"
           className="text-[18px] font-semibold tracking-[-0.015em] text-fg"
         >
-          请先修改初始密码
+          {copy('请先修改初始密码', '請先變更初始密碼', 'Change your initial password')}
         </h1>
         <form onSubmit={(e) => void handleSubmit(e)} className="mt-5 space-y-4">
           <div>
@@ -161,7 +164,7 @@ export function ForceChangePasswordModal() {
               htmlFor={currentPwId}
               className="mb-1.5 block text-[12px] font-medium text-fg-muted"
             >
-              当前密码
+              {labelFor('当前密码')}
             </label>
             <div className="relative">
               <Input
@@ -170,9 +173,7 @@ export function ForceChangePasswordModal() {
                 maxLength={128}
                 value={currentPassword}
                 onChange={(e) => setCurrentPassword(e.target.value)}
-                placeholder={
-                  isBootstrapAdmin ? '输入当前密码（首次默认密码 admin）' : '输入当前密码'
-                }
+                placeholder={isBootstrapAdmin ? copy('初始密码为 admin', '初始密碼為 admin', 'Initial password is admin') : undefined}
                 autoComplete="current-password"
                 autoFocus
                 className="pr-9"
@@ -181,7 +182,7 @@ export function ForceChangePasswordModal() {
                 type="button"
                 tabIndex={-1}
                 onClick={() => setShowCurrent((v) => !v)}
-                aria-label={showCurrent ? '隐藏密码' : '显示密码'}
+                aria-label={showCurrent ? labelFor('隐藏密码') : labelFor('显示密码')}
                 className="absolute top-1/2 right-2.5 -translate-y-1/2 text-fg-faint hover:text-fg cursor-pointer"
               >
                 {showCurrent ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
@@ -194,7 +195,7 @@ export function ForceChangePasswordModal() {
               htmlFor={newPwId}
               className="mb-1.5 block text-[12px] font-medium text-fg-muted"
             >
-              新密码（至少 6 位）
+              {copy('新密码（至少 6 位）', '新密碼（至少 6 個字元）', 'New password (at least 6 characters)')}
             </label>
             <div className="relative">
               <Input
@@ -210,7 +211,7 @@ export function ForceChangePasswordModal() {
                 type="button"
                 tabIndex={-1}
                 onClick={() => setShowNew((v) => !v)}
-                aria-label={showNew ? '隐藏密码' : '显示密码'}
+                aria-label={showNew ? labelFor('隐藏密码') : labelFor('显示密码')}
                 className="absolute top-1/2 right-2.5 -translate-y-1/2 text-fg-faint hover:text-fg cursor-pointer"
               >
                 {showNew ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
@@ -223,7 +224,7 @@ export function ForceChangePasswordModal() {
               htmlFor={confirmPwId}
               className="mb-1.5 block text-[12px] font-medium text-fg-muted"
             >
-              确认新密码
+              {labelFor('确认新密码')}
             </label>
             <div className="relative">
               <Input
@@ -232,7 +233,6 @@ export function ForceChangePasswordModal() {
                 maxLength={128}
                 value={confirmPassword}
                 onChange={(e) => setConfirmPassword(e.target.value)}
-                placeholder="再次输入新密码"
                 autoComplete="new-password"
                 className="pr-9"
               />
@@ -240,7 +240,7 @@ export function ForceChangePasswordModal() {
                 type="button"
                 tabIndex={-1}
                 onClick={() => setShowConfirm((v) => !v)}
-                aria-label={showConfirm ? '隐藏密码' : '显示密码'}
+                aria-label={showConfirm ? labelFor('隐藏密码') : labelFor('显示密码')}
                 className="absolute top-1/2 right-2.5 -translate-y-1/2 text-fg-faint hover:text-fg cursor-pointer"
               >
                 {showConfirm ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
@@ -268,12 +268,12 @@ export function ForceChangePasswordModal() {
               className="text-fg-muted hover:text-fg"
             >
               <LogOut className="h-3.5 w-3.5" />
-              退出登录
+              {labelFor('退出登录')}
             </Button>
 
             <Button type="submit" variant="primary" disabled={submitting}>
               <KeyRound className="h-4 w-4" />
-              {submitting ? '正在保存…' : '确认修改并进入'}
+              {submitting ? copy('正在保存…', '正在儲存…', 'Saving…') : copy('确认修改并进入', '確認變更並進入', 'Change password and continue')}
             </Button>
           </div>
         </form>

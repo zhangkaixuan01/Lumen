@@ -640,7 +640,7 @@ async def batch_canvas_action(
     payload: CanvasBatchActionRequest,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-) -> dict[str, int]:
+) -> dict[str, int | list[str]]:
     stmt = select(Canvas).where(Canvas.id.in_(payload.canvas_ids))
     guarded_move = payload.action == "move_to_space" and payload.expected_titles is not None
     if guarded_move:
@@ -663,7 +663,7 @@ async def batch_canvas_action(
         ):
             raise HTTPException(status_code=409, detail="画布名称、空间或权限已变化，请刷新后重新确认")
     if not canvases:
-        return {"affected": 0}
+        return {"affected": 0, "deleted_ids": []} if payload.action == "delete" else {"affected": 0}
 
     if payload.action == "delete":
         for c in canvases:
@@ -675,7 +675,8 @@ async def batch_canvas_action(
         del_cids = [c.id for c in canvases]
         cancel_events = await cancel_runs_for_revoked_access(db, del_cids, keep_user_ids=None)
         await cleanup_resource_permissions(db, canvas_ids=del_cids)
-        await db.execute(delete(Canvas).where(Canvas.id.in_(del_cids)))
+        deleted = await db.scalars(delete(Canvas).where(Canvas.id.in_(del_cids)).returning(Canvas.id))
+        deleted_ids = list(deleted)
         await db.commit()
         await flush_pending_user_revocations(db)
         for ev in cancel_events:
@@ -691,7 +692,7 @@ async def batch_canvas_action(
                 ),
             )
             await _safe_delete_canvas_stream(cid)
-        return {"affected": len(canvases)}
+        return {"affected": len(deleted_ids), "deleted_ids": deleted_ids}
 
     if payload.action == "move_to_folder":
         for c in canvases:

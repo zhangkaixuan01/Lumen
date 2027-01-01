@@ -746,7 +746,8 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
       return;
     }
     if (missing.length) {
-      useRuntimeStore.getState().showToast('请重新添加缺失的附件，或选择移除引用后继续', 'warning');
+      useRuntimeStore.getState().showToast(copy('请重新添加附件或移除缺失引用', '請重新加入附件或移除遺失引用',
+        'Reattach or remove the missing files'), 'warning');
       return;
     }
     const trimmed = prompt.trim();

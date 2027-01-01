@@ -2,6 +2,8 @@ import { useState } from 'react';
 import { ArrowUpRight } from 'lucide-react';
 import type { EvalRunComparisonResponse } from '@/api/adminEvals';
 import { EvalCompareDrawer } from './EvalCompareDrawer';
+import { useCopy } from '@/lib/localeText';
+import { evalText } from './evalRunLabels';
 
 type CaseOwner = { runId: string; runLabel: string; side: string; caseKey: string };
 
@@ -11,22 +13,23 @@ export function EvalMembershipCases({ comparison }: {
   >;
 }) {
   const [selected, setSelected] = useState<CaseOwner | null>(null);
+  const copy = useCopy();
   const groups = [
     {
-      keys: comparison.added_cases,
+      keys: comparison.added_cases ?? [],
       runId: comparison.candidate_run_id,
       label: comparison.candidate_run?.name,
-      title: '对比版新增用例',
-      empty: '无新增',
-      side: '对比 Run B',
+      title: copy('对比版新增用例', '對比版新增案例', 'Added cases'),
+      empty: copy('无新增', '無新增', 'No additions'),
+      side: evalText('对比 Run B'),
     },
     {
-      keys: comparison.removed_cases,
+      keys: comparison.removed_cases ?? [],
       runId: comparison.baseline_run_id,
       label: comparison.baseline_run?.name,
-      title: '基准版独有 / 已移除用例',
-      empty: '无移除',
-      side: '基准 Run A',
+      title: copy('基准版独有 / 已移除用例', '基準版獨有 / 已移除案例', 'Removed cases'),
+      empty: copy('无移除', '無移除', 'No removals'),
+      side: evalText('基准 Run A'),
     },
   ];
 

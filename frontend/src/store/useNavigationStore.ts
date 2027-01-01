@@ -1,3 +1,4 @@
+import { clearWorkspaceHistory, navigateWorkspace } from '@/lib/workspaceHistory';
 import { create, type StoreApi, type UseBoundStore } from 'zustand';
 import { preloadCanvasStudioChunks } from '@/lib/preloadStudio';
 import { getCanvasStoreState } from '@/store/canvasStoreRegistry';
@@ -77,6 +78,7 @@ export function getSessionGeneration(): number {
 }
 
 export function bumpSessionGeneration(): number {
+  clearWorkspaceHistory();
   navCounters.sessionGeneration += 1;
   return navCounters.sessionGeneration;
 }
@@ -168,10 +170,11 @@ export const useNavigationStore: UseBoundStore<StoreApi<NavigationStoreState>> =
 
   enterWorkspace: (opts) => {
     bumpNavigationSeq();
+    const resume = navigateWorkspace(opts?.space, opts && 'folder' in opts ? opts.folder?.id ?? null : undefined);
     set((state) => ({
       openingCanvasId: null,
       currentView: 'workspace',
-      restoreWorkspace: !opts && state.restoreWorkspace,
+      restoreWorkspace: (!opts && state.restoreWorkspace) || (resume && state.currentView !== 'workspace'),
       workspaceSpace: opts?.space ?? state.workspaceSpace,
       workspaceFolder: opts && 'folder' in opts ? (opts.folder ?? null) : state.workspaceFolder,
       workspaceFolderCanEdit:
@@ -179,9 +182,6 @@ export const useNavigationStore: UseBoundStore<StoreApi<NavigationStoreState>> =
     }));
     // WorkspacePage shares its cancellable folder read with the memory store.
     getCanvasStoreState()?.syncActiveFolderMemoriesView();
-    if (typeof window !== 'undefined' && window.location.hash !== '#workspace') {
-      window.history.pushState(null, '', '#workspace');
-    }
   },
 
   enterAudit: () => {

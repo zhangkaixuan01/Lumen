@@ -30,7 +30,7 @@ export function useWorkspacePages(query: Query) {
   const [canvases, setCanvases] = useState<CanvasSummary[]>([]);
   const [total, setTotal] = useState<number>();
   const [more, setMore] = useState(false);
-  const [busy, setBusy] = useState<'first' | 'next' | 'all' | null>('first');
+  const [busy, setBusy] = useState<'first' | 'next' | 'all' | 'refresh' | null>('first');
   const [failed, setFailed] = useState(false);
   const request = useRef<AbortController | null>(null);
   const cursor = useRef<CanvasCursor | undefined>(undefined);
@@ -58,7 +58,7 @@ export function useWorkspacePages(query: Query) {
       const controller = new AbortController();
       request.current = controller;
       const { signal } = controller;
-      if (mode !== 'refresh') setBusy(mode);
+      setBusy(mode);
       setFailed(false);
       // Publish only complete pages. A failed "select all" never partially selects a batch.
       const added = new Map<string, CanvasSummary>();
@@ -111,6 +111,14 @@ export function useWorkspacePages(query: Query) {
   );
 
   const refresh = useCallback(() => fetchPages('refresh'), [fetchPages]);
+  // A successful mutation or a permission event invalidates earlier reads.
+  // Keep the current depth and selection until a new complete page set arrives.
+  const revalidate = useCallback(() => {
+    if (active.current !== scope || !enabled) return;
+    request.current?.abort();
+    request.current = null;
+    return fetchPages('refresh');
+  }, [enabled, fetchPages, scope]);
   const reload = useCallback(() => fetchPages('first'), [fetchPages]);
   useEffect(() => {
     active.current = scope;
@@ -138,6 +146,7 @@ export function useWorkspacePages(query: Query) {
     failed,
     reload,
     refresh,
+    revalidate,
     fetchPages,
     cancelBatch,
   };

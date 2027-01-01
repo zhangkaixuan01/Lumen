@@ -117,3 +117,21 @@ it('reads the server resolution and old scope field, refuses unknown statuses, a
   expect(permissionResultToast(rejected, 'approve').message).toContain('已拒绝');
   await expect(api.resolveEditRequestApi('req', { action: 'approve' })).rejects.toThrow('无法确认');
 });
+
+it('identifies only unacknowledged IDs, never guessing from order or malformed receipts', async () => {
+  const perform = async (receipt: object) => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json(receipt)));
+    return runBatchDelete({ canvasIds: ['a', 'b', 'c'], folderIds: [] }, {
+      signal: new AbortController().signal, deleteFolder: vi.fn(), onProgress: vi.fn(),
+      deleteCanvases: (canvas_ids) => api.batchCanvasesApi({ canvas_ids, action: 'delete' }),
+    });
+  };
+  expect(await perform({ affected: 2, deleted_ids: ['c', 'a'] })).toMatchObject({ deleted: 2, unconfirmedIds: ['b'] });
+  expect((await perform({ affected: 2 })).unconfirmedIds).toBeUndefined();
+  for (const ids of [null, 'a,b,c', { a: 1, b: 1, c: 1 }]) {
+    expect(await perform({ affected: 3, deleted_ids: ids })).toMatchObject({ deleted: 0, failedCanvases: 3 });
+  }
+  for (const ids of [['a', 'a'], ['d', 'a'], ['c']]) {
+    expect(await perform({ affected: 2, deleted_ids: ids })).toMatchObject({ deleted: 0, failedCanvases: 3 });
+  }
+});

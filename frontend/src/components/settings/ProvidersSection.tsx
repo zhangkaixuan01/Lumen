@@ -1203,13 +1203,28 @@ export function ProvidersSection({
   const deepseekEdited = changed('deepseek_api_key');
   const arkEdited = changed('volcengine_ark_api_key');
   const dashEdited = changed('dashscope_api_key', 'dashscope_endpoint');
+  const speechEdited = changed('volcengine_speech_api_key', 'volcengine_speech_app_id',
+    'volcengine_speech_access_token', 'volcengine_icl_speaker_id');
   const minimaxEdited = changed('minimax_api_key');
   const klingEdited = klingAuthMode === 'api_key'
     ? changed('kling_api_key') : changed('kling_access_key', 'kling_secret_key');
-  const statusColor = (edited: boolean, configured: boolean) =>
-    edited ? 'var(--lm-warn)' : configured ? 'var(--lm-ok)' : 'var(--lm-fg-faint)';
-  const draftLabel = (result: unknown, loading: boolean, error: string, removing: boolean) =>
-    removing ? labelFor("待保存 · 清除配置") : loading ? labelFor("未保存 · 检测中") : result || error ? labelFor("未保存 · 请查看检测结果") : labelFor("配置已修改 · 请重新检测");
+  const statusColor = (edited: boolean, configured: boolean, failed = false) =>
+    failed ? 'var(--lm-danger)' : edited ? 'var(--lm-warn)' : configured ? 'var(--lm-ok)' : 'var(--lm-fg-faint)';
+  const configLabel = (edited: boolean, loading: boolean, error: string,
+    result: boolean | null, fallback: string, removing = false,
+    negative = copy('检测未通过', '檢測未通過', 'Check did not pass')) => {
+    if (removing) return labelFor('待保存 · 清除配置');
+    const check = loading ? labelFor('检测中')
+      : error ? copy('检测失败', '檢測失敗', 'Check failed')
+      : result == null ? '' : result ? copy('检测通过', '檢測通過', 'Check passed')
+      : negative;
+    if (edited) return check ? check + ' · ' + labelFor('待保存') : labelFor('配置已修改 · 请重新检测');
+    return check || fallback;
+  };
+  const connectionOk = (check: { ok?: boolean; status?: string } | null) =>
+    check ? check.status !== 'quota_error' && (check.ok === true || check.status === 'available') : null;
+  const optional = labelFor('未配置 · 可选');
+  const configured = labelFor('已配置');
 
   return (
     <div className="space-y-4">
@@ -1247,21 +1262,17 @@ export function ProvidersSection({
           <span
             className="h-2 w-2 shrink-0 rounded-full"
             style={{
-              backgroundColor: statusColor(deepseekEdited, data.deepseek_enabled),
+              backgroundColor: statusColor(deepseekEdited, data.deepseek_enabled, !!balanceError || balance?.is_available === false),
             }}
           />
           <div className="min-w-0">
             <div className="text-[12px] font-semibold text-fg">DeepSeek</div>
-            <div className="truncate text-[11px] text-fg-faint tabular-nums">
-              {deepseekEdited
-                ? draftLabel(balance, balanceLoading, balanceError, cleared.has('deepseek_api_key'))
-                : data.deepseek_enabled
-                ? primaryBalance
-                  ? `已连接 · 余额 ${primarySym}${primaryBalance.total_balance}`
-                  : '已连接 · 主脑就绪'
-                : data.ark_enabled
-                  ? labelFor("未配置 · 可用火山主脑")
-                  : labelFor("未配置")}
+            <div role="status" className="break-words text-[12px] text-fg-muted tabular-nums">
+              {configLabel(deepseekEdited, balanceLoading, balanceError, balance?.is_available ?? null,
+                data.deepseek_enabled ? configured : data.ark_enabled
+                  ? labelFor('未配置 · 可用火山主脑') : labelFor('未配置'), cleared.has('deepseek_api_key'),
+                copy('余额不足', '餘額不足', 'Insufficient balance'))}
+              {primaryBalance && !balanceLoading && !balanceError && ` · ${primarySym}${primaryBalance.total_balance}`}
             </div>
           </div>
         </div>
@@ -1270,19 +1281,15 @@ export function ProvidersSection({
           <span
             className="h-2 w-2 shrink-0 rounded-full"
             style={{
-              backgroundColor: statusColor(arkEdited, data.ark_enabled),
+              backgroundColor: statusColor(arkEdited, data.ark_enabled, !!checkError || (!!modelCheck && !arkAvailableCount)),
             }}
           />
           <div className="min-w-0">
             <div className="text-[12px] font-semibold text-fg">{labelFor("火山方舟")}</div>
-            <div className="truncate text-[11px] text-fg-faint tabular-nums">
-              {arkEdited
-                ? draftLabel(modelCheck, checkLoading, checkError, cleared.has('volcengine_ark_api_key'))
-                : data.ark_enabled
-                ? modelCheck
-                  ? `${arkAvailableCount} / ${modelCheck.models.length} 个模型已开通`
-                  : '已连接 · 全模态与主脑就绪'
-                : labelFor("未配置")}
+            <div role="status" className="break-words text-[12px] text-fg-muted tabular-nums">
+              {configLabel(arkEdited, checkLoading, checkError, modelCheck ? arkAvailableCount > 0 : null,
+                data.ark_enabled ? configured : labelFor('未配置'), cleared.has('volcengine_ark_api_key'))}
+              {modelCheck && !checkLoading && !checkError && ` · ${arkAvailableCount}/${modelCheck.models.length}`}
             </div>
           </div>
         </div>
@@ -1292,21 +1299,17 @@ export function ProvidersSection({
             className="h-2 w-2 shrink-0 rounded-full"
             style={{
               backgroundColor:
-                statusColor(dashEdited, dashWorkspaceReady || dashKeyReady),
+                statusColor(dashEdited, dashWorkspaceReady || dashKeyReady, !!dashCheckError || dashCheck?.ok === false),
             }}
           />
           <div className="min-w-0">
             <div className="text-[12px] font-semibold text-fg">阿里云百炼</div>
-            <div className="truncate text-[11px] text-fg-faint">
-              {dashEdited
-                ? draftLabel(dashCheck, dashCheckLoading, dashCheckError, cleared.has('dashscope_api_key'))
-                : dashWorkspaceReady
-                ? '已连接 · 全量模型与专属空间就绪'
-                : dashKeyReady
-                  ? '基础能力就绪 · 补专属域名可解锁 HappyWan'
-                  : data.fields.dashscope_endpoint?.configured
-                    ? labelFor("配置未完整 · 请补齐 API Key")
-                    : labelFor("未配置 · 可选")}
+            <div role="status" className="break-words text-[12px] text-fg-muted">
+              {configLabel(dashEdited, dashCheckLoading, dashCheckError, dashCheck?.ok ?? null,
+                dashWorkspaceReady ? configured : dashKeyReady
+                  ? copy('已配置 · HappyWan 需专属域名', '已設定 · HappyWan 需專屬網域', 'Configured · HappyWan needs a custom domain')
+                  : data.fields.dashscope_endpoint?.configured ? labelFor('配置未完整 · 请补齐 API Key') : optional,
+                cleared.has('dashscope_api_key'))}
             </div>
           </div>
         </div>
@@ -1315,15 +1318,14 @@ export function ProvidersSection({
           <span
             className="h-2 w-2 shrink-0 rounded-full"
             style={{
-              backgroundColor: statusColor(minimaxEdited, minimaxReady),
+              backgroundColor: statusColor(minimaxEdited, minimaxReady, !!minimaxCheckError || connectionOk(minimaxCheck) === false),
             }}
           />
           <div className="min-w-0">
             <div className="text-[12px] font-semibold text-fg">MiniMax 开放平台</div>
-            <div className="truncate text-[11px] text-fg-faint">
-              {minimaxEdited
-                ? draftLabel(minimaxCheck, minimaxCheckLoading, minimaxCheckError, cleared.has('minimax_api_key'))
-                : minimaxReady ? '已连接 · 语音/配乐/海螺视频就绪' : labelFor("未配置 · 可选")}
+            <div role="status" className="break-words text-[12px] text-fg-muted">
+              {configLabel(minimaxEdited, minimaxCheckLoading, minimaxCheckError, connectionOk(minimaxCheck),
+                minimaxReady ? configured : optional, cleared.has('minimax_api_key'))}
             </div>
           </div>
         </div>
@@ -1332,15 +1334,15 @@ export function ProvidersSection({
           <span
             className="h-2 w-2 shrink-0 rounded-full"
             style={{
-              backgroundColor: statusColor(klingEdited, klingReady),
+              backgroundColor: statusColor(klingEdited, klingReady, !!klingCheckError || connectionOk(klingCheck) === false),
             }}
           />
           <div className="min-w-0">
             <div className="text-[12px] font-semibold text-fg">快手可灵开放平台</div>
-            <div className="truncate text-[11px] text-fg-faint">
-              {klingEdited
-                ? draftLabel(klingCheck, klingCheckLoading, klingCheckError, cleared.has('kling_api_key') || cleared.has('kling_access_key'))
-                : klingReady ? '已连接 · Kling 3.0 / 4.5 就绪' : labelFor("未配置 · 可选")}
+            <div role="status" className="break-words text-[12px] text-fg-muted">
+              {configLabel(klingEdited, klingCheckLoading, klingCheckError, connectionOk(klingCheck),
+                klingReady ? configured : optional, klingAuthMode === 'api_key' ? cleared.has('kling_api_key')
+                  : cleared.has('kling_access_key') || cleared.has('kling_secret_key'))}
             </div>
           </div>
         </div>
@@ -1349,17 +1351,15 @@ export function ProvidersSection({
           <span
             className="h-2 w-2 shrink-0 rounded-full"
             style={{
-              backgroundColor: data.speech_enabled ? 'var(--lm-ok)' : 'var(--lm-fg-faint)',
+              backgroundColor: statusColor(speechEdited, data.speech_enabled),
             }}
           />
           <div className="min-w-0">
             <div className="text-[12px] font-semibold text-fg">{labelFor("火山语音")}</div>
-            <div className="truncate text-[11px] text-fg-faint">
-              {data.speech_enabled
-                ? '已连接'
+            <div role="status" className="break-words text-[12px] text-fg-muted">
+              {speechEdited ? labelFor('待保存') : data.speech_enabled ? configured
                 : data.deepseek_enabled || data.ark_enabled || dashKeyReady
-                  ? '未配置 · 已启用语音兜底'
-                  : labelFor("未配置 · 可选")}
+                  ? copy('未配置 · 使用备用语音', '未設定 · 使用備用語音', 'Not configured · using fallback speech') : optional}
             </div>
           </div>
         </div>

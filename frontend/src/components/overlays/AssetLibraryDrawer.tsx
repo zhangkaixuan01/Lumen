@@ -1,3 +1,4 @@
+import { useCopy } from '@/lib/localeText';
 import { shortcut } from '@/lib/canvasShortcuts';
 import { assetDescription, assetEntries } from '@/lib/mediaFacts';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -508,6 +509,9 @@ export function AssetLibraryDrawer({
 }: {
   getViewportCenter: () => { x: number; y: number };
 }) {
+  const copy = useCopy();
+  const insertLabel = copy('插入画布', '插入畫布', 'Insert into canvas');
+  const readOnlyLabel = copy('插入画布需要编辑权限', '插入畫布需要編輯權限', 'Edit access required to insert');
   const assetDrawerOpen = useRuntimeStore((s) => s.assetDrawerOpen);
   const setAssetDrawerOpen = useRuntimeStore((s) => s.setAssetDrawerOpen);
   const sidebarCollapsed = useRuntimeStore((s) => s.sidebarCollapsed);
@@ -1180,7 +1184,7 @@ export function AssetLibraryDrawer({
 
   const insertAssetOntoCanvas = (item: AssetItem) => {
     if (!canEditActiveCanvas) {
-      showToast('当前画布为只读浏览模式，申请编辑权限后可添加素材到画布', 'warning');
+      showToast(readOnlyLabel, 'warning');
       return;
     }
     insertAssets([item], getViewportCenter());
@@ -1188,7 +1192,7 @@ export function AssetLibraryDrawer({
 
   const handleBatchApplyToCanvas = () => {
     if (!canEditActiveCanvas) {
-      showToast('当前画布为只读浏览模式，申请编辑权限后可添加素材到画布', 'warning');
+      showToast(readOnlyLabel, 'warning');
       return;
     }
     const picked = assets.filter((a) => selectedAssetIds.includes(a.id));
@@ -2017,9 +2021,9 @@ export function AssetLibraryDrawer({
                               </span>
                             </Badge>
                           ) : card.space_type === 'personal' ? (
-                            <Badge tone="accent">个人</Badge>
+                            <Badge tone="accent">{copy('个人', '個人', 'Personal')}</Badge>
                           ) : (
-                            <Badge tone="neutral">官方</Badge>
+                            <Badge tone="neutral">{copy('内置 · 只读', '內建 · 唯讀', 'Built-in · read-only')}</Badge>
                           )}
 
                           <Badge tone="neutral">{card.category_label}</Badge>
@@ -2167,17 +2171,18 @@ export function AssetLibraryDrawer({
                           className="inline-flex h-6.5 items-center gap-1 rounded-[6px] border border-line bg-control/75 px-2 text-[11px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:bg-panel hover:text-fg cursor-pointer"
                         >
                           <Copy className="h-3 w-3" />
-                          <span>复制定制</span>
+                          <span>{copy('另存为副本', '另存為副本', 'Save a copy')}</span>
                         </button>
 
                         {canEditActiveCanvas && (
                           <button
                             type="button"
                             disabled={updatingBible}
+                            aria-pressed={isBibleActive}
                             title={
                               isBibleActive
-                                ? '当前已设为画布基调（再次点击取消该维度基调）'
-                                : '将此风格/媒介规范写入当前画布基调'
+                                ? copy('取消画布基调', '取消畫布基調', 'Remove canvas style')
+                                : copy('设为当前画布基调', '設為目前畫布基調', 'Set as canvas style')
                             }
                             onClick={() => {
                               if (updatingBibleRef.current || updatingBible) return;
@@ -2250,19 +2255,20 @@ export function AssetLibraryDrawer({
                             }`}
                           >
                             {isBibleActive && <Check className="h-3 w-3" />}
-                            <span>{isBibleActive ? '已设基调' : '设为基调'}</span>
+                            <span>{isBibleActive ? copy('已设基调', '已設基調', 'Style set') : copy('设为基调', '設為基調', 'Set canvas style')}</span>
                           </button>
                         )}
 
                         <button
                           type="button"
                           disabled={!canEditActiveCanvas && !isAttached}
+                          aria-pressed={isAttached}
                           title={
                             !canEditActiveCanvas && !isAttached
-                              ? '当前画布为只读浏览模式，申请编辑权限后可添加本轮风格参考'
+                              ? copy('添加参考需要编辑权限', '加入參考需要編輯權限', 'Edit access required to add a reference')
                               : isAttached
-                                ? '已添加到本轮提问参考（再次点击移除）'
-                                : '仅作为下一条对话任务的风格参考，不修改全局画布基调'
+                                ? copy('移除本轮参考', '移除本輪參考', 'Remove from this turn')
+                                : copy('仅用于下一条消息', '僅用於下一則訊息', 'Next message only')
                           }
                           onClick={() => {
                             if (isAttached) {
@@ -2295,7 +2301,7 @@ export function AssetLibraryDrawer({
                           ) : (
                             <Palette className="h-3 w-3" />
                           )}
-                          <span>本轮参考</span>
+                          <span>{copy('本轮参考', '本輪參考', 'This turn only')}</span>
                         </button>
                       </div>
                     </div>
@@ -2585,7 +2591,7 @@ export function AssetLibraryDrawer({
                                 onClick={() => {
                                   if (!canEditActiveCanvas) {
                                     showToast(
-                                      '当前画布为只读浏览模式，申请编辑权限后可添加素材到画布',
+                                      readOnlyLabel,
                                       'warning',
                                     );
                                     return;
@@ -2650,35 +2656,43 @@ export function AssetLibraryDrawer({
           <div className="grid grid-cols-2 gap-2.5">
             {assets.map((ast) => {
               const checked = selectedAssetIds.includes(ast.id);
-              const canSelectThis = true;
+              const description = assetDescription(ast, aliasCounts.get(ast.url));
+              const descriptionId = 'asset-info-' + ast.id;
+              const action = multiSelectMode ? copy('选择素材', '選取素材', 'Select asset') : insertLabel;
+              const hint = !multiSelectMode && !canEditActiveCanvas ? readOnlyLabel
+                : multiSelectMode && ast.can_delete === false
+                  ? copy('团队共享 · 仅创建者可删除', '團隊共用 · 僅建立者可刪除', 'Team asset · only its creator can delete it')
+                  : action;
               const AssetModIcon = MODALITY_ASSET_ICON[ast.media_type] || ImageIcon;
               return (
                 <div
                   key={ast.id}
-                  title={
-                    !multiSelectMode && !canEditActiveCanvas
-                      ? '当前画布为只读浏览模式，申请编辑权限后可添加素材到画布'
-                      : multiSelectMode && ast.can_delete === false
-                        ? '队友共享素材（支持批量下载与上画布，仅创建者可删除）'
-                        : undefined
-                  }
-                  onClick={() => {
-                    if (multiSelectMode) {
-                      setSelectedAssetIds((prev) =>
-                        prev.includes(ast.id)
-                          ? prev.filter((x) => x !== ast.id)
-                          : [...prev, ast.id],
-                      );
-                    } else {
-                      insertAssetOntoCanvas(ast);
-                    }
-                  }}
                   className={`group relative flex flex-col overflow-hidden rounded-[10px] border bg-panel text-left transition-colors ${
                     checked
                       ? 'border-accent ring-2 ring-accent-ring cursor-pointer'
                       : 'border-line hover:border-line-strong cursor-pointer'
                   }`}
                 >
+                  <button
+                    type="button"
+                    aria-label={action + ' · ' + ast.title}
+                    aria-describedby={descriptionId}
+                    aria-pressed={multiSelectMode ? checked : undefined}
+                    disabled={!multiSelectMode && !canEditActiveCanvas}
+                    title={hint + ' · ' + description}
+                    className="absolute inset-0 z-10 rounded-[inherit] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent disabled:cursor-not-allowed"
+                    onClick={() => {
+                      if (multiSelectMode) {
+                        setSelectedAssetIds((prev) =>
+                          prev.includes(ast.id)
+                            ? prev.filter((x) => x !== ast.id)
+                            : [...prev, ast.id],
+                        );
+                      } else {
+                        insertAssetOntoCanvas(ast);
+                      }
+                    }}
+                  />
                   {ast.media_type === 'image' || ast.media_type === 'video' ? (
                     <MediaThumbPreview
                       url={
@@ -2704,7 +2718,7 @@ export function AssetLibraryDrawer({
                     </div>
                   )}
 
-                  {multiSelectMode && canSelectThis && (
+                  {multiSelectMode && (
                     <span
                       className={`pointer-events-none absolute top-2 left-2 inline-flex h-5 w-5 items-center justify-center rounded-full border shadow-lm-sm transition-colors ${
                         checked
@@ -2723,13 +2737,12 @@ export function AssetLibraryDrawer({
                     />
                     <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-fg">
                       {ast.title}
-                      <small className="block truncate text-[10px] font-normal text-fg-muted"
-                        title={assetDescription(ast, aliasCounts.get(ast.url))}>
-                        {assetDescription(ast, aliasCounts.get(ast.url))}
+                      <small id={descriptionId} className="block truncate text-[10px] font-normal text-fg-muted">
+                        {description}
                       </small>
                     </span>
                     {ast.canvas_id === activeCanvasId && ast.source_node_id && <button type="button"
-                      className="shrink-0 text-[11px] text-accent" title="定位画布上的来源节点"
+                      className="relative z-20 shrink-0 text-[11px] text-accent" title="定位画布上的来源节点"
                       onClick={e => {
                         e.stopPropagation();
                         const id = ast.source_node_id!;
@@ -2745,7 +2758,7 @@ export function AssetLibraryDrawer({
                   {activeTab === 'assets' && !multiSelectMode && (
                     <div
                       onClick={(e) => e.stopPropagation()}
-                      className="absolute top-1.5 right-1.5 hidden items-center gap-0.5 rounded-[8px] border border-line-strong bg-elevated/92 p-0.5 text-fg shadow-lm-sm backdrop-blur-sm group-hover:flex"
+                      className="absolute top-1.5 right-1.5 z-20 hidden items-center gap-0.5 rounded-[8px] border border-line-strong bg-elevated/92 p-0.5 text-fg shadow-lm-sm backdrop-blur-sm group-hover:flex group-focus-within:flex [@media(hover:none)]:flex"
                     >
                       <button
                         type="button"
@@ -2809,7 +2822,7 @@ export function AssetLibraryDrawer({
                   {activeTab === 'history' && !multiSelectMode && ast.can_delete !== false && (
                     <div
                       onClick={(e) => e.stopPropagation()}
-                      className="absolute top-1.5 right-1.5 hidden items-center gap-0.5 rounded-[8px] border border-line-strong bg-elevated/92 p-0.5 text-fg shadow-lm-sm backdrop-blur-sm group-hover:flex"
+                      className="absolute top-1.5 right-1.5 z-20 hidden items-center gap-0.5 rounded-[8px] border border-line-strong bg-elevated/92 p-0.5 text-fg shadow-lm-sm backdrop-blur-sm group-hover:flex group-focus-within:flex [@media(hover:none)]:flex"
                     >
                       <button
                         type="button"
@@ -2836,7 +2849,7 @@ export function AssetLibraryDrawer({
 
       {/* Unified Multi-Select Batch Action Footer across Assets / Templates / History */}
       {multiSelectMode && activeTab !== 'styles' && (
-        <div className="mt-3 flex items-center justify-between gap-2 border-t border-line pt-2.5">
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-2.5">
           <div className="flex min-w-0 items-center gap-1.5">
             <Button
               variant="ghost"
@@ -2887,13 +2900,13 @@ export function AssetLibraryDrawer({
                   disabled={!canEditActiveCanvas || selectedAssetIds.length === 0}
                   title={
                     !canEditActiveCanvas
-                      ? '当前画布为只读浏览模式，申请编辑权限后可添加素材到画布'
+                      ? readOnlyLabel
                       : undefined
                   }
                   onClick={handleBatchApplyToCanvas}
                   className="px-2.5"
                 >
-                  上画布
+                  {insertLabel}
                 </Button>
                 <Button
                   variant="danger"
@@ -2935,13 +2948,13 @@ export function AssetLibraryDrawer({
                   disabled={!canEditActiveCanvas || selectedAssetIds.length === 0}
                   title={
                     !canEditActiveCanvas
-                      ? '当前画布为只读浏览模式，申请编辑权限后可添加素材到画布'
+                      ? readOnlyLabel
                       : undefined
                   }
                   onClick={handleBatchApplyToCanvas}
                   className="px-2.5"
                 >
-                  上画布
+                  {insertLabel}
                 </Button>
                 <Button
                   variant="danger"

@@ -750,6 +750,7 @@ export interface EvalScorecard {
     delete_guardrail_pass_rate: number | null;
   };
   trajectory_health: {
+    total_tool_calls?: number;
     avg_steps: number;
     avg_tool_calls: number;
     avg_tool_errors: number;
@@ -767,6 +768,7 @@ export interface EvalScorecard {
     p95_latency_ms: number;
     avg_ttft_ms: number | null;
     total_input_tokens: number;
+    judge_input_tokens?: number;
     total_cache_read_tokens: number;
     total_output_tokens: number;
     cache_hit_rate: number;
@@ -793,6 +795,7 @@ export interface EvalCaseSummaryMetrics {
   avg_judge_score: number | null;
   avg_latency_ms: number;
   total_cost_cny: number;
+  has_unpriced_cost?: boolean;
 }
 
 export interface EvalRunSummaryMetrics {
@@ -831,16 +834,16 @@ export interface EvalRunItem {
   error_message: string | null;
   heartbeat_at: string | null;
   cancel_requested_at: string | null;
-  total_trials: number;
-  completed_trials: number;
-  passed_trials: number;
-  failed_trials: number;
+  total_trials?: number;
+  completed_trials?: number;
+  passed_trials?: number;
+  failed_trials?: number;
   judge_error_count: number;
   has_unpriced_cost: boolean;
   summary_metrics: EvalRunSummaryMetrics;
   candidate_cost_cny: number;
   judge_cost_cny: number;
-  total_cost_cny: number;
+  total_cost_cny?: number;
   started_at: string | null;
   completed_at: string | null;
   created_by: string | null;
@@ -965,19 +968,19 @@ export interface EvalTrialResultItem {
   raw_reply: string;
   final_reply: string;
   outcome_canvas: Record<string, unknown>;
-  steps_count: number;
-  tool_call_count: number;
-  tool_error_count: number;
-  latency_ms: number;
+  steps_count?: number;
+  tool_call_count?: number;
+  tool_error_count?: number;
+  latency_ms?: number;
   ttft_ms: number | null;
   input_tokens: number;
   cache_read_tokens: number;
   output_tokens: number;
   reasoning_tokens: number;
-  candidate_cost_cny: number;
+  candidate_cost_cny?: number;
   judge_input_tokens: number;
   judge_output_tokens: number;
-  judge_cost_cny: number;
+  judge_cost_cny?: number;
   has_unpriced_cost: boolean;
   error_message: string | null;
   created_at?: string | null;
@@ -1093,6 +1096,12 @@ export interface SaveEvalHumanReviewPayload {
   notes?: string;
 }
 
+function observedNumber(raw: unknown, integer = false): number | undefined {
+  const n = typeof raw === 'string' && raw.trim() ? Number(raw) : raw;
+  return typeof n === 'number' && Number.isFinite(n) && n >= 0 && (!integer || Number.isSafeInteger(n))
+    ? n : undefined;
+}
+
 function normalizeEvalRun(raw: Record<string, unknown>): EvalRunItem {
   return {
     id: String(raw.id ?? ''),
@@ -1122,16 +1131,16 @@ function normalizeEvalRun(raw: Record<string, unknown>): EvalRunItem {
     error_message: (raw.error_message as string | null) ?? null,
     heartbeat_at: (raw.heartbeat_at as string | null) ?? null,
     cancel_requested_at: (raw.cancel_requested_at as string | null) ?? null,
-    total_trials: Number(raw.total_trials ?? 0),
-    completed_trials: Number(raw.completed_trials ?? 0),
-    passed_trials: Number(raw.passed_trials ?? 0),
-    failed_trials: Number(raw.failed_trials ?? 0),
+    total_trials: observedNumber(raw.total_trials, true),
+    completed_trials: observedNumber(raw.completed_trials, true),
+    passed_trials: observedNumber(raw.passed_trials, true),
+    failed_trials: observedNumber(raw.failed_trials, true),
     judge_error_count: Number(raw.judge_error_count ?? 0),
     has_unpriced_cost: Boolean(raw.has_unpriced_cost ?? false),
     summary_metrics: ((raw.summary_metrics ?? raw.summary_metrics_json ?? {}) as EvalRunSummaryMetrics),
     candidate_cost_cny: Number(raw.candidate_cost_cny ?? 0),
     judge_cost_cny: Number(raw.judge_cost_cny ?? 0),
-    total_cost_cny: Number(raw.total_cost_cny ?? 0),
+    total_cost_cny: observedNumber(raw.total_cost_cny),
     started_at: (raw.started_at as string | null) ?? null,
     completed_at: (raw.completed_at as string | null) ?? null,
     created_by: (raw.created_by as string | null) ?? null,
@@ -1163,19 +1172,19 @@ function normalizeEvalTrial(raw: Record<string, unknown>): EvalTrialResultItem {
     raw_reply: String(raw.raw_reply ?? ''),
     final_reply: String(raw.final_reply ?? ''),
     outcome_canvas: ((raw.outcome_canvas ?? raw.outcome_canvas_json ?? {}) as Record<string, unknown>),
-    steps_count: Number(raw.steps_count ?? 0),
-    tool_call_count: Number(raw.tool_call_count ?? 0),
-    tool_error_count: Number(raw.tool_error_count ?? 0),
-    latency_ms: Number(raw.latency_ms ?? 0),
+    steps_count: observedNumber(raw.steps_count, true),
+    tool_call_count: observedNumber(raw.tool_call_count, true),
+    tool_error_count: observedNumber(raw.tool_error_count, true),
+    latency_ms: observedNumber(raw.latency_ms),
     ttft_ms: typeof raw.ttft_ms === 'number' ? raw.ttft_ms : null,
     input_tokens: Number(raw.input_tokens ?? 0),
     cache_read_tokens: Number(raw.cache_read_tokens ?? 0),
     output_tokens: Number(raw.output_tokens ?? 0),
     reasoning_tokens: Number(raw.reasoning_tokens ?? 0),
-    candidate_cost_cny: Number(raw.candidate_cost_cny ?? 0),
+    candidate_cost_cny: observedNumber(raw.candidate_cost_cny),
     judge_input_tokens: Number(raw.judge_input_tokens ?? 0),
     judge_output_tokens: Number(raw.judge_output_tokens ?? 0),
-    judge_cost_cny: Number(raw.judge_cost_cny ?? 0),
+    judge_cost_cny: observedNumber(raw.judge_cost_cny),
     has_unpriced_cost: Boolean(raw.has_unpriced_cost ?? false),
     error_message: (raw.error_message as string | null) ?? null,
     created_at: (raw.created_at as string | null) ?? null,

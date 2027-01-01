@@ -27,6 +27,7 @@ export function useProviderCheck<Args extends unknown[], Result>(
 
   const run = useCallback(async (...args: Args) => {
     const id = ++seq.current;
+    setResult(null);
     setLoading(true);
     setError('');
     try {

@@ -864,9 +864,16 @@ test('media review batches library files into free space and restores layout aft
   await go();
   await page.getByRole('button', { name: '素材库 L', exact: true }).click();
   await expect(page.getByText(/上传文件.*640×360/).first()).toBeVisible({ timeout: 6000 });
+  await expect(page.getByRole('button', { name: /^插入画布 · / })).toHaveCount(4);
+  const wide = page.getByRole('button', { name: /^插入画布 · .*640/ });
+  await expect(wide).toHaveAccessibleDescription(/上传文件.*640×360/);
+  await expect(wide).toHaveAttribute('title', /插入画布.*640×360/);
   await page.getByRole('button', { name: '选择多项', exact: true }).click();
+  const select = page.getByRole('button', { name: /^选择素材 · / }).first();
+  await select.press('Space');
+  await expect(select).toHaveAttribute('aria-pressed', 'true');
   await page.getByRole('button', { name: '全选', exact: true }).click();
-  await page.getByRole('button', { name: '上画布', exact: true }).click();
+  await page.getByRole('button', { name: '插入画布', exact: true }).click();
   const readNodes = async () => (await (await request.get(route, { headers })).json()).nodes;
   await expect.poll(async () => (await readNodes()).length).toBe(5);
   await page.reload();

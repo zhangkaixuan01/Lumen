@@ -1,3 +1,4 @@
+import { canvasHistoryState } from '@/lib/workspaceHistory';
 import { createCanvasLayoutActions } from './canvasLayoutActions';
 import { localeText } from '@/lib/localeText';
 import { queueNodeWrites } from './canvasMutationQueue';
@@ -917,7 +918,7 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
               const nextHashBase = `#canvas/${detail.id}`;
               const nextHashFull = rawQuery ? `${nextHashBase}?${rawQuery}` : nextHashBase;
               if (window.location.hash !== nextHashFull) {
-                window.history.pushState(null, '', nextHashFull);
+                window.history.pushState(canvasHistoryState(detail.id), '', nextHashFull);
               }
             },
 
@@ -1096,7 +1097,7 @@ export const useCanvasStore = getOrCreateDevSingleton('useCanvasStore', () =>
                 void get().loadFolderCharacterCards(targetFolderId).catch(() => {});
               }
               useCanvasStore.temporal.getState().clear();
-              window.history.pushState(null, '', `#canvas/${created.id}`);
+              window.history.pushState(canvasHistoryState(), '', `#canvas/${created.id}`);
               return created;
             },
 

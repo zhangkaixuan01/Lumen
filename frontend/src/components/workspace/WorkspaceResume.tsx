@@ -1,3 +1,4 @@
+import { resultForEntry } from '@/lib/workspaceHistory';
 import { useEffect, useState, type ReactNode } from 'react';
 import { safeSessionGet, safeSessionSet } from '@/lib/safeStorage';
 import { useCopy } from '@/lib/localeText';
@@ -24,7 +25,7 @@ export function readLocation(id: string) {
   }
 }
 
-// Only a fresh load of #workspace restores the tab. Explicit navigation always wins.
+// Validate a return entry first. A fresh #workspace load only restores the tab location.
 export function WorkspaceResume({ children }: { children: ReactNode }) {
   const restore = useNavigationStore((s) => s.restoreWorkspace);
   const userId = useAuthStore((s) => s.user?.id);
@@ -71,7 +72,7 @@ export function WorkspaceResume({ children }: { children: ReactNode }) {
       useAuthStore.getState().user?.id === userId &&
       useNavigationStore.getState().restoreWorkspace;
     const resume = async () => {
-      const { team, folder } = readLocation(userId);
+      const { team, folder } = resultForEntry(userId) ?? readLocation(userId);
       const teams = team ? await useTeamStore.getState().loadTeams() : [];
       if (!current()) return;
       const allowed = !team || teams.some((t) => t.id === team);

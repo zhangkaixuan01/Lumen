@@ -175,3 +175,20 @@ it('preserves a guest prompt if the provider lookup fails after login', async ()
     clearTabDrafts();
   }
 });
+
+it('expires an in-memory guest submission at its original deadline, including during first login', async () => {
+  const { saveGuestDraft, guestHomeKey } = await import('@/store/tabDrafts');
+  const guest = { prompt: 'expired', fileNames: [], importOnly: false };
+  saveGuestDraft(guest, true);
+  auth.getState().setPendingIntent({ ...guest, type: 'submit_prompt' });
+  const future = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 12 * 3600_000);
+  try {
+    auth.getState().setSession('initial', { ...user, must_change_password: true });
+    expect(auth.getState().consumePendingIntent()).toBeNull();
+    expect(sessionStorage.getItem(guestHomeKey)).toBeNull();
+    expect(readDraft(draftKey('home'))).toBeNull();
+  } finally {
+    future.mockRestore();
+    clearTabDrafts();
+  }
+});

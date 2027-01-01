@@ -1,3 +1,5 @@
+import { resultForEntry } from '@/lib/workspaceHistory';
+import { useResultPosition } from './useResultPosition';
 import { labelFor } from '@/lib/collaborationLabels';
 import { navigateSegments } from '@/components/ui/Controls';
 import { useCopy } from '@/lib/localeText';
@@ -203,13 +205,17 @@ function WorkspaceContents() {
   const [folderError, setFolderError] = useState(false);
   const [mobileRailOpen, setMobileRailOpen] = useState(false);
 
-  const [searchQuery, setSearchQuery] = useState('');
-  const [searchFocused, setSearchFocused] = useState(false);
-  const [filterKind, setFilterKind] = useState<FilterKind>('all');
-  const [filterMenuOpen, setFilterMenuOpen] = useState(false);
-  const [sortBy, setSortBy] = useState<CanvasSort>('updated_desc');
   const folderId = workspaceFolder?.id;
   const teamId = workspaceSpace === 'team' ? effectiveTeamId : null;
+  const [initial] = useState(() => {
+    const entry = resultForEntry(currentUser?.id);
+    return entry?.team === teamId && entry.folder === folderId ? entry : undefined;
+  });
+  const [searchQuery, setSearchQuery] = useState(initial?.search ?? '');
+  const [searchFocused, setSearchFocused] = useState(false);
+  const [filterKind, setFilterKind] = useState<FilterKind>(initial?.kind ?? 'all');
+  const [filterMenuOpen, setFilterMenuOpen] = useState(false);
+  const [sortBy, setSortBy] = useState<CanvasSort>(initial?.sort ?? 'updated_desc');
   useEffect(() => {
     if (currentUser?.id && (workspaceSpace === 'personal' || teamId)) {
       rememberLocation(currentUser.id, teamId, folderId);
@@ -238,7 +244,11 @@ function WorkspaceContents() {
   };
 
   const [sortMenuOpen, setSortMenuOpen] = useState(false);
-  const [viewMode, setViewMode] = useState<ViewMode>('grid');
+  const [viewMode, setViewMode] = useState<ViewMode>(initial?.view ?? 'grid');
+  const gallery = useResultPosition(initial, {
+    user: currentUser?.id ?? '', team: teamId, folder: folderId,
+    search: searchQuery, kind: filterKind, sort: sortBy, view: viewMode, loaded: canvases.length,
+  }, pages, foldersLoading);
 
   // Drag-and-drop state
   const [draggedCanvasId, setDraggedCanvasId] = useState<string | null>(null);
@@ -287,8 +297,16 @@ function WorkspaceContents() {
   const coverInputRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const folderRequest = useRef<AbortController | null>(null);
-  const currentScope = useRef('');
   const folderScope = JSON.stringify([currentUser?.id, workspaceSpace, teamId, folderId]);
+  const previousScope = useRef(folderScope);
+  useEffect(() => {
+    if (previousScope.current === folderScope) return;
+    previousScope.current = folderScope;
+    setFilterKind('all');
+    setSearchQuery('');
+    setSortBy('updated_desc');
+  }, [folderScope]);
+  const currentScope = useRef('');
   const creatingFolderRef = useRef(false);
   const creatingProjectRef = useRef(false);
   const inlineRenameSubmittingRef = useRef(false);
@@ -348,6 +366,7 @@ function WorkspaceContents() {
         useNavigationStore.getState().setWorkspaceFolderCanEdit(detail.can_edit !== false);
         getCanvasStoreState()?.syncActiveFolderFromWorkspace(detail);
       }
+      return true;
     } catch (err) {
       if (signal.aborted) return;
       // Only a confirmed permission loss / deletion should navigate away from a project.
@@ -373,32 +392,36 @@ function WorkspaceContents() {
   }, [loadFolders, reloadCanvases]);
 
   useEffect(() => {
-    if (!isAuthenticated || selectionMode || openMenu || shareDialogCanvasId || inlineRenamingFolderId) return;
+    if (!isAuthenticated || openMenu || shareDialogCanvasId || inlineRenamingFolderId) return;
     let active = true;
-    let pending = false;
+    let refreshId = 0;
     const refresh = async () => {
-      if (document.hidden || pending || currentScope.current !== folderScope) return;
-      pending = true;
+      if (document.hidden || currentScope.current !== folderScope) return;
+      const id = ++refreshId;
+      const current = () => active && id === refreshId && currentScope.current === folderScope;
+      if (selectionMode) setDeleteConfirm(null);
       try {
         if (teamId) {
           await loadTeams();
-          if (!active || currentScope.current !== folderScope ||
+          if (!current() ||
               useNavigationStore.getState().workspaceSpace !== 'team' ||
               useTeamStore.getState().activeTeamId !== teamId) return;
         }
-        if (active) await Promise.all([loadFolders(), pages.refresh()]);
-      } catch { if (active) setFolderError(true); }
-      finally { pending = false; }
+        // A previous read may predate a permission change while the tab was away.
+        await Promise.all([loadFolders(), selectionMode ? pages.revalidate() : pages.refresh()]);
+      } catch { if (current()) setFolderError(true); }
     };
+    window.addEventListener('online', refresh);
     window.addEventListener('focus', refresh);
     document.addEventListener('visibilitychange', refresh);
     return () => {
       active = false;
       document.removeEventListener('visibilitychange', refresh);
+      window.removeEventListener('online', refresh);
       window.removeEventListener('focus', refresh);
     };
   }, [isAuthenticated, teamId, loadTeams, selectionMode, openMenu, shareDialogCanvasId,
-    inlineRenamingFolderId, folderScope, loadFolders, pages.refresh]);
+    inlineRenamingFolderId, folderScope, loadFolders, pages.refresh, pages.revalidate]);
 
   useEffect(() => {
     currentScope.current = folderScope;
@@ -422,14 +445,15 @@ function WorkspaceContents() {
 
   useEffect(() => {
     const onPermUpdated = (event: Event) => {
-      void loadWorkspaceData();
+      setDeleteConfirm(null);
+      void Promise.all([loadFolders(), pages.revalidate()]);
       if (!(event as CustomEvent).detail?.fromNotificationStream) void loadTeams().catch(() => {});
     };
     window.addEventListener('lumen:permissions-updated', onPermUpdated);
     return () => {
       window.removeEventListener('lumen:permissions-updated', onPermUpdated);
     };
-  }, [loadTeams, loadWorkspaceData]);
+  }, [loadTeams, loadFolders, pages.revalidate]);
 
   useEffect(() => {
     const onFolderMemsUpdated = (e: Event) => {
@@ -517,8 +541,8 @@ function WorkspaceContents() {
   const isItemOwned = useCallback(
     (item: { access_role?: string; owner_id?: string | null }) => {
       if (item.access_role) return item.access_role === 'owner';
-      if (workspaceSpace === 'personal') return true;
-      return !item.owner_id || item.owner_id === currentUser?.id;
+      if (item.owner_id) return item.owner_id === currentUser?.id;
+      return workspaceSpace === 'personal';
     },
     [currentUser?.id, workspaceSpace],
   );
@@ -1102,7 +1126,11 @@ function WorkspaceContents() {
   };
 
   const { handleBatchDelete, progressDialog } = useWorkspaceDelete({
-    scope: folderScope, folders, cleanupDeletedFolder, reload: loadWorkspaceData,
+    scope: folderScope, folders, foldersReady: !folderUnavailable, canvases, cleanupDeletedFolder, canManage: isItemOwned,
+    reload: async () => {
+      const [verified, rows] = await Promise.all([loadFolders(), pages.revalidate()]);
+      return verified ? rows : undefined;
+    },
     resetSelection: () => {
       setSelectionMode(false);
       setSelectedCanvasIds(new Set());
@@ -1212,6 +1240,12 @@ function WorkspaceContents() {
   const scopedSelectedIds = ownedVisibleCanvases
     .filter((c) => selectedCanvasIds.has(c.id))
     .map((c) => c.id);
+  const batchUnavailable = pages.failed || !!pages.busy || pages.loading;
+  const staleBatch = deleteConfirm?.kind === 'batch_items' && (
+    folderUnavailable || batchUnavailable ||
+    deleteConfirm.canvasIds.some(id => !scopedSelectedIds.includes(id)) ||
+    deleteConfirm.folderIds.some(id => !scopedSelectedFolderIds.includes(id))
+  );
   const totalSelectedCount = scopedSelectedFolderIds.length + scopedSelectedIds.length;
   const totalOwnedSelectableCount = ownedVisibleFolders.length + ownedVisibleCanvases.length;
   const canMoveToOtherSpace = workspaceSpace === 'team' || Boolean(effectiveTeamId);
@@ -1268,9 +1302,8 @@ function WorkspaceContents() {
     });
   }, [selectionMode, workspaceFolder, filterKind, q, canvases, folders, isItemOwned]);
 
-  const batchLimitMessage = locale === 'zh-CN'
-    ? '每次最多操作 200 个画布，请缩小搜索范围或分批选择'
-    : 'Select at most 200 canvases per batch. Narrow your search or select fewer items.';
+  const batchLimitMessage = copy('每次最多操作 200 个画布，请缩小搜索范围或分批选择',
+    '每次最多操作 200 個畫布，請縮小搜尋範圍或分批選取', 'Select at most 200 canvases per batch. Narrow your search or select fewer items.');
   const handleToggleSelectAll = async () => {
     if (allOwnedSelected) {
       setSelectedFolderIds((prev) => {
@@ -1947,6 +1980,7 @@ function WorkspaceContents() {
 
         {/* Right Gallery Viewport */}
         <main
+          ref={gallery}
           onScroll={() => {
             if (openMenu) setOpenMenu(null);
           }}
@@ -2374,7 +2408,7 @@ function WorkspaceContents() {
                   <Button
                     variant="secondary"
                     size="sm"
-                    disabled={selectingAll || scopedSelectedIds.length === 0 || scopedSelectedFolderIds.length > 0}
+                    disabled={batchUnavailable || scopedSelectedIds.length === 0 || scopedSelectedFolderIds.length > 0}
                     icon={<FolderInput className="h-3.5 w-3.5" />}
                     onClick={() => void handleOpenMoveToFolderModal(scopedSelectedIds)}
                   >
@@ -2385,7 +2419,7 @@ function WorkspaceContents() {
                       variant="secondary"
                       size="sm"
                       disabled={
-                        selectingAll || scopedSelectedIds.length === 0 ||
+                        batchUnavailable || scopedSelectedIds.length === 0 ||
                         scopedSelectedFolderIds.length > 0 ||
                         !canTransferIds(scopedSelectedIds)
                       }
@@ -2400,7 +2434,7 @@ function WorkspaceContents() {
                   <Button
                     variant="danger"
                     size="sm"
-                    disabled={selectingAll || totalSelectedCount === 0}
+                    disabled={batchUnavailable || totalSelectedCount === 0}
                     icon={<Trash2 className="h-3.5 w-3.5" />}
                     onClick={() =>
                       setDeleteConfirm({
@@ -2539,6 +2573,7 @@ function WorkspaceContents() {
                   return (
                     <div
                       key={folder.id}
+                      data-result={'folder:' + folder.id}
                       onDragOver={(e) => {
                         if (!draggedCanvasId || folderReadOnly) return;
                         e.preventDefault();
@@ -2743,6 +2778,7 @@ function WorkspaceContents() {
                   return (
                     <div
                       key={canvas.id}
+                      data-result={'canvas:' + canvas.id}
                       draggable={!selectionMode && canvasOwned}
                       onDragStart={(e) => {
                         if (!canvasOwned) return;
@@ -2910,6 +2946,7 @@ function WorkspaceContents() {
                   return (
                     <div
                       key={folder.id}
+                      data-result={'folder:' + folder.id}
                       onDragOver={(e) => {
                         if (!draggedCanvasId || folderReadOnly) return;
                         e.preventDefault();
@@ -3115,6 +3152,7 @@ function WorkspaceContents() {
                   return (
                     <div
                       key={canvas.id}
+                      data-result={'canvas:' + canvas.id}
                       draggable={!selectionMode && canvasOwned}
                       onDragStart={(e) => {
                         if (!canvasOwned) return;
@@ -3430,7 +3468,7 @@ function WorkspaceContents() {
       <ConfirmDialogModal
         open={Boolean(deleteConfirm)}
         danger={deleteConfirm?.kind !== 'move_space'}
-        confirmDisabled={Boolean(move && !moveValid)}
+        confirmDisabled={staleBatch || Boolean(move && !moveValid)}
         confirmLabel={
           deleteConfirm?.kind === 'move_space'
             ? t.workspace.confirmMoveSpace
@@ -3479,7 +3517,7 @@ function WorkspaceContents() {
         onConfirm={() => {
           const target = deleteConfirm;
           setDeleteConfirm(null);
-          if (!target) return;
+          if (!target || staleBatch) return;
           if (target.kind === 'move_space') {
             void handleMoveToOtherSpace(target.canvasIds);
           } else if (target.kind === 'folder') {
@@ -3564,7 +3602,7 @@ function WorkspaceContents() {
                   <div className="flex items-center gap-2 rounded-[10px] border border-line bg-control py-1.5 pr-1.5 pl-3">
                     <Link2 className="h-3.5 w-3.5 shrink-0 text-fg-faint" />
                     <span className="flex-1 truncate font-mono text-[12px] text-fg-muted">
-                      {shareLinkUrl}
+                      {targetPublicShared ? shareLinkUrl : copy('公开分享已关闭', '公開分享已關閉', 'Public sharing is off')}
                     </span>
                     <Button
                       variant="primary"

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -42,6 +42,7 @@ from app.services.canvas_clone import (
     remap_derived_links,
     remap_media_sources,
 )
+from app.services.canvas_lock import begin_sqlite_canvas_write
 from app.services.canvas_projection import shared_config, shared_edge, shared_output, shared_settings, shared_viewport
 from app.services.timeline_spec import remap_timeline_node_ids, strip_timeline_snapshots
 from app.storage import StoredObject, get_storage_provider
@@ -115,13 +116,17 @@ async def disable_canvas_share_link(
 @router.get("/{canvas_id}/shared", response_model=CanvasRead)
 async def get_shared_canvas_readonly(
     canvas_id: str,
+    response: Response,
     db: AsyncSession = Depends(get_db),
 ) -> CanvasRead:
     """Public read-only view for link recipients before or after login."""
+    response.headers["Cache-Control"] = "no-store"
     stmt = select(Canvas).where(Canvas.id == canvas_id).options(selectinload(Canvas.nodes), selectinload(Canvas.edges))
     canvas = await db.scalar(stmt)
     if canvas is None or not bool((canvas.settings or {}).get("shared_public")):
-        raise HTTPException(status_code=404, detail="分享画布不存在或未开启公开分享")
+        raise HTTPException(
+            status_code=404, detail="分享画布不存在或未开启公开分享", headers={"Cache-Control": "no-store"}
+        )
 
     out = CanvasRead.model_validate(canvas)
     visible = {nd.id: nd.id for nd in out.nodes}
@@ -161,6 +166,7 @@ async def clone_canvas_to_personal(
     canvas_id: str,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    require_public: Annotated[bool, Header(alias="X-Lumen-Require-Public")] = False,
 ) -> CanvasRead:
     """Deep-clone a shared/team/owned canvas into the current user's personal space."""
     stmt = select(Canvas).where(Canvas.id == canvas_id).options(selectinload(Canvas.nodes), selectinload(Canvas.edges))
@@ -169,6 +175,9 @@ async def clone_canvas_to_personal(
         raise HTTPException(status_code=404, detail="源画布不存在")
 
     is_shared = bool((src.settings or {}).get("shared_public"))
+    # Reject a closed public link before copying potentially large media.
+    if require_public and not is_shared:
+        raise HTTPException(status_code=404, detail="公开分享不可用")
     if not is_shared and not await has_canvas_access(db, src, current_user.id):
         raise HTTPException(status_code=403, detail="无权克隆该画布")
 
@@ -918,6 +927,20 @@ async def clone_canvas_to_personal(
                     edge_meta=shared_edge(se.edge_meta) if is_cross_user_clone else dict(se.edge_meta or {}),
                 )
                 new_edges.append(ne)
+
+        # Serialize with changes to the source only after storage I/O. Check the
+        # original access path again, including membership for a private copy.
+        await begin_sqlite_canvas_write(db, src_id)
+        live = await db.scalar(
+            select(Canvas).where(Canvas.id == src_id).with_for_update().execution_options(populate_existing=True)
+        )
+        if live is None:
+            raise HTTPException(status_code=404, detail="源画布不存在")
+        if not (is_shared and (live.settings or {}).get("shared_public")):
+            if require_public:
+                raise HTTPException(status_code=404, detail="公开分享不可用")
+            if not await has_canvas_access(db, live, current_user.id):
+                raise HTTPException(status_code=403, detail="无权克隆该画布")
 
         # Pass 3: Short Atomic Write Tx inserting Canvas -> Thread/Assets/Nodes -> Edges
         new_canvas = Canvas(

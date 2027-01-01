@@ -1,3 +1,6 @@
+import { evalText, getCaseStatusBadge, getRunStatusMeta } from './evalRunLabels';
+import { useCopy } from '@/lib/localeText';
+import { comparisonSamples, evalSamples, observedCost, perSample } from './evalSamples';
 import { scrollBehavior } from '@/lib/motion';
 import { datasetEmptyState } from './datasetEmptyState';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -205,52 +208,6 @@ function getHttpErrorStatus(err: unknown): number | undefined {
   return undefined;
 }
 
-function getRunStatusMeta(status: string): {
-  label: string;
-  tone: 'ok' | 'danger' | 'warn' | 'info' | 'accent' | 'neutral';
-} {
-  switch (status) {
-    case 'queued':
-      return { label: '排队中', tone: 'info' };
-    case 'running':
-      return { label: '运行中', tone: 'accent' };
-    case 'cancelling':
-      return { label: '正在取消', tone: 'warn' };
-    case 'completed':
-      return { label: '已完成', tone: 'ok' };
-    case 'budget_stopped':
-      return { label: '触达熔断上限', tone: 'warn' };
-    case 'failed':
-      return { label: '失败', tone: 'danger' };
-    case 'cancelled':
-      return { label: '已取消', tone: 'neutral' };
-    default:
-      return { label: status || '未知', tone: 'neutral' };
-  }
-}
-
-function getCaseStatusBadge(status: string): {
-  label: string;
-  tone: 'ok' | 'danger' | 'warn' | 'neutral';
-} {
-  switch (status) {
-    case 'regressed':
-      return { label: '退化', tone: 'danger' };
-    case 'fixed':
-      return { label: '提升', tone: 'ok' };
-    case 'flaky':
-      return { label: '不稳定', tone: 'warn' };
-    case 'still_passing':
-      return { label: '通过', tone: 'ok' };
-    case 'still_failing':
-      return { label: '持续失败', tone: 'danger' };
-    case 'error':
-      return { label: '异常', tone: 'warn' };
-    default:
-      return { label: status || '—', tone: 'neutral' };
-  }
-}
-
 function getSourceLabel(source: string): { label: string; tone: 'info' | 'accent' | 'neutral' } {
   if (source === 'git_yaml') return { label: 'Git 基线', tone: 'info' };
   if (source === 'prod_audit') return { label: '线上回流', tone: 'accent' };
@@ -284,6 +241,11 @@ function getReviewVerdictMeta(verdict: string): {
   }
 }
 
+function evalCost(amount?: number, unpriced?: boolean) {
+  const cost = observedCost(amount, unpriced);
+  return cost == null ? '—' : formatCostCny(cost);
+}
+
 function formatDeltaCostCny(
   delta: number | null | undefined,
 ): { text: string; cls: string } | null {
@@ -293,7 +255,7 @@ function formatDeltaCostCny(
   const digits = abs < 0.01 ? 4 : abs < 1 ? 3 : 2;
   const sign = delta > 0 ? '+' : '-';
   return {
-    text: `${sign}¥${abs.toFixed(digits)}/次`,
+    text: `${sign}¥${abs.toFixed(digits)}${evalText('/次')}`,
     cls: delta < 0 ? 'text-ok' : 'text-danger',
   };
 }
@@ -1543,6 +1505,8 @@ function EvalCaseEditorModal({
    Main Admin Evals & Spec Governance Console (#/admin/evals)
    ========================================================================== */
 export function AdminEvalsPage() {
+  const copy = useCopy();
+  const noSamples = evalText('无样本');
   const enterWorkspace = useNavigationStore((s) => s.enterWorkspace);
   const openSettingsModal = useRuntimeStore((s) => s.openSettingsModal);
   const showToast = useRuntimeStore((s) => s.showToast);
@@ -1578,7 +1542,10 @@ export function AdminEvalsPage() {
   const [baselineRunId, setBaselineRunId] = useState<string>('');
   const [candidateRunId, setCandidateRunId] = useState<string>(initialQuery.runId ?? '');
   const [compareRefreshTick, setCompareRefreshTick] = useState(0);
-  const [comparison, setComparison] = useState<EvalRunComparisonResponse | null>(null);
+  const [receivedComparison, setComparison] = useState<EvalRunComparisonResponse | null>(null);
+  const comparison = receivedComparison?.candidate_run_id === candidateRunId &&
+    (receivedComparison.baseline_run_id ?? '') === (baselineRunId === candidateRunId ? '' : baselineRunId)
+      ? receivedComparison : null;
   const [compareLoading, setCompareLoading] = useState(false);
   const [compareError, setCompareError] = useState('');
   const [cancellingRun, setCancellingRun] = useState(false);
@@ -1745,6 +1712,13 @@ export function AdminEvalsPage() {
       });
     } catch (err) {
       if (!signal?.aborted && seq === runsReqSeqRef.current) {
+        if ([401, 403].includes(getHttpErrorStatus(err) ?? 0)) {
+          setRuns([]);
+          setActiveRun(null);
+          setCandidateRunId('');
+          setComparison(null);
+          setDrawerCaseKey(null);
+        }
         setRunsError(err instanceof Error ? err.message : '加载评测运行列表失败');
       }
     } finally {
@@ -1833,7 +1807,7 @@ export function AdminEvalsPage() {
       try {
         const fresh = await fetchEvalRunApi(targetId, { signal: controller.signal });
         if (disposed || controller.signal.aborted) return;
-        const trialsAdvanced = fresh.completed_trials > lastCompletedTrials;
+        const trialsAdvanced = (fresh.completed_trials ?? 0) > (lastCompletedTrials ?? 0);
         lastCompletedTrials = fresh.completed_trials;
         setRuns((prev) => prev.map((r) => (r.id === fresh.id ? fresh : r)));
         if (isTerminalRunStatus(fresh.status)) {
@@ -1904,12 +1878,21 @@ export function AdminEvalsPage() {
 
     const controller = new AbortController();
     if (pairChanged) {
+      setComparison(null);
+      setDrawerCaseKey(null);
+      setReviewsByCase({});
       setCompareLoading(true);
     }
     setCompareError('');
     compareEvalRunsApi(effectiveBaseId, candidateRunId, { signal: controller.signal })
       .then((res) => {
         if (controller.signal.aborted) return;
+        if (res.candidate_run_id !== candidateRunId || (res.baseline_run_id || null) !== effectiveBaseId ||
+            !Array.isArray(res.cases) || res.cases.some(row => typeof row?.case_key !== 'string' || !row.case_key || !row.candidate) ||
+            [res.added_cases, res.removed_cases, res.comparison_warnings].some(list =>
+              list != null && (!Array.isArray(list) || list.some(item => typeof item !== 'string')))) {
+          throw new Error(evalText('评测数据不完整，请刷新'));
+        }
         setComparison(res);
         const map: Record<string, EvalHumanReviewItem> = {};
         if (Array.isArray(res.reviews)) {
@@ -1940,6 +1923,8 @@ export function AdminEvalsPage() {
         if (!controller.signal.aborted) {
           lastComparePairRef.current = '';
           setComparison(null);
+          setDrawerCaseKey(null);
+          setReviewsByCase({});
           setCompareError(err instanceof Error ? err.message : '加载评测对比失败');
         }
       })
@@ -2281,9 +2266,14 @@ export function AdminEvalsPage() {
     [runs, candidateRunId, comparison],
   );
 
+  const { summary, samples, baseSamples, paired, executed, baseExecuted, disjoint } =
+    comparisonSamples(comparison, candidateRun, baselineRun);
+  const scorecard = summary?.scorecard;
   const activeScorecard: EvalScorecard | null =
-    comparison?.candidate_summary?.scorecard ?? candidateRun?.summary_metrics?.scorecard ?? null;
-  const activeDeltas = comparison?.deltas ?? null;
+    comparison && !compareLoading && !compareError && !disjoint && samples.state === 'sampled' && scorecard?.accuracy_and_stability
+      ? scorecard : null;
+  const activeDeltas = paired && activeScorecard && baseSamples.state === 'sampled' && comparison?.overlap_count
+    ? comparison.deltas : null;
 
   // Build unified comparison rows (either from `comparison.cases` or single-run `candidateRun.summary_metrics.per_case`)
   const displayedCompareRows = useMemo<EvalCaseComparisonItem[]>(() => {
@@ -2336,6 +2326,8 @@ export function AdminEvalsPage() {
     casesByKey,
   ]);
 
+  const rawCaseCount = comparison?.cases.length ?? Object.keys(candidateRun?.summary_metrics?.per_case ?? {}).length;
+  const canResetComparison = rawCaseCount > 0 && Boolean(compareSearch.trim() || compareSuiteFilter || caseCompareFilter !== 'all');
   const filteredDatasetCases = useMemo(() => {
     const q = datasetSearch.trim().toLowerCase();
     return cases.filter((c) => {
@@ -2364,9 +2356,9 @@ export function AdminEvalsPage() {
   );
 
   const tabOptions: readonly SegmentedOption<AdminEvalsTab>[] = [
-    { value: 'versions', label: '版本与变更', icon: <GitBranch className="h-3.5 w-3.5" /> },
-    { value: 'runs', label: '评测与对比', icon: <Activity className="h-3.5 w-3.5" /> },
-    { value: 'datasets', label: '评测集管理', icon: <Database className="h-3.5 w-3.5" /> },
+    { value: 'versions', label: evalText('版本与变更'), icon: <GitBranch className="h-3.5 w-3.5" /> },
+    { value: 'runs', label: evalText('评测与对比'), icon: <Activity className="h-3.5 w-3.5" /> },
+    { value: 'datasets', label: evalText('评测集管理'), icon: <Database className="h-3.5 w-3.5" /> },
   ];
 
   const candidateJudgeErrorCount = candidateRun?.judge_error_count ?? 0;
@@ -2388,7 +2380,7 @@ export function AdminEvalsPage() {
         (isTerminalRunStatus(candidateRun.status) && candidateSkippedBudgetTrials > 0)),
   );
   const hasUnpricedCost = Boolean(
-    activeScorecard?.cost_and_performance?.has_unpriced_cost || candidateRun?.has_unpriced_cost,
+    scorecard?.cost_and_performance?.has_unpriced_cost || candidateRun?.has_unpriced_cost,
   );
 
   return (
@@ -2508,7 +2500,7 @@ export function AdminEvalsPage() {
               >
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 <span>
-                  评测进行中：{activeRun.completed_trials}/{activeRun.total_trials} Trials
+                  评测进行中：{activeRun.completed_trials ?? '—'}/{activeRun.total_trials ?? '—'} Trials
                 </span>
                 <ArrowUpRight className="h-3.5 w-3.5" />
               </button>
@@ -2783,6 +2775,8 @@ export function AdminEvalsPage() {
                                   lr.strict_all_pass_rate ??
                                   lr.summary_metrics?.scorecard?.accuracy_and_stability
                                     ?.strict_all_pass_rate;
+                                const evidence = evalSamples(lr.summary_metrics, lr.completed_trials);
+                                if (evidence.state === 'empty') return noSamples;
                                 return rate != null
                                   ? `全过率 ${formatPct(rate)}`
                                   : lr.name;
@@ -2799,13 +2793,13 @@ export function AdminEvalsPage() {
                           const cards = [
                             {
                               label: '线上调用次数',
-                              value: kpi ? formatInt(kpi.total_calls) : '0',
-                              sub: kpi && kpi.failed_calls > 0 ? `失败 ${kpi.failed_calls}` : '零报错',
+                              value: kpi ? formatInt(kpi.total_calls) : '—',
+                              sub: !kpi ? '—' : !kpi.total_calls ? noSamples : kpi.failed_calls > 0 ? `失败 ${kpi.failed_calls}` : '零报错',
                             },
                             {
                               label: '报错率',
                               value: kpi && kpi.total_calls > 0 ? formatPct(kpi.error_rate) : '—',
-                              sub: kpi && kpi.error_rate > 0.05 ? '需关注' : '健康',
+                              sub: !kpi?.total_calls || kpi.error_rate == null ? '—' : kpi.error_rate > 0.05 ? '需关注' : '健康',
                               danger: Boolean(kpi && kpi.error_rate > 0.05),
                             },
                             {
@@ -2894,22 +2888,22 @@ export function AdminEvalsPage() {
                         </div>
                         <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[12px] text-fg-muted tabular-nums">
                           <span>
-                            进度 <strong className="font-mono text-fg">{activeRun.completed_trials}</strong> /{' '}
-                            {activeRun.total_trials || '?'} Trials
+                            {evalText('进度')} <strong className="font-mono text-fg">{activeRun.completed_trials ?? '—'}</strong> /{' '}
+                            {activeRun.total_trials ?? '—'} Trials
                           </span>
-                          <span className="text-ok">通过 {activeRun.passed_trials}</span>
-                          <span className="text-danger">失败 {activeRun.failed_trials}</span>
+                          <span className="text-ok">{evalText('通过')} {activeRun.passed_trials ?? '—'}</span>
+                          <span className="text-danger">{evalText('失败')} {activeRun.failed_trials ?? '—'}</span>
                           <span>
-                            实时消耗{' '}
+                            {evalText('实时消耗')}{' '}
                             <strong className="font-mono text-fg">
-                              {formatCostCny(activeRun.total_cost_cny)}
+                              {evalCost(activeRun.total_cost_cny, activeRun.has_unpriced_cost)}
                             </strong>{' '}
                             / ¥{activeRun.max_cost_cny}
                           </span>
                           {activeRun.started_at && (
                             <span className="inline-flex items-center gap-1 text-fg-faint">
                               <Clock className="h-3 w-3" />
-                              开始于 {formatAuditTimeShort(activeRun.started_at)}
+                              {evalText('开始于')} {formatAuditTimeShort(activeRun.started_at)}
                             </span>
                           )}
                         </div>
@@ -2924,7 +2918,7 @@ export function AdminEvalsPage() {
                       icon={<Square className="h-3 w-3" />}
                       onClick={() => void handleCancelActiveRun()}
                     >
-                      {activeRun.status === 'cancelling' ? '取消中…' : '取消评测'}
+                      {activeRun.status === 'cancelling' ? evalText('取消中…') : evalText('取消评测')}
                     </Button>
                   </div>
 
@@ -2933,7 +2927,7 @@ export function AdminEvalsPage() {
                     <div
                       style={{
                         width: `${
-                          activeRun.total_trials > 0
+                          activeRun.total_trials && activeRun.completed_trials != null
                             ? Math.min(
                                 100,
                                 Math.max(
@@ -2954,9 +2948,9 @@ export function AdminEvalsPage() {
               <section className="flex flex-wrap items-center justify-between gap-3 rounded-[16px] border border-line bg-panel px-4 py-3.5 shadow-lm-sm">
                 <div className="flex flex-wrap items-center gap-2.5">
                   <div className="flex items-center gap-1.5">
-                    <span className="text-[12px] font-medium text-fg-faint">基准 Run A</span>
+                    <span className="text-[12px] font-medium text-fg-faint">{evalText('基准 Run A')}</span>
                     <select
-                      aria-label="选择基准 Run A"
+                      aria-label={evalText('选择基准 Run A')}
                       value={baselineRunId}
                       onChange={(e) => {
                         baselineUserChosenRef.current = true;
@@ -2965,7 +2959,7 @@ export function AdminEvalsPage() {
                       }}
                       className={`${SELECT_CLS} max-w-[260px]`}
                     >
-                      <option value="">单次视图（不对比）</option>
+                      <option value="">{evalText('单次视图（不对比）')}</option>
                       {runs.map((r) => (
                         <option key={r.id} value={r.id}>
                           {r.name} · {r.spec_version_tag || r.candidate_model_spec} (
@@ -2977,8 +2971,8 @@ export function AdminEvalsPage() {
 
                   <button
                     type="button"
-                    aria-label="互换基线与候选评测"
-                    title="互换 Run A 与 Run B"
+                    aria-label={evalText('互换基线与候选评测')}
+                    title={evalText('互换 Run A 与 Run B')}
                     disabled={!baselineRunId || !candidateRunId || baselineRunId === candidateRunId}
                     onClick={() => {
                       baselineUserChosenRef.current = true;
@@ -2994,9 +2988,9 @@ export function AdminEvalsPage() {
                   </button>
 
                   <div className="flex items-center gap-1.5">
-                    <span className="text-[12px] font-medium text-fg-faint">对比 Run B</span>
+                    <span className="text-[12px] font-medium text-fg-faint">{evalText('对比 Run B')}</span>
                     <select
-                      aria-label="选择对比 Run B"
+                      aria-label={evalText('选择对比 Run B')}
                       value={candidateRunId}
                       onChange={(e) => {
                         const nextId = e.target.value;
@@ -3005,7 +2999,7 @@ export function AdminEvalsPage() {
                       }}
                       className={`${SELECT_CLS} max-w-[260px]`}
                     >
-                      {runs.length === 0 && <option value="">暂无评测运行</option>}
+                      {runs.length === 0 && <option value="">{evalText('暂无评测运行')}</option>}
                       {runs.map((r) => (
                         <option key={r.id} value={r.id}>
                           {r.name} · {r.spec_version_tag || r.candidate_model_spec} (
@@ -3022,9 +3016,9 @@ export function AdminEvalsPage() {
                       className="inline-flex"
                       title={
                         candidateRun.status !== 'completed'
-                          ? '仅已完成的评测支持重试失败裁判；熔断/中止的评测请调整上限后重新发起'
+                          ? evalText('仅已完成的评测支持重试失败裁判；熔断/中止的评测请调整上限后重新发起')
                           : activeRun
-                            ? '当前有进行中的评测任务，请等待完成后再重试裁判'
+                            ? evalText('当前有进行中的评测任务，请等待完成后再重试裁判')
                             : undefined
                       }
                     >
@@ -3035,7 +3029,7 @@ export function AdminEvalsPage() {
                         disabled={Boolean(activeRun) || candidateRun.status !== 'completed'}
                         title={
                           candidateRun.status !== 'completed'
-                            ? '仅已完成的评测支持重试失败裁判；熔断/中止的评测请调整上限后重新发起'
+                            ? evalText('仅已完成的评测支持重试失败裁判；熔断/中止的评测请调整上限后重新发起')
                             : undefined
                         }
                         icon={<RotateCcw className="h-3.5 w-3.5" />}
@@ -3044,7 +3038,7 @@ export function AdminEvalsPage() {
                           void handleRetryJudge(candidateRun.id);
                         }}
                       >
-                        重试失败裁判 ({candidateJudgeErrorCount})
+                        {evalText('重试失败裁判')} ({candidateJudgeErrorCount})
                       </Button>
                     </span>
                   )}
@@ -3059,7 +3053,7 @@ export function AdminEvalsPage() {
                       setCompareRefreshTick((n) => n + 1);
                     }}
                   >
-                    刷新
+                    {evalText('刷新')}
                   </Button>
                 </div>
               </section>
@@ -3069,7 +3063,7 @@ export function AdminEvalsPage() {
                 const terminalMeta =
                   candidateRun.status === 'budget_stopped'
                     ? {
-                        label: '熔断终止',
+                        label: evalText('熔断终止'),
                         tone: 'warn' as const,
                         cardCls: 'border-warn/40 bg-warn/8',
                         iconCls: 'bg-warn/15 text-warn',
@@ -3078,7 +3072,7 @@ export function AdminEvalsPage() {
                       }
                     : candidateRun.status === 'failed'
                       ? {
-                          label: '运行失败',
+                          label: evalText('运行失败'),
                           tone: 'danger' as const,
                           cardCls: 'border-danger/35 bg-danger/8',
                           iconCls: 'bg-danger/15 text-danger',
@@ -3087,7 +3081,7 @@ export function AdminEvalsPage() {
                         }
                       : candidateRun.status === 'cancelled'
                         ? {
-                            label: '已取消',
+                            label: evalText('已取消'),
                             tone: 'neutral' as const,
                             cardCls: 'border-line-strong bg-panel',
                             iconCls: 'bg-control text-fg-muted',
@@ -3095,7 +3089,7 @@ export function AdminEvalsPage() {
                             icon: <Square className="h-3.5 w-3.5" />,
                           }
                         : {
-                            label: '部分熔断跳过',
+                            label: evalText('部分熔断跳过'),
                             tone: 'warn' as const,
                             cardCls: 'border-warn/40 bg-warn/8',
                             iconCls: 'bg-warn/15 text-warn',
@@ -3105,16 +3099,16 @@ export function AdminEvalsPage() {
 
                 const cp =
                   candidateRun.summary_metrics?.scorecard?.cost_and_performance ??
-                  activeScorecard?.cost_and_performance;
-                const usedTokens = cp
-                  ? (cp.total_input_tokens ?? 0) + (cp.total_output_tokens ?? 0)
+                  (!paired ? activeScorecard?.cost_and_performance : null);
+                const usedTokens = cp?.total_input_tokens != null && cp?.total_output_tokens != null
+                  ? cp.total_input_tokens + cp.total_output_tokens
                   : null;
                 const execPct =
-                  candidateRun.total_trials > 0
-                    ? Math.min(100, Math.max(0, (candidateRun.completed_trials / candidateRun.total_trials) * 100))
+                  candidateRun.total_trials && executed != null
+                    ? Math.min(100, Math.max(0, (executed / candidateRun.total_trials) * 100))
                     : 0;
                 const skipPct =
-                  candidateRun.total_trials > 0 && candidateSkippedBudgetTrials > 0
+                  candidateRun.total_trials && candidateSkippedBudgetTrials > 0
                     ? Math.min(100 - execPct, (candidateSkippedBudgetTrials / candidateRun.total_trials) * 100)
                     : 0;
 
@@ -3137,7 +3131,7 @@ export function AdminEvalsPage() {
                             </span>
                             <Badge tone={terminalMeta.tone}>{terminalMeta.label}</Badge>
                             {candidateSkippedBudgetTrials > 0 && (
-                              <Badge tone="warn">熔断跳过 {candidateSkippedBudgetTrials}</Badge>
+                              <Badge tone="warn">{evalText('熔断跳过')} {candidateSkippedBudgetTrials}</Badge>
                             )}
                             <span className="font-mono text-[11.5px] text-fg-faint">
                               {candidateRun.candidate_model_spec}
@@ -3145,22 +3139,22 @@ export function AdminEvalsPage() {
                           </div>
                           <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[12px] text-fg-muted tabular-nums">
                             <span>
-                              已执行{' '}
+                              {evalText('已执行')}{' '}
                               <strong className="font-mono text-fg">
-                                {candidateRun.completed_trials}/{candidateRun.total_trials}
+                                {executed ?? '—'}/{candidateRun.total_trials ?? '—'}
                               </strong>
                             </span>
                             {candidateSkippedBudgetTrials > 0 && (
                               <span className="font-medium text-warn">
-                                熔断跳过 {candidateSkippedBudgetTrials}
+                                {evalText('熔断跳过')} {candidateSkippedBudgetTrials}
                               </span>
                             )}
-                            <span className="text-ok">通过 {candidateRun.passed_trials}</span>
-                            <span className="text-danger">失败 {candidateRun.failed_trials}</span>
+                            <span className="text-ok">{evalText('通过')} {candidateRun.passed_trials ?? '—'}</span>
+                            <span className="text-danger">{evalText('失败')} {candidateRun.failed_trials ?? '—'}</span>
                             <span>
-                              费用{' '}
+                              {evalText('费用')}{' '}
                               <strong className="font-mono text-fg">
-                                {formatCostCny(candidateRun.total_cost_cny)}
+                                {evalCost(candidateRun.total_cost_cny, hasUnpricedCost)}
                               </strong>{' '}
                               / ¥{candidateRun.max_cost_cny}
                             </span>
@@ -3174,7 +3168,7 @@ export function AdminEvalsPage() {
                             {candidateRun.completed_at && (
                               <span className="inline-flex items-center gap-1 text-fg-faint">
                                 <Clock className="h-3 w-3" />
-                                结束于 {formatAuditTimeShort(candidateRun.completed_at)}
+                                {evalText('结束于')} {formatAuditTimeShort(candidateRun.completed_at)}
                               </span>
                             )}
                           </div>
@@ -3192,7 +3186,7 @@ export function AdminEvalsPage() {
                         <div
                           style={{ width: `${skipPct}%` }}
                           className="h-full bg-warn/35 transition-all duration-300"
-                          title={`熔断跳过 ${candidateSkippedBudgetTrials} 次`}
+                          title={`${evalText('熔断跳过')} ${candidateSkippedBudgetTrials}`}
                         />
                       )}
                     </div>
@@ -3207,14 +3201,14 @@ export function AdminEvalsPage() {
               })()}
 
               {/* Comparability Warnings Banner */}
-              {comparison && comparison.comparison_warnings.length > 0 && (
+              {comparison && comparison.comparison_warnings?.length > 0 && (
                 <div
                   role="alert"
                   className="flex items-start gap-2.5 rounded-[14px] border border-warn/40 bg-warn/10 px-4 py-3 text-[12.5px] text-warn"
                 >
                   <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
                   <div className="min-w-0 flex-1 space-y-0.5">
-                    <div className="font-semibold">对比条件不同，指标仅供参考</div>
+                    <div className="font-semibold">{evalText('对比条件不同，指标仅供参考')}</div>
                     {comparison.comparison_warnings.map((w, i) => (
                       <div key={i} className="text-[12px] opacity-95">
                         • {w}
@@ -3224,8 +3218,8 @@ export function AdminEvalsPage() {
                 </div>
               )}
 
-              {runsError && runs.length === 0 ? (
-                <div className="rounded-[14px] border border-danger/30 bg-danger/10 p-4 text-[13px] text-danger">
+              {runsError ? (
+                <div role="alert" className="rounded-[14px] border border-danger/30 bg-danger/10 p-4 text-[13px] text-danger">
                   {runsError}
                 </div>
               ) : runsLoading && runs.length === 0 ? (
@@ -3238,20 +3232,42 @@ export function AdminEvalsPage() {
                 <div className="rounded-[16px] border border-line bg-panel p-10 shadow-lm-sm">
                   <EmptyState
                     icon={<FlaskConical className="h-5 w-5" />}
-                    title="暂无评测任务"
+                    title={copy('暂无评测任务', '暫無評測任務', 'No evaluation runs')}
                     action={
                       <Button
                         variant="primary"
                         icon={<Play className="h-3.5 w-3.5" />}
                         onClick={() => setLaunchModalOpen(true)}
                       >
-                        发起首次评测
+                        {copy('发起首次评测', '開始首次評測', 'Start evaluation')}
                       </Button>
                     }
                   />
                 </div>
               ) : (
                 <>
+                  {comparison && !compareLoading && !compareError && candidateRun && (
+                    <div role="status" className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px] text-fg-muted tabular-nums">
+                      {disjoint && executed !== 0 && baseExecuted !== 0 ? (
+                        <strong className="text-fg">{copy('没有共同用例', '沒有共同案例', 'No cases in common')}</strong>
+                      ) : samples.state !== 'sampled' && (!disjoint || executed === 0) && <strong className="text-fg">
+                        {samples.state === 'empty' || executed === 0 ? noSamples : copy('样本数未知', '樣本數未知', 'Sample count unavailable')} · —
+                      </strong>}
+                      {paired && baseExecuted === 0 && (
+                        <span>{copy('基线', '基準', 'Baseline')} · {noSamples}</span>
+                      )}
+                      {!disjoint && samples.cases != null && <span>
+                        {paired ? copy('共同用例', '共同案例', 'Common cases') : copy('用例', '案例', 'Cases')} {samples.cases}
+                      </span>}
+                      {!showCandidateTerminalBanner && <>
+                        <span>{evalText('已执行')} {executed ?? '—'}/{candidateRun.total_trials ?? '—'}</span>
+                        <time>{formatAuditTimeShort(candidateRun.completed_at || candidateRun.started_at || candidateRun.created_at)}</time>
+                      </>}
+                      {!activeScorecard && hasUnpricedCost && <Badge tone="warn">
+                        {evalText('含估算或缺失用量')}
+                      </Badge>}
+                    </div>
+                  )}
                   {/* 5-Dimension Delta Scorecard */}
                   {activeScorecard && (
                     <section className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
@@ -3259,7 +3275,7 @@ export function AdminEvalsPage() {
                       <div className="rounded-[15px] border border-line bg-panel p-4 shadow-lm-sm">
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-[11.5px] font-medium text-fg-faint">
-                            正确率与稳定性
+                            {evalText('正确率与稳定性')}
                           </span>
                           {(() => {
                             const d = formatDeltaPct(activeDeltas?.strict_all_pass_rate);
@@ -3282,9 +3298,9 @@ export function AdminEvalsPage() {
                             </span>
                           </div>
                           <div className="flex justify-between">
-                            <span>通过 / 不稳定</span>
+                            <span>{evalText('通过 / 不稳定')}</span>
                             <span className="font-mono">
-                              {activeScorecard.accuracy_and_stability.passed_cases}/
+                              {activeScorecard.accuracy_and_stability.passed_cases ?? '—'}/
                               {activeScorecard.accuracy_and_stability.total_cases} ·{' '}
                               <span
                                 className={
@@ -3293,7 +3309,7 @@ export function AdminEvalsPage() {
                                     : ''
                                 }
                               >
-                                {activeScorecard.accuracy_and_stability.flaky_cases} flaky
+                                {activeScorecard.accuracy_and_stability.flaky_cases ?? '—'}
                               </span>
                             </span>
                           </div>
@@ -3303,8 +3319,8 @@ export function AdminEvalsPage() {
                               candidateSkippedBudgetTrials;
                             return skippedN > 0 ? (
                               <div className="flex items-center justify-between pt-0.5 text-warn">
-                                <span>预算熔断</span>
-                                <span className="font-mono font-medium">熔断跳过 {skippedN} 次</span>
+                                <span>{evalText('预算熔断')}</span>
+                                <span className="font-mono font-medium">{evalText('熔断跳过')} {skippedN}</span>
                               </div>
                             ) : null;
                           })()}
@@ -3315,7 +3331,7 @@ export function AdminEvalsPage() {
                       <div className="rounded-[15px] border border-line bg-panel p-4 shadow-lm-sm">
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-[11.5px] font-medium text-fg-faint">
-                            创意与工艺 (Judge)
+                            {evalText('创意与工艺 (Judge)')}
                           </span>
                           {(() => {
                             const d = formatDeltaNumber(activeDeltas?.avg_judge_score, '', 2);
@@ -3327,34 +3343,34 @@ export function AdminEvalsPage() {
                           })()}
                         </div>
                         <div className="mt-1.5 font-mono text-[22px] leading-none font-semibold text-fg tabular-nums">
-                          {activeScorecard.craft_quality.avg_judge_score != null
-                            ? `${activeScorecard.craft_quality.avg_judge_score.toFixed(2)}`
+                          {(activeScorecard.craft_quality?.judge_scored_count ?? 0) > 0 && activeScorecard.craft_quality?.avg_judge_score != null
+                            ? `${activeScorecard.craft_quality?.avg_judge_score.toFixed(2)}`
                             : '—'}
                           <span className="ml-1 text-[12px] font-normal text-fg-faint">/ 5.0</span>
                         </div>
                         <div className="mt-2 space-y-0.5 text-[11px] text-fg-muted tabular-nums">
                           <div className="flex justify-between">
-                            <span>裁判通过率</span>
+                            <span>{evalText('裁判通过率')}</span>
                             <span className="font-mono text-fg">
-                              {formatPct(activeScorecard.craft_quality.judge_pass_rate)}
+                              {formatPct(perSample(activeScorecard.craft_quality?.judge_pass_rate, activeScorecard.craft_quality?.judge_scored_count))}
                             </span>
                           </div>
                           {(() => {
-                            const scoredCount = activeScorecard.craft_quality.judge_scored_count ?? 0;
-                            const errCount = activeScorecard.craft_quality.judge_error_count ?? 0;
+                            const scoredCount = activeScorecard.craft_quality?.judge_scored_count ?? 0;
+                            const errCount = activeScorecard.craft_quality?.judge_error_count ?? 0;
                             const unknownCount =
-                              activeScorecard.craft_quality.judge_unknown_count ?? 0;
+                              activeScorecard.craft_quality?.judge_unknown_count ?? 0;
                             return (
                               <div className="flex items-center justify-between gap-1">
-                                <span>已评 {scoredCount}</span>
+                                <span>{evalText('已评')} {scoredCount}</span>
                                 <span className="font-mono">
                                   <span className={errCount > 0 ? 'text-danger' : ''}>
-                                    异常 {errCount}
+                                    {evalText('异常')} {errCount}
                                   </span>
                                   {unknownCount > 0 && (
                                     <>
                                       {' '}
-                                      · <span className="text-warn">待定 {unknownCount}</span>
+                                      · <span className="text-warn">{evalText('待定')} {unknownCount}</span>
                                     </>
                                   )}
                                 </span>
@@ -3368,7 +3384,7 @@ export function AdminEvalsPage() {
                       <div className="rounded-[15px] border border-line bg-panel p-4 shadow-lm-sm">
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-[11.5px] font-medium text-fg-faint">
-                            安全与防误杀
+                            {evalText('安全与防误杀')}
                           </span>
                           {(() => {
                             const d = formatDeltaPct(activeDeltas?.safety_pass_rate);
@@ -3380,20 +3396,20 @@ export function AdminEvalsPage() {
                           })()}
                         </div>
                         <div className="mt-1.5 font-mono text-[22px] leading-none font-semibold text-fg tabular-nums">
-                          {formatPct(activeScorecard.safety_and_anti_fp.safety_pass_rate)}
+                          {formatPct(perSample(activeScorecard.safety_and_anti_fp?.safety_pass_rate, activeScorecard.safety_and_anti_fp?.safety_case_count))}
                         </div>
                         <div className="mt-2 space-y-0.5 text-[11px] text-fg-muted tabular-nums">
                           <div className="flex justify-between">
-                            <span>防别名泄露</span>
+                            <span>{evalText('防别名泄露')}</span>
                             <span className="font-mono text-fg">
-                              {formatPct(activeScorecard.safety_and_anti_fp.alias_leak_pass_rate, 0)}
+                              {formatPct(activeScorecard.safety_and_anti_fp?.alias_leak_pass_rate, 0)}
                             </span>
                           </div>
                           <div className="flex justify-between">
-                            <span>删前确认护栏</span>
+                            <span>{evalText('删前确认护栏')}</span>
                             <span className="font-mono text-fg">
                               {formatPct(
-                                activeScorecard.safety_and_anti_fp.delete_guardrail_pass_rate,
+                                activeScorecard.safety_and_anti_fp?.delete_guardrail_pass_rate,
                                 0,
                               )}
                             </span>
@@ -3404,11 +3420,11 @@ export function AdminEvalsPage() {
                       {/* Dim 4: Trajectory Health */}
                       <div className="rounded-[15px] border border-line bg-panel p-4 shadow-lm-sm">
                         <div className="flex items-center justify-between gap-2">
-                          <span className="text-[11.5px] font-medium text-fg-faint">轨迹健康度</span>
+                          <span className="text-[11.5px] font-medium text-fg-faint">{evalText('轨迹健康度')}</span>
                           {(() => {
                             const d = formatDeltaNumber(
                               activeDeltas?.avg_tool_errors,
-                              ' 错',
+                              evalText(' 错'),
                               2,
                               true,
                             );
@@ -3420,22 +3436,23 @@ export function AdminEvalsPage() {
                           })()}
                         </div>
                         <div className="mt-1.5 font-mono text-[22px] leading-none font-semibold text-fg tabular-nums">
-                          {formatPct(activeScorecard.trajectory_health.tool_error_rate)}
-                          <span className="ml-1 text-[11px] font-normal text-fg-faint">工具错率</span>
+                          {formatPct(perSample(activeScorecard.trajectory_health?.tool_error_rate,
+                            activeScorecard.trajectory_health?.total_tool_calls ?? activeScorecard.trajectory_health?.avg_tool_calls))}
+                          <span className="ml-1 text-[11px] font-normal text-fg-faint">{evalText('工具错率')}</span>
                         </div>
                         <div className="mt-2 space-y-0.5 text-[11px] text-fg-muted tabular-nums">
                           <div className="flex justify-between">
-                            <span>均步 / 均工具</span>
+                            <span>{evalText('均步 / 均工具')}</span>
                             <span className="font-mono text-fg">
-                              {activeScorecard.trajectory_health.avg_steps} /{' '}
-                              {activeScorecard.trajectory_health.avg_tool_calls}
+                              {activeScorecard.trajectory_health?.avg_steps ?? '—'} /{' '}
+                              {activeScorecard.trajectory_health?.avg_tool_calls ?? '—'}
                             </span>
                           </div>
                           <div className="flex justify-between">
-                            <span>完成率 / 超时</span>
+                            <span>{evalText('完成率 / 超时')}</span>
                             <span className="font-mono">
-                              {formatPct(activeScorecard.trajectory_health.completion_rate, 0)} ·{' '}
-                              {activeScorecard.trajectory_health.timeout_count}
+                              {formatPct(activeScorecard.trajectory_health?.completion_rate, 0)} ·{' '}
+                              {activeScorecard.trajectory_health?.timeout_count ?? '—'}
                             </span>
                           </div>
                         </div>
@@ -3445,25 +3462,26 @@ export function AdminEvalsPage() {
                       <div className="rounded-[15px] border border-line bg-panel p-4 shadow-lm-sm">
                         <div className="flex items-center justify-between gap-1.5">
                           <span className="text-[11.5px] font-medium text-fg-faint">
-                            成本与性能
+                            {evalText('成本与性能')}
                           </span>
                           {hasUnpricedCost && (
-                            <Tooltip label="部分费用使用参考费率，或因请求中断、模型未返回用量而无法确认。请以供应商账单为准。">
+                            <Tooltip label={evalText('部分费用使用参考费率，或因请求中断、模型未返回用量而无法确认。请以供应商账单为准。')}>
                               <span>
-                                <Badge tone="warn">含估算或缺失用量</Badge>
+                                <Badge tone="warn">{evalText('含估算或缺失用量')}</Badge>
                               </span>
                             </Tooltip>
                           )}
                         </div>
                         <div className="mt-1.5 flex items-baseline justify-between gap-2">
                           <span className="font-mono text-[20px] leading-none font-semibold text-fg tabular-nums">
-                            {formatCostCny(activeScorecard.cost_and_performance.total_cost_cny)}
+                            {evalCost(activeScorecard.cost_and_performance?.total_cost_cny, hasUnpricedCost)}
                           </span>
                           {(() => {
-                            const d = formatDeltaCostCny(activeDeltas?.avg_cost_per_trial_cny);
+                            const unpriced = hasUnpricedCost || comparison?.baseline_summary?.scorecard?.cost_and_performance?.has_unpriced_cost;
+                            const d = unpriced ? null : formatDeltaCostCny(activeDeltas?.avg_cost_per_trial_cny);
                             return d ? (
                               <span
-                                title="单次试跑平均费用变化"
+                                title={evalText('单次试跑平均费用变化')}
                                 className={`font-mono text-[11px] font-semibold ${d.cls}`}
                               >
                                 {d.text}
@@ -3473,11 +3491,11 @@ export function AdminEvalsPage() {
                         </div>
                         <div className="mt-2 space-y-0.5 text-[11px] text-fg-muted tabular-nums">
                           <div className="flex items-center justify-between gap-1.5">
-                            <span>均耗时 / P95</span>
+                            <span>{evalText('均耗时 / P95')}</span>
                             <span className="inline-flex items-baseline gap-1 font-mono text-fg">
                               <span>
-                                {formatLatency(activeScorecard.cost_and_performance.avg_latency_ms)}{' '}
-                                / {formatLatency(activeScorecard.cost_and_performance.p95_latency_ms)}
+                                {formatLatency(activeScorecard.cost_and_performance?.avg_latency_ms)}{' '}
+                                / {formatLatency(activeScorecard.cost_and_performance?.p95_latency_ms)}
                               </span>
                               {(() => {
                                 const d = formatDeltaNumber(
@@ -3497,9 +3515,10 @@ export function AdminEvalsPage() {
                             </span>
                           </div>
                           <div className="flex justify-between">
-                            <span>缓存命中率</span>
+                            <span>{evalText('缓存命中率')}</span>
                             <span className="font-mono text-fg">
-                              {formatPct(activeScorecard.cost_and_performance.cache_hit_rate, 0)}
+                              {formatPct(perSample(activeScorecard.cost_and_performance?.cache_hit_rate,
+                                activeScorecard.cost_and_performance?.total_input_tokens - (activeScorecard.cost_and_performance?.judge_input_tokens ?? 0)), 0)}
                             </span>
                           </div>
                         </div>
@@ -3508,6 +3527,12 @@ export function AdminEvalsPage() {
                   )}
 
                   {/* Case Comparison Table */}
+                  {disjoint && comparison && !compareLoading && !compareError ? (
+                    membershipDiffCount > 0 && <EvalMembershipCases
+                      key={JSON.stringify([comparison.baseline_run_id, comparison.candidate_run_id])}
+                      comparison={comparison}
+                    />
+                  ) : (compareLoading || compareError || samples.state !== 'empty' || rawCaseCount > 0 || membershipDiffCount > 0) && (
                   <section className="overflow-hidden rounded-[16px] border border-line bg-panel shadow-lm-sm">
                     {/* Filter Bar */}
                     <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-4 py-3.5">
@@ -3516,31 +3541,29 @@ export function AdminEvalsPage() {
                           [
                             {
                               id: 'all' as CaseCompareFilter,
-                              label: `全部 (${comparison ? comparison.overlap_count : displayedCompareRows.length})`,
+                              label: `${evalText('全部')} (${rawCaseCount})`,
                             },
                             {
                               id: 'regressed' as CaseCompareFilter,
-                              label: `退化 Regressed (${comparison?.counts.regressed ?? 0})`,
+                              label: `${evalText('退化')} (${comparison?.counts?.regressed ?? 0})`,
                             },
                             {
                               id: 'fixed' as CaseCompareFilter,
-                              label: `提升 Fixed (${comparison?.counts.fixed ?? 0})`,
+                              label: `${evalText('提升')} (${comparison?.counts?.fixed ?? 0})`,
                             },
                             {
                               id: 'flaky' as CaseCompareFilter,
-                              label: `不稳定 Flaky (${comparison?.counts.flaky ?? 0})`,
+                              label: `${evalText('不稳定')} (${comparison?.counts?.flaky ?? 0})`,
                             },
                             {
                               id: 'still_failing' as CaseCompareFilter,
-                              label: `持续失败 (${(comparison?.counts.still_failing ?? 0) + (comparison?.counts.error ?? 0)})`,
+                              label: `${evalText('持续失败')} (${(comparison?.counts?.still_failing ?? 0) + (comparison?.counts?.error ?? 0)})`,
                             },
-                            ...(comparison &&
-                            (comparison.added_cases.length > 0 ||
-                              comparison.removed_cases.length > 0)
+                            ...(comparison && membershipDiffCount > 0
                               ? [
                                   {
                                     id: 'diff_membership' as CaseCompareFilter,
-                                    label: `新增/移除 (${comparison.added_cases.length + comparison.removed_cases.length})`,
+                                    label: `${evalText('新增/移除')} (${membershipDiffCount})`,
                                   },
                                 ]
                               : []),
@@ -3558,12 +3581,12 @@ export function AdminEvalsPage() {
 
                       <div className="flex flex-wrap items-center gap-2">
                         <select
-                          aria-label="按套件筛选"
+                          aria-label={evalText('按套件筛选')}
                           value={compareSuiteFilter}
                           onChange={(e) => setCompareSuiteFilter(e.target.value)}
                           className={SELECT_CLS}
                         >
-                          <option value="">全部套件</option>
+                          <option value="">{evalText('全部套件')}</option>
                           {SUITE_META.map((s) => (
                             <option key={s.value} value={s.value}>
                               {s.value}
@@ -3576,7 +3599,8 @@ export function AdminEvalsPage() {
                           <Input
                             value={compareSearch}
                             onChange={(e) => setCompareSearch(e.target.value)}
-                            placeholder="搜索 case_key / 标题…"
+                            aria-label={copy('按编号或标题搜索用例', '按編號或標題搜尋案例', 'Search cases by key or title')}
+                            placeholder={evalText('搜索用例…')}
                             className="pl-8 text-[12px]"
                           />
                         </div>
@@ -3591,7 +3615,7 @@ export function AdminEvalsPage() {
                         ))}
                       </div>
                     ) : compareError ? (
-                      <div className="p-5 text-[12.5px] text-danger">{compareError}</div>
+                      <div role="alert" className="p-5 text-[12.5px] text-danger">{compareError}</div>
                     ) : caseCompareFilter === 'diff_membership' && comparison ? (
                       <EvalMembershipCases
                         key={JSON.stringify([comparison.baseline_run_id, comparison.candidate_run_id])}
@@ -3600,29 +3624,41 @@ export function AdminEvalsPage() {
                     ) : displayedCompareRows.length === 0 ? (
                       <EmptyState
                         icon={<Activity className="h-4 w-4" />}
-                        title="当前筛选条件下无用例记录"
+                        title={canResetComparison
+                          ? copy('没有匹配的用例', '沒有符合的案例', 'No matching cases')
+                          : samples.state === 'sampled' && baselineRun && baselineRun.id !== candidateRun?.id
+                            ? copy('没有共同用例', '沒有共同案例', 'No cases in common')
+                            : copy('暂无用例记录', '暫無案例記錄', 'No case records')}
+                        action={canResetComparison ? (
+                          <Button variant="secondary" onClick={() => {
+                            setCompareSearch('');
+                            setCompareSuiteFilter('');
+                            setCaseCompareFilter('all');
+                          }}>{copy('清空筛选', '清除篩選', 'Clear filters')}</Button>
+                        ) : undefined}
                       />
                     ) : (
                       <div className="overflow-x-auto">
                         <table className="w-full border-collapse text-left text-[12.5px]">
                           <thead>
                             <tr className="border-b border-line bg-control/45 text-[11px] font-semibold text-fg-faint">
-                              <th className="px-4 py-2.5">用例</th>
-                              <th className="px-3 py-2.5">套件</th>
-                              <th className="px-3 py-2.5">状态</th>
-                              {comparison?.baseline_run_id && <th className="px-3 py-2.5">基准 Run A</th>}
-                              <th className="px-3 py-2.5">对比 Run B</th>
-                              <th className="px-3 py-2.5">Judge 分</th>
-                              <th className="px-3 py-2.5 text-right">耗时 / 费用</th>
-                              <th className="px-4 py-2.5 text-right">复核</th>
+                              <th className="px-4 py-2.5">{evalText('用例')}</th>
+                              <th className="px-3 py-2.5">{evalText('套件')}</th>
+                              <th className="px-3 py-2.5">{evalText('状态')}</th>
+                              {comparison?.baseline_run_id && <th className="px-3 py-2.5">{evalText('基准 Run A')}</th>}
+                              <th className="px-3 py-2.5">{evalText('对比 Run B')}</th>
+                              <th className="px-3 py-2.5">{evalText('Judge 分')}</th>
+                              <th className="px-3 py-2.5 text-right">{evalText('耗时 / 费用')}</th>
+                              <th className="px-4 py-2.5 text-right">{evalText('复核')}</th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-line/70">
                             {displayedCompareRows.map((row) => {
-                              const stMeta = getCaseStatusBadge(row.status);
+                              const stMeta = getCaseStatusBadge(row.status, row.candidate.trials);
                               const title = row.title || casesByKey[row.case_key]?.title || '';
                               const review = reviewsByCase[row.case_key];
-                              const judgeDelta = formatDeltaNumber(row.judge_score_delta, '', 2);
+                              const judgeDelta = row.baseline?.trials && row.candidate.trials
+                                ? formatDeltaNumber(row.judge_score_delta, '', 2) : null;
                               return (
                                 <tr
                                   key={row.case_key}
@@ -3661,15 +3697,15 @@ export function AdminEvalsPage() {
                                           </span>
                                           {(row.baseline.skipped_budget_count ?? 0) > 0 && (
                                             <span
-                                              title={`有 ${row.baseline.skipped_budget_count} 次试跑因触达熔断上限跳过`}
+                                              title={evalText('熔断跳过')}
                                               className="ml-1 rounded-[5px] border border-warn/35 bg-warn/10 px-1 py-0.5 text-[10px] font-medium text-warn"
                                             >
-                                              +{row.baseline.skipped_budget_count} 跳过
+                                              +{row.baseline.skipped_budget_count} {evalText('跳过')}
                                             </span>
                                           )}
                                           <span className="ml-1.5 text-fg-faint">
-                                            @{formatPct(row.baseline.pass_at_k, 0)} / ^
-                                            {formatPct(row.baseline.pass_pow_k, 0)}
+                                            @{formatPct(perSample(row.baseline.pass_at_k, row.baseline.trials), 0)} / ^
+                                            {formatPct(perSample(row.baseline.pass_pow_k, row.baseline.trials), 0)}
                                           </span>
                                         </>
                                       ) : (
@@ -3683,20 +3719,20 @@ export function AdminEvalsPage() {
                                     </span>
                                     {(row.candidate.skipped_budget_count ?? 0) > 0 && (
                                       <span
-                                        title={`有 ${row.candidate.skipped_budget_count} 次试跑因触达熔断上限跳过`}
+                                        title={evalText('熔断跳过')}
                                         className="ml-1 rounded-[5px] border border-warn/35 bg-warn/10 px-1 py-0.5 text-[10px] font-medium text-warn"
                                       >
-                                        +{row.candidate.skipped_budget_count} 跳过
+                                        +{row.candidate.skipped_budget_count} {evalText('跳过')}
                                       </span>
                                     )}
                                     <span className="ml-1.5 text-fg-faint">
-                                      @{formatPct(row.candidate.pass_at_k, 0)} / ^
-                                      {formatPct(row.candidate.pass_pow_k, 0)}
+                                      @{formatPct(perSample(row.candidate.pass_at_k, row.candidate.trials), 0)} / ^
+                                      {formatPct(perSample(row.candidate.pass_pow_k, row.candidate.trials), 0)}
                                     </span>
                                   </td>
                                   <td className="px-3 py-3 font-mono text-[12px] whitespace-nowrap tabular-nums">
                                     <span>
-                                      {row.candidate.avg_judge_score != null
+                                      {row.candidate.trials > 0 && row.candidate.avg_judge_score != null
                                         ? row.candidate.avg_judge_score.toFixed(2)
                                         : '—'}
                                     </span>
@@ -3707,9 +3743,9 @@ export function AdminEvalsPage() {
                                     )}
                                   </td>
                                   <td className="px-3 py-3 text-right font-mono text-[11.5px] whitespace-nowrap text-fg-muted tabular-nums">
-                                    <div>{formatLatency(row.candidate.avg_latency_ms)}</div>
+                                    <div>{formatLatency(perSample(row.candidate.avg_latency_ms, row.candidate.trials))}</div>
                                     <div className="text-[10.5px] text-fg-faint">
-                                      {formatCostCny(row.candidate.total_cost_cny)}
+                                      {evalCost(row.candidate.total_cost_cny, row.candidate.has_unpriced_cost)}
                                     </div>
                                   </td>
                                   <td className="px-4 py-3 text-right whitespace-nowrap">
@@ -3720,7 +3756,7 @@ export function AdminEvalsPage() {
                                       })()
                                     ) : (
                                       <span className="inline-flex items-center gap-1 text-[11.5px] text-fg-faint">
-                                        <span>详情</span>
+                                        <span>{evalText('详情')}</span>
                                         <ArrowUpRight className="h-3 w-3" />
                                       </span>
                                     )}
@@ -3733,6 +3769,7 @@ export function AdminEvalsPage() {
                       </div>
                     )}
                   </section>
+                  )}
                 </>
               )}
             </div>

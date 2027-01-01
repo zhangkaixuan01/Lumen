@@ -1,5 +1,5 @@
 import { useCopy } from '@/lib/localeText';
-import { type FormEvent, useId, useState } from 'react';
+import { type FormEvent, useEffect, useId, useState } from 'react';
 import { ArrowLeft, Eye, EyeOff, Sparkles } from 'lucide-react';
 import { continueAfterAuth } from '@/components/auth/postAuthRedirect';
 import { LumenLogo } from '@/components/common/LumenLogo';
@@ -7,7 +7,7 @@ import { Button, Input, SegmentedControl } from '@/components/ui';
 import { loginUser, registerUser } from '@/lib/api';
 import { useI18n } from '@/lib/i18n';
 import { useAuthStore } from '@/store/useAuthStore';
-import { useNavigationStore } from '@/store/useNavigationStore';
+import { getNavigationSeq, getSessionGeneration, useNavigationStore } from '@/store/useNavigationStore';
 import { usePreferencesStore } from '@/store/usePreferencesStore';
 
 const ALPHANUMERIC_RE = /^[A-Za-z0-9]+$/;
@@ -60,6 +60,7 @@ export function AuthPage() {
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     setErrorMsg(null);
 
     const trimmedUsername = username.trim();
@@ -75,6 +76,12 @@ export function AuthPage() {
     }
 
     const previousToken = useAuthStore.getState().token;
+    // Back and a new submission can both lead to #login with a different draft.
+    const source = getNavigationSeq();
+    const session = getSessionGeneration();
+    const hash = window.location.hash;
+    const current = () => getNavigationSeq() === source && getSessionGeneration() === session &&
+      window.location.hash === hash && useAuthStore.getState().token === previousToken;
     setSubmitting(true);
     let authRes: Awaited<ReturnType<typeof loginUser>>;
     try {
@@ -89,12 +96,12 @@ export function AuthPage() {
             })
           : await loginUser(trimmedUsername, password);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : t.auth.errFallback);
+      if (current()) setErrorMsg(err instanceof Error ? err.message : t.auth.errFallback);
       setSubmitting(false);
       return;
     }
 
-    if (useAuthStore.getState().token !== previousToken) {
+    if (!current()) {
       setSubmitting(false);
       return;
     }
@@ -123,6 +130,22 @@ export function AuthPage() {
   };
 
   const pending = pendingIntent?.type === 'submit_prompt' ? pendingIntent : null;
+  useEffect(() => {
+    const deadline = pending?.expiresAt;
+    if (!pending || deadline == null) return;
+    const expire = () => {
+      if (useAuthStore.getState().pendingIntent === pending && !useAuthStore.getState().user &&
+          deadline <= Date.now()) {
+        useAuthStore.getState().consumePendingIntent();
+      }
+    };
+    const timer = window.setTimeout(expire, Math.max(0, deadline - Date.now()));
+    document.addEventListener('visibilitychange', expire);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', expire);
+    };
+  }, [pending]);
   const files = pending?.fileNames ?? pending?.uploadedFiles?.map(file => file.name) ??
     (pending?.attachedName ? [pending.attachedName] : []);
   const login = authMode === 'login';
