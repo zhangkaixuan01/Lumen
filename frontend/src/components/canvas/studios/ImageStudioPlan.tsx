@@ -33,8 +33,8 @@ export function ImageStudioPlan(p: PlanOptions & {
 }) {
   const action = studioActions(p);
   const estimate = action.ai ? estimateGenerationCostCny('image', p.model, p.quoteParams) : 0;
-  return <div className="space-y-0.5 text-[11px] leading-4 text-fg-muted">
-    <p className="truncate" title={p.title}>源图「{p.title}」· 新建节点，原图保留</p>
+  return <div className="space-y-1 text-caption leading-relaxed text-fg-muted">
+    <p>保留原图 · 新建相连节点</p>
     {action.local && <p>本地处理并上传 · {action.local} · 无模型费</p>}
     {action.ai && <p>AI · {getShortNodeModelLabel('image', p.model)} · {action.ai} ·
       {estimate > 0 ? ` 预估 ¥${formatCostCny(estimate)}` : ' 费用待确认'}，以服务商账单为准</p>}

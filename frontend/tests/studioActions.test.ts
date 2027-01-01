@@ -14,10 +14,13 @@ import {
   markStudioResultDone, submitStudioNode, useStudioOperation, type StudioOperation,
 } from '@/components/canvas/studios/studioActions';
 import { syncClipResults } from '@/components/canvas/nodes/shared/mediaResults';
+import { useDeliverySync } from '@/components/canvas/studios/timeline/useDeliverySync';
+import type { TimelineRenderJob } from '@/api/timeline';
 import type { CanvasSummary } from '@/types/canvas';
 
 const mock = vi.hoisted(() => ({
   state: {
+    hasPendingNodeMutation: vi.fn(),
     activeCanvasId: 'c', canEditActiveCanvas: true, nodes: [{ id: 'n', type: 'mediaNode', data: {} }, { id: 'ref', type: 'mediaNode', data: {} }],
     edges: [{ source: 'ref', target: 'n' }] as { source: string; target: string }[], upsertServerNodesAndEdges: vi.fn(), updateNodeData: vi.fn(),
   },
@@ -105,6 +108,35 @@ it('expires the dependent action even if a write never resolves', async () => {
   const checked = expect(wait).rejects.toThrow('超时');
   await vi.advanceTimersByTimeAsync(100);
   await checked;
+});
+
+it('keeps delivery retry available during a local edit and skips edges to deleted nodes', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const root = createRoot(document.createElement('div'));
+  const job: TimelineRenderJob = { job_id: 'delivery', canvas_id: 'c', kind: 'render', quality: 'final',
+    save_mode: 'update_node', status: 'done', progress: 100, error: null, result: { node_id: 'n', url: '/cut.mp4' } };
+  let retry: ReturnType<typeof useDeliverySync>;
+  function Sync({ task }: { task: TimelineRenderJob }) {
+    retry = useDeliverySync(task);
+    return null;
+  }
+  const edge = { id: 'ok', source_node_id: 'ref', target_node_id: 'n' };
+  vi.mocked(fetchCanvasDetail).mockResolvedValue({
+    id: 'c', nodes: [{ id: 'n' }], edges: [edge, { ...edge, id: 'gone', source_node_id: 'missing' }],
+  } as unknown as CanvasSummary);
+  try {
+    await act(async () => root.render(createElement(Sync, { task: { ...job, quality: 'proxy' } })));
+    expect(fetchCanvasDetail).not.toHaveBeenCalled();
+    mock.state.hasPendingNodeMutation.mockReturnValueOnce(true);
+    await act(async () => root.render(createElement(Sync, { task: job })));
+    expect(mock.state.upsertServerNodesAndEdges).not.toHaveBeenCalled();
+    expect(retry).toBeTypeOf('function');
+    await act(async () => { await retry!(); });
+    expect(retry).toBeUndefined();
+    expect(mock.state.upsertServerNodesAndEdges).toHaveBeenCalledExactlyOnceWith([{ id: 'n' }], [edge]);
+  } finally {
+    await act(async () => root.unmount());
+  }
 });
 
 it('rejects a late snapshot after closing and reopening the same editor or switching canvases', async () => {

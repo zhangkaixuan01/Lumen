@@ -38,3 +38,12 @@ export function mergeTimelineJob(
     stage: cancelling ? '已请求取消，等待确认…' : next.stage,
   };
 }
+
+export function deliveryOutcome(job: TimelineRenderJob) {
+  if (job.status !== 'done' || !job.result?.url) return '未取得文件';
+  if (job.kind === 'bundle') return '工程包已生成';
+  if (job.quality === 'proxy') return '预览已生成';
+  if (!job.result.node_id || job.save_mode === 'export_only') return '成片已生成';
+  if (job.result.spec_overwritten === false) return '已存历史版本';
+  return job.result.target_deleted_fallback ? '已新建画布节点' : '已写回画布';
+}

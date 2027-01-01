@@ -42,7 +42,8 @@ export function useDialogFocus(ref: RefObject<HTMLElement | null>, open: boolean
     if (ownsFocus() && !root.contains(previous)) {
       const items = controls();
       const tab = items.find(el => el.matches('[role="tab"][aria-selected="true"][aria-controls]'));
-      focus(tab ?? items[0]);
+      // Capture the opener before moving focus. The HTML autoFocus attribute runs too early.
+      focus(items.find(el => el.hasAttribute('data-dialog-initial')) ?? tab ?? items[0]);
       tab?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
     }
     document.addEventListener('keydown', onTab, true);

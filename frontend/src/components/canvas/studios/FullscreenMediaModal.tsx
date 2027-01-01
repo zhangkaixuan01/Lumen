@@ -1,3 +1,4 @@
+import { duplicateLabel } from '@/lib/nodeIdentity';
 import { requestVersionChange } from '@/store/versionReview';
 import { studioSourceKey } from './studioSource';
 import { mediaExtension } from '@/lib/mediaFileRules';
@@ -570,8 +571,9 @@ export function FullscreenMediaModal() {
 
   const displayedVersion = isComparing ? rightVerObj : comparingPrev && prevVer ? prevVer : activeVerObj;
   const lineage = versionLineage(displayedVersion ?? node.data.output, nodes);
-  const receipt = node.data.modality === 'video'
-    ? staleTimelineNotice(displayedVersion, node.data.timelineSpec?.revision)
+  const rendered = displayedVersion?.rendered_revision;
+  const receipt = node.data.modality === 'video' && typeof rendered === 'number' && Number.isInteger(rendered) && rendered >= 0
+    ? staleTimelineNotice(displayedVersion, node.data.timelineSpec?.revision) || '成片 r' + rendered
     : revisionDetails(displayedVersion ?? node.data.output);
   const displayedPrompt = isComparing || comparingPrev ? displayedVersion?.prompt ?? '' : node.data.prompt;
   const fallbackMediaUrl = node.data.output?.url || node.data.output?.thumbnail_url || '';
@@ -1016,13 +1018,12 @@ export function FullscreenMediaModal() {
           })()}
 
           <span className="max-w-[220px] truncate text-[13px] font-semibold text-fg">
-            {node.data.title}
+            {node.data.title}{duplicateLabel(nodes, node.id, copy)}
           </span>
 
           {(versions.length > 0 || nodeVersionsCount > 0) && (
             <Badge className="tabular-nums">
-              {previewVersion != null && '只读预览 '}v{comparingPrev && prevVer ? prevVer.version : activeVerNum}/
-              {Math.max(versions.length, nodeVersionsCount)}
+              {previewVersion != null && '只读预览 '}v{displayedVersion?.version ?? activeVerNum}
             </Badge>
           )}
         </div>

@@ -652,7 +652,7 @@ async def test_node_audio_clip_ffmpeg_process_and_extract_subtitles(
     try:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
             _, _, h_alice = await _register_user(client, "aliceaud", "音频师Alice")
-            _, _, h_bob = await _register_user(client, "bobaud", "听审员Bob")
+            bob_id, _, h_bob = await _register_user(client, "bobaud", "听审员Bob")
 
             team_id = (await client.get("/api/v1/teams", headers=h_alice)).json()[0]["id"]
             await client.post(
@@ -890,6 +890,46 @@ async def test_node_audio_clip_ffmpeg_process_and_extract_subtitles(
                 assert sub_nd.config.get("card_color") == "amber"
                 assert sub_nd.version == 2
                 assert "修订版第二句" in sub_nd.output["text"]
+
+            # Simulate an independent collaborator between storage upload and canvas commit.
+            uploaded = local_storage.put_bytes
+            files = {p for p in local_storage.root.rglob("*") if p.is_file()}
+            published_events.clear()
+
+            async def change_after_upload(*args, **kwargs):
+                result = await uploaded(*args, **kwargs)
+                async with session_factory() as other:
+                    live = await other.get(CanvasNode, aud_nid)
+                    assert live is not None
+                    if change == "version":
+                        live.output = {**live.output, "active_version": 2}
+                    elif change == "lock":
+                        live.config = {**live.config, "locked": True}
+                    else:
+                        canvas = await other.get(Canvas, cid)
+                        assert canvas is not None
+                        canvas.user_id = bob_id
+                        canvas.space_type = "personal"
+                        canvas.team_id = None
+                    await other.commit()
+                return result
+
+            monkeypatch.setattr(local_storage, "put_bytes", change_after_upload)
+            for change, status in [("version", 409), ("lock", 409), ("permission", 404)]:
+                if change == "permission":
+                    async with session_factory() as db:
+                        live = await db.get(CanvasNode, aud_nid)
+                        assert live is not None
+                        live.config = {**live.config, "locked": False}
+                        await db.commit()
+                changed = await client.post(
+                    f"/api/v1/nodes/{aud_nid}/audio-clip",
+                    headers=h_alice,
+                    json=settings,
+                )
+                assert changed.status_code == status, changed.text
+                assert not published_events
+                assert {p for p in local_storage.root.rglob("*") if p.is_file()} == files
     finally:
         app.dependency_overrides.clear()
         await engine.dispose()

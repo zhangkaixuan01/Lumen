@@ -45,6 +45,8 @@ from app.services.image_studio import (
     reset_subprocess_cancel_token,
     run_ffmpeg_killable,
 )
+from app.services.studio_source import ExpectedSource, StudioSource, subtitle_text
+from app.services.subtitle_preview import render_subtitle_frame
 from app.services.subtitle_timing import SubtitleTimingError, has_timing, slice_timed_track, target_subtitles
 from app.storage import StorageProvider, get_storage_provider
 from app.storage.auth import normalize_storage_object_key
@@ -82,12 +84,17 @@ class NodeVideoClipRequest(BaseModel):
     end_sec: float | None = Field(default=None, gt=0.0)
     split_count: int = Field(default=3, ge=2, le=8)
     segments: list[VideoClipSegmentSpec] | None = Field(default=None, max_length=16)
+    preview_only: bool = False
+    preview_frame_sec: float | None = Field(default=None, ge=0.0)
+    subtitle_position: Literal["bottom", "top"] = "bottom"
+    expected_subtitle_text: str | None = Field(default=None, max_length=50000)
     subtitle_node_id: str | None = None
     subtitle_srt: str | None = Field(default=None, max_length=50000)
     output_format: Literal["wav", "mp3"] = "wav"
     volume_gain_db: float = Field(default=0.0, ge=-20.0, le=20.0)
     normalize_loudness: bool = False
     save_to_canvas: bool = True
+    expected_source: ExpectedSource | None = None
 
 
 def is_svg_video_output(out: dict[str, Any]) -> bool:
@@ -259,10 +266,7 @@ async def resolve_subtitle_text_and_node(
         return explicit_srt, sub_node
 
     if sub_node is not None:
-        s_out = dict(sub_node.output or {})
-        s_cfg = dict(sub_node.config or {})
-        node_txt = str(s_out.get("text") or s_cfg.get("prompt") or "").strip()
-        return node_txt, sub_node
+        return subtitle_text(sub_node), sub_node
 
     return "", None
 
@@ -301,6 +305,9 @@ def _run_video_clips_pipeline_sync(
     raw_subtitle_text: str,
     work_dir: Path,
     require_subtitles: bool = False,
+    subtitle_position: str = "bottom",
+    preview: dict[str, Any] | None = None,
+    preview_frame_sec: float | None = None,
     through_eof: bool = False,
     output_meta: list[dict[str, Any]] | None = None,
 ) -> list[tuple[str, bytes, bytes | None, float]]:
@@ -323,7 +330,12 @@ def _run_video_clips_pipeline_sync(
             )
             if srt_body.strip():
                 (seg_dir / "subs.srt").write_text(srt_body, encoding="utf-8")
-                vf_parts.append(SUBTITLE_FORCE_STYLE)
+                # libass force_style uses legacy SSA alignment (6 = top center).
+                vf_parts.append(
+                    SUBTITLE_FORCE_STYLE.replace("MarginV=", "Alignment=6,MarginV=")
+                    if subtitle_position == "top"
+                    else SUBTITLE_FORCE_STYLE
+                )
                 has_subtitles = True
 
         if require_subtitles and not has_subtitles:
@@ -334,6 +346,20 @@ def _run_video_clips_pipeline_sync(
             # Frame-accurate trim + PTS reset BEFORE burning `subs.srt` avoids `-ss` before `-i` keyframe drift!
             trim = f"trim=start={st_sec:.3f}" + ("" if open_tail else f":duration={seg_dur:.3f}")
             v_trim_prefix = f"{trim},setpts=PTS-STARTPTS"
+            if preview is not None:
+                preview["preview_bytes"], preview["frame_sec"] = render_subtitle_frame(
+                    ffmpeg_exe,
+                    src_video_path,
+                    seg_dir,
+                    trim,
+                    vf_parts[0],
+                    vf_parts[1],
+                    st_sec,
+                    seg_dur,
+                    srt_body,
+                    preview_frame_sec,
+                )
+                return []
             if has_audio:
                 a_trim_expr = f"a{trim},asetpts=PTS-STARTPTS"
                 fc_sub = f"[0:v]{v_trim_prefix},{','.join(vf_parts)}[vout];[0:a]{a_trim_expr}[aout]"
@@ -425,6 +451,8 @@ def _run_video_clips_pipeline_sync(
         audio, probed_dur, width, height, fps = _probe_video_details_sync(ffmpeg_exe, out_mp4)
         if output_meta is not None:
             facts: dict[str, Any] = {"has_audio": audio}
+            if has_subtitles:
+                facts["subtitle_position"] = subtitle_position
             if width and height:
                 facts.update(width=width, height=height, resolution=video_resolution_label(width, height))
             if fps:
@@ -480,7 +508,11 @@ async def execute_node_video_clip(
     src_res = src_explicit_res or "720p"
     fallback_thumb = str(vout.get("thumbnail_url") or "")
 
+    if payload.preview_only and (payload.save_to_canvas or payload.mode not in ("trim", "burn_subtitles")):
+        raise HTTPException(422, "字幕预览仅适用于不写回的视频选段")
+    preview: dict[str, Any] | None = {} if payload.preview_only else None
     raw_sub_text = ""
+    sub_node = None
     sub_node_id: str | None = None
     if payload.mode != "extract_audio":
         raw_sub_text, sub_node = await resolve_subtitle_text_and_node(
@@ -490,12 +522,15 @@ async def execute_node_video_clip(
             subtitle_srt=payload.subtitle_srt,
         )
         sub_node_id = sub_node.id if sub_node is not None else None
-        if payload.mode == "burn_subtitles" and not raw_sub_text.strip():
+        if payload.expected_subtitle_text is not None and payload.expected_subtitle_text != raw_sub_text:
+            raise HTTPException(409, "字幕已更新，请重新选择")
+        if (payload.preview_only or sub_node or payload.mode == "burn_subtitles") and not raw_sub_text.strip():
             raise HTTPException(
                 status_code=400,
                 detail="字幕压制模式需要提供非空的字幕文本或选择包含正文的字幕节点",
             )
 
+    source = StudioSource.capture(node, payload.expected_source, sub_node)
     store = storage or get_storage_provider()
     # Pre-authorize storage object key BEFORE releasing read-only DB transaction
     preauth_keys: set[str] = set()
@@ -627,7 +662,12 @@ async def execute_node_video_clip(
                             has_audio=has_audio,
                             clip_specs=clip_specs,
                             raw_subtitle_text=raw_sub_text,
-                            require_subtitles=payload.mode == "burn_subtitles",
+                            require_subtitles=payload.preview_only
+                            or payload.mode == "burn_subtitles"
+                            or (payload.mode == "trim" and bool(raw_sub_text)),
+                            subtitle_position=payload.subtitle_position,
+                            preview=preview,
+                            preview_frame_sec=payload.preview_frame_sec,
                             output_meta=output_meta,
                             through_eof=payload.end_sec is None and not payload.segments,
                             work_dir=tmpdir,
@@ -648,6 +688,11 @@ async def execute_node_video_clip(
                     cancel_token.cancel_and_kill_all(0.2)
     finally:
         reset_subprocess_cancel_token(ctx_tok)
+
+    if preview is not None:
+        if commit:
+            await source.refresh(db, requester_user_id, write=False)
+        return preview
 
     created_nodes: list[CanvasNode] = []
     created_edges: list[CanvasEdge] = []
@@ -679,7 +724,13 @@ async def execute_node_video_clip(
             stored_audio = await store.put_bytes(extracted_audio_bytes, object_key=audio_key, content_type=out_mime)
             uploaded_keys.append(stored_audio.object_key)
 
-            live_node = await db.get(CanvasNode, node_id)
+            live_node = (
+                await source.refresh(
+                    db, requester_user_id, write=payload.save_to_canvas, allow_locked=payload.mode == "extract_audio"
+                )
+                if commit
+                else await db.get(CanvasNode, node_id)
+            )
             if live_node is not None:
                 node_pos_x = float(live_node.position_x)
                 node_pos_y = float(live_node.position_y)
@@ -896,7 +947,13 @@ async def execute_node_video_clip(
 
             uploaded_clips.append((seg_title, stored_mp4, thumb_url, dur_sec))
 
-        live_node = await db.get(CanvasNode, node_id)
+        live_node = (
+            await source.refresh(
+                db, requester_user_id, write=payload.save_to_canvas, allow_locked=payload.mode == "extract_audio"
+            )
+            if commit
+            else await db.get(CanvasNode, node_id)
+        )
         if live_node is not None:
             node_pos_x = float(live_node.position_x)
             node_pos_y = float(live_node.position_y)

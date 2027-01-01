@@ -7,7 +7,8 @@ import { describeShot } from './describeShot';
 import { originalClips, TimelineIntake, type Intake } from './TimelineIntake';
 import { audioOverruns } from './timelineAudio';
 import { SubtitleImportError } from './subtitleImport';
-import { getCanvasEpoch, getCanvasSessionGeneration } from '@/store/canvasSession';
+import { useDeliverySync } from './useDeliverySync';
+import { TimelineSource } from './TimelineSource';
 import { requestTimelineCancel, timelineOrigin } from './useTimelineJobPolling';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -25,7 +26,6 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
-import { fetchCanvasDetail } from '@/api/workspace';
 import {
   fetchTimelineSnapshotApi,
   isTerminalTimelineJobStatus,
@@ -102,7 +102,6 @@ export function TimelineStudioModal() {
   );
   const nodes = useCanvasStore((s) => (storyboardOpen ? s.nodes : EMPTY_NODES));
   const edges = useCanvasStore((s) => (storyboardOpen ? s.edges : EMPTY_EDGES));
-  const upsertServerNodesAndEdges = useCanvasStore((s) => s.upsertServerNodesAndEdges);
 
   const canEdit = Boolean(canEditActiveCanvas && isAuthenticated && activeCanvasId);
   const presence = usePresence(storyboardOpen, 200);
@@ -158,6 +157,7 @@ export function TimelineStudioModal() {
     finalJobId && s.timelineRenderJobs[finalJobId]?.canvas_id === activeCanvasId &&
       s.timelineRenderJobs[finalJobId]?.user_id === user?.id ? s.timelineRenderJobs[finalJobId] : undefined,
   );
+  const retrySync = useDeliverySync(renderJob);
   const renderBusy =
     renderStarting || Boolean(renderJob && !isTerminalTimelineJobStatus(renderJob.status));
 
@@ -573,10 +573,9 @@ export function TimelineStudioModal() {
     if (renderJob.canvas_id && renderJob.canvas_id !== activeCanvasId) return;
     const isOwnJob = !renderJob.user_id || !user?.id || renderJob.user_id === user.id;
     if (!isOwnJob) return;
-    if (handledDoneJobIdRef.current === renderJob.job_id) return;
+    if (!renderJob.result?.url || !renderJob.result.node_id || handledDoneJobIdRef.current === renderJob.job_id) return;
     handledDoneJobIdRef.current = renderJob.job_id;
-    const resultNodeId = renderJob.result?.node_id;
-    if (!resultNodeId) return;
+    const resultNodeId = renderJob.result.node_id;
 
     const submitted =
       submittedRenderRef.current?.jobId === renderJob.job_id ? submittedRenderRef.current : null;
@@ -621,30 +620,6 @@ export function TimelineStudioModal() {
         renderJob.result.revision,
       );
     }
-
-    const originCanvasId = activeCanvasId;
-    const before = useCanvasStore.getState().nodes.find((n) => n.id === resultNodeId);
-    const epoch = getCanvasEpoch();
-    const generation = getCanvasSessionGeneration();
-    void fetchCanvasDetail(originCanvasId)
-      .then((detail) => {
-        if (generation !== getCanvasSessionGeneration() || epoch !== getCanvasEpoch() ||
-            useCanvasStore.getState().activeCanvasId !== originCanvasId || detail.id !== originCanvasId) return;
-        const live = useCanvasStore.getState();
-        const node = live.nodes.find((n) => n.id === resultNodeId);
-        // A newer edit, deletion or SSE update takes precedence over the snapshot.
-        if (node !== before || live.hasPendingNodeMutation(resultNodeId)) return;
-        const existing = new Set(live.edges.map((edge) => edge.id));
-        const incoming = (detail.nodes ?? []).filter((n) => n.id === resultNodeId);
-        if (!incoming.length) return;
-        upsertServerNodesAndEdges(
-          incoming as unknown as Record<string, unknown>[],
-          (detail.edges ?? []).filter((edge) => !existing.has(edge.id) &&
-            (edge.target_node_id === resultNodeId || edge.source_node_id === resultNodeId)
-          ) as unknown as Record<string, unknown>[],
-        );
-      })
-      .catch(() => {});
   }, [
     renderJob,
     activeCanvasId,
@@ -653,7 +628,6 @@ export function TimelineStudioModal() {
     state,
     timelineTitle,
     handleNodeCreated,
-    upsertServerNodesAndEdges,
   ]);
 
   const handleStartFinalRender = useCallback(async () => {
@@ -1013,7 +987,7 @@ export function TimelineStudioModal() {
           className="inline-flex h-7 items-center gap-1 rounded-full border border-ok/30 bg-ok/10 px-2.5 text-[11px] font-medium text-ok tabular-nums"
         >
           <Check className="h-3 w-3" />
-          已保存 r{state.baseRevision}
+          草稿已保存 · r{state.baseRevision}
         </span>
       );
     }
@@ -1111,7 +1085,8 @@ export function TimelineStudioModal() {
               <summary className="cursor-pointer">入剪清单 · {state.spec.video_clips.length} 段</summary>
               <ol className="absolute top-full right-0 z-40 mt-2 max-h-64 w-60 overflow-auto rounded-lg border border-line bg-panel p-3 shadow-lm-lg">
                 {state.spec.video_clips.map((v, i) => <li key={v.clip_id} className="truncate py-1">
-                  {i + 1}. {v.title || '镜头'}{v.source_version ? ' · v' + v.source_version : ''}
+                  {i + 1}. {v.title || '镜头'}
+                  <TimelineSource clip={v} />
                 </li>)}
               </ol>
             </details>
@@ -1252,6 +1227,7 @@ export function TimelineStudioModal() {
                   saveMode={saveMode}
                   onSaveModeChange={setSaveMode}
                   renderJob={renderJob}
+                  retrySync={retrySync}
                   renderStarting={renderStarting}
                   onStartRender={() => void handleStartFinalRender()}
                   onCancelRender={() => void handleCancelFinalRender()}

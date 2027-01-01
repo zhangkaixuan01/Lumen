@@ -153,7 +153,7 @@ def create_app() -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
-        expose_headers=["X-Lumen-Error-Code", "Content-Disposition", "X-Audit-Export-Truncated"],
+        expose_headers=["X-Lumen-Error-Code", "Content-Disposition", "X-Audit-Export-Truncated", "X-Frame-Seconds"],
     )
     app.add_middleware(_StaticStorageSecurityHeadersMiddleware)
     app.add_middleware(_ClientIPContextMiddleware)

@@ -178,8 +178,8 @@ for (const [extension, action] of [['wav', '音频剪辑与淡入淡出'], ['mp4
     await page.setViewportSize({ width: 1024, height: 560 });
     await checkCycle(page, dialog);
     if (extension === 'wav') {
-      const note = dialog.getByText(/选段试听含变速/);
-      const listen = dialog.getByRole('button', { name: '成品试听' });
+      const note = dialog.getByText(/选段仅含变速/);
+      const listen = dialog.getByRole('button', { name: '试听成品' });
       await page.route('**/audio-clip', r => r.fulfill({ status: 400, json: { detail: '本次试听无法完成' } }), { times: 1 });
       await listen.click();
       await expect(dialog.getByRole('alert')).toContainText('本次试听无法完成');
@@ -214,22 +214,43 @@ for (const [extension, action] of [['wav', '音频剪辑与淡入淡出'], ['mp4
       await expect(radio.first()).toBeChecked();
     }
     await page.setViewportSize({ width: 320, height: 650 });
-    const header = dialog.locator('header').first();
+    const header = dialog.locator('[data-studio-toolbar]');
     await expect(header).toBeVisible();
-    const tabs = dialog.getByRole('tablist').first().getByRole('tab');
-    await expect(tabs.first()).toBeInViewport({ ratio: 0.95 });
-    expect((await tabs.first().boundingBox())!.height).toBeGreaterThanOrEqual(44);
-    await expect(dialog.getByRole('tabpanel').first()).toHaveCSS('backdrop-filter', 'none');
     await expect(header.locator('button').last()).toBeInViewport({ ratio: 1 });
+    const tabs = header.getByRole('tab');
+    const count = extension === 'png' ? 10 : extension === 'mp4' ? 5 : 2;
+    const first = extension === 'wav' ? tabs.first() : header.getByRole('button', { name: /全部工具/ });
+    await expect(first).toBeInViewport({ ratio: 0.95 });
+    expect((await first.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    await expect(dialog.locator('.lm-studio-layout')).toHaveCSS('backdrop-filter', 'none');
     expect(await header.evaluate(el => {
       const title = el.querySelector('span.truncate')!;
-      const tab = el.querySelector('[role="tab"]')!;
-      const box = tab.getBoundingClientRect();
-      return Boolean(title.clientWidth > 0 && title.clientWidth === title.scrollWidth &&
-        tab.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)) &&
-        title.parentElement!.getBoundingClientRect().bottom <=
-        el.querySelector('[role="tablist"]')!.getBoundingClientRect().top);
+      return title.clientWidth > 0 && title.clientWidth === title.scrollWidth && el.clientWidth >= el.scrollWidth;
     })).toBe(true);
+    if (extension !== 'wav') {
+      await expect(tabs).toHaveCount(0);
+      await first.click();
+      const chooser = page.getByRole('dialog', { name: '全部工具' });
+      const items = chooser.locator('button[aria-pressed]');
+      await expect(items).toHaveCount(count);
+      await expect(items.first()).toHaveAttribute('aria-pressed', 'true');
+      await expect(items.first()).toBeFocused();
+      expect((await items.first().boundingBox())!.height).toBeGreaterThanOrEqual(44);
+      await page.keyboard.press('End');
+      await expect(items.last()).toBeFocused();
+      await page.keyboard.press('Escape');
+      await expect(chooser).toBeHidden();
+      await expect(first).toBeFocused();
+      await first.click();
+      await items.last().click();
+      await expect(chooser).toBeHidden();
+      await expect(first).toBeFocused();
+      await first.click();
+      await expect(items.first()).toHaveAttribute('aria-pressed', 'true');
+      await page.keyboard.press('Escape');
+    }
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await expect(tabs).toHaveCount(count);
     await tabs.first().focus();
     await page.keyboard.press('End');
     await expect(tabs.last()).toBeFocused();

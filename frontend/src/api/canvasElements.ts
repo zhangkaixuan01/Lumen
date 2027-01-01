@@ -1,3 +1,4 @@
+import type { ExpectedSource } from '@/lib/mediaIdentity';
 import { stripEdgeMetaForApi } from '@/lib/edgeMetadata';
 import { getSessionGeneration } from '@/store/useNavigationStore';
 import { guardNode, observeNode } from './editBaselines';
@@ -597,12 +598,15 @@ export async function exportCanvasRoughCutApi(
 }
 
 export interface NodeVideoClipPayload {
+  expected_source?: ExpectedSource;
   mode: 'trim' | 'split' | 'burn_subtitles' | 'extract_audio';
   start_sec?: number;
   end_sec?: number | null;
   split_count?: number;
   segments?: { start_sec: number; end_sec: number; title?: string }[];
   subtitle_node_id?: string | null;
+  subtitle_position?: 'top' | 'bottom';
+  expected_subtitle_text?: string;
   subtitle_srt?: string | null;
   output_format?: 'wav' | 'mp3';
   volume_gain_db?: number;
@@ -632,6 +636,20 @@ export interface NodeVideoClipResponse {
   mime_type?: string;
 }
 
+export async function previewSubtitleFrame(
+  nodeId: string, payload: NodeVideoClipPayload, frame: number | undefined, signal: AbortSignal,
+) {
+  const response = await fetch(`${API_BASE}/nodes/${encodeURIComponent(nodeId)}/video-clip`, {
+    signal, method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ ...payload, save_to_canvas: false, preview_only: true, preview_frame_sec: frame }),
+  });
+  if (!response.ok) throw new Error(await parseErrorMessage(response, '字幕预览失败'));
+  if (!response.headers.get('Content-Type')?.startsWith('image/png')) throw new Error('未取得预览帧');
+  const stamp = response.headers.get('X-Frame-Seconds');
+  if (!stamp || !Number.isFinite(Number(stamp))) throw new Error('未取得预览时间');
+  return { image: await response.blob(), seconds: Number(stamp) };
+}
+
 export async function clipVideoNodeApi(
   nodeId: string,
   payload: NodeVideoClipPayload,
@@ -643,11 +661,12 @@ export async function clipVideoNodeApi(
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload),
   });
-  if (!res.ok) throw new Error(await parseErrorMessage(res, '视频无损剪辑处理失败'));
+  if (!res.ok) throw new Error(await parseErrorMessage(res, '视频处理失败'));
   return res.json();
 }
 
 export interface NodeAudioClipPayload {
+  expected_source?: ExpectedSource;
   mode: 'process' | 'extract_subtitles';
   output_purpose?: 'voice' | 'music' | 'sfx' | 'unknown';
   start_sec?: number;
@@ -692,7 +711,7 @@ export async function clipAudioNodeApi(
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload),
   });
-  if (!res.ok) throw new Error(await parseErrorMessage(res, '音频无损剪辑处理失败'));
+  if (!res.ok) throw new Error(await parseErrorMessage(res, '音频处理失败'));
   return res.json();
 }
 

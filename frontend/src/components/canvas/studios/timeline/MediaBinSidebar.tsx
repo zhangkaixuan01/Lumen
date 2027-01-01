@@ -1,3 +1,5 @@
+import { useCopy } from '@/lib/localeText';
+import { nodeLabel } from '@/lib/nodeIdentity';
 import { type DragEvent, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AudioLines,
@@ -71,6 +73,7 @@ export interface MediaBinSidebarProps {
 export function MediaBinSidebar({ onRequestAiSfx }: MediaBinSidebarProps) {
   const studio = useTimelineStudio();
   const { state, playback, videoNodes, audioNodes, textNodes, resolveMedia, canEdit } = studio;
+  const copy = useCopy();
   const canvasNodes = useCanvasStore((s) => s.nodes);
   const imageNodes = useMemo(
     () => sortNodesByPosition(canvasNodes.filter(isPlayableCanvasImageNode)),
@@ -180,7 +183,7 @@ export function MediaBinSidebar({ onRequestAiSfx }: MediaBinSidebarProps) {
       >
         <button
           type="button"
-          onClick={() => setVideoPreview({ url: n.data.output?.url || '', title: n.data.title })}
+          onClick={() => setVideoPreview({ url: n.data.output?.url || '', title: nodeLabel(canvasNodes, n, copy) })}
           title="预览视频"
           className="relative h-9 w-14 shrink-0 overflow-hidden rounded-[6px] bg-[#0b0c0f] cursor-pointer"
         >
@@ -194,7 +197,7 @@ export function MediaBinSidebar({ onRequestAiSfx }: MediaBinSidebarProps) {
           </span>
         </button>
         <div className="min-w-0 flex-1">
-          <div className="truncate text-[12px] font-medium text-fg">{n.data.title || '视频镜头'}</div>
+          <div className="truncate text-[12px] font-medium text-fg">{nodeLabel(canvasNodes, n, copy)}</div>
           <div className="flex items-center gap-1.5 text-[11px] text-fg-faint tabular-nums">
             {dur ? formatSec(dur) : '—'}
             {used > 0 && <span className="text-accent">· 已用 {used}</span>}
@@ -222,7 +225,7 @@ export function MediaBinSidebar({ onRequestAiSfx }: MediaBinSidebarProps) {
       >
         <button
           type="button"
-          onClick={() => setImagePreview({ url: n.data.output?.url || thumb, title: n.data.title })}
+          onClick={() => setImagePreview({ url: n.data.output?.url || thumb, title: nodeLabel(canvasNodes, n, copy) })}
           title="预览图片"
           className="relative h-9 w-14 shrink-0 overflow-hidden rounded-[6px] bg-[#0b0c0f] cursor-pointer"
         >
@@ -233,7 +236,7 @@ export function MediaBinSidebar({ onRequestAiSfx }: MediaBinSidebarProps) {
           )}
         </button>
         <div className="min-w-0 flex-1">
-          <div className="truncate text-[12px] font-medium text-fg">{n.data.title || '图片画面'}</div>
+          <div className="truncate text-[12px] font-medium text-fg">{nodeLabel(canvasNodes, n, copy)}</div>
           <div className="flex items-center gap-1.5 text-[11px] text-fg-faint tabular-nums">
             <span>{ratioLabel}</span>
             <span>· 3s</span>
@@ -272,7 +275,7 @@ export function MediaBinSidebar({ onRequestAiSfx }: MediaBinSidebarProps) {
           {playing ? <Pause className="h-3 w-3 fill-current" /> : <Play className="h-3 w-3 fill-current" />}
         </IconButton>
         <div className="min-w-0 flex-1">
-          <div className="truncate text-[12px] font-medium text-fg">{n.data.title || '音频'}</div>
+          <div className="truncate text-[12px] font-medium text-fg">{nodeLabel(canvasNodes, n, copy)}</div>
           <div className="flex items-center gap-1.5 text-[11px] text-fg-faint tabular-nums">
             <span className={role === 'music' ? 'text-info' : role === 'sfx' ? 'text-warn' : 'text-ok'}>
               {ROLE_LABEL[role]}
@@ -282,7 +285,7 @@ export function MediaBinSidebar({ onRequestAiSfx }: MediaBinSidebarProps) {
           </div>
         </div>
         <select value="" className="max-w-20 rounded bg-control p-1 text-[11px] text-fg"
-          aria-label={`选择 ${n.data.title} 的音轨`}
+          aria-label={`选择 ${nodeLabel(canvasNodes, n, copy)} 的音轨`}
           onChange={(e) => { if (e.target.value) addAtPlayhead(payload, e.target.value as 'A1' | 'A2' | 'A3'); }}>
           <option value="">{role === 'unknown' ? '选择音轨' : '换轨加入'}</option>
           <option value="A1">A1 配音</option><option value="A2">A2 音效</option><option value="A3">A3 配乐</option>
@@ -311,7 +314,7 @@ export function MediaBinSidebar({ onRequestAiSfx }: MediaBinSidebarProps) {
         <Captions className="mt-0.5 h-3.5 w-3.5 shrink-0 text-fg-muted" />
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-1">
-            <span className="truncate text-[12px] font-medium text-fg">{n.data.title || '文本'}</span>
+            <span className="truncate text-[12px] font-medium text-fg">{nodeLabel(canvasNodes, n, copy)}</span>
             {subLike && <Badge tone="accent">字幕</Badge>}
             {isSource && <Badge tone="ok">当前</Badge>}
           </div>

@@ -1,15 +1,16 @@
 import { expect, test, type Page, type APIRequestContext } from '@playwright/test';
 import { execFileSync } from 'node:child_process';
+import { testUsername } from './seed';
 
 async function login(page: Page, request: APIRequestContext) {
   const signup = await request.post('/api/v1/auth/register', {
     data: {
-      username: 'pager' + Date.now(),
+      username: testUsername('pager'),
       nickname: '工作区回归',
       password: 'sample-local-password',
     },
   });
-  expect(signup.ok()).toBeTruthy();
+  expect(signup.status()).toBe(201);
   const { access_token, user } = await signup.json();
   await page.addInitScript(
     ({ access_token, user }) => {
@@ -385,7 +386,7 @@ async function openUploadedImage(page: Page, request: APIRequestContext) {
 test('closing the image studio during a crop upload cancels the old result', async ({ page, request }) => {
   const { nodes } = await openUploadedImage(page, request);
   const crop = page.getByRole('button', { name: '裁剪', exact: true });
-  const apply = page.getByRole('button', { name: /应用裁剪/ });
+  const apply = page.getByRole('button', { name: /导出裁剪副本/ });
   await crop.click();
   const url = '**/api/v1/assets/upload';
   let finish!: () => void;
@@ -432,7 +433,7 @@ for (const mode of ['grid', 'lighting'] as const) {
       await page.getByRole('button', { name: '切分为 4 个图片节点' }).click();
     } else {
       await page.getByRole('tab', { name: '打光', exact: true }).click();
-      await page.getByRole('button', { name: '直接导出为新节点' }).click();
+      await page.getByRole('button', { name: '导出打光副本' }).click();
     }
     await expect(page.getByRole('button', { name: '关闭图像工坊' })).not.toBeVisible();
     const response = await request.get(nodes.slice(0, -'/nodes'.length), { headers });
@@ -467,7 +468,7 @@ test('image studio never submits generation after a rejected node save', async (
     await route.continue();
   });
   await page.getByRole('button', { name: '多角度', exact: true }).click();
-  await page.getByRole('button', { name: '生成新机位图片节点' }).click();
+  await page.getByRole('button', { name: '生成新机位图像' }).click();
   await expect(page.getByText('工作室保存冲突').first()).toBeVisible();
   expect(rejected).toBe(true);
   expect(submitted).toEqual([]);
@@ -895,10 +896,10 @@ test('media review keeps cutout names accessible and local copies usable without
   await page.getByRole('button', { name: '裁剪', exact: true }).click();
   await expect(page.getByText(/本地处理并上传.*无模型费/)).toBeVisible();
   await expect(page.getByText(/预估 ¥.*以服务商账单为准/)).toHaveCount(0);
-  await expect(page.getByRole('button', { name: /应用裁剪/ })).toBeEnabled();
+  await expect(page.getByRole('button', { name: /导出裁剪副本/ })).toBeEnabled();
   await page.getByRole('tab', { name: '扩图', exact: true }).click();
   await expect(page.getByText(/预估 ¥.*以服务商账单为准/)).toBeVisible();
-  await expect(page.getByRole('button', { name: /智能扩图（生成/ })).toBeDisabled();
+  await expect(page.getByRole('button', { name: /生成扩图/ })).toBeDisabled();
 });
 
 test('media review previews a real WAV at precise times without adding assets to the canvas', async ({ page, request }, info) => {
@@ -918,14 +919,14 @@ test('media review previews a real WAV at precise times without adding assets to
   await expect(audio).toContainText('00:03.00');
   await audio.click({ position: { x: 15, y: 15 } });
   await page.getByRole('button', { name: '音频剪辑与淡入淡出' }).click({ timeout: 5000 });
-  const start = page.getByLabel('起点秒', { exact: true });
+  const start = page.getByLabel('入点秒', { exact: true });
   await start.fill('0.44');
   await start.press('Enter');
   await start.press('ArrowRight');
-  await page.getByLabel('终点秒', { exact: true }).fill('2.15');
-  await page.getByLabel('终点秒', { exact: true }).press('Enter');
+  await page.getByLabel('出点秒', { exact: true }).fill('2.15');
+  await page.getByLabel('出点秒', { exact: true }).press('Enter');
   const audition = page.waitForResponse(r => r.url().endsWith('/audio-clip'), { timeout: 8000 });
-  await page.getByRole('button', { name: '成品试听' }).click();
+  await page.getByRole('button', { name: '试听成品' }).click();
   const preview = await audition;
   expect(preview.ok()).toBeTruthy();
   expect(preview.request().postDataJSON()).toMatchObject({ preview_only: true, save_to_canvas: false,
@@ -940,6 +941,15 @@ test('media review previews a real WAV at precise times without adding assets to
   await expect(processed).toHaveJSProperty('paused', true);
   await processed.evaluate(async (el: HTMLAudioElement) => { await el.play(); });
   await expect(original).toHaveJSProperty('paused', true);
+  expect(preview.headers()['cache-control']).toContain('no-store');
+  expect(preview.headers()['content-type']).toMatch(/^audio\//);
+  const old = await processed.elementHandle();
+  await start.press('Shift+ArrowRight');
+  await expect(start).toHaveValue('1.45');
+  await expect(dialog.getByText(/旧试听已失效/)).toBeVisible();
+  await expect(processed).toHaveCount(0);
+  expect(await old!.evaluate((el: HTMLAudioElement) => el.paused)).toBe(true);
+  await start.press('Shift+ArrowLeft');
   await dialog.getByLabel('精修副本用途').selectOption('sfx');
   const exportResult = page.waitForResponse(r => r.url().endsWith('/audio-clip'));
   await dialog.getByRole('button', { name: /导出精修副本/ }).click();

@@ -105,6 +105,9 @@ export function revisionDetails(facts?: MediaFacts) {
   if (!facts) return '';
   const { origin_version: version, pause_edit: gap, frame_sample: frame, frame_request: request } = facts;
   const origin = version ? '源 v' + version + ' · ' : '';
+  if (facts.subtitle_position === 'bottom' || facts.subtitle_position === 'top') {
+    return origin + (facts.subtitle_position === 'top' ? '顶部字幕' : '底部字幕');
+  }
   if (gap && [gap.original_sec, gap.new_sec, gap.delta_sec, gap.at_sec, gap.threshold_db,
     gap.minimum_sec].every(Number.isFinite)) {
     return `${origin}停顿 ${gap.original_sec.toFixed(3)}s → ${gap.new_sec.toFixed(3)}s` +

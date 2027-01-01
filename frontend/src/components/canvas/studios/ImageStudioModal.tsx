@@ -1,5 +1,5 @@
+import { StudioFrame } from './StudioFrame';
 import { useModalFocus } from '@/hooks/useDialogFocus';
-import { navigateSegments } from '@/components/ui/Controls';
 import { ImageStudioPlan, imageFileBase } from './ImageStudioPlan';
 import { exportGrid, gridExportMessage, type GridExport } from './gridExport';
 import { StudioSourceNotice, useStudioSource } from './studioSource';
@@ -7,7 +7,6 @@ import { connectDerivedProvenanceEdge, submitStudioNode, type StudioOperation, m
 import {
   type PointerEvent as ReactPointerEvent,
   useEffect,
-  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -22,7 +21,6 @@ import {
   Eye,
   EyeOff,
   Grid,
-  Image as ImageIcon,
   Layers,
   Maximize,
   Maximize2,
@@ -32,14 +30,12 @@ import {
   Sun,
   Trash2,
   Wand2,
-  X,
 } from 'lucide-react';
 import {
   Badge,
   Button,
   Chip,
   HelpTip,
-  IconButton,
   Input,
   SegmentedControl,
   type SegmentedOption,
@@ -167,6 +163,22 @@ function resolveKnownNodeImageDims(
   imgEl: HTMLImageElement | null,
   expectedUrl?: string,
 ): { w: number; h: number; known: boolean } {
+  // A decoded source can refine stale or rounded dimensions in the node record.
+  if (
+    imgEl &&
+    imgEl.complete &&
+    imgEl.naturalWidth > 0 &&
+    imgEl.naturalHeight > 0 &&
+    (!expectedUrl ||
+      imgEl.getAttribute('src') === expectedUrl ||
+      imgEl.currentSrc === expectedUrl)
+  ) {
+    return {
+      w: Math.round(imgEl.naturalWidth),
+      h: Math.round(imgEl.naturalHeight),
+      known: true,
+    };
+  }
   const out = targetNode?.data.output;
   if (out) {
     const activeVerNum = out.active_version ?? 1;
@@ -183,21 +195,6 @@ function resolveKnownNodeImageDims(
     if (Number.isFinite(ow) && Number.isFinite(oh) && ow > 0 && oh > 0) {
       return { w: Math.round(ow), h: Math.round(oh), known: true };
     }
-  }
-  if (
-    imgEl &&
-    imgEl.complete &&
-    imgEl.naturalWidth > 0 &&
-    imgEl.naturalHeight > 0 &&
-    (!expectedUrl ||
-      imgEl.getAttribute('src') === expectedUrl ||
-      imgEl.currentSrc === expectedUrl)
-  ) {
-    return {
-      w: Math.round(imgEl.naturalWidth),
-      h: Math.round(imgEl.naturalHeight),
-      known: true,
-    };
   }
   return { w: 1024, h: 1024, known: false };
 }
@@ -518,7 +515,7 @@ export function ImageStudioModal() {
   const openSettingsModal = useRuntimeStore((s) => s.openSettingsModal);
   const isArkCutoutBlocked = providerStatus.loaded && !providerStatus.arkEnabled;
 
-  const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
+  const canvasEditable = useCanvasStore((s) => s.canEditActiveCanvas);
   const nodes = useCanvasStore((s) => (nodeId ? s.nodes : EMPTY_NODES));
   const addNode = useCanvasStore((s) => s.addNode);
   const branchDownstreamNode = useCanvasStore((s) => s.branchDownstreamNode);
@@ -532,8 +529,8 @@ export function ImageStudioModal() {
   const isOpen = open;
   const presence = usePresence(open, 200);
   const modal = useModalFocus(open);
-  const panelId = useId();
   const source = useStudioSource(open ? node : undefined);
+  const canEditActiveCanvas = canvasEditable && !node?.data.locked && !source.failed;
 
   const lastNodeRef = useRef<LumenMediaNode | null>(null);
   const lastUrlRef = useRef('');
@@ -577,6 +574,9 @@ export function ImageStudioModal() {
   const drawingRef = useRef(false);
   const lastPtRef = useRef<{ x: number; y: number } | null>(null);
   const undoStackRef = useRef<ImageData[]>([]);
+  const maskDrafts = useRef(new Map<string, { image: ImageData; undo: ImageData[] }>());
+  // Undo history is capped, so consuming its last entry can still leave visible strokes.
+  const maskTouched = useRef(false);
   const [undoCount, setUndoCount] = useState(0);
   const [brushMode, setBrushMode] = useState<'paint' | 'erase'>('paint');
   const [showBinaryMaskPreview, setShowBinaryMaskPreview] = useState(false);
@@ -594,9 +594,13 @@ export function ImageStudioModal() {
   const initialKnownDims = resolveKnownNodeImageDims(node, null, imgUrl);
   const [origSize, setOrigSize] = useState({ w: initialKnownDims.w, h: initialKnownDims.h });
   const [origSizeKnown, setOrigSizeKnown] = useState(initialKnownDims.known);
-  const [targetW, setTargetW] = useState(initialKnownDims.w);
-  const [targetH, setTargetH] = useState(initialKnownDims.h);
+  const [resizeDraft, setResizeDraft] = useState<{ w: number; h: number; last: 'w' | 'h' } | null>(null);
   const [lockAspect, setLockAspect] = useState(true);
+  // Keep the side the user actually typed. Resolve its counterpart against the latest image.
+  const targetW = lockAspect && resizeDraft?.last === 'h'
+    ? Math.round(resizeDraft.h * origSize.w / origSize.h) : resizeDraft?.w ?? origSize.w;
+  const targetH = lockAspect && resizeDraft?.last === 'w'
+    ? Math.round(resizeDraft.w * origSize.h / origSize.w) : resizeDraft?.h ?? origSize.h;
 
   // 7. Cutout & Layer decomposition state (Seedream 5.5)
   const [cutoutSubMode, setCutoutSubMode] = useState<'cutout' | 'layers'>('cutout');
@@ -709,8 +713,7 @@ export function ImageStudioModal() {
     const knownDims = resolveKnownNodeImageDims(curNode, stageImgRef.current, curNodeImgUrl);
     setOrigSize({ w: knownDims.w, h: knownDims.h });
     setOrigSizeKnown(knownDims.known);
-    setTargetW(knownDims.w);
-    setTargetH(knownDims.h);
+    setResizeDraft(null);
 
     const initialOutpaintRatio: OutpaintRatioPreset =
       knownDims.known && knownDims.w / Math.max(1, knownDims.h) > 1.65 ? '21:9' : '16:9';
@@ -766,8 +769,6 @@ export function ImageStudioModal() {
     if (known.known && (!origSizeKnown || known.w !== origSize.w || known.h !== origSize.h)) {
       setOrigSize({ w: known.w, h: known.h });
       setOrigSizeKnown(true);
-      setTargetW(known.w);
-      setTargetH(known.h);
       if (activeTool === 'crop' && cropPreset !== 'free') {
         setCropRect(computeAspectCropRect(cropPreset, known.w, known.h));
       }
@@ -791,26 +792,46 @@ export function ImageStudioModal() {
   }, [isCurrentStudioModelCapped2K, studioSize]);
   const effectiveStudioSize: StudioOutputSize = isCurrentStudioModelCapped2K ? '2K' : studioSize;
 
+  // Isolate masks by tool. Only keep one undo step per inactive tool to bound pixel memory.
   useLayoutEffect(() => {
-    undoStackRef.current = [];
-    setUndoCount(0);
+    maskDrafts.current.clear();
+  }, [open, nodeId, source.key]);
+
+  useLayoutEffect(() => {
+    const cvs = maskCanvasRef.current;
+    const draft = maskDrafts.current.get(activeTool);
+    maskDrafts.current.delete(activeTool);
+    maskTouched.current = !!draft;
+    undoStackRef.current = draft?.undo ?? [];
+    setUndoCount(undoStackRef.current.length);
     lastPtRef.current = null;
     drawingRef.current = false;
     setBrushMode('paint');
     setShowBinaryMaskPreview(false);
     setBrushWarning(null);
-    const cvs = maskCanvasRef.current;
-    if (cvs) {
-      cvs.getContext('2d')?.clearRect(0, 0, cvs.width, cvs.height);
+    if (!open || !cvs || !isBrushTool) return;
+    const ctx = cvs.getContext('2d');
+    if (draft) {
+      cvs.width = draft.image.width;
+      cvs.height = draft.image.height;
+      ctx?.putImageData(draft.image, 0, 0);
+    } else {
+      ctx?.clearRect(0, 0, cvs.width, cvs.height);
     }
-  }, [activeTool, nodeId, source.key]);
+    return () => {
+      const undo = undoStackRef.current;
+      if (!ctx || !cvs.width || !cvs.height || !maskTouched.current) return;
+      maskDrafts.current.set(activeTool, {
+        image: ctx.getImageData(0, 0, cvs.width, cvs.height), undo: undo.slice(-1),
+      });
+    };
+  }, [open, activeTool, isBrushTool, nodeId, source.key, presence.mounted]);
 
   useLayoutEffect(() => {
     if (!open || !isBrushTool) return;
     const cvs = maskCanvasRef.current;
     if (!cvs) return;
-    const hasActiveStrokes = drawingRef.current || undoStackRef.current.length > 0;
-    if (hasActiveStrokes && cvs.width > 0 && cvs.height > 0) {
+    if (maskTouched.current && cvs.width > 0 && cvs.height > 0) {
       return;
     }
     if (cvs.width !== maskIntrinsicSize.w) cvs.width = maskIntrinsicSize.w;
@@ -821,6 +842,7 @@ export function ImageStudioModal() {
     activeTool,
     nodeId,
     presence.mounted,
+    source.key,
     maskIntrinsicSize.w,
     maskIntrinsicSize.h,
   ]);
@@ -1226,6 +1248,7 @@ export function ImageStudioModal() {
       setUndoCount(undoStackRef.current.length);
     }
     if (brushWarning) setBrushWarning(null);
+    maskTouched.current = true;
     e.currentTarget.setPointerCapture?.(e.pointerId);
     drawingRef.current = true;
     const pt = getMaskCoords(e);
@@ -1448,8 +1471,9 @@ export function ImageStudioModal() {
     }, '生成失败');
   };
 
+  const validSize = [targetW, targetH].every(side => Number.isInteger(side) && side >= 16 && side <= 4096);
   const handleConfirmResize = async () => {
-    if (!canEditActiveCanvas) return;
+    if (!canEditActiveCanvas || busy || !validSize) return;
     const op = beginOperation(activeNode.id);
     setBusy(true);
     try {
@@ -1700,80 +1724,15 @@ export function ImageStudioModal() {
           presence.active ? 'scale-100 opacity-100' : 'scale-[0.98] opacity-0'
         }`}
       >
-        {/* Top Header Bar */}
-        <header data-studio-toolbar className="grid min-h-[60px] shrink-0 grid-cols-[minmax(0,1fr)_auto] items-center justify-between gap-x-3 gap-y-1.5 border-b border-line px-5 py-2.5 sm:flex sm:px-6">
-          {/* Left: Modality Icon + Source Node Title + Resolution Spec (hidden until real dimensions are known!) */}
-          <div className="flex min-w-0 shrink-0 items-center gap-2">
-            <ImageIcon className="h-3.5 w-3.5 shrink-0 text-fg-muted" strokeWidth={1.75} />
-            <span className="max-w-[128px] truncate text-body font-semibold text-fg">
-              {activeNode.data.title || '图片节点'}
-            </span>
-            {origSizeKnown && (
-              <Badge className="tabular-nums">
-                {origSize.w}×{origSize.h}
-              </Badge>
-            )}
-          </div>
-
-          {/* Center: Compact 10-tab studio switcher */}
-          <div className="col-span-2 row-start-2 min-w-0 max-w-full overflow-x-auto">
-            <div
-              role="tablist"
-              onKeyDown={navigateSegments}
-              aria-label="图像工坊工具切换"
-              className="lm-segments"
-            >
-              {STUDIO_TOOL_OPTIONS.map((opt) => {
-                const active = opt.value === activeTool;
-                const isCutoutLocked = opt.value === 'cutout' && isArkCutoutBlocked;
-                return (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    role="tab"
-                    id={panelId + '-' + opt.value}
-                    aria-controls={panelId}
-                    tabIndex={active ? 0 : -1}
-                    aria-selected={active}
-                    title={isCutoutLocked ? ARK_CUTOUT_EXCLUSIVE_HINT : undefined}
-                    onClick={() => {
-                      if (!busy) openImageStudio(activeNode.id, opt.value as ImageStudioTool);
-                    }}
-                    className={`inline-flex min-h-[30px] shrink-0 items-center justify-center gap-1 px-2.5 text-caption font-medium whitespace-nowrap transition-colors duration-150 cursor-pointer ${
-                      active
-                        ? 'bg-panel text-fg shadow-lm-sm'
-                        : isCutoutLocked
-                          ? 'text-fg-faint opacity-65 hover:text-fg-muted'
-                          : 'text-fg-muted hover:text-fg'
-                    }`}
-                  >
-                    {opt.icon}
-                    <span>{opt.label}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Right: Close IconButton (never traps user even during in-flight upload) */}
-          <IconButton
-            onClick={handleForceCloseStudio}
-            aria-label="关闭图像工坊"
-            className="lm-dismiss col-start-2 row-start-1 -mr-1.5"
-          >
-            <X className="h-4 w-4" />
-          </IconButton>
-        </header>
-
-        {/* Interactive Stage + Right Control Inspector */}
-        <div
-          id={panelId}
-          role="tabpanel"
-          aria-labelledby={panelId + '-' + activeTool}
+        <StudioFrame suspended={source.pending || !open} retryFile={source.failed ? source.retry : undefined} node={activeNode} label="图像工坊工具切换" closeLabel="关闭图像工坊"
+          spec={origSizeKnown ? origSize.w + '×' + origSize.h : undefined}
+          tools={STUDIO_TOOL_OPTIONS.map(t => t.value === 'cutout' && isArkCutoutBlocked ? { ...t, title: ARK_CUTOUT_EXCLUSIVE_HINT } : t)}
+          value={activeTool} onChange={v => openImageStudio(activeNode.id, v as ImageStudioTool)} busy={busy}
+          onClose={handleForceCloseStudio}
           className="lm-studio-layout grid min-h-0 flex-1 grid-cols-1 overflow-y-auto md:grid-cols-[minmax(0,1fr)_324px] md:overflow-hidden">
           {/* Media Preview Well — dark studio backdrop preserved across themes; min-h prevents short right sidebars (split/relight) from collapsing or clipping 16:9 images */}
           <div
-            className={`relative flex min-h-[320px] min-w-0 items-center justify-center overflow-hidden rounded-[12px] border border-line p-4 md:min-h-[430px] ${
+            className={`relative flex lm-studio-image min-w-0 items-center justify-center overflow-hidden rounded-[12px] border border-line p-4 ${
               showCheckerboardStage
                 ? 'bg-[#14161c] [color-scheme:dark] bg-[linear-gradient(45deg,#252832_25%,transparent_25%),linear-gradient(-45deg,#252832_25%,transparent_25%),linear-gradient(45deg,transparent_75%,#252832_75%),linear-gradient(-45deg,transparent_75%,#252832_75%)] bg-[length:20px_20px] bg-[position:0_0,0_10px,10px_-10px,-10px_0]'
                 : 'bg-[#0b0c0f] [color-scheme:dark]'
@@ -1782,7 +1741,7 @@ export function ImageStudioModal() {
             {activeTool === 'cutout' && (
               <div className="pointer-events-none absolute top-3 left-3 z-10 inline-flex items-center gap-1.5 rounded-[6px] border border-white/25 bg-black/85 px-2.5 py-1 text-[11px] font-medium text-white shadow-md backdrop-blur-xs">
                 <Layers className="h-3 w-3 text-accent" />
-                <span>透明 Alpha 通道棋盘格预览</span>
+                <span>透明区域</span>
               </div>
             )}
 
@@ -1895,7 +1854,7 @@ export function ImageStudioModal() {
                     }`}
                   >
                     <img
-                      key={activeImgUrl}
+                      key={activeImgUrl + source.attempt} onError={source.onError}
                       ref={stageImgRef}
                       src={activeImgUrl}
                       alt={activeNode.data.title}
@@ -1903,13 +1862,13 @@ export function ImageStudioModal() {
                       decoding="sync"
                       draggable={false}
                       onLoad={(e) => {
+                        source.onLoad();
                         const nw = e.currentTarget.naturalWidth;
                         const nh = e.currentTarget.naturalHeight;
                         if (nw > 0 && nh > 0) {
+                          if (origSizeKnown && origSize.w === nw && origSize.h === nh) return;
                           setOrigSize({ w: nw, h: nh });
                           setOrigSizeKnown(true);
-                          setTargetW(nw);
-                          setTargetH(nh);
                         }
                       }}
                       className="block h-full w-full object-fill select-none"
@@ -1923,7 +1882,7 @@ export function ImageStudioModal() {
                 className="relative flex h-fit w-fit max-h-full max-w-full min-w-0 items-center justify-center leading-none"
               >
                 <img
-                  key={activeImgUrl}
+                  key={activeImgUrl + source.attempt} onError={source.onError}
                   ref={stageImgRef}
                   src={activeImgUrl}
                   alt={activeNode.data.title}
@@ -1931,13 +1890,13 @@ export function ImageStudioModal() {
                   decoding="sync"
                   draggable={false}
                   onLoad={(e) => {
+                    source.onLoad();
                     const nw = e.currentTarget.naturalWidth;
                     const nh = e.currentTarget.naturalHeight;
                     if (nw > 0 && nh > 0) {
+                      if (origSizeKnown && origSize.w === nw && origSize.h === nh) return;
                       setOrigSize({ w: nw, h: nh });
                       setOrigSizeKnown(true);
-                      setTargetW(nw);
-                      setTargetH(nh);
                       if (activeTool === 'crop' && cropPreset !== 'free') {
                         setCropRect(computeAspectCropRect(cropPreset, nw, nh));
                       }
@@ -2141,15 +2100,15 @@ export function ImageStudioModal() {
 
           {/* Right Control Inspector */}
           <div className="flex min-h-0 flex-col justify-between rounded-[12px] border border-line bg-panel px-5 pt-5 pb-0 md:overflow-y-auto">
-            {!canEditActiveCanvas && (
+            {(!canvasEditable || activeNode.data.locked) && (
               <div className="mb-3 rounded-[8px] border border-warn/30 bg-warn/10 px-3 py-2 text-[12px] text-warn">
-                当前画布为只读浏览模式，无法生成或导出新节点。
+                {activeNode.data.locked ? '解锁后可导出或生成。' : '只读画布，需编辑权限才能导出或生成。'}
               </div>
             )}
 
             {activeTool === 'outpaint' && (
               <div className="space-y-3.5">
-                <div className="text-[14px] font-semibold text-fg">智能扩图延展（Outpaint）</div>
+                <div className="text-[14px] font-semibold text-fg">扩图范围</div>
 
                 <div className="space-y-1.5">
                   <span className="block text-[12px] text-fg-muted">目标画幅比例</span>
@@ -2756,28 +2715,16 @@ export function ImageStudioModal() {
 
             {activeTool === 'resize' && (
               <div className="space-y-3.5">
-                <div>
-                  <div className="text-[14px] font-semibold text-fg">调整像素尺寸</div>
-                  <p className="mt-0.5 text-[12px] text-fg-muted tabular-nums">
-                    原始尺寸：{origSize.w} × {origSize.h} px
-                  </p>
-                </div>
-
+                <div className="text-[14px] font-semibold text-fg">调整像素尺寸</div>
                 <div className="grid grid-cols-2 gap-2.5">
                   <label className="block space-y-1">
                     <span className="block text-[12px] text-fg-muted">宽度 (W)</span>
                     <Input
                       type="number"
-                      min={64}
+                      min={16}
                       max={4096}
-                      value={targetW}
-                      onChange={(e) => {
-                        const nw = Number(e.target.value) || 64;
-                        setTargetW(nw);
-                        if (lockAspect && origSize.w > 0) {
-                          setTargetH(Math.round((nw * origSize.h) / origSize.w));
-                        }
-                      }}
+                      value={targetW || ''}
+                      onChange={e => setResizeDraft({ w: Number(e.target.value), h: targetH, last: 'w' })}
                       className="tabular-nums"
                     />
                   </label>
@@ -2785,16 +2732,10 @@ export function ImageStudioModal() {
                     <span className="block text-[12px] text-fg-muted">高度 (H)</span>
                     <Input
                       type="number"
-                      min={64}
+                      min={16}
                       max={4096}
-                      value={targetH}
-                      onChange={(e) => {
-                        const nh = Number(e.target.value) || 64;
-                        setTargetH(nh);
-                        if (lockAspect && origSize.h > 0) {
-                          setTargetW(Math.round((nh * origSize.w) / origSize.h));
-                        }
-                      }}
+                      value={targetH || ''}
+                      onChange={e => setResizeDraft({ w: targetW, h: Number(e.target.value), last: 'h' })}
                       className="tabular-nums"
                     />
                   </label>
@@ -2805,7 +2746,10 @@ export function ImageStudioModal() {
                   <Switch
                     size="sm"
                     checked={lockAspect}
-                    onChange={setLockAspect}
+                    onChange={locked => {
+                      if (!locked && resizeDraft) setResizeDraft({ ...resizeDraft, w: targetW, h: targetH });
+                      setLockAspect(locked);
+                    }}
                     ariaLabel="保持原始宽高比"
                   />
                 </div>
@@ -2813,7 +2757,7 @@ export function ImageStudioModal() {
             )}
 
             {/* Sticky Primary CTA Footer */}
-            <div className="sticky bottom-0 mt-4 space-y-2 border-t border-line bg-panel pt-3 pb-5">
+            <div className="lm-studio-actions sticky bottom-0 mt-4 space-y-2 border-t border-line bg-panel pt-3 pb-5">
               <ImageStudioPlan tool={activeTool} title={activeNode.data.title} model={planModel}
                 quoteParams={activeTool === 'cutout' ? cutoutParams(cutoutSubMode === 'layers') : { size: effectiveStudioSize }}
                 size={effectiveStudioSize} input={origSizeKnown ? origSize : null} output={{ w: targetW, h: targetH }}
@@ -2828,7 +2772,7 @@ export function ImageStudioModal() {
                   icon={<Maximize2 className="h-3.5 w-3.5" />}
                   className="w-full"
                 >
-                  智能扩图（生成 {outpaintRatio} 新节点）
+                  生成扩图 · {outpaintRatio}
                 </Button>
               )}
 
@@ -2841,7 +2785,7 @@ export function ImageStudioModal() {
                   icon={<Crop className="h-3.5 w-3.5" />}
                   className="w-full"
                 >
-                  应用裁剪（生成相连新节点）
+                  导出裁剪副本
                 </Button>
               )}
 
@@ -2895,7 +2839,7 @@ export function ImageStudioModal() {
                     onClick={() => void handleRelightExport()}
                     className="w-full"
                   >
-                    直接导出为新节点
+                    导出打光副本
                   </Button>
                   <Button
                     variant="primary"
@@ -2904,14 +2848,14 @@ export function ImageStudioModal() {
                     icon={<Sparkles className="h-3.5 w-3.5" />}
                     className="w-full"
                   >
-                    模型 AI 重打光生成
+                    AI 生成打光图
                   </Button>
                 </>
               )}
 
               {activeTool === 'annotate' && editPrompt.trim() && (
                 <Button variant="secondary" className="w-full" disabled={busy || !canEditActiveCanvas}
-                  onClick={() => void handleSubmitBrushTask(true)}>仅保存标注副本</Button>
+                  onClick={() => void handleSubmitBrushTask(true)}>保存标注副本</Button>
               )}
               {isBrushTool && (
                 <Button
@@ -2934,25 +2878,26 @@ export function ImageStudioModal() {
                   icon={<Camera className="h-3.5 w-3.5" />}
                   className="w-full"
                 >
-                  生成新机位图片节点
+                  生成新机位图像
                 </Button>
               )}
 
-              {activeTool === 'resize' && (
+              {activeTool === 'resize' && <>
+                {!validSize && <p role="alert" className="text-caption text-warn">宽高须为 16 到 4096 之间的整数像素。</p>}
                 <Button
                   variant="primary"
                   loading={busy}
-                  disabled={!canEditActiveCanvas}
+                  disabled={!canEditActiveCanvas || !validSize}
                   onClick={() => void handleConfirmResize()}
                   icon={<Maximize className="h-3.5 w-3.5" />}
                   className="w-full"
                 >
-                  导出新尺寸图片节点
+                  导出缩放副本
                 </Button>
-              )}
+              </>}
             </div>
           </div>
-        </div>
+        </StudioFrame>
       </div>
     </div>,
     document.body,

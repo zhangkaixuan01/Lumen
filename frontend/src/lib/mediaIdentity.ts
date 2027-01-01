@@ -22,3 +22,15 @@ export function studioSourceKey(output: MediaNodeData['output']) {
     mediaLocator(output?.url || output?.thumbnail_url || ''),
   ]);
 }
+
+// Only send persistent identifiers. Signed URLs must not enter request payloads.
+export function expectedSource(output: MediaNodeData['output']) {
+  return {
+    active_version: output?.active_version,
+    active_version_id: output?.active_version_id,
+    asset_id: output?.asset_id,
+    object_key: output?.object_key,
+  };
+}
+
+export type ExpectedSource = ReturnType<typeof expectedSource>;

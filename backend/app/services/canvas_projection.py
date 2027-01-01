@@ -129,7 +129,7 @@ _MEDIA = _fields(
     "derived_dubbed_video_node_id updated_dubbed_video_node_id derived_from_audio_node_id spawned_subtitle_node_id "
     "spawned_subtitle_edge_id updated_subtitle_group_id updated_layer_group_id updated_audio_derived_group_id "
     "spawned_layer_node_ids spawned_layer_edge_ids spawned_audio_derived_node_ids spawned_audio_derived_edge_ids "
-    "has_timeline_spec rendered_revision subtitle_source_srt subtitle_text subtitle_source_srt_url "
+    "has_timeline_spec rendered_revision subtitle_position subtitle_source_srt subtitle_text subtitle_source_srt_url "
     "audio_clip_processed transcript_reference web_search_calls z_index layer_name layer_description output_format",
     subtitle=_fields("timing_error", sentences=[_TIMING], segments=[_TIMING], utterances=[_TIMING]),
     bounding_box=_BOX,

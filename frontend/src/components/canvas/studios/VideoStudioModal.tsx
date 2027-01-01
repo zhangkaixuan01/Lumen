@@ -1,3 +1,9 @@
+import { SubtitleProof } from './SubtitleProof';
+import { TimeInput } from './TimeInput';
+import { useCopy } from '@/lib/localeText';
+import { nodeLabel } from '@/lib/nodeIdentity';
+import { expectedSource } from '@/lib/mediaIdentity';
+import { StudioFrame } from './StudioFrame';
 import { useModalFocus } from '@/hooks/useDialogFocus';
 import { mediaSeconds, pixelSize } from '@/lib/mediaFacts';
 import { StudioSourceNotice, useStudioSource } from './studioSource';
@@ -6,7 +12,7 @@ import { capturedFrameLabels } from '@/lib/mediaLabels';
 import { captureMediaTarget } from '../nodes/shared/mediaTarget';
 import { syncClipResults } from '../nodes/shared/mediaResults';
 import { connectDerivedProvenanceEdge, submitStudioNode, type StudioOperation, markStudioResultDone, useStudioOperation } from './studioActions';
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertCircle,
@@ -25,9 +31,7 @@ import {
   RotateCcw,
   Scissors,
   Sparkles,
-  Video,
   Wand2,
-  X,
 } from 'lucide-react';
 import {
   Badge,
@@ -35,7 +39,6 @@ import {
   Checkbox,
   Chip,
   HelpTip,
-  IconButton,
   Input,
   SegmentedControl,
   type SegmentedOption,
@@ -180,7 +183,12 @@ function isSubtitleLikeNode(n: LumenMediaNode): boolean {
   return title.includes('字幕') || body.includes('-->') || body.includes('字幕');
 }
 
+function captionText(n?: LumenMediaNode) {
+  return (n?.data.output?.text || n?.data.prompt || '').trim();
+}
+
 export function VideoStudioModal() {
+  const copy = useCopy();
   const beginOperation = useStudioOperation('videoStudioNodeId');
   const nodeId = useRuntimeStore((s) => s.videoStudioNodeId);
   const activeTool = useRuntimeStore((s) => s.videoStudioTool);
@@ -215,7 +223,7 @@ export function VideoStudioModal() {
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const backdropPointerDownRef = useRef(false);
-  const metadataLoadedNodeRef = useRef<string | null>(null);
+  const [measured, setMeasured] = useState(false);
   const previewStopAtRef = useRef<number | null>(null);
   const bdReqSeqRef = useRef<number>(0);
 
@@ -229,7 +237,9 @@ export function VideoStudioModal() {
   const [outSec, setOutSec] = useState(5);
   const [previewingSegment, setPreviewingSegment] = useState(false);
   const [splitCount, setSplitCount] = useState<2 | 3 | 4>(3);
-  const [selectedSubtitleNodeId, setSelectedSubtitleNodeId] = useState<string>('');
+  const [subtitle, setSubtitle] = useState<{ id: string; text: string }>();
+  const selectedSubtitleNodeId = subtitle?.id ?? '';
+  const [subtitlePosition, setSubtitlePosition] = useState<'top' | 'bottom'>('bottom');
 
   // Retake / Extend state
   const [cameraMove, setCameraMove] = useState('平滑推进');
@@ -264,7 +274,6 @@ export function VideoStudioModal() {
   const isOpen = open;
   const presence = usePresence(open, 200);
   const modal = useModalFocus(open);
-  const panelId = useId();
   const source = useStudioSource(open ? node : undefined);
 
   const lastNodeRef = useRef<LumenMediaNode | null>(null);
@@ -302,7 +311,7 @@ export function VideoStudioModal() {
       return;
     }
     backdropPointerDownRef.current = false;
-    metadataLoadedNodeRef.current = null;
+    setMeasured(false);
     previewStopAtRef.current = null;
     bdReqSeqRef.current += 1;
     const curNode = useCanvasStore
@@ -322,7 +331,8 @@ export function VideoStudioModal() {
     setOutSec(fallbackDur);
     setPreviewingSegment(false);
     setSplitCount(3);
-    setSelectedSubtitleNodeId('');
+    setSubtitle(undefined);
+    setSubtitlePosition('bottom');
     setCameraMove('平滑推进');
     setShotScale('中景');
     if (!source.changed) setExtendPrompt('');
@@ -342,6 +352,14 @@ export function VideoStudioModal() {
     setBdConnectOrigFrame(false);
     setBdExtractClips(false);
   }, [open, nodeId, source.key]);
+
+  useEffect(() => {
+    if (previewStopAtRef.current === null) return;
+    previewStopAtRef.current = null;
+    videoRef.current?.pause();
+    setPreviewingSegment(false);
+    setBdActiveShotIndex(null);
+  }, [inSec, outSec, activeTool]);
 
   const subtitleTextNodes = useMemo(() => {
     const list = nodes.filter(
@@ -388,6 +406,22 @@ export function VideoStudioModal() {
     /^blob:/i.test(activeVideoUrl) ||
     /\.(mp4|mov|webm|m4v)(\?|$)/i.test(activeVideoUrl);
 
+  const staleSubtitle = !!subtitle && captionText(subtitleTextNodes.find(n => n.id === subtitle.id)) !== subtitle.text;
+  const subtitleOptions = {
+    subtitle_node_id: subtitle?.id,
+    expected_subtitle_text: subtitle?.text,
+    subtitle_position: subtitlePosition,
+  };
+  const trimOptions = {
+    mode: 'trim' as const,
+    expected_source: expectedSource(activeNode.data.output),
+    ...clipRange(inSec, outSec, videoDuration),
+    ...subtitleOptions,
+  };
+  const hasTrim = trimOptions.start_sec > 0 || trimOptions.end_sec != null;
+  const canClip = canEditActiveCanvas && !activeNode.data.locked && isRealVideo;
+  const validRange = Math.round(outSec * 1000) - Math.round(inSec * 1000) >= 200;
+
   const guardWritable = (): boolean => {
     if (!useCanvasStore.getState().canEditActiveCanvas) {
       showToast('当前画布为只读浏览模式，无法修改或生成节点', 'warning');
@@ -431,6 +465,7 @@ export function VideoStudioModal() {
     const createdNodeIds =
       fromItems.length > 0 ? fromItems : res.node_id ? [res.node_id] : [];
 
+    if (!createdNodeIds.length) throw new Error('未确认视频处理结果，请刷新画布核对');
     if (!await syncClipResults(op, createdNodeIds)) return;
     for (const nid of createdNodeIds) markStudioResultDone(nid);
 
@@ -448,7 +483,7 @@ export function VideoStudioModal() {
       requestViewportFocus({ nodeIds: createdNodeIds, highlight: true, ts: Date.now() });
     }
 
-    const successText = customSuccessText || '已保留原片，另存转码片段 · 未调用生成模型';
+    const successText = customSuccessText || '已写入视频副本';
     showToast(successText, 'success');
   };
 
@@ -544,25 +579,23 @@ export function VideoStudioModal() {
   };
 
   const handleExportTrimmed = async () => {
-    if (!guardWritable() || busy) return;
+    if (!guardWritable() || busy || !canClip || !validRange || staleSubtitle) return;
     setBusyAction('trim');
     setBusyMessage(
       selectedSubtitleNodeId
-        ? '正在精确修剪片段并压制画布字幕...'
-        : '正在执行 FFmpeg 区间修剪与重新编码...',
+        ? '正在修剪并烧录字幕…'
+        : '正在修剪并转码…',
     );
     const op = beginOperation(activeNode.id);
     try {
       const res = await clipVideoNodeApi(activeNode.id, {
-        mode: 'trim',
-        ...clipRange(inSec, outSec, videoDuration),
-        subtitle_node_id: selectedSubtitleNodeId || null,
+        ...trimOptions,
         save_to_canvas: true,
       }, op.signal);
       await finalizeVideoClipSuccess(op, res);
     } catch (err) {
       if (!op.current()) return;
-      const msg = err instanceof Error ? err.message : '导出修剪片段失败';
+      const msg = err instanceof Error ? err.message : '导出修剪副本失败';
       showToast(msg, 'warning');
     } finally {
       if (op.ownsPanel()) {
@@ -579,6 +612,7 @@ export function VideoStudioModal() {
     const op = beginOperation(activeNode.id);
     try {
       const res = await clipVideoNodeApi(activeNode.id, {
+        expected_source: expectedSource(activeNode.data.output),
         mode: 'extract_audio',
         ...clipRange(inSec, outSec, videoDuration),
         output_format: 'wav',
@@ -587,7 +621,7 @@ export function VideoStudioModal() {
       await finalizeVideoClipSuccess(
         op,
         res,
-        '已提取音轨（WAV），未调用模型',
+        '已写入 WAV 音轨',
       );
     } catch (err) {
       if (!op.current()) return;
@@ -604,10 +638,11 @@ export function VideoStudioModal() {
   const handleSmartSceneSplit = async () => {
     if (!guardWritable() || busy) return;
     setBusyAction('split');
-    setBusyMessage(`正在切分为 ${splitCount} 段分镜节点...`);
+    setBusyMessage(`正在切分为 ${splitCount} 段…`);
     const op = beginOperation(activeNode.id);
     try {
       const res = await clipVideoNodeApi(activeNode.id, {
+        expected_source: expectedSource(activeNode.data.output),
         mode: 'split',
         split_count: splitCount,
         save_to_canvas: true,
@@ -626,14 +661,15 @@ export function VideoStudioModal() {
   };
 
   const handleBurnSubtitlesOnly = async () => {
-    if (!guardWritable() || busy || !selectedSubtitleNodeId) return;
+    if (!guardWritable() || busy || !canClip || staleSubtitle || !selectedSubtitleNodeId) return;
     setBusyAction('burn_subtitles');
-    setBusyMessage('正在将画布字幕压制烧录为成片...');
+    setBusyMessage('正在烧录全片字幕…');
     const op = beginOperation(activeNode.id);
     try {
       const res = await clipVideoNodeApi(activeNode.id, {
+        expected_source: expectedSource(activeNode.data.output),
         mode: 'burn_subtitles',
-        subtitle_node_id: selectedSubtitleNodeId,
+        ...subtitleOptions,
         save_to_canvas: true,
       }, op.signal);
       await finalizeVideoClipSuccess(op, res);
@@ -1291,21 +1327,17 @@ export function VideoStudioModal() {
   const syncVideoDurationElement = (el: HTMLVideoElement) => {
     const rawDur = el.duration;
     if (Number.isFinite(rawDur) && rawDur > 0) {
+      setMeasured(true);
       const accurateDur = rawDur;
       setVideoDuration(accurateDur);
-      if (metadataLoadedNodeRef.current !== activeNode.id) {
-        metadataLoadedNodeRef.current = activeNode.id;
-        setInSec(0);
-        setOutSec(accurateDur);
-      } else {
-        setInSec((prev) =>
-          Math.max(0, Math.min(prev, Math.max(0, accurateDur - 0.2))),
-        );
-        setOutSec((prev) => updateTail(prev, videoDuration, accurateDur));
-      }
+      // The editor can be used before the first metadata event. Only an
+      // untrimmed tail follows a more accurate duration.
+      setInSec(prev => Math.max(0, Math.min(prev, accurateDur - 0.2)));
+      setOutSec(prev => updateTail(prev, videoDuration, accurateDur));
     }
   };
 
+  const knownDuration = measured || Number(activeNode.data.output?.duration) > 0;
   const selectedSegmentDur = Math.max(0, Math.round(outSec * 1000) - Math.round(inSec * 1000)) / 1000;
   const trimSliderMax = videoDuration;
   const trimMinGap = 0.2;
@@ -1346,52 +1378,11 @@ export function VideoStudioModal() {
           activeTool === 'breakdown' ? 'max-w-[1100px]' : 'max-w-[940px]'
         } ${presence.active ? 'scale-100 opacity-100' : 'scale-[0.98] opacity-0'}`}
       >
-        {/* Top Header Bar */}
-        <header data-studio-toolbar className="grid min-h-[60px] shrink-0 grid-cols-[minmax(0,1fr)_auto] items-center justify-between gap-x-3 gap-y-1.5 border-b border-line px-5 py-2.5 sm:flex sm:px-6">
-          {/* Left: Modality Icon + Source Node Title + Duration/Ratio Spec */}
-          <div className="flex min-w-0 items-center gap-2">
-            <Video className="h-3.5 w-3.5 shrink-0 text-fg-muted" strokeWidth={1.75} />
-            <span className="max-w-[180px] truncate text-body font-semibold text-fg">
-              {activeNode.data.title || '视频节点'}
-            </span>
-            <Badge className="tabular-nums">
-              {specRatio ? `${specRatio} · ` : ''}
-              {pixelSize(activeNode.data.output?.width, activeNode.data.output?.height)} · {mediaSeconds(videoDuration)}
-            </Badge>
-          </div>
-
-          {/* Center: SegmentedControl switching studio tools */}
-          <div className="col-span-2 row-start-2 min-w-0 overflow-x-auto">
-            <SegmentedControl
-              ariaLabel="视频工具"
-              panelId={panelId}
-              size="sm"
-              options={VIDEO_TOOL_OPTIONS}
-              value={activeTool}
-              onChange={(nextTool) => {
-                if (!busy) openVideoStudio(activeNode.id, nextTool);
-              }}
-            />
-          </div>
-
-          {/* Right: Close IconButton */}
-          <IconButton
-            disabled={busy}
-            onClick={() => {
-              if (!busy) openVideoStudio(null);
-            }}
-            aria-label="关闭视频工坊"
-            className="lm-dismiss col-start-2 row-start-1 -mr-1.5"
-          >
-            <X className="h-4 w-4" />
-          </IconButton>
-        </header>
-
-        {/* Body */}
-        <div
-          id={panelId}
-          role="tabpanel"
-          aria-labelledby={panelId + '-' + activeTool}
+        <StudioFrame suspended={source.pending || !open} retryFile={source.failed ? source.retry : undefined} node={activeNode} label="视频工具" closeLabel="关闭视频工坊"
+          spec={[specRatio, pixelSize(activeNode.data.output?.width, activeNode.data.output?.height), (knownDuration ? mediaSeconds(videoDuration) : '时长待核')].filter(Boolean).join(' · ')}
+          tools={VIDEO_TOOL_OPTIONS}
+          value={activeTool} onChange={v => openVideoStudio(activeNode.id, v)} busy={busy}
+          onClose={() => openVideoStudio(null)} closeDisabled={busy}
           className={`lm-studio-layout grid min-h-0 flex-1 grid-cols-1 overflow-y-auto md:overflow-hidden ${
             activeTool === 'breakdown'
               ? 'md:grid-cols-[minmax(0,1fr)_448px]'
@@ -1399,9 +1390,11 @@ export function VideoStudioModal() {
           }`}
         >
           {/* Media Preview Well — dark studio backdrop preserved; NEVER unmount <video ref={videoRef}> when busy */}
-          <div className="flex min-h-0 min-w-0 flex-col items-center justify-center overflow-hidden rounded-[12px] border border-line bg-[#0b0c0f] p-5 [color-scheme:dark]">
+          <div className="lm-studio-video flex min-h-0 min-w-0 flex-col items-center justify-center overflow-hidden rounded-[12px] border border-line bg-[#0b0c0f] p-5 [color-scheme:dark]">
             {isRealVideo ? (
               <video
+                key={JSON.stringify([activeNode.id, source.key, source.attempt])}
+                onError={source.onError} onLoadedData={source.onLoad}
                 ref={videoRef}
                 src={activeVideoUrl}
                 controls
@@ -1493,7 +1486,7 @@ export function VideoStudioModal() {
                   <button
                     key={fc.id}
                     type="button"
-                    disabled={busy || !canEditActiveCanvas}
+                    disabled={busy || !canClip}
                     onClick={() => void handleCaptureFrame(fc.id)}
                     className="inline-flex h-7 items-center gap-1.5 rounded-[8px] border border-white/14 bg-white/[0.06] px-2.5 text-[12px] font-medium text-white/90 transition-colors hover:bg-white/[0.12] disabled:pointer-events-none disabled:opacity-45 cursor-pointer"
                   >
@@ -1866,16 +1859,19 @@ export function VideoStudioModal() {
               <div className="space-y-3">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[14px] font-semibold text-fg">
-                    精确修剪与字幕压制（重新编码）
+                    修剪与字幕
                   </span>
-                  <Badge tone="ok">零模型消耗</Badge>
+                  <Badge tone="ok">无模型费</Badge>
                 </div>
 
+                {!isRealVideo ? <p role="status" className="text-caption text-fg-muted">只有预览图，无法剪辑。请先生成或上传视频。</p>
+                  : activeNode.data.locked && <p role="status" className="text-caption text-fg-muted">解锁后可修剪或切分。</p>}
+                {!validRange && <p role="status" className="text-caption text-warn">选段至少需要 0.2 秒。</p>}
                 {/* Trim In / Out Range + Segment Preview */}
                 <div className="space-y-2.5 rounded-[12px] border border-line bg-elevated p-3">
                   <div className="flex items-center justify-between gap-2 text-[11px]">
                     <span className="font-medium text-fg-muted tabular-nums">
-                      已选：{clipSeconds(inSec)}s – {clipSeconds(outSec)}s（{clipSeconds(selectedSegmentDur)}s / 共 {clipSeconds(videoDuration)}s）
+                      {knownDuration ? '选段' : '暂估选段'} {clipSeconds(selectedSegmentDur)}s · 全片 {clipSeconds(videoDuration)}s
                     </span>
                     {isRealVideo && (
                       <Button
@@ -1898,10 +1894,9 @@ export function VideoStudioModal() {
                   </div>
 
                   <div className="space-y-1">
-                    <div className="flex items-center justify-between text-caption text-fg-muted">
-                      <span>入点</span>
-                      <span className="font-mono text-fg tabular-nums">{clipSeconds(inSec)}s</span>
-                    </div>
+                    <fieldset key={source.key} disabled={busy} className="text-caption text-fg-muted">
+                      <TimeInput name="入点" value={inSec} min={0} max={Math.max(0, outSec - trimMinGap)} set={setInSec} />
+                    </fieldset>
                     <Slider
                       min={0}
                       max={trimSliderMax}
@@ -1916,10 +1911,9 @@ export function VideoStudioModal() {
                   </div>
 
                   <div className="space-y-1">
-                    <div className="flex items-center justify-between text-caption text-fg-muted">
-                      <span>出点</span>
-                      <span className="font-mono text-fg tabular-nums">{clipSeconds(outSec)}s</span>
-                    </div>
+                    <fieldset key={source.key} disabled={busy} className="text-caption text-fg-muted">
+                      <TimeInput name="出点" value={outSec} min={Math.min(trimSliderMax, inSec + trimMinGap)} max={trimSliderMax} set={setOutSec} />
+                    </fieldset>
                     <Slider
                       min={0}
                       max={trimSliderMax}
@@ -1938,7 +1932,7 @@ export function VideoStudioModal() {
                       variant="secondary"
                       size="sm"
                       loading={busyAction === 'extract_audio'}
-                      disabled={busy || !canEditActiveCanvas || !isRealVideo || activeNode.data.output?.has_audio === false}
+                      disabled={busy || !canEditActiveCanvas || !isRealVideo || !validRange || activeNode.data.output?.has_audio === false}
                       onClick={() => void handleExtractAudioTrack()}
                       icon={<AudioLines className="h-3.5 w-3.5" />}
                       className="w-full"
@@ -1970,55 +1964,58 @@ export function VideoStudioModal() {
                     variant="secondary"
                     size="sm"
                     loading={busyAction === 'split'}
-                    disabled={busy || !canEditActiveCanvas}
+                    disabled={busy || !canClip}
                     onClick={() => void handleSmartSceneSplit()}
                     icon={<Film className="h-3.5 w-3.5" />}
                     className="w-full tabular-nums"
                   >
-                    按 {splitCount} 段切分为独立视频节点
+                    将全片切分为 {splitCount} 段
                   </Button>
                 </div>
 
                 {/* Canvas Subtitle Burn Selector + Standalone Action */}
                 <div className="space-y-2 rounded-[12px] border border-line bg-elevated p-3">
-                  <label className="flex items-center gap-1.5 text-[12px] font-semibold text-fg">
-                    <Captions className="h-3.5 w-3.5 text-fg-muted" />
-                    <span>压制画布字幕节点 (SRT/台词)</span>
-                  </label>
-                  <select
-                    value={selectedSubtitleNodeId}
-                    disabled={busy}
-                    onChange={(e) => setSelectedSubtitleNodeId(e.target.value)}
-                    className="h-8 w-full rounded-[8px] border border-line bg-control px-2.5 text-[12px] text-fg outline-none focus:border-accent"
-                  >
-                    <option value="">不压制外挂字幕（可选）</option>
-                    {subtitleTextNodes.map((tn) => {
-                      const subLike = isSubtitleLikeNode(tn);
-                      return (
+                  <label className="block space-y-1.5 text-caption text-fg">
+                    <span className="flex items-center gap-1.5 font-semibold">
+                      <Captions className="h-3.5 w-3.5 text-fg-muted" />字幕
+                    </span>
+                    <select aria-label="画布字幕" value={staleSubtitle ? '__changed' : selectedSubtitleNodeId}
+                      disabled={busy || !isRealVideo}
+                      onChange={e => {
+                        const id = e.target.value;
+                        setSubtitle(id ? { id, text: captionText(subtitleTextNodes.find(n => n.id === id)) } : undefined);
+                      }}
+                      className="min-h-9 w-full rounded-[8px] border border-line bg-control px-2.5 text-fg">
+                      {staleSubtitle && <option value="__changed" disabled>字幕已变化</option>}
+                      <option value="">不添加字幕</option>
+                      {subtitleTextNodes.map(tn =>
                         <option key={tn.id} value={tn.id}>
-                          {subLike ? `[字幕] ${tn.data.title}` : tn.data.title}
-                        </option>
-                      );
-                    })}
-                  </select>
-                  <Button
+                          {nodeLabel(nodes, tn, copy)}
+                        </option>)}
+                    </select>
+                  </label>
+                  {staleSubtitle && <p role="alert" className="text-caption text-fg">字幕已修改或移除，请重新选择。</p>}
+                  {subtitle && !staleSubtitle && isRealVideo && !source.pending && open &&
+                    <SubtitleProof key={JSON.stringify([activeNode.id, source.key, subtitle, inSec, outSec])}
+                      nodeId={activeNode.id} payload={trimOptions} video={videoRef} busy={busy} onPosition={setSubtitlePosition} />}
+                  {subtitle && hasTrim && <Button
                     variant="secondary"
                     size="sm"
                     loading={busyAction === 'burn_subtitles'}
-                    disabled={busy || !canEditActiveCanvas || !selectedSubtitleNodeId}
+                    disabled={busy || !canClip || staleSubtitle || !selectedSubtitleNodeId}
                     onClick={() => void handleBurnSubtitlesOnly()}
                     icon={<Captions className="h-3.5 w-3.5" />}
                     className="w-full"
                   >
-                    一键烧录字幕成片
-                  </Button>
+                    导出全片字幕副本
+                  </Button>}
                 </div>
               </div>
             )}
 
             {activeTool === 'retake' && (
               <div className="space-y-3.5">
-                <div className="text-[14px] font-semibold text-fg">视频重拍与前后延长</div>
+                <div className="text-[14px] font-semibold text-fg">重拍与延长</div>
 
                 {!hasNativeVideoEditProvider && (
                   <div className="rounded-[10px] border border-warn/35 bg-warn/10 p-3 text-[12px] leading-relaxed text-warn">
@@ -2169,7 +2166,7 @@ export function VideoStudioModal() {
                         <option value="">不指定额外图片节点（纯文字描述替换）</option>
                         {imageNodes.map((im) => (
                           <option key={im.id} value={im.id}>
-                            {im.data.title}
+                            {nodeLabel(nodes, im, copy)}
                           </option>
                         ))}
                       </select>
@@ -2195,7 +2192,7 @@ export function VideoStudioModal() {
             )}
 
             {/* Sticky Primary CTA Footer */}
-            <div className="sticky bottom-0 mt-4 space-y-2 border-t border-line bg-panel pt-3 pb-5">
+            <div className="lm-studio-actions sticky bottom-0 mt-4 space-y-2 border-t border-line bg-panel pt-3 pb-5">
               {busy && busyMessage && (
                 <div className="flex items-center gap-2 rounded-[8px] border border-line bg-control px-3 py-2 text-[12px] font-medium text-fg">
                   <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-accent" />
@@ -2203,6 +2200,11 @@ export function VideoStudioModal() {
                 </div>
               )}
 
+              {canEditActiveCanvas && activeTool !== 'trim' && (activeTool !== 'breakdown' || !bdResult) && (
+                <p className="text-caption text-fg-muted">
+                  {activeTool === 'breakdown' ? 'AI 拉片可能产生模型费用。' : '生成新视频 · 按模型用量计费'}
+                </p>
+              )}
               {activeTool === 'breakdown' && !bdResult && (
                 <Button
                   variant="primary"
@@ -2225,22 +2227,25 @@ export function VideoStudioModal() {
                   icon={<Sparkles className="h-3.5 w-3.5" />}
                   className="w-full tabular-nums"
                 >
-                  一键铺入画布（已选 {chosenBdShots.length} 镜）
+                  写入画布 · {chosenBdShots.length} 镜
                 </Button>
               )}
 
-              {activeTool === 'trim' && (
+              {activeTool === 'trim' && <>
+                <p className="text-caption text-fg-muted tabular-nums">
+                  MP4 · 约 {clipSeconds(selectedSegmentDur)}s · 重新编码，保留原片
+                </p>
                 <Button
                   variant="primary"
-                  loading={busyAction === 'trim'}
-                  disabled={busy || !canEditActiveCanvas}
-                  onClick={() => void handleExportTrimmed()}
+                  loading={busyAction === 'trim' || (!hasTrim && busyAction === 'burn_subtitles')}
+                  disabled={busy || !canClip || !validRange || staleSubtitle}
+                  onClick={() => void (subtitle && !hasTrim ? handleBurnSubtitlesOnly() : handleExportTrimmed())}
                   icon={<Scissors className="h-3.5 w-3.5" />}
                   className="w-full"
                 >
-                  {selectedSubtitleNodeId ? '导出修剪片段（含字幕压制）' : '导出修剪片段'}
+                  {!subtitle ? '导出修剪副本' : hasTrim ? '导出带字幕的修剪副本' : '导出全片字幕副本'}
                 </Button>
-              )}
+              </>}
 
               {activeTool === 'retake' && (
                 <Button
@@ -2272,18 +2277,18 @@ export function VideoStudioModal() {
                   icon={<Sparkles className="h-3.5 w-3.5" />}
                   className="w-full"
                 >
-                  {activeTool === 'replace' ? '执行替换并生成新节点' : '执行移除并生成新节点'}
+                  {activeTool === 'replace' ? '生成替换视频' : '生成移除后的视频'}
                 </Button>
               )}
 
               {!canEditActiveCanvas && (
                 <div className="text-[11px] leading-relaxed text-fg-faint">
-                  当前为只读浏览模式，申请编辑权限后可导出剪辑或生成新节点。
+                  只读画布，需编辑权限才能导出或生成。
                 </div>
               )}
             </div>
           </div>
-        </div>
+        </StudioFrame>
       </div>
     </div>,
     document.body,

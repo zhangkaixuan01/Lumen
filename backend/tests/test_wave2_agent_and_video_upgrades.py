@@ -23,7 +23,7 @@ from typing import Any
 import imageio_ffmpeg
 import pytest
 from httpx import ASGITransport, AsyncClient
-from PIL import Image
+from PIL import Image, ImageChops
 from pydantic_ai import Agent, BinaryContent
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -45,6 +45,7 @@ from app.agents.tools.generation_tools import generate
 from app.agents.tools.workspace_tools import search_workspace
 from app.core.config import Settings
 from app.core.database import get_db
+from app.core.media_versions import activate_version
 from app.main import app
 from app.models import Base
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
@@ -949,6 +950,14 @@ async def test_ui_action_compare_candidates_group_expansion_and_dedup(
 # ---------------------------------------------------------------------------
 
 
+def test_studio_subtitle_position_belongs_only_to_the_displayed_version() -> None:
+    output = {"subtitle_position": "top", "active_version": 1}
+    activate_version(output, {"version": 2, "url": "/plain.mp4"}, 2, {})
+    assert "subtitle_position" not in output
+    activate_version(output, {"version": 1, "url": "/captioned.mp4", "subtitle_position": "bottom"}, 1, {})
+    assert output["subtitle_position"] == "bottom"
+
+
 @pytest.mark.asyncio
 async def test_node_video_clip_endpoint_trim_split_burn_subtitles_and_rbac(
     tmp_path: Path,
@@ -1067,6 +1076,50 @@ async def test_node_video_clip_endpoint_trim_split_burn_subtitles_and_rbac(
             )
             assert r_viewer_deny.status_code == 403
 
+            # Preview is a read-only, non-persistent proof. Both halves have the same decoded frame.
+            url = f"/api/v1/nodes/{vid_nd.id}/video-clip"
+            proof = {
+                "mode": "trim",
+                "start_sec": 0.5,
+                "end_sec": 2.1,
+                "subtitle_srt": "1\n00:00:01,200 --> 00:00:01,900\nStudio 4D",
+                "preview_only": True,
+                "save_to_canvas": False,
+            }
+            files = set(tmp_path.rglob("*"))
+            for position in ("top", "bottom"):
+                response = await client.post(url, headers=h_viewer, json={**proof, "subtitle_position": position})
+                assert response.status_code == 200, response.content[:500]
+                assert response.headers["content-type"] == "image/png"
+                assert response.headers["cache-control"] == "no-store"
+                assert 1.2 <= float(response.headers["x-frame-seconds"]) < 1.9
+                with Image.open(io.BytesIO(response.content)) as image:
+                    w, h = image.width // 2, image.height
+                    box = ImageChops.difference(image.crop((0, 0, w, h)), image.crop((w, 0, 2 * w, h))).getbbox()
+                    assert box and (box[3] < h / 2 if position == "top" else box[1] > h / 2)
+            # At 24 fps the player still shows red immediately before the cut at 1s.
+            # The last displayed frame also remains selectable right up to the out point.
+            for at, channel, timestamp in ((0.999, 0, 23 / 24), (1.0, 1, 1.0), (2.099, 2, 50 / 24)):
+                response = await client.post(
+                    url, headers=h_viewer, json={**proof, "start_sec": 0.51, "preview_frame_sec": at}
+                )
+                assert response.status_code == 200, response.content[:500]
+                assert float(response.headers["x-frame-seconds"]) == pytest.approx(timestamp, abs=0.001)
+                with Image.open(io.BytesIO(response.content)) as image:
+                    assert image.convert("RGB").getpixel((12, 12))[channel] > 230
+            assert set(tmp_path.rglob("*")) == files
+            for change, status in (
+                ({"mode": "split"}, 422),
+                ({"save_to_canvas": True}, 422),
+                ({"subtitle_position": "invalid"}, 422),
+                ({"end_sec": 1.0}, 400),
+                ({"preview_frame_sec": 0.1}, 400),
+                ({"expected_source": {"active_version": 99}}, 409),
+                ({"expected_subtitle_text": "Earlier"}, 409),
+            ):
+                response = await client.post(url, headers=h_owner, json={**proof, **change})
+                assert response.status_code == status, change
+
             r_viewer_dl = await client.post(
                 f"/api/v1/nodes/{vid_nd.id}/video-clip",
                 headers=h_viewer,
@@ -1101,7 +1154,13 @@ async def test_node_video_clip_endpoint_trim_split_burn_subtitles_and_rbac(
             r_split = await client.post(
                 f"/api/v1/nodes/{vid_nd.id}/video-clip",
                 headers=h_owner,
-                json={"mode": "split", "split_count": 3, "save_to_canvas": True},
+                json={
+                    "mode": "split",
+                    "split_count": 3,
+                    "save_to_canvas": True,
+                    "subtitle_srt": proof["subtitle_srt"],
+                    "subtitle_position": "top",
+                },
             )
             assert r_split.status_code == 200
             split_items = r_split.json()["items"]
@@ -1117,6 +1176,7 @@ async def test_node_video_clip_endpoint_trim_split_burn_subtitles_and_rbac(
                 assert out["versions"][0]["operation"] == "视频修剪"
                 split_nodes = [await s.get(CanvasNode, it["node_id"]) for it in split_items]
                 assert all(sn is not None and sn.position_x > vid_nd.position_x for sn in split_nodes)
+                assert [sn.output["versions"][0].get("subtitle_position") for sn in split_nodes] == [None, "top", None]
                 placed_coords = [
                     (round(n.position_x, 1), round(n.position_y, 1)) for n in [trim_nd, *split_nodes] if n is not None
                 ]
@@ -1163,6 +1223,36 @@ async def test_node_video_clip_endpoint_trim_split_burn_subtitles_and_rbac(
                     (await s.scalars(select(CanvasEdge).where(CanvasEdge.target_node_id == sub_item["node_id"]))).all()
                 )
                 assert {e.source_node_id for e in sub_edges} == {vid_nd.id, sub_nd.id}
+                rendered = await s.get(CanvasNode, sub_item["node_id"])
+                assert rendered and rendered.output["versions"][0]["subtitle_position"] == "bottom"
+
+            files = {p for p in local_storage.root.rglob("*") if p.is_file()}
+            uploaded = local_storage.put_bytes
+
+            async def update_subtitle(*args, **kwargs):
+                result = await uploaded(*args, **kwargs)
+                if kwargs.get("content_type") == "video/mp4":
+                    async with session_factory() as other:
+                        caption = await other.get(CanvasNode, sub_nd.id)
+                        assert caption
+                        caption.output = {"text": "新的台词"}
+                        await other.commit()
+                return result
+
+            monkeypatch.setattr(local_storage, "put_bytes", update_subtitle)
+            published_events.clear()
+            changed = await client.post(
+                url,
+                headers=h_owner,
+                json={
+                    "mode": "trim",
+                    "subtitle_node_id": sub_nd.id,
+                    "save_to_canvas": True,
+                },
+            )
+            assert changed.status_code == 409 and "字幕" in changed.json()["detail"]
+            assert not published_events
+            assert {p for p in local_storage.root.rglob("*") if p.is_file()} == files
     finally:
         app.dependency_overrides.clear()
         await engine.dispose()

@@ -147,7 +147,7 @@ export function versionOutput(item: NodeVersionItem, history?: MediaNodeData['ou
     'model_id', 'generation_provider', 'vendor_task_id', 'track_type', 'track_description',
     'dubbed_video_url', 'output_format', 'seed', 'last_frame_url', 'transcript',
     'subtitle_srt', 'subtitle_source_srt', 'subtitle_text', 'duration', 'ratio',
-    'image_revision', 'frame_request', 'frame_sample', 'pause_edit',
+    'image_revision', 'frame_request', 'frame_sample', 'subtitle_position', 'pause_edit',
     'resolution', 'width', 'height', 'fps', 'purpose', 'has_audio', 'operation', 'origin_node_id', 'origin_version',
     'origin_unavailable', 'ancestor_node_id', 'ancestor_version', 'ancestor_unavailable', 'extra_image_urls', 'is_draft', 'reasoning',
   ]) {

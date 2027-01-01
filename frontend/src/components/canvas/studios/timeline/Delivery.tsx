@@ -1,3 +1,4 @@
+import { deliveryOutcome } from '@/store/timelineJobs';
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { TimelineRenderJob } from '@/api/timeline';
@@ -39,14 +40,15 @@ export function deliveryStatus(job?: TimelineRenderJob | null, downloading = fal
   if (!job) return '待生成';
   if (job.status === 'cancelled') return '已取消，可重新提交';
   if (job.status === 'failed') return '失败，请核对后重试';
-  if (job.status !== 'done') return (job.stage || '准备中') + ` ${Math.round(job.progress ?? 0)}%`;
+  if (job.status !== 'done') return (job.stage || (job.kind === 'bundle' ? '正在打包' : '正在渲染')) + ` ${Math.round(job.progress ?? 0)}%`;
   const result = job.result;
+  if (!result?.url) return '未取得文件，请检查任务结果';
   const marker = downloading ? '下载中' : failed === job.job_id ? '下载失败，可重试' : downloaded === job.job_id ? '下载已发起' :
-    result?.url ? '可下载' : '无下载链接';
+    '可下载';
   return [deliveryRevision(job),
     result?.width && result.height && `${result.width}×${result.height}`,
     result?.duration_sec && `${result.duration_sec.toFixed(2)}s`,
-    result?.node_id ? (result.spec_overwritten === false ? '已存历史版本' : '已写回画布') : '', marker].filter(Boolean).join(' · ');
+    deliveryOutcome(job), marker].filter(Boolean).join(' · ');
 }
 
 export function PrintPreview({ sheet, onClose, onDownload }: {

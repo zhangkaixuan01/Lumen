@@ -2133,7 +2133,7 @@ async def clip_video_node_endpoint(
     payload: NodeVideoClipRequest,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-) -> dict[str, Any]:
+) -> Any:
     if payload.save_to_canvas:
         if payload.mode == "extract_audio":
             # `extract_audio` never mutates the source video node; it spawns a new audio node
@@ -2150,13 +2150,22 @@ async def clip_video_node_endpoint(
 
     await release_readonly_tx(db)
     async with _get_heavy_ffmpeg_semaphore():
-        return await execute_node_video_clip(
+        result = await execute_node_video_clip(
             db=db,
             node=node,
             payload=payload,
             requester_user_id=current_user.id,
             storage=get_storage_provider(),
         )
+        if payload.preview_only:
+            from fastapi.responses import Response
+
+            return Response(
+                content=result["preview_bytes"],
+                media_type="image/png",
+                headers={"Cache-Control": "no-store", "X-Frame-Seconds": str(result["frame_sec"])},
+            )
+        return result
 
 
 @router.post("/{node_id}/audio-clip")

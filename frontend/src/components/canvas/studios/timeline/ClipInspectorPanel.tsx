@@ -1,3 +1,4 @@
+import { TimelineSource } from './TimelineSource';
 import { useAuthStore } from '@/store/useAuthStore';
 import { deliveryName, deliveryStatus, PrintPreview, projectDelivery } from './Delivery';
 import { invalidCaption } from './subtitleImport';
@@ -105,6 +106,7 @@ export interface ClipInspectorPanelProps {
   saveMode: TimelineSaveMode;
   onSaveModeChange: (mode: TimelineSaveMode) => void;
   renderJob: TimelineRenderJob | undefined;
+  retrySync?: () => void;
   renderStarting: boolean;
   onStartRender: () => void;
   onCancelRender: () => void;
@@ -239,6 +241,7 @@ export function ClipInspectorPanel({
   saveMode,
   onSaveModeChange,
   renderJob: activeRender,
+  retrySync,
   renderStarting,
   onStartRender,
   onCancelRender,
@@ -279,6 +282,8 @@ export function ClipInspectorPanel({
   const [downloadingMp4, setDownloadingMp4] = useState(false);
   const [downloadingZip, setDownloadingZip] = useState(false);
   const [startedBundleId, setBundleJobId] = useState<string | null>(null);
+  const canLocate = useCanvasStore(s => Boolean(renderJob?.result?.node_id &&
+    s.nodes.some(node => node.id === renderJob.result?.node_id && !node.hidden)));
   const [bundleStarting, setBundleStarting] = useState(false);
   const bundleJob = useMemo(() => {
     const local = startedBundleId ? jobs[startedBundleId] : undefined;
@@ -734,6 +739,7 @@ export function ClipInspectorPanel({
           </Button>
         </div>
 
+        <TimelineSource clip={clip} />
         {renderStatusBanner(clip.clip_id)}
 
         <div>
@@ -1334,6 +1340,7 @@ export function ClipInspectorPanel({
           </Button>
         </div>
 
+        <TimelineSource clip={clip} />
         {(!('source_type' in clip) || clip.source_type === 'canvas_node') && renderStatusBanner(clip.clip_id)}
 
         <div>
@@ -1511,6 +1518,7 @@ export function ClipInspectorPanel({
           </Button>
         </div>
 
+        <TimelineSource clip={bgm} />
         {bgm.source_type === 'canvas_node' && renderStatusBanner('bgm')}
 
         <div>
@@ -1981,7 +1989,7 @@ export function ClipInspectorPanel({
         )}
         {updatedList.length > 0 && (
           <div className="flex items-center justify-between gap-2 rounded-[10px] border border-warn/35 bg-warn/10 px-2.5 py-2 text-[11px] text-warn">
-            <span>{updatedList.length} 处源节点已更新版本</span>
+            <span>{updatedList.length} 处素材已换版。预览和导出使用当前版本。</span>
             <button
               type="button"
               onClick={() => studio.requestAlignment()}
@@ -2052,7 +2060,7 @@ export function ClipInspectorPanel({
             <div className="flex items-center justify-between gap-2">
               <span className="inline-flex items-center gap-1.5 font-semibold text-ok">
                 <CheckCircle2 className="h-4 w-4 shrink-0" />
-                成片渲染完成
+                成片已生成
               </span>
               {renderJob.result.qc?.video_output ? (
                 <span className="font-mono text-[11px] text-fg-muted tabular-nums">
@@ -2132,7 +2140,7 @@ export function ClipInspectorPanel({
                 )}
                 {downloadingMp4 ? '下载中…' : '下载 MP4'}
               </button>
-              {renderJob.result.node_id && onLocateNodeOnCanvas && (
+              {!retrySync && canLocate && renderJob.result.node_id && onLocateNodeOnCanvas && (
                 <Button
                   size="sm"
                   onClick={() => onLocateNodeOnCanvas(renderJob.result!.node_id!)}
@@ -2142,6 +2150,13 @@ export function ClipInspectorPanel({
                 </Button>
               )}
             </div>
+          </div>
+        )}
+
+        {retrySync && renderJob === activeRender && (
+          <div className="flex flex-wrap items-center justify-between gap-2 text-caption text-fg-muted" role="status">
+            画布未同步，成片可下载。
+            <Button size="sm" variant="secondary" onClick={retrySync}>重新同步成片</Button>
           </div>
         )}
 

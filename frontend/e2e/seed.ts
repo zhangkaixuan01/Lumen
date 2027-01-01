@@ -1,6 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { expect, type Page, type APIRequestContext } from '@playwright/test';
 
+// Parallel workers can register in the same millisecond.
+export function testUsername(prefix: string) {
+  return prefix + randomUUID().replaceAll('-', '').slice(0, 13);
+}
+
 export async function seed(page: Page, request: APIRequestContext) {
   // Keep short-lived setup writes off pooled proxy connections. Never retry a
   // create on timeout, since it may already have committed on the server.
@@ -8,9 +13,9 @@ export async function seed(page: Page, request: APIRequestContext) {
   const newUser = async (nick: string) => {
     const s = await request.post('/api/v1/auth/register', {
       ...setup,
-      data: { username: 'rc' + nick + randomUUID().replaceAll('-', '').slice(0, 13), nickname: nick, password: 'TestReviewFixture2026' },
+      data: { username: testUsername('rc' + nick), nickname: nick, password: 'TestReviewFixture2026' },
     });
-    expect(s.ok()).toBeTruthy();
+    expect(s.status()).toBe(201);
     return s.json();
   };
   const me = await newUser('Alpha');

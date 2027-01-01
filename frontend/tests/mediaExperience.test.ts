@@ -1,3 +1,4 @@
+import { versionOutput } from '@/lib/mediaNodeRules';
 import { selectedTimelineInputs } from '@/lib/mediaTools';
 import { resolveShotAspectRatio } from '@/components/canvas/studios/timeline/canvasMedia';
 // @vitest-environment jsdom
@@ -269,4 +270,20 @@ it('does not substitute an earlier source or disclose missing IDs when the direc
   const output = { origin_node_id: 'private', origin_version: 2, ancestor_node_id: 'earlier', ancestor_version: 7 };
   expect(versionLineage(output, [media('earlier')])).toBe('原来源不可用');
   expect(versionLineage(output, [media('private', { title: '初稿' })])).toBe('来源「初稿」 v2 · 更早来源不可用');
+});
+
+it('distinguishes a downloadable file, a saved project, and a missing result', () => {
+  const job: TimelineRenderJob = { job_id: 'my-job', canvas_id: 'c', kind: 'render', status: 'done',
+    result: { url: '/render.mp4', spec_overwritten: false, base_revision: 7 }, progress: 100, error: null };
+  expect(deliveryStatus(job)).toBe('r7 · 成片已生成 · 可下载');
+  expect(deliveryStatus({ ...job, result: null })).toContain('未取得文件');
+  expect(deliveryStatus({ ...job, result: { url: '', node_id: 'x' } })).not.toContain('已写回');
+  expect(deliveryStatus({ ...job, result: { url: '/out', node_id: 'x', target_deleted_fallback: true } }))
+    .toContain('已新建画布节点');
+  expect(deliveryStatus({ ...job, status: 'running', progress: 55 })).toContain('正在渲染 55%');
+  expect(deliveryStatus({ ...job, status: 'cancelled' })).toContain('已取消');
+  const version = { version: 1, created_at: '', prompt: '', origin_version: 2, subtitle_position: 'top' as const };
+  const captioned = versionOutput(version);
+  expect(revisionDetails(captioned)).toBe('源 v2 · 顶部字幕');
+  expect(versionOutput({ version: 2, created_at: '', prompt: '' }, captioned).subtitle_position).toBeUndefined();
 });

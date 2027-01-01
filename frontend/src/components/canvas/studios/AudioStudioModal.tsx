@@ -1,3 +1,5 @@
+import { expectedSource } from '@/lib/mediaIdentity';
+import { StudioFrame } from './StudioFrame';
 import { useModalFocus } from '@/hooks/useDialogFocus';
 import { mediaSoundRole, soundNames, type SoundRole } from '@/lib/mediaFacts';
 import { ProcessedAudition } from './ProcessedAudition';
@@ -7,7 +9,7 @@ import { studioSourceKey, StudioSourceNotice, useStudioSource } from './studioSo
 import { clipDuration, clipRange, clipSeconds, updateTail } from './clipRange';
 import { syncClipResults } from '../nodes/shared/mediaResults';
 import { type StudioOperation, markStudioResultDone, useStudioOperation } from './studioActions';
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
@@ -18,13 +20,11 @@ import {
   ChevronUp,
   Gauge,
   Mic,
-  Music,
   Pause,
   Play,
   Scissors,
   Sparkles,
   Volume2,
-  X,
 } from 'lucide-react';
 import {
   enrollVoiceCloneApi,
@@ -35,7 +35,6 @@ import {
 import {
   Badge,
   Button,
-  IconButton,
   Input,
   SegmentedControl,
   type SegmentedOption,
@@ -82,12 +81,12 @@ export function AudioStudioModal() {
   const pulseHighlightNode = useRuntimeStore((s) => s.pulseHighlightNode);
   const requestViewportFocus = useRuntimeStore((s) => s.requestViewportFocus);
 
-  const canEditActiveCanvas = useCanvasStore((s) => s.canEditActiveCanvas);
+  const canvasEditable = useCanvasStore((s) => s.canEditActiveCanvas);
   const nodes = useCanvasStore((s) => (nodeId ? s.nodes : EMPTY_NODES));
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const backdropPointerDownRef = useRef(false);
-  const metadataLoadedNodeRef = useRef<string | null>(null);
+  const [measured, setMeasured] = useState(false);
   const previewStopAtRef = useRef<number | null>(null);
   const isScrubbingRef = useRef(false);
 
@@ -134,8 +133,8 @@ export function AudioStudioModal() {
   const open = Boolean(node && audioUrl);
   const presence = usePresence(open, 200);
   const modal = useModalFocus(open);
-  const panelId = useId();
   const source = useStudioSource(open ? node : undefined);
+  const canEditActiveCanvas = canvasEditable && !node?.data.locked;
   const waveform = useStudioWaveform(open ? audioUrl : '', source.key);
 
   const lastNodeRef = useRef<LumenMediaNode | null>(null);
@@ -175,7 +174,7 @@ export function AudioStudioModal() {
     }
     useAudioPlaybackStore.getState().stop();
     backdropPointerDownRef.current = false;
-    metadataLoadedNodeRef.current = null;
+    setMeasured(false);
     previewStopAtRef.current = null;
     const curNode = useCanvasStore
       .getState()
@@ -256,6 +255,14 @@ export function AudioStudioModal() {
     };
   }, [open, nodeId, source.key]);
 
+  // A selection preview must never keep playing to the old out point.
+  useEffect(() => {
+    if (previewStopAtRef.current === null) return;
+    previewStopAtRef.current = null;
+    audioRef.current?.pause();
+    setPreviewingSegment(false);
+  }, [startSec, endSec, activeTool]);
+
   const activeNode = node ?? lastNodeRef.current;
   const activeAudioUrl = audioUrl || lastUrlRef.current;
 
@@ -265,7 +272,7 @@ export function AudioStudioModal() {
 
   const transcriptReference = (activeNode.data.output as { transcript_reference?: unknown } | undefined)?.transcript_reference;
   const guardWritable = (): boolean => {
-    if (!useCanvasStore.getState().canEditActiveCanvas) {
+    if (!canEditActiveCanvas || !useCanvasStore.getState().canEditActiveCanvas) {
       showToast('当前画布为只读浏览模式，无法修改或生成节点', 'warning');
       return false;
     }
@@ -318,6 +325,7 @@ export function AudioStudioModal() {
     toastText: string,
   ) => {
     const createdId = res.node_id;
+    if (!createdId) throw new Error('未确认音频处理结果，请刷新画布核对');
     if (!await syncClipResults(op, createdId ? [createdId] : [])) return;
     if (createdId) markStudioResultDone(createdId);
 
@@ -338,6 +346,7 @@ export function AudioStudioModal() {
   };
 
   const processParams = {
+    expected_source: expectedSource(activeNode.data.output),
     mode: 'process' as const,
     ...clipRange(startSec, endSec, audioDuration),
     fade_in_sec: fadeInSec,
@@ -355,7 +364,7 @@ export function AudioStudioModal() {
     const op = beginOperation(activeNode.id);
     try {
       const res = await clipAudioNodeApi(activeNode.id, { ...processParams, output_purpose: outputPurpose || undefined, save_to_canvas: true }, op.signal);
-      await finalizeAudioClipSuccess(op, res, '零模型消耗 · 已导出精修音频节点');
+      await finalizeAudioClipSuccess(op, res, '精修副本已写入画布');
     } catch (err) {
       if (!op.current()) return;
       const msg = err instanceof Error ? err.message : '导出精修音频失败';
@@ -432,6 +441,7 @@ export function AudioStudioModal() {
     try {
       const hint = textHint.trim();
       const res = await clipAudioNodeApi(activeNode.id, {
+        expected_source: expectedSource(activeNode.data.output),
         mode: 'extract_subtitles',
         dialogue_hint: hint && hint !== initialTranscript.current ? hint : null,
         save_to_canvas: true,
@@ -451,22 +461,18 @@ export function AudioStudioModal() {
     const rawDur = el.duration;
     waveform.observeDuration(rawDur);
     if (Number.isFinite(rawDur) && rawDur > 0) {
+      setMeasured(true);
       const accurateDur = rawDur;
       setAudioDuration(accurateDur);
       setPlayheadSec((prev) => Math.max(0, Math.min(prev, accurateDur)));
-      if (metadataLoadedNodeRef.current !== activeNode.id) {
-        metadataLoadedNodeRef.current = activeNode.id;
-        setStartSec(0);
-        setEndSec(accurateDur);
-      } else {
-        setStartSec((prev) =>
-          Math.max(0, Math.min(prev, Math.max(0, accurateDur - 0.2))),
-        );
-        setEndSec((prev) => updateTail(prev, audioDuration, accurateDur));
-      }
+      // The editor can be used before the first metadata event. Only an
+      // untrimmed tail follows a more accurate duration.
+      setStartSec(prev => Math.max(0, Math.min(prev, accurateDur - 0.2)));
+      setEndSec(prev => updateTail(prev, audioDuration, accurateDur));
     }
   };
 
+  const knownDuration = measured || Number(activeNode.data.output?.duration) > 0;
   const selectedSegmentDur = Math.max(0, Math.round(endSec * 1000) - Math.round(startSec * 1000)) / 1000;
   const playheadRatio = audioDuration > 0 ? Math.min(1, Math.max(0, playheadSec / audioDuration)) : 0;
 
@@ -506,49 +512,11 @@ export function AudioStudioModal() {
           presence.active ? 'scale-100 opacity-100' : 'scale-[0.98] opacity-0'
         }`}
       >
-        {/* Top Header Bar */}
-        <header data-studio-toolbar className="grid min-h-[60px] shrink-0 grid-cols-[minmax(0,1fr)_auto] items-center justify-between gap-x-3 gap-y-1.5 border-b border-line px-5 py-2.5 sm:flex sm:px-6">
-          {/* Left: Modality Icon + Source Node Title + Duration Spec */}
-          <div className="flex min-w-0 items-center gap-2">
-            <Music className="h-3.5 w-3.5 shrink-0 text-fg-muted" strokeWidth={1.75} />
-            <span className="max-w-[180px] truncate text-body font-semibold text-fg">
-              {activeNode.data.title || '音频节点'}
-            </span>
-            <Badge className="tabular-nums">{clipSeconds(audioDuration)}s</Badge>
-          </div>
-
-          {/* Center: SegmentedControl switching studio tools */}
-          <div className="col-span-2 row-start-2 min-w-0 overflow-x-auto">
-            <SegmentedControl
-              ariaLabel="音频工具"
-              panelId={panelId}
-              size="sm"
-              options={AUDIO_TOOL_OPTIONS}
-              value={activeTool}
-              onChange={(nextTool) => {
-                if (!busy && !enrollingClone) openAudioStudio(activeNode.id, nextTool);
-              }}
-            />
-          </div>
-
-          {/* Right: Close IconButton */}
-          <IconButton
-            disabled={busy || enrollingClone}
-            onClick={() => {
-              if (!busy && !enrollingClone) openAudioStudio(null);
-            }}
-            aria-label="关闭音频工坊"
-            className="lm-dismiss col-start-2 row-start-1 -mr-1.5"
-          >
-            <X className="h-4 w-4" />
-          </IconButton>
-        </header>
-
-        {/* Body */}
-        <div
-          id={panelId}
-          role="tabpanel"
-          aria-labelledby={panelId + '-' + activeTool}
+        <StudioFrame suspended={source.pending || !open} retryFile={source.failed ? source.retry : undefined} node={activeNode} label="音频工具" closeLabel="关闭音频工坊"
+          spec={knownDuration ? clipSeconds(audioDuration) + 's' : '时长待核'}
+          tools={AUDIO_TOOL_OPTIONS}
+          value={activeTool} onChange={v => openAudioStudio(activeNode.id, v)} busy={busy || enrollingClone}
+          onClose={() => openAudioStudio(null)} closeDisabled={busy || enrollingClone}
           className="lm-studio-layout grid min-h-0 flex-1 grid-cols-1 overflow-y-auto auto-rows-max md:auto-rows-[minmax(0,1fr)] md:grid-cols-[minmax(0,1fr)_348px] md:overflow-hidden">
           {/* Left Stage: Dark Studio Waveform & Audio Player */}
           <div className="flex min-w-0 flex-col items-center justify-between rounded-[12px] border border-line bg-[#0b0c0f] p-4 text-white sm:p-6 md:min-h-0 md:overflow-y-auto [&>*]:shrink-0 [color-scheme:dark]">
@@ -559,10 +527,10 @@ export function AudioStudioModal() {
                 </span>
                 <div className="min-w-0">
                   <div className="truncate text-[13px] font-semibold text-white">
-                    {activeNode.data.title || '音频片段'}
+                    {activeTool === 'trim' ? '选段试听' : '字幕音源'}
                   </div>
                   <div className="mt-0.5 truncate text-caption text-white/80 tabular-nums">
-                    总时长 {clipSeconds(audioDuration)}s · 已选 {clipSeconds(selectedSegmentDur)}s
+                    已选 {clipSeconds(selectedSegmentDur)}s
                   </div>
                 </div>
               </div>
@@ -670,7 +638,8 @@ export function AudioStudioModal() {
 
             <div className="w-full space-y-2.5">
               <audio
-                key={`source:${activeNode.id}:${studioSourceKey(activeNode.data.output)}`}
+                key={`source:${activeNode.id}:${studioSourceKey(activeNode.data.output)}:${source.attempt}`}
+                onError={source.onError} onLoadedData={source.onLoad}
                 ref={audioRef}
                 src={activeAudioUrl}
                 controls
@@ -715,7 +684,7 @@ export function AudioStudioModal() {
 
               <div className="flex flex-wrap items-center justify-between gap-1 text-[12px] text-white/75">
                 <span className="text-white/65 tabular-nums">
-                  选段：{clipSeconds(startSec)}s – {clipSeconds(endSec)}s
+                  {clipSeconds(startSec)}s – {clipSeconds(endSec)}s
                 </span>
                 <button
                   type="button"
@@ -736,7 +705,7 @@ export function AudioStudioModal() {
                   )}
                 </button>
               </div>
-              {activeTool === 'trim' && <ProcessedAudition key={`processed:${activeNode.id}:${source.key}`} nodeId={activeNode.id}
+              {activeTool === 'trim' && <ProcessedAudition key={`processed:${activeNode.id}:${source.key}:${source.attempt}`} nodeId={activeNode.id}
                 payload={processParams} start={startSec} end={endSec} duration={audioDuration}
                 onStart={setStartSec} onEnd={setEndSec} sourceRef={audioRef} busy={busy || enrollingClone} />}
             </div>
@@ -750,7 +719,7 @@ export function AudioStudioModal() {
                   <span className="text-[14px] font-semibold text-fg">
                     音频裁剪与精修
                   </span>
-                  <Badge tone="ok">零模型消耗</Badge>
+                  <Badge tone="ok">无模型费</Badge>
                 </div>
 
                 {/* In / Out Sliders (Unified 0..audioDuration scale) */}
@@ -957,7 +926,7 @@ export function AudioStudioModal() {
                 </label>
                 {/* Output Format SegmentedControl */}
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[12px] font-medium text-fg-muted">导出封装格式</span>
+                  <span className="text-[12px] font-medium text-fg-muted">导出格式</span>
                   <SegmentedControl
                     kind="radio" ariaLabel="输出格式"
                     size="sm"
@@ -1197,17 +1166,20 @@ export function AudioStudioModal() {
             )}
 
             {/* Sticky Primary CTA Footer */}
-            <div className="md:sticky bottom-0 mt-4 space-y-2 border-t border-line bg-panel pt-3 pb-5">
+            <div className="lm-studio-actions md:sticky bottom-0 mt-4 space-y-2 border-t border-line bg-panel pt-3 pb-5">
+              {activeTool === 'trim' && <p className="text-caption tabular-nums text-fg-muted">
+                预计 {clipSeconds(selectedSegmentDur / speed)}s · 新建相连音频
+              </p>}
               {activeTool === 'trim' ? (
                 <Button
                   variant="primary"
                   loading={busy}
-                  disabled={!canEditActiveCanvas || enrollingClone}
+                  disabled={!canEditActiveCanvas || enrollingClone || selectedSegmentDur < 0.19999}
                   onClick={() => void handleExportProcessedAudio()}
                   icon={<Scissors className="h-3.5 w-3.5" />}
                   className="w-full"
                 >
-                  导出精修副本 · 不消耗模型额度
+                  导出精修副本 · {outputFormat.toUpperCase()}
                 </Button>
               ) : (
                 <Button
@@ -1218,18 +1190,18 @@ export function AudioStudioModal() {
                   icon={<Captions className="h-3.5 w-3.5" />}
                   className="w-full"
                 >
-                  {subtitleError ? '重试提取字幕' : '生成相连 SRT 字幕节点'}
+                  {subtitleError ? '重试提取字幕' : '生成 SRT 字幕节点'}
                 </Button>
               )}
 
-              {!canEditActiveCanvas && (
+              {(!canvasEditable || activeNode.data.locked) && (
                 <div className="text-[11px] leading-relaxed text-fg-faint">
-                  当前为只读浏览模式，申请编辑权限后可导出精修音频或生成字幕节点。
+                  {activeNode.data.locked ? '解锁后可导出。' : '只读画布，需编辑权限才能导出。'}
                 </div>
               )}
             </div>
           </div>
-        </div>
+        </StudioFrame>
       </div>
     </div>,
     document.body,

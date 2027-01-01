@@ -61,6 +61,7 @@ from app.services.image_studio import (
     reset_subprocess_cancel_token,
     run_ffmpeg_killable,
 )
+from app.services.studio_source import ExpectedSource, StudioSource
 from app.services.subtitle_timing import SubtitleTimingError, has_timing, parse_timed_text
 from app.services.usage_audit import audit_scope, begin_audit
 from app.storage import StorageProvider, get_storage_provider
@@ -162,6 +163,7 @@ class NodeAudioClipRequest(BaseModel):
     output_format: Literal["mp3", "wav"] = "wav"
     dialogue_hint: str | None = Field(default=None, max_length=10000)
     save_to_canvas: bool = True
+    expected_source: ExpectedSource | None = None
 
 
 def _is_generic_upload_prompt(text: str) -> bool:
@@ -1196,6 +1198,7 @@ async def execute_node_audio_clip(
     canvas_id = node.canvas_id
     node_title = node.title or "音频"
     base_title = node_title.strip()[:140]
+    source = StudioSource.capture(node, payload.expected_source)
     aout = dict(node.output or {})
     node_cfg = dict(node.config or {})
     aparams = dict(node_cfg.get("params") or {}) if isinstance(node_cfg.get("params"), dict) else {}
@@ -1361,6 +1364,8 @@ async def execute_node_audio_clip(
 
     if payload.preview_only:
         # Same encoder, filters and range as an export. No asset, graph write or audit of raw bytes.
+        if commit:
+            await source.refresh(db, requester_user_id, write=False)
         return {"preview_bytes": out_bytes}
 
     if payload.mode == "process":
@@ -1406,7 +1411,11 @@ async def execute_node_audio_clip(
             stored = await store.put_bytes(out_bytes, object_key=obj_key, content_type=out_mime)
             uploaded_keys.append(stored.object_key)
 
-            live_node = await db.get(CanvasNode, node_id)
+            live_node = (
+                await source.refresh(db, requester_user_id, write=payload.save_to_canvas)
+                if commit
+                else await db.get(CanvasNode, node_id)
+            )
             if live_node is not None:
                 node_pos_x = float(live_node.position_x)
                 node_pos_y = float(live_node.position_y)
@@ -1591,7 +1600,11 @@ async def execute_node_audio_clip(
     updated_sub_grp: CanvasNode | None = None
 
     if payload.save_to_canvas:
-        live_node = await db.get(CanvasNode, node_id)
+        live_node = (
+            await source.refresh(db, requester_user_id, write=payload.save_to_canvas)
+            if commit
+            else await db.get(CanvasNode, node_id)
+        )
         if live_node is None:
             raise HTTPException(status_code=404, detail="源音频节点不存在或已被删除")
         existing_sub = await editable_linked_subtitle(db, canvas_id, live_node.id)

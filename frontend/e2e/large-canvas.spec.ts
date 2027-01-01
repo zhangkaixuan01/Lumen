@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { test, expect, type Page } from '@playwright/test';
+import { testUsername } from './seed';
 
 // Opt-in local benchmark. No external models or storage. Use a disposable DB as in playwright.config.
 test.skip(process.env.LUMEN_BENCH !== '1', 'Large canvas benchmark');
@@ -8,12 +9,12 @@ for (const size of [120, 500, 1000, 2000]) {
     test.setTimeout(120_000);
     const signup = await request.post('/api/v1/auth/register', {
       data: {
-        username: 'bench' + Date.now(),
+        username: testUsername('bench'),
         nickname: '性能回归',
         password: 'sample-local-password',
       },
     });
-    expect(signup.ok()).toBeTruthy();
+    expect(signup.status()).toBe(201);
     const { access_token, user } = await signup.json();
     const headers = { Authorization: 'Bearer ' + access_token };
     const res = await request.post('/api/v1/canvases', {

@@ -15,16 +15,20 @@ export function useStudioOperation(panel: Panel) {
   const sourceChanged = useRef<() => boolean>(() => false);
   useLayoutEffect(() => {
     const unsubscribe = useRuntimeStore.subscribe((next, previous) => {
-      if (next[panel] !== previous[panel]) active.current?.abort();
+      if (next[panel] !== previous[panel]) {
+        active.current?.abort();
+        active.current = null;
+      }
     });
     const unsubscribeCanvas = useCanvasStore.subscribe((next, previous) => {
-      if (next.activeCanvasId !== previous.activeCanvasId ||
+      if (next.activeCanvasId !== previous.activeCanvasId || (previous.canEditActiveCanvas && !next.canEditActiveCanvas) ||
           (next.nodes !== previous.nodes && active.current && !active.current.signal.aborted && sourceChanged.current())) {
         active.current?.abort();
       }
     });
     return () => {
       active.current?.abort();
+      active.current = null;
       unsubscribe();
       unsubscribeCanvas();
     };
@@ -34,14 +38,16 @@ export function useStudioOperation(panel: Panel) {
     active.current = new AbortController();
     const { signal } = active.current;
     const target = captureMediaTarget(nodeId);
-    const ownsPanel = () => !signal.aborted && useRuntimeStore.getState()[panel] === nodeId;
+    // A revoked permission cancels writes, but the same mounted editor still
+    // owns the spinner. Never clear a later operation or a reopened panel.
+    const ownsPanel = () => active.current?.signal === signal && useRuntimeStore.getState()[panel] === nodeId;
     const source = studioSourceKey(target.current()?.data.output);
     const matchesSource = () => {
       const node = target.current();
       return Boolean(node) && studioSourceKey(node?.data.output) === source;
     };
     sourceChanged.current = () => !matchesSource();
-    const current = () => ownsPanel() && matchesSource();
+    const current = () => !signal.aborted && ownsPanel() && matchesSource();
     return {
       signal,
       ownsPanel,

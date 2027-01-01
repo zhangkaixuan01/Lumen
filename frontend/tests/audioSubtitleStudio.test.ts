@@ -42,8 +42,8 @@ it.each([
     const input = document.querySelector<HTMLTextAreaElement>('textarea[aria-label="字幕台词或 SRT"]')!;
     expect(input.value).toBe(original);
     api.mockRejectedValueOnce(new Error('字幕时间轴异常，未写入画布'));
-    await submit('生成相连 SRT 字幕节点');
-    expect(api.mock.calls[0][1]).toEqual({ mode: 'extract_subtitles', dialogue_hint: null, save_to_canvas: true });
+    await submit('生成 SRT 字幕节点');
+    expect(api.mock.calls[0][1]).toEqual({ expected_source: {}, mode: 'extract_subtitles', dialogue_hint: null, save_to_canvas: true });
     expect(document.querySelector('[role=alert]')?.textContent).toContain('未写入画布');
     expect(input.value).toBe(original);
     api.mockResolvedValueOnce({ url: null, node_id: null, duration_seconds: 3.54, size_bytes: 0 });
@@ -56,7 +56,7 @@ it.each([
     });
     expect(document.querySelector('[role=alert]')).toBeNull();
     api.mockRejectedValueOnce(new Error('retry'));
-    await submit('生成相连 SRT 字幕节点');
+    await submit('生成 SRT 字幕节点');
     expect(api.mock.calls[2][1].dialogue_hint).toBe(revised);
     expect(useRuntimeStore.getState().audioStudioNodeId).toBe('voice');
   } finally {

@@ -1789,6 +1789,7 @@ test('canvas 3C separates references, derived copies and conditional downstream 
     output: { ...versions[1], active_version: 2, active_version_id: 'i2', versions } });
   const input = await create({ node_type: 'image', title: '下一镜', position_x: 550 });
   const child = await create({ node_type: 'image', title: '海报', position_x: 990 });
+  await create({ node_type: 'image', title: '下一镜', position_x: 110, position_y: 470 });
   const copy = await create({ node_type: 'image', title: '裁剪', position_x: 580, position_y: 460,
     output: { url: '/copy.png', origin_node_id: src.id, origin_version: 2 } });
   await create({ node_type: 'image', title: '副本', position_x: 980, position_y: 460,
@@ -1807,7 +1808,9 @@ test('canvas 3C separates references, derived copies and conditional downstream 
   await expect(review).toContainText('后续参考 1');
   await expect(review.getByRole('button', { name: 'Close' })).toBeFocused();
   await page.keyboard.press('Tab');
-  await expect(review.getByText('下一镜 · 1 个槽')).toBeFocused();
+  const reference = review.getByText(/下一镜（同名 [12]） · 1 个槽/);
+  await expect(reference).toBeFocused();
+  const name = (await reference.innerText()).split(' · ')[0];
   await page.keyboard.press('Enter');
   await expect(review.getByText('1. 参考')).toBeVisible();
   await page.keyboard.press('Tab');
@@ -1816,7 +1819,7 @@ test('canvas 3C separates references, derived copies and conditional downstream 
   await expect(review.getByText('裁剪 · 来源 v2')).toBeVisible();
   await expect(review.getByText('副本 · 来源 v1')).toBeVisible();
   await review.getByRole('button', { name: '查看可能的间接影响' }).click();
-  await expect(review.getByText('「下一镜」更新后，可能影响「海报」')).toBeVisible();
+  await expect(review.getByText('「' + name + '」更新后，可能影响「海报」')).toBeVisible();
   await review.getByRole('button', { name: '取消' }).click();
 });
 
@@ -1897,7 +1900,7 @@ test('canvas 3D reopening a saved historical render restores its own cut, not th
   await page.getByTitle('打开多轨分镜剪辑台精修此成片工程').click({ timeout: 8000 });
   const editor = page.getByRole('dialog', { name: /Timeline Studio/ });
   await expect(editor.getByLabel('输出帧率')).toHaveValue('30');
-  await expect(editor.getByText('已保存 r1', { exact: true })).toBeVisible();
+  await expect(editor.getByText('草稿已保存 · r1', { exact: true })).toBeVisible();
   const original = await request.get(route + '/nodes/' + source.id + '/timeline', { headers });
   expect((await original.json()).timeline_spec).toMatchObject({ revision: 10, fps: 24 });
 });
@@ -2124,7 +2127,7 @@ test('canvas 3D an older proxy stays closed after editing while the package comp
   await expect(start).toBeEnabled();
   await editor.getByText('工程包 ZIP', { exact: true }).click();
   try {
-    await expect(editor.getByText('已保存 r1', { exact: true })).toBeVisible();
+    await expect(editor.getByText('草稿已保存 · r1', { exact: true })).toBeVisible();
   } finally {
     packaging.resolve();
     finishPackage.resolve();

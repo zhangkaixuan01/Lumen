@@ -648,6 +648,8 @@ def test_projection_keeps_timeline_editable_without_forwarding_unknown_nested_fi
     clone = shared_output(output, clone=True)
     assert clone["versions"][0]["timeline_spec"] == config["timeline_spec"]
     assert clone["versions"][0]["object_key"] == "file"
+    captions = {"subtitle_position": "top", "versions": [{"subtitle_position": "bottom"}]}
+    assert shared_output(captions) == shared_output(captions, clone=True) == captions
     cards = shared_settings({"character_cards": [{"name": "阿宁", **private}, "hidden"]})
     assert cards["character_cards"] == [{"name": "阿宁"}]
     assert shared_edge({"slot": "reference", **private}) == {"slot": "reference"}

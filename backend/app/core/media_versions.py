@@ -31,6 +31,7 @@ VERSIONED_MEDIA_OUTPUT_KEYS = (
     "operation",
     "frame_request",
     "frame_sample",
+    "subtitle_position",
     "pause_edit",
     "image_revision",
     "origin_version",

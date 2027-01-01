@@ -34,6 +34,7 @@ export interface MediaFacts {
   has_audio?: boolean;
   fps?: number;
   operation?: string;
+  subtitle_position?: 'top' | 'bottom';
   origin_node_id?: string;
   origin_version?: number;
   origin_unavailable?: boolean;

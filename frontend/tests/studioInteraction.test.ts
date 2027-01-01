@@ -61,6 +61,32 @@ function type(input: HTMLTextAreaElement, value: string) {
   input.dispatchEvent(new Event('input', { bubbles: true }));
 }
 
+it('preserves an entered size when the image loads and reapplies the actual aspect ratio when locked', async () => {
+  const image = node('image');
+  image.data.output = { url: '/photo.png', width: 400, height: 400 };
+  useCanvasStore.setState({ nodes: [image] });
+  useRuntimeStore.getState().openImageStudio('n', 'resize');
+  await act(async () => root.render(createElement(ImageStudioModal)));
+  const [width, height] = document.querySelectorAll<HTMLInputElement>('.lm-studio-layout input[type=number]');
+  const lock = document.querySelector<HTMLButtonElement>('[aria-label="保持原始宽高比"]')!;
+  const enter = (field: HTMLInputElement, value: string) => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, value);
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+  await enter(width, '320');
+  const img = document.querySelector<HTMLImageElement>('.lm-studio-image img')!;
+  Object.defineProperties(img, {
+    complete: { value: true }, naturalWidth: { value: 640 }, naturalHeight: { value: 360 },
+  });
+  await act(async () => img.dispatchEvent(new Event('load')));
+  expect([width.value, height.value]).toEqual(['320', '180']);
+  await act(async () => lock.click());
+  await enter(height, '270');
+  expect([width.value, height.value]).toEqual(['320', '270']);
+  await act(async () => lock.click());
+  expect([width.value, height.value]).toEqual(['480', '270']);
+});
+
 it.each([
   ['text', TextMediaNode], ['image', ImageMediaNode], ['audio', AudioMediaNode], ['video', VideoMediaNode],
 ] as const)('does not reuse the saved %s prompt after clearing and pressing Enter before blur', async (modality, component) => {

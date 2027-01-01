@@ -1,6 +1,6 @@
 import { resetKnownStyleMeta } from './styleReferences';
 import { create } from 'zustand';
-import { isSettled, mergeTimelineJob } from './timelineJobs';
+import { deliveryOutcome, isSettled, mergeTimelineJob } from './timelineJobs';
 import { registerAgentProviderStatusGetter } from '@/config/agentPreferences';
 import { getCanvasStoreState } from '@/store/canvasStoreRegistry';
 import { getOrCreateDevSingleton } from '@/store/devSingleton';
@@ -893,14 +893,7 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
         // Toast only for jobs this client is tracking (started here) when they settle
         if (ticket && !prevTerminal && merged.quality !== 'proxy') {
           if (merged.status === 'done') {
-            get().showToast(
-              merged.kind === 'bundle'
-                ? '工程包已打包完成，可在剪辑台下载'
-                : merged.result?.node_id
-                  ? '成片渲染完成，已写入画布节点'
-                  : '成片渲染完成，可下载 MP4',
-              'success',
-            );
+            get().showToast(deliveryOutcome(merged), merged.result?.url ? 'success' : 'warning');
           } else if (merged.status === 'failed') {
             get().showToast(merged.error || (merged.kind === 'bundle' ? '工程包导出失败' : '成片渲染失败'), 'warning');
           }
