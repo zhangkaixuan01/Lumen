@@ -184,7 +184,7 @@ export function NodeSearchModal({ onFocusNode }: { onFocusNode: (nodeId: string)
       const poster = nd.data.output?.thumbnail_url || undefined;
       if ((nd.data.modality === 'image' || nd.data.modality === 'video') && thumb) {
         return (
-          <div className="relative h-9 w-9 shrink-0">
+          <div aria-hidden="true" className="relative h-9 w-9 shrink-0">
             <MediaThumbPreview
               url={thumb}
               poster={poster}
@@ -409,7 +409,7 @@ export function NodeSearchModal({ onFocusNode }: { onFocusNode: (nodeId: string)
                   const active = idx === safeCursor;
                   const modKey = m.type === 'mediaNode' ? m.data.modality : 'group';
                   const hit = hits.get(m.id);
-                  const snippet = hit
+                  const snippet = hit?.source === 'title' ? '' : hit
                     ? labels[hit.source] +
                       (hit.seconds === undefined ? '' : ' · ' + hit.seconds.toFixed(2) + 's') +
                       ' · ' +

@@ -194,6 +194,7 @@ test('4D a failed canvas refresh retries just the local read without resubmittin
   await editor.getByRole('button', { name: '导出成片 MP4', exact: true }).first().click();
   const retry = editor.getByRole('button', { name: '重新同步成片' });
   await expect(retry).toBeVisible();
+  await expect(editor.getByText('成片已保存，当前画布待刷新。')).toBeVisible();
   failRead = false;
   await retry.click();
   await expect(retry).toHaveCount(0);

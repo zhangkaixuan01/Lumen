@@ -1,7 +1,7 @@
 import { useCopy } from '@/lib/localeText';
 import { shortcut } from '@/lib/canvasShortcuts';
 import { assetDescription, assetEntries } from '@/lib/mediaFacts';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Bookmark,
@@ -93,16 +93,16 @@ type StyleFilterChipId =
   | 'mine_team'
   | StyleCardCategory;
 
-const STYLE_FILTER_CHIPS: { id: StyleFilterChipId; label: string }[] = [
-  { id: 'all', label: '全部' },
-  { id: 'mine_team', label: '我的/团队' },
-  { id: 'media_format', label: '体裁媒介' },
-  { id: 'cinema_auteur', label: '电影大师' },
-  { id: 'film_genre', label: '影视纪实' },
-  { id: 'animation_acg', label: '动漫潮玩' },
-  { id: 'short_drama_social', label: '微短剧' },
-  { id: 'commercial_tvc', label: '商业广告' },
-  { id: 'fine_art_editorial', label: '艺术插画' },
+const styleFilters = (copy: ReturnType<typeof useCopy>): { id: StyleFilterChipId; label: string }[] => [
+  { id: 'all', label: copy('全部', '全部', 'All') },
+  { id: 'mine_team', label: copy('我的/团队', '我的/團隊', 'My & team styles') },
+  { id: 'media_format', label: copy('体裁媒介', '體裁媒介', 'Formats') },
+  { id: 'cinema_auteur', label: copy('电影大师', '電影大師', 'Directors') },
+  { id: 'film_genre', label: copy('影视纪实', '影視紀實', 'Film & documentary') },
+  { id: 'animation_acg', label: copy('动漫潮玩', '動漫潮玩', 'Animation') },
+  { id: 'short_drama_social', label: copy('微短剧', '微短劇', 'Short dramas') },
+  { id: 'commercial_tvc', label: copy('商业广告', '商業廣告', 'Advertising') },
+  { id: 'fine_art_editorial', label: copy('艺术插画', '藝術插畫', 'Illustration') },
 ];
 
 const BIBLE_META_KEYS = new Set([
@@ -605,7 +605,18 @@ export function AssetLibraryDrawer({
   }, []);
   const newFolderWrapRef = useRef<HTMLDivElement | null>(null);
   const creatingFolderRef = useRef(false);
-  const cancellingFolderRef = useRef(false);
+  const returnToNewFolder = useRef(false);
+  const finishFolderEntry = () => {
+    returnToNewFolder.current = !!newFolderWrapRef.current?.contains(document.activeElement);
+    setAddingFolder(false);
+    setNewFolderName('');
+  };
+  useLayoutEffect(() => {
+    if (!addingFolder && returnToNewFolder.current) {
+      returnToNewFolder.current = false;
+      if (assetDrawerOpen) drawerRef.current?.querySelector<HTMLElement>('[data-new-folder]')?.focus();
+    }
+  }, [addingFolder, assetDrawerOpen]);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
   const reloadSeqRef = useRef(0);
   const reloadAbortRef = useRef<AbortController | null>(null);
@@ -639,9 +650,7 @@ export function AssetLibraryDrawer({
         return true;
       }
       if (addingFolder) {
-        cancellingFolderRef.current = true;
-        setAddingFolder(false);
-        setNewFolderName('');
+        finishFolderEntry();
         return true;
       }
       if (multiSelectMode) {
@@ -1150,15 +1159,31 @@ export function AssetLibraryDrawer({
   };
 
   const drawerPresence = usePresence(assetDrawerOpen, 200);
+  const returnFocus = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    const drawer = drawerRef.current;
+    if (!drawer) return;
+    const active = document.activeElement;
+    if (assetDrawerOpen) {
+      returnFocus.current = active instanceof HTMLElement && active !== document.body ? active : null;
+      drawer.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus({ preventScroll: true });
+    } else {
+      // This drawer is nonmodal. Leave focus alone if the user has already moved elsewhere.
+      if (drawer.contains(active) || active === document.body) {
+        const opener = returnFocus.current;
+        const target = opener?.getClientRects().length ? opener :
+          Array.from(document.querySelectorAll<HTMLElement>('[data-library-trigger="true"]'))
+            .find(el => el.getClientRects().length);
+        target?.focus({ preventScroll: true });
+      }
+      returnFocus.current = null;
+    }
+  }, [assetDrawerOpen]);
 
   const submitNewFolder = async () => {
-    if (creatingFolderRef.current || cancellingFolderRef.current) return;
+    if (creatingFolderRef.current) return;
     const trimmed = newFolderName.trim();
-    if (!trimmed) {
-      setAddingFolder(false);
-      setNewFolderName('');
-      return;
-    }
+    if (!trimmed) return finishFolderEntry();
     creatingFolderRef.current = true;
     await createAssetFolderApi(
       trimmed,
@@ -1167,8 +1192,7 @@ export function AssetLibraryDrawer({
     )
       .then((res) => {
         setFolders(res);
-        setNewFolderName('');
-        setAddingFolder(false);
+        finishFolderEntry();
       })
       .catch((err) =>
         useRuntimeStore
@@ -1247,6 +1271,9 @@ export function AssetLibraryDrawer({
     }
   };
 
+  const selectLabel = multiSelectMode ? copy('取消多选', '取消多選', 'Cancel') : copy('选择多项', '選取多項', 'Select');
+  const allLabel = copy('全部', '全部', 'All');
+  const clearSearch = copy('清空搜索', '清除搜尋', 'Clear search');
   const leftPx = (sidebarCollapsed ? 0 : sidebarWidth) + (canEditActiveCanvas ? 64 : 12);
 
   const confirmDialogTitle = (() => {
@@ -1300,15 +1327,19 @@ export function AssetLibraryDrawer({
   return createPortal(
     <div
       ref={drawerRef}
+      role="region"
+      aria-label={copy('素材库', '素材庫', 'Asset library')}
+      inert={!assetDrawerOpen}
       onKeyDown={(e) => {
         if (e.key !== 'Escape') e.stopPropagation();
       }}
       style={{
         zIndex: LAYERS.DOCK_DRAWER,
-        left: leftPx,
+        // Prefer the rail, but keep both edges reachable when the sidebar is open.
+        left: `clamp(12px, calc(100vw - 380px), ${leftPx}px)`,
         transformOrigin: 'left center',
       }}
-      className={`fixed top-13 bottom-3 flex w-[368px] max-w-[calc(100vw-24px)] flex-col overflow-hidden rounded-[12px] border border-line-strong bg-elevated p-[18px] text-[12px] text-fg shadow-lm-lg transition-[opacity,transform,left] duration-180 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
+      className={`fixed top-13 bottom-3 flex w-[368px] max-w-[calc(100vw-24px)] flex-col overflow-hidden rounded-[12px] border border-line-strong bg-elevated p-[18px] max-[399px]:p-3 text-[12px] text-fg shadow-lm-lg transition-[opacity,transform,left] duration-180 ease-[cubic-bezier(0.2,0.8,0.2,1)] ${
         drawerPresence.active
           ? 'translate-x-0 scale-100 opacity-100'
           : 'pointer-events-none -translate-x-2 scale-[0.98] opacity-0'
@@ -1328,7 +1359,7 @@ export function AssetLibraryDrawer({
       {/* Top Header */}
       <div className="flex items-center justify-between gap-2">
         <SegmentedControl<LibraryTab>
-          ariaLabel="素材类型"
+          ariaLabel={copy('素材类型', '素材類型', 'Library section')}
           fullWidth
           size="sm"
           value={activeTab}
@@ -1349,31 +1380,31 @@ export function AssetLibraryDrawer({
             openLibraryDrawer(true, next);
           }}
           options={[
-            { value: 'assets', label: '素材', icon: <Bookmark className="h-3 w-3 shrink-0" /> },
+            { value: 'assets', label: copy('素材', '素材', 'Assets'), icon: <Bookmark className="h-3 w-3 shrink-0" /> },
             {
               value: 'templates',
-              label: '模板',
+              label: copy('模板', '範本', 'Templates'),
               icon: <LayoutTemplate className="h-3 w-3 shrink-0" />,
             },
             {
               value: 'styles',
-              label: '风格',
+              label: copy('风格', '風格', 'Styles'),
               icon: <Palette className="h-3 w-3 shrink-0" />,
             },
             {
               value: 'history',
-              label: '历史',
+              label: copy('历史', '歷史', 'History'),
               icon: <History className="h-3 w-3 shrink-0" />,
             },
           ]}
-          className="[&>button]:gap-1 [&>button]:px-2"
+          className="min-w-0 flex-wrap [&>button]:flex-auto [&>button]:gap-1 [&>button]:px-1.5 max-[349px]:[&>button]:px-1 max-[399px]:[&>button>svg]:hidden"
         />
 
         <IconButton
           size="sm"
           onClick={() => openLibraryDrawer(false)}
-          aria-label="关闭素材库"
-          className="-mr-1"
+          aria-label={copy('关闭素材库', '關閉素材庫', 'Close asset library')}
+          className="lm-dismiss -mr-1 min-h-[28px] min-w-[28px]"
         >
           <X className="h-4 w-4" />
         </IconButton>
@@ -1383,7 +1414,8 @@ export function AssetLibraryDrawer({
       {activeTab === 'assets' && (
         <div className="mt-2.5 flex items-center justify-between gap-2">
           <SegmentedControl<SpaceType>
-            ariaLabel="素材空间"
+            ariaLabel={copy('素材空间', '素材空間', 'Asset space')}
+            className="min-w-0 flex-wrap max-[399px]:[&>button]:px-1.5"
             fullWidth
             size="sm"
             value={spaceScope}
@@ -1395,8 +1427,8 @@ export function AssetLibraryDrawer({
               setSelectedAssetIds([]);
             }}
             options={[
-              { value: 'personal', label: '个人空间' },
-              { value: 'team', label: '团队共享' },
+              { value: 'personal', label: copy('个人空间', '個人空間', 'Personal') },
+              { value: 'team', label: copy('团队共享', '團隊共享', 'Team') },
             ]}
           />
 
@@ -1406,7 +1438,7 @@ export function AssetLibraryDrawer({
             icon={<Upload className="h-3.5 w-3.5" />}
             onClick={() => uploadInputRef.current?.click()}
           >
-            上传
+            {copy('上传', '上傳', 'Upload')}
           </Button>
         </div>
       )}
@@ -1523,13 +1555,15 @@ export function AssetLibraryDrawer({
                     });
                   }
                 }}
-                placeholder="搜导演流派、光学色彩、媒介..."
+                placeholder={copy('搜索风格或媒介', '搜尋風格或媒介', 'Search styles')}
                 className="min-w-0 flex-1 bg-transparent text-[12px] text-fg placeholder:text-fg-faint outline-none"
               />
               {searchKw && (
                 <button
                   type="button"
-                  onClick={() => {
+                  aria-label={clearSearch}
+                  onClick={e => {
+                    e.currentTarget.parentElement?.querySelector('input')?.focus();
                     setComposing(false);
                     setSearchKw('');
                     setCommittedSearchKw('');
@@ -1554,7 +1588,7 @@ export function AssetLibraryDrawer({
               }
               className="shrink-0 !px-2.5"
             >
-              萃取/新建
+              {copy('萃取/新建', '擷取/新增', 'New style')}
             </Button>
           </div>
 
@@ -1564,10 +1598,11 @@ export function AssetLibraryDrawer({
               onScroll={updateStyleChipsRightFade}
               className="flex items-center gap-1.5 overflow-x-auto pr-5 pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
             >
-              {STYLE_FILTER_CHIPS.map((chip) => (
+              {styleFilters(copy).map((chip) => (
                 <Chip
                   key={chip.id}
                   active={styleFilter === chip.id}
+                  aria-pressed={styleFilter === chip.id}
                   onClick={() => {
                     const nextKw = searchKw.trim();
                     setCommittedSearchKw(nextKw);
@@ -1623,13 +1658,15 @@ export function AssetLibraryDrawer({
                   setCommittedSearchKw(nextVal);
                 }
               }}
-              placeholder="搜索工作流模板名称、说明或提示词..."
-              className="flex-1 bg-transparent text-[12px] text-fg placeholder:text-fg-faint outline-none"
+              placeholder={copy('搜索模板', '搜尋範本', 'Search templates')}
+              className="min-w-0 flex-1 bg-transparent text-[12px] text-fg placeholder:text-fg-faint outline-none"
             />
             {searchKw && (
               <button
                 type="button"
-                onClick={() => {
+                aria-label={clearSearch}
+                onClick={e => {
+                  e.currentTarget.parentElement?.querySelector('input')?.focus();
                   setComposing(false);
                   setSearchKw('');
                   setCommittedSearchKw('');
@@ -1645,14 +1682,15 @@ export function AssetLibraryDrawer({
             <div className="flex flex-wrap items-center gap-1.5">
               {(
                 [
-                  { id: 'all', label: '全部' },
-                  { id: 'mine', label: '我的' },
-                  { id: 'team', label: '团队' },
+                  { id: 'all', label: copy('全部', '全部', 'All') },
+                  { id: 'mine', label: copy('我的', '我的', 'Mine') },
+                  { id: 'team', label: copy('团队', '團隊', 'Team') },
                 ] as { id: TemplateScopeFilter; label: string }[]
               ).map((sc) => (
                 <Chip
                   key={sc.id}
                   active={templateScope === sc.id}
+                  aria-pressed={templateScope === sc.id}
                   onClick={() => setTemplateScope(sc.id)}
                 >
                   {sc.label}
@@ -1666,7 +1704,7 @@ export function AssetLibraryDrawer({
               icon={<CheckSquare className="h-3 w-3" />}
               onClick={toggleMultiSelectMode}
             >
-              {multiSelectMode ? '取消多选' : '选择多项'}
+              {selectLabel}
             </Button>
           </div>
         </div>
@@ -1714,13 +1752,15 @@ export function AssetLibraryDrawer({
                   void reloadCurrentTab(nextKw);
                 }
               }}
-              placeholder="搜索标题或提示词关键词..."
-              className="flex-1 bg-transparent text-[12px] text-fg placeholder:text-fg-faint outline-none"
+              placeholder={copy('搜索标题或提示词', '搜尋標題或提示詞', 'Search titles or prompts')}
+              className="min-w-0 flex-1 bg-transparent text-[12px] text-fg placeholder:text-fg-faint outline-none"
             />
             {searchKw && (
               <button
                 type="button"
-                onClick={() => {
+                aria-label={clearSearch}
+                onClick={e => {
+                  e.currentTarget.parentElement?.querySelector('input')?.focus();
                   setComposing(false);
                   setSearchKw('');
                   setCommittedSearchKw('');
@@ -1735,17 +1775,18 @@ export function AssetLibraryDrawer({
           </div>
 
           {activeTab === 'history' && (
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
                 {(
                   [
-                    { id: 'all', label: '所有项目' },
-                    { id: 'current', label: '当前画布' },
+                    { id: 'all', label: copy('所有项目', '所有專案', 'All projects') },
+                    { id: 'current', label: copy('当前画布', '目前畫布', 'This canvas') },
                   ] as const
                 ).map((sc) => (
                   <Chip
                     key={sc.id}
                     active={historyProjectScope === sc.id}
+                    aria-pressed={historyProjectScope === sc.id}
                     onClick={() => setHistoryProjectScope(sc.id)}
                   >
                     {sc.label}
@@ -1758,7 +1799,7 @@ export function AssetLibraryDrawer({
                 icon={<CheckSquare className="h-3 w-3" />}
                 onClick={toggleMultiSelectMode}
               >
-                {multiSelectMode ? '取消多选' : '选择多项'}
+                {selectLabel}
               </Button>
             </div>
           )}
@@ -1766,8 +1807,8 @@ export function AssetLibraryDrawer({
           {activeTab === 'assets' && (
             <div className="flex items-start justify-between gap-2">
               <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-                <Chip active={activeFolder === null} onClick={() => setActiveFolder(null)}>
-                  全部目录
+                <Chip active={activeFolder === null} aria-pressed={activeFolder === null} onClick={() => setActiveFolder(null)}>
+                  {copy('全部目录', '所有資料夾', 'All folders')}
                 </Chip>
 
                 {folders.map((fld) => {
@@ -1783,6 +1824,7 @@ export function AssetLibraryDrawer({
                     >
                       <button
                         type="button"
+                        aria-pressed={isSelected}
                         onClick={() => setActiveFolder(fld)}
                         className="inline-flex items-center gap-1 cursor-pointer"
                       >
@@ -1791,7 +1833,7 @@ export function AssetLibraryDrawer({
                       </button>
                       <button
                         type="button"
-                        title={`删除目录「${fld}」`}
+                        title={copy(`删除目录「${fld}」`, `刪除資料夾「${fld}」`, `Delete folder “${fld}”`)}
                         onClick={(e) => {
                           e.stopPropagation();
                           setPendingLibraryAction({
@@ -1815,6 +1857,12 @@ export function AssetLibraryDrawer({
                 {addingFolder ? (
                   <div
                     ref={newFolderWrapRef}
+                    onBlur={e => {
+                      if (!creatingFolderRef.current && !e.currentTarget.contains(e.relatedTarget)) {
+                        setAddingFolder(false);
+                        setNewFolderName('');
+                      }
+                    }}
                     className="inline-flex h-[26px] items-center gap-1 rounded-[6px] border border-accent bg-panel pr-1 pl-2"
                   >
                     <input
@@ -1822,40 +1870,24 @@ export function AssetLibraryDrawer({
                       autoFocus
                       value={newFolderName}
                       onChange={(e) => setNewFolderName(e.target.value)}
-                      onBlur={() => {
-                        if (cancellingFolderRef.current) {
-                          cancellingFolderRef.current = false;
-                          return;
-                        }
-                        if (creatingFolderRef.current) return;
-                        setAddingFolder(false);
-                        setNewFolderName('');
-                      }}
                       onKeyDown={(e) => {
                         if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                         if (e.key === 'Enter') {
                           e.preventDefault();
                           e.stopPropagation();
                           void submitNewFolder();
-                        } else if (e.key === 'Escape') {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          cancellingFolderRef.current = true;
-                          setAddingFolder(false);
-                          setNewFolderName('');
                         }
                       }}
-                      placeholder="目录名..."
+                      aria-label={copy('目录名', '資料夾名稱', 'Folder name')}
+                      placeholder={copy('目录名', '資料夾名稱', 'Folder name')}
                       className="w-20 bg-transparent text-[11px] text-fg placeholder:text-fg-faint outline-none"
                     />
                     {newFolderName.trim() && (
                       <button
                         type="button"
-                        title="确认创建"
-                        onMouseDown={(e) => {
-                          e.preventDefault();
-                          void submitNewFolder();
-                        }}
+                        title={copy('确认创建', '確認建立', 'Create folder')}
+                        onMouseDown={e => e.preventDefault()}
+                        onClick={() => void submitNewFolder()}
                         className="flex h-4 w-4 items-center justify-center rounded-[4px] text-accent hover:bg-accent-soft cursor-pointer"
                       >
                         <Check className="h-2.5 w-2.5" />
@@ -1863,13 +1895,9 @@ export function AssetLibraryDrawer({
                     )}
                     <button
                       type="button"
-                      title="取消"
-                      onMouseDown={(e) => {
-                        e.preventDefault();
-                        cancellingFolderRef.current = true;
-                        setNewFolderName('');
-                        setAddingFolder(false);
-                      }}
+                      title={copy('取消', '取消', 'Cancel')}
+                      onMouseDown={e => e.preventDefault()}
+                      onClick={finishFolderEntry}
                       className="flex h-4 w-4 items-center justify-center rounded-[4px] text-fg-faint hover:bg-hover hover:text-fg cursor-pointer"
                     >
                       <X className="h-2.5 w-2.5" />
@@ -1877,14 +1905,12 @@ export function AssetLibraryDrawer({
                   </div>
                 ) : (
                   <Chip
-                    onClick={() => {
-                      cancellingFolderRef.current = false;
-                      setAddingFolder(true);
-                    }}
+                    data-new-folder
+                    onClick={() => setAddingFolder(true)}
                     className="px-2"
                   >
                     <FolderPlus className="h-3 w-3" />
-                    <span>新目录</span>
+                    <span>{copy('新目录', '新增資料夾', 'New folder')}</span>
                   </Chip>
                 )}
               </div>
@@ -1895,7 +1921,7 @@ export function AssetLibraryDrawer({
                 icon={<CheckSquare className="h-3 w-3" />}
                 onClick={toggleMultiSelectMode}
               >
-                {multiSelectMode ? '取消多选' : '选择多项'}
+                {selectLabel}
               </Button>
             </div>
           )}
@@ -1903,17 +1929,18 @@ export function AssetLibraryDrawer({
           {/* Modality Filter Chips with monochrome linear icons */}
           <div className="flex flex-wrap items-center gap-1">
             {[
-              { k: '', l: '全部', Icon: null },
-              { k: 'image', l: '图片', Icon: ImageIcon },
-              { k: 'video', l: '视频', Icon: Video },
-              { k: 'audio', l: '音频', Icon: Music },
-              { k: 'text', l: '文本', Icon: FileText },
+              { k: '', l: allLabel, Icon: null },
+              { k: 'image', l: copy('图片', '圖片', 'Images'), Icon: ImageIcon },
+              { k: 'video', l: copy('视频', '影片', 'Video'), Icon: Video },
+              { k: 'audio', l: copy('音频', '音訊', 'Audio'), Icon: Music },
+              { k: 'text', l: copy('文本', '文字', 'Text'), Icon: FileText },
             ].map((tab) => {
               const TabIcon = tab.Icon;
               return (
                 <Chip
                   key={tab.k}
                   active={mediaFilter === tab.k}
+                  aria-pressed={mediaFilter === tab.k}
                   onClick={() => setMediaFilter(tab.k)}
                   className="px-2 text-[11px]"
                 >
@@ -1963,10 +1990,10 @@ export function AssetLibraryDrawer({
               icon={<Palette className="h-5 w-5" />}
               title={
                 committedSearchKw.trim()
-                  ? '未找到匹配的风格或媒介规范'
+                  ? copy('未找到匹配的风格或媒介规范', '找不到符合的風格或媒介規格', 'No matching styles or formats')
                   : styleFilter === 'mine_team'
-                    ? '暂无个人或团队专属风格卡'
-                    : '暂无匹配的风格卡'
+                    ? copy('暂无个人或团队专属风格卡', '尚無個人或團隊風格卡', 'No personal or team styles yet')
+                    : copy('暂无匹配的风格卡', '尚無符合的風格卡', 'No matching styles')
               }
               action={
                 <Button
@@ -1992,6 +2019,10 @@ export function AssetLibraryDrawer({
                   productionBible?.preset_style_id === card.style_id ||
                   productionBible?.preset_format_id === card.style_id;
                 const isExpanded = Boolean(expandedStyleIds[card.style_id]);
+                const detailsLabel = isExpanded ? copy('收起详情', '收起詳情', 'Hide details') : copy('展开详情', '展開詳情', 'Show details');
+                const saveCopyLabel = copy('另存为副本', '另存為副本', 'Save a copy');
+                const styleLabel = isBibleActive ? copy('已设基调', '已設基調', 'Style set') : copy('设为基调', '設為基調', 'Set canvas style');
+                const referenceLabel = copy('本轮参考', '本輪參考', 'This turn only');
                 const matchedTeamName =
                   card.space_type === 'team' && teams.length > 1 && card.team_id
                     ? teams.find((t) => t.id === card.team_id)?.name
@@ -2000,6 +2031,8 @@ export function AssetLibraryDrawer({
                 return (
                   <div
                     key={card.style_id}
+                    role="group"
+                    aria-label={card.title}
                     className={`rounded-[11px] border bg-panel p-3 transition-colors ${
                       isAttached || isBibleActive
                         ? 'border-accent/45 ring-1 ring-accent-ring'
@@ -2141,6 +2174,8 @@ export function AssetLibraryDrawer({
                     <div className="mt-2.5 flex flex-wrap items-center justify-between gap-1.5 border-t border-line/70 pt-2">
                       <button
                         type="button"
+                        aria-expanded={isExpanded}
+                        aria-label={`${detailsLabel} · ${card.title}`}
                         onClick={() =>
                           setExpandedStyleIds((prev) => ({
                             ...prev,
@@ -2149,7 +2184,7 @@ export function AssetLibraryDrawer({
                         }
                         className="inline-flex items-center gap-0.5 text-[11px] font-medium text-fg-faint hover:text-fg cursor-pointer"
                       >
-                        <span>{isExpanded ? '收起详情' : '展开详情'}</span>
+                        <span>{detailsLabel}</span>
                         {isExpanded ? (
                           <ChevronUp className="h-3 w-3" />
                         ) : (
@@ -2160,7 +2195,8 @@ export function AssetLibraryDrawer({
                       <div className="flex flex-wrap items-center gap-1">
                         <button
                           type="button"
-                          title="基于此卡参数复制定制为个人或团队专属卡"
+                          aria-label={`${saveCopyLabel} · ${card.title}`}
+                          title={copy('复制为个人或团队风格卡', '複製為個人或團隊風格卡', 'Copy to personal or team styles')}
                           onClick={() =>
                             setStyleEditorState({
                               open: true,
@@ -2171,13 +2207,14 @@ export function AssetLibraryDrawer({
                           className="inline-flex h-6.5 items-center gap-1 rounded-[6px] border border-line bg-control/75 px-2 text-[11px] font-medium text-fg-muted transition-colors hover:border-line-strong hover:bg-panel hover:text-fg cursor-pointer"
                         >
                           <Copy className="h-3 w-3" />
-                          <span>{copy('另存为副本', '另存為副本', 'Save a copy')}</span>
+                          <span>{saveCopyLabel}</span>
                         </button>
 
                         {canEditActiveCanvas && (
                           <button
                             type="button"
                             disabled={updatingBible}
+                            aria-label={`${styleLabel} · ${card.title}`}
                             aria-pressed={isBibleActive}
                             title={
                               isBibleActive
@@ -2255,13 +2292,14 @@ export function AssetLibraryDrawer({
                             }`}
                           >
                             {isBibleActive && <Check className="h-3 w-3" />}
-                            <span>{isBibleActive ? copy('已设基调', '已設基調', 'Style set') : copy('设为基调', '設為基調', 'Set canvas style')}</span>
+                            <span>{styleLabel}</span>
                           </button>
                         )}
 
                         <button
                           type="button"
                           disabled={!canEditActiveCanvas && !isAttached}
+                          aria-label={`${referenceLabel} · ${card.title}`}
                           aria-pressed={isAttached}
                           title={
                             !canEditActiveCanvas && !isAttached
@@ -2301,7 +2339,7 @@ export function AssetLibraryDrawer({
                           ) : (
                             <Palette className="h-3 w-3" />
                           )}
-                          <span>{copy('本轮参考', '本輪參考', 'This turn only')}</span>
+                          <span>{referenceLabel}</span>
                         </button>
                       </div>
                     </div>
@@ -2314,7 +2352,7 @@ export function AssetLibraryDrawer({
           filteredTemplates.length === 0 ? (
             <EmptyState
               icon={<LayoutTemplate className="h-5 w-5" />}
-              title={committedSearchKw.trim() ? '未找到匹配的工作流模板' : '暂无工作流模板'}
+              title={committedSearchKw.trim() ? copy('未找到匹配的工作流模板', '找不到符合的範本', 'No matching templates') : copy('暂无工作流模板', '尚無工作流程範本', 'No templates yet')}
               className="py-10"
             />
           ) : (
@@ -2644,11 +2682,11 @@ export function AssetLibraryDrawer({
             title={
               submittedSearchKwRef.current || mediaFilter
                 ? activeTab === 'history'
-                  ? '未找到匹配的历史记录'
-                  : '未找到匹配的素材'
+                  ? copy('未找到匹配的历史记录', '找不到符合的歷史記錄', 'No matching history')
+                  : copy('未找到匹配的素材', '找不到符合的素材', 'No matching assets')
                 : activeTab === 'history'
-                  ? '暂无生成历史记录'
-                  : '暂无素材'
+                  ? copy('暂无生成历史记录', '尚無生成記錄', 'No generations yet')
+                  : copy('暂无素材', '尚無素材', 'No assets yet')
             }
             className="py-10"
           />

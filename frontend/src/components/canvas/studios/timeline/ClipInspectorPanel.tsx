@@ -1,3 +1,4 @@
+import { useCopy } from '@/lib/localeText';
 import { TimelineSource } from './TimelineSource';
 import { useAuthStore } from '@/store/useAuthStore';
 import { deliveryName, deliveryStatus, PrintPreview, projectDelivery } from './Delivery';
@@ -264,6 +265,7 @@ export function ClipInspectorPanel({
   } = studio;
   const { spec, layout, selection } = state;
 
+  const copy = useCopy();
   const panelId = useId();
   const [srtImportOpen, setSrtImportOpen] = useState(false);
   const [srtDraft, setSrtDraft] = useState('');
@@ -2155,8 +2157,10 @@ export function ClipInspectorPanel({
 
         {retrySync && renderJob === activeRender && (
           <div className="flex flex-wrap items-center justify-between gap-2 text-caption text-fg-muted" role="status">
-            画布未同步，成片可下载。
-            <Button size="sm" variant="secondary" onClick={retrySync}>重新同步成片</Button>
+            {copy('成片已保存，当前画布待刷新。', '成片已儲存，目前畫布待重新整理。', 'Video saved. Refresh this canvas.')}
+            <Button size="sm" variant="secondary" onClick={retrySync}>
+              {copy('重新同步成片', '重新同步成片', 'Refresh video')}
+            </Button>
           </div>
         )}
 

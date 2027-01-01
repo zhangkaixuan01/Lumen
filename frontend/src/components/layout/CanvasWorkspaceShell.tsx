@@ -781,6 +781,11 @@ function CanvasEditor() {
   const activeCanvasId = useCanvasStore((s) => s.activeCanvasId);
   const receptionOpen = useCanvasStore((s) => s.receptionOpen);
   const setReceptionOpen = useCanvasStore((s) => s.setReceptionOpen);
+  const closeAgentPanel = () => {
+    // Focus the toggle before the panel becomes inert. Don't delay this past a new user action.
+    document.querySelector<HTMLElement>('[data-agent-panel-toggle]')?.focus({ preventScroll: true });
+    setReceptionOpen(false);
+  };
 
   const sidebarCollapsed = useRuntimeStore((s) => s.sidebarCollapsed);
   const sidebarWidth = useRuntimeStore(s => s.sidebarWidth);
@@ -988,10 +993,7 @@ function CanvasEditor() {
       >
         {stacked && receptionOpen && (
           <button type="button" className="lm-agent-back shrink-0 border-y border-line bg-control py-1.5 text-caption font-medium text-fg-muted"
-            onClick={() => {
-              setReceptionOpen(false);
-              requestAnimationFrame(() => document.querySelector<HTMLElement>('[data-agent-panel-toggle]')?.focus());
-            }}>
+            onClick={closeAgentPanel}>
             {copy('收起 Agent · 返回画布', '收起 Agent · 返回畫布', 'Collapse Agent · Back to canvas')}
           </button>
         )}
@@ -1002,7 +1004,7 @@ function CanvasEditor() {
         >
           <ErrorBoundary variant="panel" resetKeys={[activeCanvasId]}>
             <Suspense fallback={<div aria-busy="true" className="h-full w-full bg-shell" />}>
-              <MainChatDrawer willCollapse={willCollapse === 'reception'} />
+              <MainChatDrawer onClose={closeAgentPanel} willCollapse={willCollapse === 'reception'} />
             </Suspense>
           </ErrorBoundary>
         </div>

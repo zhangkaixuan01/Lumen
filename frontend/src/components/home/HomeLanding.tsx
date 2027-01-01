@@ -878,14 +878,16 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
     }
   };
 
+  const trimmedPrompt = prompt.trim();
+  const willAppendExample = !!trimmedPrompt &&
+    ![...starters, ...t.home.presets].some(p => p.prompt.trim() === trimmedPrompt);
   const handleSelectPreset = (presetPrompt: string) => {
     setHashMatch(null);
-    if (prompt.trim() === presetPrompt.trim()) {
+    if (trimmedPrompt === presetPrompt.trim()) {
       insertPrompt('');
       return;
     }
-    const isExample = [...starters, ...t.home.presets].some(p => p.prompt === prompt.trim());
-    const next = prompt.trim() && !isExample ? prompt.trimEnd() + '\n' + presetPrompt : presetPrompt;
+    const next = willAppendExample ? prompt.trimEnd() + '\n' + presetPrompt : presetPrompt;
     insertPrompt(next);
   };
 
@@ -1932,7 +1934,7 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
             {/* Media and additional starting points */}
             <div className="lm-home-starters relative z-10 mt-5 flex flex-wrap items-center justify-center gap-2">
               {(moreScenes ? [...starters, ...t.home.presets] : starters).map((preset) => {
-                const isActivePreset = prompt.trim() === preset.prompt.trim();
+                const isActivePreset = trimmedPrompt === preset.prompt.trim();
                 return (
                   <button
                     key={preset.id}
@@ -1946,7 +1948,9 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
                     }`}
                   >
                     {renderPresetIcon(preset.id, isActivePreset)}
-                    <span>{preset.label}</span>
+                    <span>{willAppendExample
+                      ? copy(`追加${preset.label}示例`, `追加${preset.label}範例`, `Append ${preset.label} example`)
+                      : preset.label}</span>
                   </button>
                 );
               })}
@@ -1977,15 +1981,17 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
                 <h2 className="text-[13px] font-semibold text-fg">{t.home.recentTitle}</h2>
 
                 <div className="flex items-center gap-1">
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    disabled={submitting}
-                    icon={<Plus className="h-3.5 w-3.5" strokeWidth={1.75} />}
-                    onClick={() => void handleNewProjectCard()}
-                  >
-                    {t.home.newProject}
-                  </Button>
+                  {(!recentReady || recentCanvases.length > 0) && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={submitting}
+                      icon={<Plus className="h-3.5 w-3.5" strokeWidth={1.75} />}
+                      onClick={() => void handleNewProjectCard()}
+                    >
+                      {t.home.newProject}
+                    </Button>
+                  )}
 
                   <Button
                     variant="ghost"

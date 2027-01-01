@@ -456,6 +456,11 @@ export const DrawerComposer = memo(function DrawerComposer({
   useEscapeLayer(
     receptionOpen && anyComposerMenuOpen,
     () => {
+      const trigger = compactSettingsOpen ? compactSettingsBtnRef.current :
+        composerBoxRef.current?.querySelector<HTMLButtonElement>('button[aria-haspopup][aria-expanded="true"]');
+      if (composerBoxRef.current?.contains(document.activeElement)) {
+        trigger?.focus({ preventScroll: true });
+      }
       setPlusMenuOpen(false);
       setAgentModelMenuOpen(false);
       setAgentThinkingMenuOpen(false);
@@ -1080,8 +1085,8 @@ export const DrawerComposer = memo(function DrawerComposer({
           setHashMatch(m ? null : detectHashStyleAtCursor(el.value, el.selectionStart));
         }
         const activeEl = document.activeElement;
-        // The drawer can finish loading after a canvas interaction. Preserve
-        // focus on the entire stage, including controls outside React Flow.
+        // Session loading may finish after a canvas action or opening the library.
+        if (useRuntimeStore.getState().assetDrawerOpen) return;
         if (!requestedFocus && activeEl?.closest('[data-canvas-stage]') &&
             !activeEl.closest('[data-agent-panel-toggle]')) return;
         if (

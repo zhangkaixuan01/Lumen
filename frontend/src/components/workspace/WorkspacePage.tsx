@@ -127,6 +127,28 @@ interface DragOverTarget {
   id: string;
 }
 
+// Use the same visible order for the grid and list. These labels never become stored titles.
+function itemNames(titles: string[], kind: string, copy: ReturnType<typeof useCopy>) {
+  const counts = new Map<string, number>();
+  for (const title of titles) counts.set(title, (counts.get(title) ?? 0) + 1);
+  const seen = new Map<string, number>();
+  return titles.map(title => {
+    const index = (seen.get(title) ?? 0) + 1;
+    seen.set(title, index);
+    const suffix = counts.get(title)! > 1 ? copy(`（同名 ${index}）`, `（同名 ${index}）`, ` (#${index})`) : '';
+    return `${kind} · ${title}${suffix}`;
+  });
+}
+
+function ItemTitle({ title, name, selecting }: { title: string; name: string; selecting: boolean }) {
+  const copy = useCopy();
+  const style = 'truncate text-body font-semibold text-fg';
+  if (selecting) return <span className={style}>{title}</span>;
+  // Enter and Space dispatch the same click as the rest of the row.
+  return <button type="button" className={`${style} cursor-pointer text-left`}
+    aria-label={copy(`打开${name}`, `開啟${name}`, `Open ${name}`)}>{title}</button>;
+}
+
 export function WorkspacePage() {
   return <WorkspaceResume><WorkspaceContents /></WorkspaceResume>;
 }
@@ -1231,6 +1253,10 @@ function WorkspaceContents() {
       ? []
       : folders.filter((f) => !q || f.name.toLowerCase().includes(q));
   const visibleCanvases = filterKind === 'folders' || pages.loading ? [] : canvases;
+
+  const folderNames = itemNames(visibleFolders.map(f => f.name), copy('项目', '專案', 'Project'), copy);
+  const canvasNames = itemNames(visibleCanvases.map(c => c.title), copy('画布', '畫布', 'Canvas'), copy);
+  const menuName = (name: string) => copy(`${name} 操作菜单`, `${name} 操作選單`, `Actions for ${name}`);
 
   const ownedVisibleFolders = visibleFolders.filter((f) => isItemOwned(f));
   const ownedVisibleCanvases = visibleCanvases.filter((c) => isItemOwned(c));
@@ -2560,7 +2586,8 @@ function WorkspaceContents() {
               /* --- GRID VIEW --- */
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
                 {/* 2x2 Mosaic Project Folder Cards */}
-                {visibleFolders.map((folder) => {
+                {visibleFolders.map((folder, index) => {
+                  const itemName = folderNames[index];
                   const menuKey = `grid_folder:${folder.id}`;
                   const isMenuOpen = openMenu?.key === menuKey;
                   const isFolderSelected = selectedFolderIds.has(folder.id);
@@ -2623,6 +2650,7 @@ function WorkspaceContents() {
                             className="absolute top-2 left-2 z-10 rounded-[6px] bg-panel/85 p-0.5 backdrop-blur-xs"
                           >
                             <Checkbox
+                              aria-label={itemName}
                               checked={isFolderSelected}
                               onChange={() => toggleFolderSelection(folder.id)}
                             />
@@ -2700,9 +2728,7 @@ function WorkspaceContents() {
                                 className="h-6 min-w-0 flex-1 rounded-[6px] border border-accent bg-panel px-1.5 text-[13px] font-medium text-fg outline-none ring-2 ring-accent-ring"
                               />
                             ) : (
-                              <span className="truncate text-body font-semibold text-fg">
-                                {folder.name}
-                              </span>
+                              <ItemTitle title={folder.name} name={itemName} selecting={selectionMode} />
                             )}
                             {folderReadOnly && (
                               <Badge tone="neutral" className="shrink-0">
@@ -2724,7 +2750,8 @@ function WorkspaceContents() {
                               <IconButton
                                 size="xs"
                                 active={isMenuOpen}
-                                aria-label={folder.name}
+                                aria-label={menuName(itemName)}
+                                aria-expanded={isMenuOpen}
                                 onClick={(e) =>
                                   handleToggleItemMenu(menuKey, e.currentTarget, {
                                     kind: 'folder',
@@ -2758,7 +2785,8 @@ function WorkspaceContents() {
                 })}
 
                 {/* Canvas Cards */}
-                {visibleCanvases.map((canvas) => {
+                {visibleCanvases.map((canvas, index) => {
+                  const itemName = canvasNames[index];
                   const menuKey = `grid_canvas:${canvas.id}`;
                   const isMenuOpen = openMenu?.key === menuKey;
                   const isSelected = selectedCanvasIds.has(canvas.id);
@@ -2871,6 +2899,7 @@ function WorkspaceContents() {
                             className="absolute top-2 left-2 z-10 rounded-[6px] bg-panel/85 p-0.5 backdrop-blur-xs"
                           >
                             <Checkbox
+                              aria-label={itemName}
                               checked={isSelected}
                               onChange={() => toggleCanvasSelection(canvas.id)}
                             />
@@ -2889,9 +2918,7 @@ function WorkspaceContents() {
                       {/* Canvas Footer */}
                       <div className="mt-2.5">
                         <div className="flex items-center justify-between gap-1.5">
-                          <span className="truncate text-body font-semibold text-fg">
-                            {canvas.title}
-                          </span>
+                          <ItemTitle title={canvas.title} name={itemName} selecting={selectionMode} />
 
                           {!selectionMode && (
                             <div
@@ -2902,7 +2929,8 @@ function WorkspaceContents() {
                               <IconButton
                                 size="xs"
                                 active={isMenuOpen}
-                                aria-label={canvas.title}
+                                aria-label={menuName(itemName)}
+                                aria-expanded={isMenuOpen}
                                 onClick={(e) =>
                                   handleToggleItemMenu(menuKey, e.currentTarget, {
                                     kind: 'canvas',
@@ -2933,7 +2961,8 @@ function WorkspaceContents() {
             ) : (
               /* --- LIST VIEW (100% Action & Drag-Drop Parity with Grid View) --- */
               <div className="divide-y divide-line rounded-[12px] border border-line bg-panel">
-                {visibleFolders.map((folder) => {
+                {visibleFolders.map((folder, index) => {
+                  const itemName = folderNames[index];
                   const menuKey = `list_folder:${folder.id}`;
                   const isMenuOpen = openMenu?.key === menuKey;
                   const isFolderSelected = selectedFolderIds.has(folder.id);
@@ -2992,6 +3021,7 @@ function WorkspaceContents() {
                         {selectionMode && folderOwned && (
                           <div onClick={(e) => e.stopPropagation()} className="shrink-0">
                             <Checkbox
+                              aria-label={itemName}
                               checked={isFolderSelected}
                               onChange={() => toggleFolderSelection(folder.id)}
                             />
@@ -3057,9 +3087,7 @@ function WorkspaceContents() {
                             className="h-7 w-48 max-w-full rounded-[6px] border border-accent bg-panel px-2 text-[13px] font-medium text-fg outline-none ring-2 ring-accent-ring"
                           />
                         ) : (
-                          <span className="truncate text-body font-semibold text-fg">
-                            {folder.name}
-                          </span>
+                          <ItemTitle title={folder.name} name={itemName} selecting={selectionMode} />
                         )}
 
                         {folderReadOnly && (
@@ -3110,7 +3138,8 @@ function WorkspaceContents() {
                             <IconButton
                               size="xs"
                               active={isMenuOpen}
-                              aria-label={folder.name}
+                              aria-label={menuName(itemName)}
+                              aria-expanded={isMenuOpen}
                               onClick={(e) =>
                                 handleToggleItemMenu(menuKey, e.currentTarget, {
                                   kind: 'folder',
@@ -3132,7 +3161,8 @@ function WorkspaceContents() {
                   );
                 })}
 
-                {visibleCanvases.map((canvas) => {
+                {visibleCanvases.map((canvas, index) => {
+                  const itemName = canvasNames[index];
                   const menuKey = `list_canvas:${canvas.id}`;
                   const isMenuOpen = openMenu?.key === menuKey;
                   const isSelected = selectedCanvasIds.has(canvas.id);
@@ -3215,6 +3245,7 @@ function WorkspaceContents() {
                         {selectionMode && canvasOwned && (
                           <div onClick={(e) => e.stopPropagation()} className="shrink-0">
                             <Checkbox
+                              aria-label={itemName}
                               checked={isSelected}
                               onChange={() => toggleCanvasSelection(canvas.id)}
                             />
@@ -3234,9 +3265,7 @@ function WorkspaceContents() {
                           className="h-8 w-12 shrink-0 rounded-[6px] border border-line"
                         />
 
-                        <span className="truncate text-body font-semibold text-fg">
-                          {canvas.title}
-                        </span>
+                        <ItemTitle title={canvas.title} name={itemName} selecting={selectionMode} />
 
                         {canvasReadOnly && (
                           <Badge tone="neutral" className="shrink-0">
@@ -3270,7 +3299,8 @@ function WorkspaceContents() {
                             <IconButton
                               size="xs"
                               active={isMenuOpen}
-                              aria-label={canvas.title}
+                              aria-label={menuName(itemName)}
+                              aria-expanded={isMenuOpen}
                               onClick={(e) =>
                                 handleToggleItemMenu(menuKey, e.currentTarget, {
                                   kind: 'canvas',

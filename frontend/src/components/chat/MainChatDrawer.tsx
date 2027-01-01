@@ -1,3 +1,4 @@
+import { useCopy } from '@/lib/localeText';
 import { useRunRevert } from '@/components/chat/useRunRevert';
 import { scrollBehavior } from '@/lib/motion';
 import { submitApproval } from '@/store/approvalReceipt';
@@ -115,8 +116,10 @@ import { LiveStreamSection } from './LiveStreamSection';
 
 export function MainChatDrawer({
   willCollapse = false,
+  onClose,
 }: {
   willCollapse?: boolean;
+  onClose: () => void;
 }) {
   const activeCanvasId = useCanvasStore((s) => s.activeCanvasId);
   const activeFolderId = useCanvasStore((s) => s.activeFolderId);
@@ -129,7 +132,8 @@ export function MainChatDrawer({
     (s) => s.canvases.find((c) => c.id === s.activeCanvasId)?.title || '当前画布',
   );
   const receptionOpen = useCanvasStore((s) => s.receptionOpen);
-  const setReceptionOpen = useCanvasStore((s) => s.setReceptionOpen);
+  const copy = useCopy();
+  const closeLabel = copy('收起面板', '收合面板', 'Collapse panel');
   const activeThreadId = useCanvasStore((s) => s.activeThreadId);
   const setActiveThreadId = useCanvasStore((s) => s.setActiveThreadId);
   const createNewThreadInActiveCanvas = useCanvasStore((s) => s.createNewThreadInActiveCanvas);
@@ -1352,10 +1356,6 @@ export function MainChatDrawer({
       setDeletingThread(false);
     }
   };
-
-  const handleClosePanel = useCallback(() => {
-    setReceptionOpen(false);
-  }, [setReceptionOpen]);
 
   const handleFocusCanvasNode = useCallback(
     (nodeId: string) => {
@@ -3002,11 +3002,11 @@ export function MainChatDrawer({
             </Tooltip>
           )}
 
-          <Tooltip label="收起面板" shortcut={shortcut('Ctrl+J')} side="bottom">
+          <Tooltip label={closeLabel} shortcut={shortcut('Ctrl+J')} side="bottom">
             <IconButton
               size="sm"
-              aria-label="收起面板"
-              onClick={handleClosePanel}
+              aria-label={closeLabel}
+              onClick={onClose}
             >
               <PanelRightClose className="h-4 w-4" strokeWidth={1.75} />
             </IconButton>

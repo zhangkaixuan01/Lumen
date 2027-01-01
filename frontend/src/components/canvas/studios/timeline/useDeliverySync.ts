@@ -12,6 +12,21 @@ export function useDeliverySync(job?: TimelineRenderJob) {
   const id = job?.status === 'done' && job.result?.url && needsTimelineEdit(job) ? job.result.node_id : null;
   const canvas = job?.canvas_id;
   const jobId = job?.job_id;
+  // A concurrent event can deliver the same video before or after the read fails.
+  // For a history-only save the active version must stay untouched.
+  const delivered = useCanvasStore(state => {
+    if (!id || failure !== jobId || state.activeCanvasId !== canvas || !job?.result?.url) return false;
+    const node = state.nodes.find(n => n.id === id);
+    if (node?.type !== 'mediaNode') return false;
+    const { url, spec_overwritten } = job.result;
+    const output = node.data.output;
+    return output?.url === url ||
+      (spec_overwritten === false && !!output?.versions?.some(v => v.url === url));
+  });
+  useEffect(() => {
+    // A later, intentional version switch must not revive a stale warning.
+    if (delivered) setFailure('');
+  }, [delivered]);
   const sync = useCallback(async () => {
     const attempt = ++sequence.current;
     setFailure('');
@@ -60,5 +75,5 @@ export function useDeliverySync(job?: TimelineRenderJob) {
     void sync();
     return () => { sequence.current++; };
   }, [sync]);
-  return id && failure === jobId ? sync : undefined;
+  return id && failure === jobId && !delivered ? sync : undefined;
 }

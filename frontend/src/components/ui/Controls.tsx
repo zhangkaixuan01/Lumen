@@ -100,17 +100,19 @@ export function Switch({
 
 /* ---------- Checkbox ---------- */
 export interface CheckboxProps {
+  'aria-label'?: string;
   checked: boolean;
   onChange: (next: boolean) => void;
   disabled?: boolean;
   label?: ReactNode;
 }
 
-export function Checkbox({ checked, onChange, disabled = false, label }: CheckboxProps) {
+export function Checkbox({ checked, onChange, disabled = false, label, 'aria-label': ariaLabel }: CheckboxProps) {
   return (
     <button
       type="button"
       role="checkbox"
+      aria-label={ariaLabel}
       aria-checked={checked}
       disabled={disabled}
       onClick={() => onChange(!checked)}

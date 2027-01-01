@@ -35,7 +35,9 @@ vi.mock('@/api', () => ({ uploadAssetFile: vi.fn() }));
 vi.mock('@/lib/canvasUpload', () => ({ resolveActiveCanvasUploadSpace: () => ({}) }));
 vi.mock('@/api/workspace', () => ({ fetchCanvasDetail: vi.fn() }));
 vi.mock('@/store/useCanvasStore', () => ({
-  useCanvasStore: { getState: () => mock.state, subscribe: () => () => {} },
+  useCanvasStore: Object.assign((select: (state: typeof mock.state) => unknown) => select(mock.state), {
+    getState: () => mock.state, subscribe: () => () => {},
+  }),
   runWithoutTemporalHistory: (fn: () => void) => fn(),
 }));
 vi.mock('@/store/useRuntimeStore', () => ({
@@ -134,6 +136,39 @@ it('keeps delivery retry available during a local edit and skips edges to delete
     await act(async () => { await retry!(); });
     expect(retry).toBeUndefined();
     expect(mock.state.upsertServerNodesAndEdges).toHaveBeenCalledExactlyOnceWith([{ id: 'n' }], [edge]);
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
+it('recognizes a delivered video despite a failed refresh, without replacing edits or reviving stale warnings', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const root = createRoot(document.createElement('div'));
+  const job: TimelineRenderJob = { job_id: 'delivery', canvas_id: 'c', kind: 'render', quality: 'final',
+    save_mode: 'update_node', status: 'done', progress: 100, error: null, result: { node_id: 'n', url: '/cut.mp4' } };
+  let retry: ReturnType<typeof useDeliverySync>;
+  function Sync({ task }: { task: TimelineRenderJob }) {
+    retry = useDeliverySync(task);
+    return null;
+  }
+  const show = (task: TimelineRenderJob) => act(async () => root.render(createElement(Sync, { task })));
+  vi.mocked(fetchCanvasDetail).mockRejectedValue(new Error('offline'));
+  const older = { title: 'my edit', output: { url: '/old.mp4', versions: [{ url: '/cut.mp4' }] } };
+  try {
+    mock.state.nodes[0].data = older;
+    await show(job);
+    expect(retry).toBeTypeOf('function');
+    mock.state.nodes[0].data = { title: 'my edit', output: { url: '/cut.mp4' } };
+    await show(job);
+    expect(retry).toBeUndefined();
+    mock.state.nodes[0].data = older;
+    await show(job);
+    expect(retry).toBeUndefined();
+    expect(fetchCanvasDetail).toHaveBeenCalledTimes(1);
+    await show({ ...job, job_id: 'history', result: { ...job.result!, spec_overwritten: false } });
+    expect(retry).toBeUndefined();
+    expect(mock.state.nodes[0].data).toBe(older);
+    expect(mock.state.upsertServerNodesAndEdges).not.toHaveBeenCalled();
   } finally {
     await act(async () => root.unmount());
   }
