@@ -3203,6 +3203,22 @@ async def test_shared_pending_approval_does_not_follow_user_after_setup_or_sourc
         assert not await db.scalar(select(UsageAuditLog.id).where(UsageAuditLog.run_id == run.id))
 
 
+@pytest.fixture
+def home_uploads(tmp_path, monkeypatch):
+    from app.api.v1 import assets, runs
+    from app.core.config import get_settings
+    from app.storage.local import LocalStorageProvider
+
+    # The graph fixture copies this directory alongside the PostgreSQL dump.
+    # Do not leave uploads in the developer's configured storage directory.
+    root = tmp_path / "assets"
+    storage = LocalStorageProvider(get_settings().model_copy(update={"storage_local_root": str(root)}))
+    monkeypatch.setattr(assets, "get_storage_provider", lambda: storage)
+    monkeypatch.setattr(runs, "get_storage_provider", lambda: storage)
+    return root
+
+
+@pytest.mark.usefixtures("home_uploads")
 async def test_home_import_receipts_are_personal_idempotent_and_item_scoped(graph):
     import io
 
@@ -3231,13 +3247,14 @@ async def test_home_import_receipts_are_personal_idempotent_and_item_scoped(grap
     assert (await upload(key))["id"] != first["id"]
 
 
-async def test_home_submission_requires_the_original_thread_asset_and_active_version(graph, monkeypatch):
+async def test_home_submission_requires_the_original_thread_asset_and_active_version(graph, monkeypatch, home_uploads):
     import io
     from unittest.mock import AsyncMock, Mock
 
     from PIL import Image
 
     from app.api.v1 import runs
+    from app.models.asset import Asset
 
     c, base, factory, _, _ = graph
     queue = AsyncMock()
@@ -3293,6 +3310,9 @@ async def test_home_submission_requires_the_original_thread_asset_and_active_ver
         response = await c.post(base + "/runs", json={**payload, **changed})
         assert response.status_code == 409, response.text
     async with factory() as db:
+        for item in attachments:
+            saved = await db.get(Asset, item["id"])
+            assert (home_uploads / saved.object_key).read_bytes() == data.getvalue()
         node = await db.get(CanvasNode, nid)
         original = node.output
         for stale in ({"active_version": 2}, {"url": attachments[0]["url"]}):
