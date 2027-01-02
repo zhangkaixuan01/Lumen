@@ -43,7 +43,7 @@ class AliyunOSSProvider(StorageProvider):
             try:
                 import oss2  # type: ignore[import-not-found]
             except ImportError as exc:
-                raise RuntimeError("oss2 not installed. Run: uv sync --extra oss") from exc
+                raise RuntimeError("oss2 not installed. Run: uv sync --locked --extra dev --extra oss") from exc
             auth = oss2.Auth(self.access_key_id, self.access_key_secret)
             self._bucket = oss2.Bucket(auth, self._bucket_endpoint, self.bucket_name)
         return self._bucket

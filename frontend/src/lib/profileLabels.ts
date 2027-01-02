@@ -67,6 +67,8 @@ export const labelFor = makeLabels({
   "沉淀创作习惯": ["記住創作習慣","Learn preferences"],
   "自动将高频确认的画风与规格记入个人记忆": ["自動記住常用風格和規格","Remember frequently approved styles and specs"],
   "附加 AI 水印": ["加入 AI 浮水印","Add AI watermark"],
+  "密码不能超过 128 个字符": ["密碼不能超過 128 個字元","Use at most 128 characters"],
+  "当前密码不正确": ["目前密碼不正確","Incorrect current password"],
   "请输入当前密码": ["請輸入目前密碼","Enter your current password"],
   "新密码长度至少 6 位且不能全为空格": ["新密碼至少 6 個字元且不能全為空格","Use at least 6 characters, including a non-space character"],
   "新密码不能与当前密码相同": ["新密碼不能與目前密碼相同","Choose a different password"],

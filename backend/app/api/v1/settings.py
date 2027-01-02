@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
@@ -16,8 +16,10 @@ from app.core.security import get_current_user
 from app.core.user_credentials import (
     MISSING_DEEPSEEK_KEY_DETAIL,
     USER_CREDENTIAL_KEYS,
-    apply_user_credentials_patch,
+    credential_revision,
+    inspect_user_credentials,
     read_user_credentials,
+    updated_user_credentials,
 )
 from app.models.user import User
 from app.providers.dashscope import (
@@ -43,9 +45,11 @@ router = APIRouter(prefix="/settings", tags=["settings"])
 class ProviderFieldState(BaseModel):
     value: str = ""
     configured: bool = False
+    unreadable: bool = False
 
 
 class ProviderSettingsRead(BaseModel):
+    revision: str
     fields: dict[str, ProviderFieldState] = Field(default_factory=dict)
     deepseek_enabled: bool = False
     ark_enabled: bool = False
@@ -65,6 +69,8 @@ class ProviderSettingsUpdate(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
+    expected_revision: str | None = Field(None, max_length=64)
+    confirm_unreadable: list[str] = Field(default_factory=list, max_length=len(USER_CREDENTIAL_KEYS))
     deepseek_api_key: str | None = None
     volcengine_ark_api_key: str | None = None
     volcengine_speech_api_key: str | None = None
@@ -172,12 +178,23 @@ def _unmasked_draft_or_empty(raw: str | None) -> str:
     return val
 
 
+def _settings_snapshot(user: User) -> tuple[dict[str, str], set[str]]:
+    if not isinstance(user.provider_credentials, dict):
+        raise HTTPException(
+            status_code=409,
+            detail="模型配置无法读取，请联系管理员恢复原配置",
+            headers={"X-Lumen-Error-Code": "provider_settings_unreadable"},
+        )
+    return inspect_user_credentials(user)
+
+
 def _build_state(user: User) -> ProviderSettingsRead:
-    creds = read_user_credentials(user)
+    creds, unreadable = _settings_snapshot(user)
     fields = {
         key: ProviderFieldState(
             value=creds.get(key, "") if key in _UNMASKED_CREDENTIAL_FIELDS else mask_secret(creds.get(key, "")),
             configured=bool(creds.get(key)),
+            unreadable=key in unreadable,
         )
         for key in USER_CREDENTIAL_KEYS
     }
@@ -196,6 +213,7 @@ def _build_state(user: User) -> ProviderSettingsRead:
     )
     return ProviderSettingsRead(
         fields=fields,
+        revision=credential_revision(user, unreadable),
         deepseek_enabled=bool(creds.get("deepseek_api_key")),
         ark_enabled=bool(creds.get("volcengine_ark_api_key")),
         speech_enabled=speech_enabled,
@@ -223,18 +241,38 @@ async def update_my_provider_settings(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> ProviderSettingsRead:
-    patch = payload.model_dump(exclude_unset=True)
+    patch = payload.model_dump(exclude_unset=True, include=set(USER_CREDENTIAL_KEYS))
     raw_dash_ep = patch.get("dashscope_endpoint")
-    if isinstance(raw_dash_ep, str) and raw_dash_ep.strip():
+    if isinstance(raw_dash_ep, str) and raw_dash_ep.strip() and not is_masked_secret(raw_dash_ep):
         try:
             resolve_dashscope_base_url(raw_dash_ep.strip())
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-    stmt = select(User).where(User.id == current_user.id).execution_options(populate_existing=True)
-    if db.bind is not None and getattr(db.bind.dialect, "name", "") == "postgresql":
-        stmt = stmt.with_for_update()
-    user = (await db.scalar(stmt)) or current_user
-    apply_user_credentials_patch(user, patch)
+    if db.get_bind().dialect.name == "sqlite":
+        # SQLite ignores FOR UPDATE. Reserve the writer before refreshing a stale session.
+        await db.execute(
+            update(User)
+            .where(User.id == current_user.id)
+            .values(updated_at=User.updated_at)
+            .execution_options(synchronize_session=False)
+        )
+    stmt = (
+        select(User)
+        .where(User.id == current_user.id, User.is_active.is_(True))
+        .execution_options(populate_existing=True)
+        .with_for_update()
+    )
+    user = await db.scalar(stmt)
+    if user is None:
+        raise HTTPException(status_code=401, detail="登录已失效")
+    _, unreadable = _settings_snapshot(user)
+    if payload.expected_revision is not None and payload.expected_revision != credential_revision(user, unreadable):
+        raise HTTPException(status_code=409, detail="模型配置已变更，请重新打开设置后再保存")
+    candidate = updated_user_credentials(user, patch)
+    affected = {k for k in unreadable if user.provider_credentials[k] != candidate.get(k)}
+    if affected and (not payload.expected_revision or affected != set(payload.confirm_unreadable)):
+        raise HTTPException(status_code=409, detail="原配置无法读取，请先确认要替换或清除的字段")
+    user.provider_credentials = candidate
     await db.commit()
     await db.refresh(user)
     return _build_state(user)

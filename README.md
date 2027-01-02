@@ -66,18 +66,21 @@ Lumen 是一款可自行部署的开源创作工作台。**你和 Agent 在同�
 ### 1. 初始化新环境
 
 ```bash
-git clone https://github.com/zhangkaixuan01/Lumen.git
-cd Lumen
-cp .env.example .env
+git clone https://github.com/zhangkaixuan01/Lumen.git &&
+cd Lumen &&
+(cd backend && uv sync --locked && uv run --no-sync python -m scripts.lumen_check --local)
 ```
 
-先编辑仓库根目录的 `.env`。将 `JWT_SECRET_KEY` 改为随机生成的长密钥，给 `BOOTSTRAP_ADMIN_PASSWORD` 设置独立的初始密码。已有安装请保留原配置。示例中的数据库和 Redis 地址对应本机 Compose 服务。
+仅全新安装执行初始化。按提示在本机设置 6–128 个字符的初始管理员密码。用 `--skip-admin` 可跳过创建。工具会为这套安装生成实例标识和独立密钥，已有 `.env` 或发现旧数据时会停止。升级或恢复请保留原文件和对应数据卷，见[启动与发布检查](docs/STABILITY.md#启动与发布检查)。
 
 ```bash
-docker compose up -d --wait
-(cd backend && uv sync --locked && uv run --no-sync alembic upgrade head)
+(cd backend && uv run --no-sync python -m scripts.lumen_init) &&
+docker compose up -d --wait &&
+(cd backend && uv run --no-sync alembic upgrade head && uv run --no-sync python -m scripts.lumen_check) &&
 (cd frontend && npm ci)
 ```
+
+首次启动服务前，Worker 心跳和构建版本可显示为未知。遇到 `BLOCK` 请先处理对应项。使用云存储时，在同步依赖时带上[对应的可选依赖](docs/STABILITY.md#启动与发布检查)。
 
 ### 2. 在三个终端分别启动
 

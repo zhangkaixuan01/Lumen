@@ -7,6 +7,8 @@ NEVER falls back to `.env` keys or to the canvas owner's keys.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from typing import Any
 
 from fastapi import HTTPException
@@ -14,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.core.config import get_settings
-from app.core.crypto import decrypt_secret, encrypt_secret
+from app.core.crypto import decrypt_secret_checked, encrypt_secret, is_masked_secret
 from app.models.user import User
 from app.providers.registry import (
     ALLOWED_AGENT_SPECS,
@@ -63,41 +65,69 @@ MISSING_KLING_KEY_DETAIL = (
 MISSING_OPENAI_KEY_DETAIL = "未配置 OpenAI / OpenAI 兼容 API Key，请先配置对应的 API Key"
 
 
-def read_user_credentials(user: User | None) -> dict[str, str]:
-    raw: dict[str, Any] = dict((user.provider_credentials or {}) if user else {})
-    out: dict[str, str] = {}
+def inspect_user_credentials(user: User | None) -> tuple[dict[str, str], set[str]]:
+    if user is None or not isinstance(user.provider_credentials, dict):
+        return {}, set()
+    raw = user.provider_credentials
+    values: dict[str, str] = {}
+    unreadable: set[str] = set()
     for key in USER_CREDENTIAL_KEYS:
         token = raw.get(key)
-        if isinstance(token, str) and token:
-            plain = decrypt_secret(token)
-            if plain:
-                out[key] = plain
-    return out
+        if token is None or token == "":
+            continue
+        plain, valid = decrypt_secret_checked(token) if isinstance(token, str) else ("", False)
+        if not valid:
+            unreadable.add(key)
+        elif plain:
+            values[key] = plain
+    return values, unreadable
 
 
-def apply_user_credentials_patch(user: User, patch: dict[str, str | None]) -> None:
+def read_user_credentials(user: User | None) -> dict[str, str]:
+    return inspect_user_credentials(user)[0]
+
+
+def credential_revision(user: User, unreadable: set[str]) -> str:
+    """Bind edits to the encrypted snapshot *and* its readability on this instance."""
+    snapshot = json.dumps([user.id, user.provider_credentials, sorted(unreadable)], sort_keys=True)
+    return hashlib.sha256(snapshot.encode()).hexdigest()
+
+
+def updated_user_credentials(user: User, patch: dict[str, str | None]) -> dict[str, Any]:
     """None = unchanged, '' = remove, masked placeholder = unchanged, other = encrypt & store."""
     stored: dict[str, Any] = dict(user.provider_credentials or {})
+    # Older clients sent empty values for the opposite Kling mode on any draft,
+    # including a masked placeholder. Ignore only those ambiguous companion clears.
+    pair = {"kling_access_key", "kling_secret_key"}
+    keep = set()
+    if is_masked_secret(patch.get("kling_api_key") or ""):
+        keep.update(pair)
+    if any(is_masked_secret(patch.get(k) or "") for k in pair):
+        keep.add("kling_api_key")
     updated_non_empty: set[str] = set()
     for key, value in patch.items():
         if key not in USER_CREDENTIAL_KEYS or value is None:
             continue
         clean = value.strip()
-        if "••••" in clean or (clean and set(clean) == {"•"}):
+        if is_masked_secret(clean) or (value and not clean):
             continue
         if clean:
             stored[key] = encrypt_secret(clean)
             updated_non_empty.add(key)
-        else:
+        elif key not in keep:
             stored.pop(key, None)
     has_new_kling_api_key = "kling_api_key" in updated_non_empty
-    has_new_kling_ak_sk = bool({"kling_access_key", "kling_secret_key"} & updated_non_empty)
+    has_new_kling_ak_sk = bool(pair & updated_non_empty)
     if has_new_kling_api_key and not has_new_kling_ak_sk:
         stored.pop("kling_access_key", None)
         stored.pop("kling_secret_key", None)
     elif has_new_kling_ak_sk and not has_new_kling_api_key:
         stored.pop("kling_api_key", None)
-    user.provider_credentials = stored
+    return stored
+
+
+def apply_user_credentials_patch(user: User, patch: dict[str, str | None]) -> None:
+    user.provider_credentials = updated_user_credentials(user, patch)
     flag_modified(user, "provider_credentials")
 
 

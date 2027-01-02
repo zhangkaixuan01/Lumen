@@ -1,3 +1,4 @@
+import { MAX_PASSWORD_LENGTH, MIN_NEW_PASSWORD_LENGTH, passwordLength } from '@/lib/passwordPolicy';
 import { labelFor } from '@/lib/profileLabels';
 import { type FormEvent, useId, useState } from 'react';
 import { AlertCircle, Check, Eye, EyeOff, ShieldCheck } from 'lucide-react';
@@ -26,30 +27,32 @@ export function ChangePasswordCard() {
   const [errorMsg, setErrorMsg] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
 
-  const newTooShort = newPassword.length > 0 && newPassword.length < 6;
-  const newBlankOnly = newPassword.length >= 6 && !newPassword.trim();
+  const tooLong = [currentPassword, newPassword, confirmPassword].some(pw => passwordLength(pw) > MAX_PASSWORD_LENGTH);
+  const newTooShort = newPassword.length > 0 && passwordLength(newPassword) < MIN_NEW_PASSWORD_LENGTH;
+  const newBlankOnly = passwordLength(newPassword) >= MIN_NEW_PASSWORD_LENGTH && !newPassword.trim();
   const newSameAsCurrent =
     newPassword.length > 0 && currentPassword.length > 0 && newPassword === currentPassword;
   const confirmMismatch = confirmPassword.length > 0 && confirmPassword !== newPassword;
 
   const canSubmit =
     Boolean(currentPassword) &&
-    newPassword.length >= 6 &&
+    passwordLength(newPassword) >= MIN_NEW_PASSWORD_LENGTH &&
     Boolean(newPassword.trim()) &&
     confirmPassword === newPassword &&
     newPassword !== currentPassword &&
-    !submitting;
+    !tooLong && !submitting;
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
     setSuccessMsg('');
 
+    if (tooLong) return;
     if (!currentPassword) {
       setErrorMsg(labelFor("请输入当前密码"));
       return;
     }
-    if (newPassword.length < 6 || !newPassword.trim()) {
+    if (passwordLength(newPassword) < MIN_NEW_PASSWORD_LENGTH || !newPassword.trim()) {
       setErrorMsg(labelFor("新密码长度至少 6 位且不能全为空格"));
       return;
     }
@@ -105,7 +108,6 @@ export function ChangePasswordCard() {
                 id={currentPwId}
                 type={showCurrent ? 'text' : 'password'}
                 autoComplete="current-password"
-                maxLength={128}
                 value={currentPassword}
                 onChange={(e) => {
                   setCurrentPassword(e.target.value);
@@ -146,7 +148,6 @@ export function ChangePasswordCard() {
                 type={showNew ? 'text' : 'password'}
                 autoComplete="new-password"
                 minLength={6}
-                maxLength={128}
                 invalid={newTooShort || newBlankOnly || newSameAsCurrent}
                 value={newPassword}
                 onChange={(e) => {
@@ -181,7 +182,6 @@ export function ChangePasswordCard() {
                 type={showConfirm ? 'text' : 'password'}
                 autoComplete="new-password"
                 minLength={6}
-                maxLength={128}
                 invalid={confirmMismatch}
                 value={confirmPassword}
                 onChange={(e) => {
@@ -205,12 +205,12 @@ export function ChangePasswordCard() {
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-          {(errorMsg || successMsg) && (
+          {(tooLong || errorMsg || successMsg) && (
             <div className="min-w-0 flex-1 text-[12px]">
-              {errorMsg ? (
+              {tooLong || errorMsg ? (
                 <span role="alert" className="inline-flex items-center gap-1.5 text-danger">
                   <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-                  <span>{errorMsg}</span>
+                  <span>{tooLong ? labelFor('密码不能超过 128 个字符') : errorMsg}</span>
                 </span>
               ) : (
                 <span className="inline-flex items-center gap-1.5 text-ok">

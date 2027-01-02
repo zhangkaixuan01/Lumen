@@ -1,5 +1,33 @@
 # Lumen 稳定性迭代与回归指南
 
+## 启动与发布检查
+
+**首次安装**按[本地启动](../README.md#本地启动)执行。先在 `backend/` 同步依赖，再运行 `uv run --no-sync python -m scripts.lumen_check --local`。该模式检查贡献者路径的工具、锁文件、可用空间、Compose 归属及 5432、6379、8000、5173 四个监听端口。数据卷不完整时先核对备份，避免重建空卷。端口已占用时核对进程和项目。正常运行中的本机实例也会占用这些端口。
+
+仅全新本地 Compose 项目在启动数据库前执行 `uv run --no-sync python -m scripts.lumen_init`。命令在不回显的终端设置初始密码，排他创建权限为 0600 的仓库根目录 `.env`。显式 `--skip-admin` 允许跳过管理员。该工具拒绝覆盖已有文件、遗留卷、媒体或冲突的目标配置。自管基础设施按[配置参考](../.env.example)在自己的配置管理系统中设置。
+
+**已有实例**保留对应的数据库、媒体与原始 `JWT_SECRET_KEY`，安全备份配置。目标不符或文件丢失时先恢复对应配置。换用其他密钥会使旧会话及已保存凭证失效。恢复原密钥可重新读取仍完整的旧密文。不得用新文件覆盖旧配置。进程环境优先于根目录 `.env`，其次使用程序默认值。模型服务由创作者自行配置，后台评测使用独立的评测凭证。
+
+**引导账号**在用户表为空时才创建。预发布及生产环境要求数据库已迁移，密码为 6–128 个字符，区分大小写，无首尾空白和换行。开发环境为兼容历史配置仍支持旧默认值，新装请使用独立密码。显式空串跳过创建。用户表非空时启动不会因用户名重置密码或提升权限。若没有管理员，先核对要授权的现有账号，在后端运行 `uv run --no-sync python -m app.cli admin list` 和 `uv run --no-sync python -m app.cli admin grant USERNAME`。从早于 0005 的数据库升级时，历史迁移首次新增管理员列有按用户名处理的兼容逻辑，升级前后需另行核对权限。
+
+**存储**默认使用本地目录，相对路径从 `backend/` 解析。下文的 `uv sync --locked --extra dev` 用于本地介质。云存储每次同步都要同时保留所选依赖，例如 TOS 用 `uv sync --locked --extra dev --extra volcengine`，S3 和 OSS 分别将最后一项换成 `s3` 和 `oss`。只部署运行依赖时可以去掉 `--extra dev`。私有云桶设置 `STORAGE_PRIVATE_BUCKET=true`，保持原桶权限。诊断不会列桶。数据库迁移后从后端目录运行以下检查。
+
+```bash
+uv run --no-sync python -m scripts.lumen_check
+uv run --no-sync python -m scripts.lumen_check --json
+```
+
+输出区分通过、失败、未知、跳过。退出码 0 表示当前模式没有阻塞项，1 表示存在阻塞项，2 表示参数或诊断本身出错。默认只读，不建表、不建账号、不上传、不调用模型。缺少有效的 `JWT_SECRET_KEY` 或沿用模板密钥时，常规检查会阻止继续探测写入。首次启动前进程证据可能未知。媒体探针在内存中编码并裁剪一段带音轨和中文字幕的样片。只有明确允许写入测试对象时才加 `--probe-storage`。它会在 `lumen-check/` 下写入一个随机 1 KiB 样本、回读比对并尝试清理。若报清理失败，只核对该条目列出的随机对象。验证本机能回读与确认外部服务能访问应分开进行。
+
+**发布一致性**为每个实例设置长期稳定、互不重复的 `LUMEN_INSTANCE_ID`。构建前端和启动 API、Worker 时注入同一发布提交的 `GIT_COMMIT_SHA`。在仓库根运行 `export GIT_COMMIT_SHA="$(git rev-parse HEAD)"` 再执行 `(cd frontend && npm run build)`，随前端一起发布生成的 `lumen-release.json`。从后端目录用真实目标地址核对，确保反向代理保留就绪响应的 `X-Lumen-Runtime` 进程标识。
+
+```bash
+uv run --no-sync python -m scripts.lumen_check --release --wait 30 --timeout 6 \
+  --ready-url "$ORIGIN/api/v1/ready" --frontend-manifest "$ORIGIN/lumen-release.json" --json
+```
+
+`ORIGIN` 指向待发布站点，不带末尾斜杠。省略参数时检查本机 8000 端口及本地 `frontend/dist/lumen-release.json`，仅能证明本地制品版本。新进程每 15 秒刷新独立 Redis 心跳，45 秒到期。检查会比较实例、环境、提交、Worker 实际监听的队列、数据库目标及媒体配置，核对 API 响应与进程心跳是否对应。编码失败会阻止发布，无法确认字幕字体时需人工复核。任一 Worker 退出时，共用的 ARQ 心跳可能暂时消失，剩余 Worker 会在下一轮刷新，发布检查建议保留 `--wait 30`。旧进程只有共用的 ARQ 心跳，无法证明其版本。升级时隔离 Redis、停止旧 Worker 并等待旧心跳失效，发现混版或证据缺失先停止放量。相同路径名不能证明两台机器的磁盘实际共享，跨机部署需另做共享介质核验。队列只抽查最早到期的 256 项，等待时间为零仍可能有执行中、延迟或未抽到的任务。
+
 ## 升级顺序
 
 当前迁移为 `0018_stability_state`，从上一发布版 `0015_detach_receipts` 连续升级三步。升级前暂停新任务，让用户保存编辑，排空队列并停止旧 Worker，完成备份并核验后再升级数据库。新版本调整了带上游输入的手动任务校验。未排空的旧任务可能因输入校验失败而停止。升级后先启动同版的 Worker 与 API，核验就绪后再发布前端，通知用户刷新旧页面。
@@ -7,8 +35,8 @@
 ```bash
 cd backend
 uv sync --locked --extra dev
-uv run --frozen alembic upgrade head
-uv run --frozen alembic check
+uv run --no-sync alembic upgrade head
+uv run --no-sync alembic check
 ```
 
 - 0016 为手动生成记录增加可空的 `poll_snapshot`。供应商已受理且有完整凭据时，Worker 按原任务号续查。受理后尚未持久化任务号就断开的请求需核对供应商记录，勿直接重提。

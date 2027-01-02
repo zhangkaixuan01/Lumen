@@ -51,7 +51,7 @@ class S3CompatibleStorageProvider(StorageProvider):
             try:
                 import aioboto3  # type: ignore[import-not-found]
             except ImportError as exc:
-                raise RuntimeError("aioboto3 not installed. Run: uv sync --extra s3") from exc
+                raise RuntimeError("aioboto3 not installed. Run: uv sync --locked --extra dev --extra s3") from exc
             session = aioboto3.Session(
                 aws_access_key_id=self.access_key,
                 aws_secret_access_key=self.secret_key,

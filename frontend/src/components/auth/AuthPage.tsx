@@ -1,3 +1,4 @@
+import { MAX_PASSWORD_LENGTH, MIN_NEW_PASSWORD_LENGTH, passwordLength } from '@/lib/passwordPolicy';
 import { useCopy } from '@/lib/localeText';
 import { type FormEvent, useEffect, useId, useState } from 'react';
 import { ArrowLeft, Eye, EyeOff, Sparkles } from 'lucide-react';
@@ -75,6 +76,14 @@ export function AuthPage() {
       }
     }
 
+    if (passwordLength(password) > MAX_PASSWORD_LENGTH) {
+      setErrorMsg(copy('密码不能超过 128 个字符', '密碼不能超過 128 個字元', 'Use at most 128 characters'));
+      return;
+    }
+    if (authMode === 'register' && (passwordLength(password) < MIN_NEW_PASSWORD_LENGTH || !password.trim())) {
+      setErrorMsg(copy('密码至少 6 个字符，不能全为空格', '密碼至少 6 個字元，不能全為空格', 'Use at least 6 characters, including a non-space character'));
+      return;
+    }
     const previousToken = useAuthStore.getState().token;
     // Back and a new submission can both lead to #login with a different draft.
     const source = getNavigationSeq();

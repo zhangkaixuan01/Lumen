@@ -20,21 +20,31 @@ from app.core.database import get_engine, get_session_factory
 from app.models.canvas import CanvasSyncRequest
 from app.models.task import AgentRun
 from app.services.timeline_state import JOB_DEADLINES
-from scripts.lumen_backup import backups
 
 
 async def queue_metrics():
-    now = time.time()
     async with Redis.from_url(get_settings().redis_url, decode_responses=True) as redis:
-        overdue = await redis.zcount(JOB_DEADLINES, "-inf", now - 90)
-        jobs = await redis.zrangebyscore(default_queue_name, "-inf", now * 1000, start=0, num=256, withscores=True)
-        if jobs:
-            async with redis.pipeline(transaction=False) as pipeline:
-                for jid, _ in jobs:
-                    pipeline.exists(in_progress_key_prefix + jid)
-                running = await pipeline.execute()
-            jobs = [job for job, busy in zip(jobs, running, strict=True) if not busy]
-        return dict(overdue_jobs=overdue, queue_wait_s=int(now - jobs[0][1] / 1000) if jobs else 0)
+        stats = await queue_snapshot(redis)
+        return {k: stats[k] for k in ("overdue_jobs", "queue_wait_s")}
+
+
+async def queue_snapshot(redis):
+    now = time.time()
+    running = []
+    overdue = await redis.zcount(JOB_DEADLINES, "-inf", now - 90)
+    jobs = await redis.zrangebyscore(default_queue_name, "-inf", now * 1000, start=0, num=256, withscores=True)
+    if jobs:
+        async with redis.pipeline(transaction=False) as pipeline:
+            for jid, _ in jobs:
+                pipeline.exists(in_progress_key_prefix + jid)
+            running = await pipeline.execute()
+        jobs = [job for job, busy in zip(jobs, running, strict=True) if not busy]
+    return dict(
+        queued_total=await redis.zcard(default_queue_name),
+        running_sampled=sum(running),
+        overdue_jobs=overdue,
+        queue_wait_s=int(now - jobs[0][1] / 1000) if jobs else 0,
+    )
 
 
 async def db_metrics():
@@ -56,11 +66,14 @@ async def db_metrics():
     )
 
 
-async def readiness(url):
+async def readiness(url, *, include_runtime=False):
+    from app.core.runtime_identity import HEADER
+
     async with httpx.AsyncClient(timeout=7, trust_env=False) as client:
         res = await client.get(url)
         state = res.json()
         return {
+            **({"runtime": res.headers.get(HEADER)} if include_runtime else {}),
             "ready": int(res.status_code == 200 and state.get("status") == "ok"),
             **{key: state.get(key) for key in ("redis", "worker", "database")},
         }
@@ -68,6 +81,8 @@ async def readiness(url):
 
 def local_metrics(root):
     usage = shutil.disk_usage(root)
+    from scripts.lumen_backup import backups
+
     sets = backups(root)
     age = None
     if sets:

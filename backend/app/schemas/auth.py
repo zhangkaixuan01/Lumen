@@ -10,6 +10,7 @@ from urllib.parse import unquote
 from pydantic import BaseModel, EmailStr, Field, TypeAdapter, field_validator
 
 from app.agents.memory import MAX_USER_MEMORIES, sanitize_memory_items
+from app.core.installation import MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH
 
 USERNAME_PATTERN = re.compile(r"^[A-Za-z0-9]+$")
 PHONE_PATTERN = re.compile(r"^\+?[0-9]{6,20}$")
@@ -19,9 +20,16 @@ _email_adapter = TypeAdapter(EmailStr)
 class RegisterRequest(BaseModel):
     nickname: str = Field(..., min_length=1, max_length=100)
     username: str = Field(..., min_length=2, max_length=64)
-    password: str = Field(..., min_length=6, max_length=128)
+    password: str = Field(..., min_length=MIN_PASSWORD_LENGTH, max_length=MAX_PASSWORD_LENGTH)
     email: str | None = Field(default=None, max_length=255)
     phone: str | None = Field(default=None, max_length=32)
+
+    @field_validator("password")
+    @classmethod
+    def validate_password(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("密码不能全为空格")
+        return v
 
     @field_validator("nickname")
     @classmethod
@@ -67,17 +75,17 @@ class RegisterRequest(BaseModel):
 
 class LoginRequest(BaseModel):
     username: str = Field(..., min_length=1, max_length=64)
-    password: str = Field(..., min_length=1, max_length=128)
+    password: str = Field(..., min_length=1, max_length=MAX_PASSWORD_LENGTH)
 
 
 class ChangePasswordRequest(BaseModel):
-    current_password: str = Field(..., min_length=1, max_length=128)
-    new_password: str = Field(..., min_length=6, max_length=128)
+    current_password: str = Field(..., min_length=1, max_length=MAX_PASSWORD_LENGTH)
+    new_password: str = Field(..., min_length=MIN_PASSWORD_LENGTH, max_length=MAX_PASSWORD_LENGTH)
 
     @field_validator("new_password")
     @classmethod
     def validate_new_password(cls, v: str) -> str:
-        if len(v) < 6 or not v.strip():
+        if not v.strip():
             raise ValueError("新密码长度至少 6 位且不能全为空格")
         return v
 

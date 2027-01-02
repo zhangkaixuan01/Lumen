@@ -21,6 +21,12 @@ from sqlalchemy.orm import Session
 from sqlalchemy.orm.session import SessionTransactionOrigin
 
 from app.core.config import get_settings
+from app.core.installation import (
+    InstallationError,
+    check_installation,
+    has_users,
+    require_current_schema,
+)
 from app.models import Base
 
 logger = logging.getLogger(__name__)
@@ -159,6 +165,7 @@ async def init_db_tables() -> None:
     """Ensure all ORM tables exist (used in local dev & SQLite test suites; production uses Alembic)."""
     engine = get_engine()
     async with engine.begin() as conn:
+        await conn.run_sync(require_current_schema, allow_unversioned=True)
         await conn.run_sync(Base.metadata.create_all)
         await conn.run_sync(_upgrade_local_runtime_columns)
         # create_all skips new indexes on pre-existing development tables.
@@ -175,29 +182,12 @@ async def init_db_tables() -> None:
             )
             await conn.execute(text("ALTER TABLE teams ADD COLUMN IF NOT EXISTS invite_code VARCHAR(64)"))
             await conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_teams_invite_code ON teams (invite_code)"))
-            has_is_admin_col = (
-                await conn.execute(
-                    text(
-                        "SELECT 1 FROM information_schema.columns "
-                        "WHERE table_schema = current_schema() "
-                        "AND table_name = 'users' AND column_name = 'is_admin'"
-                    )
-                )
-            ).scalar() is not None
             await conn.execute(
                 text("ALTER TABLE users ADD COLUMN IF NOT EXISTS is_admin BOOLEAN NOT NULL DEFAULT FALSE")
             )
             await conn.execute(
                 text("ALTER TABLE users ADD COLUMN IF NOT EXISTS must_change_password BOOLEAN NOT NULL DEFAULT FALSE")
             )
-            if not has_is_admin_col:
-                await conn.execute(
-                    text(
-                        "UPDATE users SET is_admin = TRUE "
-                        "WHERE lower(username) = 'admin' "
-                        "AND NOT EXISTS (SELECT 1 FROM users WHERE is_admin = TRUE)"
-                    )
-                )
             await conn.execute(
                 text(
                     "ALTER TABLE agent_runs ADD COLUMN IF NOT EXISTS "
@@ -405,13 +395,6 @@ async def init_db_tables() -> None:
             user_cols = {str(row[1]) for row in user_rows}
             if user_rows and "is_admin" not in user_cols:
                 await conn.execute(text("ALTER TABLE users ADD COLUMN is_admin BOOLEAN NOT NULL DEFAULT 0"))
-                await conn.execute(
-                    text(
-                        "UPDATE users SET is_admin = 1 "
-                        "WHERE lower(username) = 'admin' "
-                        "AND NOT EXISTS (SELECT 1 FROM users WHERE is_admin = 1)"
-                    )
-                )
             if user_rows and "must_change_password" not in user_cols:
                 await conn.execute(text("ALTER TABLE users ADD COLUMN must_change_password BOOLEAN NOT NULL DEFAULT 0"))
             team_pragma = (await conn.execute(text("PRAGMA table_info(teams)"))).fetchall()
@@ -538,53 +521,42 @@ async def init_db_tables() -> None:
 async def ensure_default_admin_user(
     session_factory: async_sessionmaker[AsyncSession] | None = None,
 ) -> bool:
-    """Seed default superadmin `admin` ONLY on a brand-new completely empty `users` table.
-
-    Rules:
-    - If ANY user already exists in `users`: NEVER auto-create `admin/admin` and NEVER
-      auto-re-promote an existing/revoked `admin`. If no superadmin exists, log a warning
-      instructing the operator to run `python -m app.cli admin grant <username>`.
-    - Only when `users` is completely empty: create `admin` with password from
-      `BOOTSTRAP_ADMIN_PASSWORD` (default `admin`), `is_admin=True`, `must_change_password=True`,
-      and a default Team inside an `IntegrityError`-guarded transaction (safe under multi-worker races).
-    Returns True if a new default admin was created.
-    """
-    from app.core.security import hash_password
+    """Bootstrap once, with the empty-table decision serialized against ordinary registrations."""
+    from app.core.security import hash_password_async
     from app.models.team import Team
     from app.models.user import User
 
+    settings = get_settings()
     factory = session_factory or get_session_factory()
     async with factory() as db:
-        has_any_user = await db.scalar(select(User.id).limit(1))
-        if has_any_user is not None:
-            has_any_admin = await db.scalar(select(User.id).where(User.is_admin.is_(True)).limit(1))
-            if has_any_admin is None:
+        dialect = db.get_bind().dialect.name
+        if dialect == "sqlite":
+            await db.execute(text("BEGIN IMMEDIATE"))
+        existing, initial_pw = await check_installation(db, settings)
+        if existing:
+            if (
+                await db.scalar(select(User.id).where(User.is_admin.is_(True), User.is_active.is_(True)).limit(1))
+                is None
+            ):
                 logger.warning(
-                    "No superadmin user exists; run `python -m app.cli admin grant <username>` to promote one."
+                    "No active administrator. Review users before running python -m app.cli admin grant <username>."
                 )
             return False
 
-        settings = get_settings()
-        initial_pw = (settings.bootstrap_admin_password or "").strip()
-        if not initial_pw:
-            logger.info(
-                "BOOTSTRAP_ADMIN_PASSWORD is empty; skipping automatic default admin creation. "
-                "Run `python -m app.cli admin grant <username>` after registering a user."
-            )
+        if initial_pw is None:
+            logger.info("Initial administrator explicitly skipped. Use python -m app.cli admin grant <username>.")
             return False
-        if settings.app_env not in ("development", "dev", "local", "test") and (
-            settings.bootstrap_admin_password == "admin" or initial_pw == "admin"
-        ):
-            logger.warning(
-                "Bootstrapping default superadmin 'admin' with default password 'admin' in %s environment! "
-                "Sign in and change the password immediately or configure BOOTSTRAP_ADMIN_PASSWORD.",
-                settings.app_env,
-            )
+
+        if dialect == "postgresql":
+            # An empty table has no row to lock. Recheck after waiting for competing writers.
+            await db.execute(text("LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE"))
+            if await has_users(db):
+                return False
 
         admin_user = User(
             username="admin",
             nickname="管理员",
-            password_hash=hash_password(initial_pw),
+            password_hash=await hash_password_async(initial_pw),
             is_admin=True,
             must_change_password=True,
         )
@@ -601,8 +573,12 @@ async def ensure_default_admin_user(
             await db.commit()
         except IntegrityError:
             await db.rollback()
-            return False
-        logger.warning(
+            if await has_users(db):
+                return False
+            raise InstallationError(
+                "Could not create the initial administrator and team. Check database constraints."
+            ) from None
+        logger.info(
             "Bootstrapped default superadmin 'admin' (must_change_password=True). "
             "Sign in and set a strong password immediately."
         )

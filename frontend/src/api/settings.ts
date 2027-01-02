@@ -1,3 +1,4 @@
+import { makeLabels } from '@/lib/localeText';
 import { getSessionGeneration } from '@/store/useNavigationStore';
 import { API_BASE, authHeaders, currentSessionToken, parseErrorMessage } from './client';
 
@@ -16,11 +17,13 @@ export type ProviderSettingKey =
   | 'kling_secret_key';
 
 export interface ProviderFieldState {
+  unreadable?: boolean;
   value: string;
   configured: boolean;
 }
 
 export interface ProviderSettingsData {
+  revision?: string;
   fields: Partial<Record<ProviderSettingKey, ProviderFieldState>>;
   deepseek_enabled: boolean;
   ark_enabled: boolean;
@@ -84,6 +87,20 @@ export function captureProviderSession() {
   return () => token !== undefined && token === currentSessionToken() && generation === getSessionGeneration();
 }
 
+const providerLabel = makeLabels({
+  '模型配置无法读取，请联系管理员恢复原配置': ['模型設定無法讀取，請聯絡管理員復原原設定', 'Saved settings unreadable. Ask your administrator to restore them.'],
+  '配置已变更，请重新打开设置后再保存': ['設定已變更，請重新開啟設定後再儲存', 'Settings changed. Reopen settings before saving.'],
+});
+
+async function settingsError(res: Response, fallback: string) {
+  if (res.status === 409) {
+    return new Error(res.headers.get('X-Lumen-Error-Code') === 'provider_settings_unreadable'
+      ? providerLabel('模型配置无法读取，请联系管理员恢复原配置')
+      : providerLabel('配置已变更，请重新打开设置后再保存'));
+  }
+  return new Error(await parseErrorMessage(res, fallback));
+}
+
 // An initial dashboard GET may complete after a PUT from the settings panel.
 // Retain a confirmed result only for reads already in flight, never across logins.
 const pendingProviderReads = new Set<{ current: () => boolean; saved?: ProviderSettingsData }>();
@@ -93,7 +110,7 @@ export async function fetchProviderSettingsApi(): Promise<ProviderSettingsData> 
   pendingProviderReads.add(read);
   try {
     const res = await fetch(`${API_BASE}/settings/providers`, { headers: authHeaders() });
-    if (!res.ok) throw new Error(await parseErrorMessage(res, '加载模型服务配置失败'));
+    if (!res.ok) throw await settingsError(res, '加载模型服务配置失败');
     const data: ProviderSettingsData = await res.json();
     if (!read.current()) throw new Error('登录状态已变更，请刷新后重试');
     return read.saved ?? data;
@@ -104,14 +121,16 @@ export async function fetchProviderSettingsApi(): Promise<ProviderSettingsData> 
 
 export async function updateProviderSettingsApi(
   patch: Partial<Record<ProviderSettingKey, string>>,
+  revision?: string,
+  confirmed: ProviderSettingKey[] = [],
 ): Promise<ProviderSettingsData> {
   const current = captureProviderSession();
   const res = await fetch(`${API_BASE}/settings/providers`, {
     method: 'PUT',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify(patch),
+    body: JSON.stringify({ ...patch, expected_revision: revision, confirm_unreadable: confirmed.length ? confirmed : undefined }),
   });
-  if (!res.ok) throw new Error(await parseErrorMessage(res, '保存模型服务配置失败'));
+  if (!res.ok) throw await settingsError(res, '保存模型服务配置失败');
   const saved: ProviderSettingsData = await res.json();
   if (!current()) throw new Error('登录状态已变更，请刷新后重试');
   for (const read of pendingProviderReads) {

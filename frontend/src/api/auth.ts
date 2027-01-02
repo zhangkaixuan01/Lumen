@@ -139,7 +139,9 @@ export async function changePasswordApi(payload: {
     body: JSON.stringify(payload),
   });
   if (!res.ok) {
-    throw new Error(await parseErrorMessage(res, '修改密码失败，请检查当前密码'));
+    const error: HttpStatusError = new Error(await parseErrorMessage(res, '修改密码失败，请检查当前密码'));
+    error.status = res.status;
+    throw error;
   }
   return res.json();
 }

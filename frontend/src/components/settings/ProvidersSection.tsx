@@ -1,3 +1,5 @@
+import { providerEdits, type KlingAuthMode } from './providerEdits';
+import { CredentialRecovery } from './CredentialRecovery';
 import { labelFor } from '@/lib/profileLabels';
 import { useCopy } from '@/lib/localeText';
 import { useProviderCheck } from './useProviderCheck';
@@ -100,26 +102,10 @@ const PROVIDER_FIELDS: readonly ProviderFieldMeta[] = [
   },
 ];
 
-type KlingAuthMode = 'api_key' | 'ak_sk';
 
 const KLING_AUTH_MODE_OPTIONS: readonly SegmentedOption<KlingAuthMode>[] = [
   { value: 'api_key', get label() { return labelFor("单一 API Key"); } },
   { value: 'ak_sk', get label() { return labelFor("AK + SK 双密钥 JWT"); } },
-];
-
-const ALL_PROVIDER_SETTING_KEYS: readonly ProviderSettingKey[] = [
-  'deepseek_api_key',
-  'volcengine_ark_api_key',
-  'volcengine_speech_api_key',
-  'volcengine_speech_app_id',
-  'volcengine_speech_access_token',
-  'volcengine_icl_speaker_id',
-  'dashscope_api_key',
-  'dashscope_endpoint',
-  'minimax_api_key',
-  'kling_api_key',
-  'kling_access_key',
-  'kling_secret_key',
 ];
 
 export function ProvidersSection({
@@ -200,19 +186,12 @@ export function ProvidersSection({
   const pendingByokAction = useRuntimeStore((s) => s.pendingByokAction);
   const currentAgentModel = usePreferencesStore((s) => s.agentModel);
 
-  const isDirty = useMemo(() => {
-    if (cleared.size > 0) return true;
-    return ALL_PROVIDER_SETTING_KEYS.some((k) => {
-      if (klingAuthMode === 'ak_sk' && k === 'kling_api_key') return false;
-      if (
-        klingAuthMode === 'api_key' &&
-        (k === 'kling_access_key' || k === 'kling_secret_key')
-      ) {
-        return false;
-      }
-      return Boolean((drafts[k] ?? '').trim());
-    });
-  }, [drafts, cleared, klingAuthMode]);
+  const edits = useMemo(() => providerEdits(data, drafts, cleared, klingAuthMode), [data, drafts, cleared, klingAuthMode]);
+  const [confirmedEdits, setConfirmedEdits] = useState<typeof edits | null>(null);
+  const recovery = useRef<HTMLDivElement>(null);
+  useEffect(() => { setConfirmedEdits(null); }, [edits]);
+  const isDirty = Object.keys(edits.patch).length > 0;
+  const unreadableLabel = copy('原配置无法读取', '原設定無法讀取', 'Saved settings unreadable');
 
   useEffect(() => {
     onDirtyChange(isDirty);
@@ -335,13 +314,15 @@ export function ProvidersSection({
       next: ProviderSettingsData,
     ) => {
       setData(next);
+      setConfirmedEdits(null);
       setDrafts({});
       setCleared(new Set());
       const nextStatus = mapProviderSettingsToRuntimeStatus(next);
       useRuntimeStore.getState().setProviderStatus(nextStatus);
 
       const hasKlingAkSk = Boolean(
-        next.fields?.kling_access_key?.configured || next.fields?.kling_secret_key?.configured,
+        next.fields?.kling_access_key?.configured || next.fields?.kling_secret_key?.configured ||
+        next.fields?.kling_access_key?.unreadable || next.fields?.kling_secret_key?.unreadable,
       );
       const hasKlingApiKey = Boolean(next.fields?.kling_api_key?.configured);
       setKlingAuthMode(hasKlingAkSk && !hasKlingApiKey ? 'ak_sk' : 'api_key');
@@ -372,68 +353,16 @@ export function ProvidersSection({
   }, [applyLoaded, loadVoiceClones, reloadTick]);
 
   const save = useCallback(async () => {
-    const patch: Partial<Record<ProviderSettingKey, string>> = {};
-    for (const k of ALL_PROVIDER_SETTING_KEYS) {
-      if (cleared.has(k)) {
-        patch[k] = '';
-        continue;
-      }
-      if (klingAuthMode === 'ak_sk' && k === 'kling_api_key') {
-        continue;
-      }
-      if (
-        klingAuthMode === 'api_key' &&
-        (k === 'kling_access_key' || k === 'kling_secret_key')
-      ) {
-        continue;
-      }
-      const draft = (drafts[k] ?? '').trim();
-      if (draft) patch[k] = draft;
+    const { patch, affected, incomplete } = edits;
+    if (incomplete) {
+      const msg = copy('可灵 AK + SK 需同时填写', '可靈 AK + SK 需同時填寫', 'Enter both Kling access and secret keys.');
+      setKlingCheckError(msg);
+      throw new Error(msg);
     }
-
-    const klKeyDraft = klingAuthMode === 'api_key' ? (drafts.kling_api_key ?? '').trim() : '';
-    const klAkDraft = klingAuthMode === 'ak_sk' ? (drafts.kling_access_key ?? '').trim() : '';
-    const klSkDraft = klingAuthMode === 'ak_sk' ? (drafts.kling_secret_key ?? '').trim() : '';
-
-    const prevKlKeyConfigured = Boolean(data?.fields?.kling_api_key?.configured);
-    const prevKlAkConfigured = Boolean(data?.fields?.kling_access_key?.configured);
-    const prevKlSkConfigured = Boolean(data?.fields?.kling_secret_key?.configured);
-
-    const hasFinalAk =
-      Boolean(klAkDraft) || (prevKlAkConfigured && !cleared.has('kling_access_key'));
-    const hasFinalSk =
-      Boolean(klSkDraft) || (prevKlSkConfigured && !cleared.has('kling_secret_key'));
-
-    const touchingKlingAkSk = 'kling_access_key' in patch || 'kling_secret_key' in patch;
-    const savingKlingCreds = touchingKlingAkSk || 'kling_api_key' in patch;
-    if (
-      (klingAuthMode === 'ak_sk' && savingKlingCreds && hasFinalAk !== hasFinalSk) ||
-      (klingAuthMode === 'api_key' && touchingKlingAkSk && !klKeyDraft && hasFinalAk !== hasFinalSk)
-    ) {
-      const errMsg = '可灵 AK + SK 鉴权需同时填写完整的 Access Key 与 Secret Key';
-      setKlingCheckError(errMsg);
-      throw new Error(errMsg);
+    if (affected.length && (!data?.revision || confirmedEdits !== edits)) {
+      recovery.current?.scrollIntoView({ block: 'center' });
+      throw new Error(copy('请先确认要替换或清除的配置', '請先確認要替換或清除的設定', 'Confirm the settings to replace or remove.'));
     }
-
-    if (
-      klingAuthMode === 'ak_sk' &&
-      savingKlingCreds &&
-      hasFinalAk &&
-      hasFinalSk &&
-      !klKeyDraft &&
-      prevKlKeyConfigured
-    ) {
-      patch.kling_api_key = '';
-    } else if (
-      klingAuthMode === 'api_key' &&
-      Boolean(klKeyDraft) &&
-      !klAkDraft &&
-      !klSkDraft
-    ) {
-      patch.kling_access_key = '';
-      patch.kling_secret_key = '';
-    }
-
     if (Object.keys(patch).length === 0) return;
     if ('deepseek_api_key' in patch) resetBalance();
     if ('volcengine_ark_api_key' in patch) resetArk();
@@ -442,9 +371,9 @@ export function ProvidersSection({
     if ('kling_api_key' in patch || 'kling_access_key' in patch || 'kling_secret_key' in patch) {
       resetKling();
     }
-    const next = await updateProviderSettingsApi(patch);
+    const next = await updateProviderSettingsApi(patch, data?.revision, affected);
     applyLoaded(next);
-  }, [drafts, cleared, applyLoaded, data, klingAuthMode, resetBalance, resetArk, resetDash, resetKling, resetMinimax]);
+  }, [edits, confirmedEdits, copy, applyLoaded, data, resetBalance, resetArk, resetDash, resetKling, resetMinimax]);
 
   const canSave = Boolean(data) && !loadError;
 
@@ -537,7 +466,7 @@ export function ProvidersSection({
                 <span className="text-[14px] font-semibold text-fg">{f.title}</span>
                 {f.tip && <HelpTip label={f.tip} />}
                 <Badge tone={draftVal.trim() ? 'warn' : configured ? 'ok' : isCleared ? 'danger' : 'neutral'}>
-                  {draftVal.trim() ? labelFor("待保存") : configured ? labelFor("已配置") : isCleared ? labelFor("待清除") : labelFor("未配置")}
+                  {draftVal.trim() ? labelFor("待保存") : configured ? labelFor("已配置") : isCleared ? labelFor("待清除") : st?.unreadable ? unreadableLabel : labelFor("未配置")}
                 </Badge>
               </div>
               <div className="mt-0.5 text-[11px] text-fg-faint">{f.subtitle}</div>
@@ -1200,6 +1129,10 @@ export function ProvidersSection({
 
   const changed = (...keys: ProviderSettingKey[]) =>
     keys.some((key) => Boolean(drafts[key]?.trim()) || cleared.has(key));
+  const unreadable = (...keys: ProviderSettingKey[]) => keys.some(key => edits.unreadable.includes(key));
+  const klingUnreadable = unreadable('kling_api_key', 'kling_access_key', 'kling_secret_key');
+  const speechUnreadable = unreadable('volcengine_speech_api_key', 'volcengine_speech_app_id',
+    'volcengine_speech_access_token', 'volcengine_icl_speaker_id');
   const deepseekEdited = changed('deepseek_api_key');
   const arkEdited = changed('volcengine_ark_api_key');
   const dashEdited = changed('dashscope_api_key', 'dashscope_endpoint');
@@ -1228,6 +1161,14 @@ export function ProvidersSection({
 
   return (
     <div className="space-y-4">
+      {edits.unreadable.length > 0 && <div ref={recovery}>
+        <CredentialRecovery edits={edits} confirmed={confirmedEdits === edits}
+          onConfirm={value => setConfirmedEdits(value ? edits : null)}
+          onClear={(key, clear) => {
+            toggleSet(setCleared, key, clear);
+            setDrafts(prev => ({ ...prev, [key]: '' }));
+          }} />
+      </div>}
       {pendingByokAction && <>
         <div className="space-y-2 rounded-[12px] border border-accent/35 bg-accent-soft p-4 text-[13px] text-fg">
           <p className="font-semibold">
@@ -1269,7 +1210,7 @@ export function ProvidersSection({
             <div className="text-[12px] font-semibold text-fg">DeepSeek</div>
             <div role="status" className="break-words text-[12px] text-fg-muted tabular-nums">
               {configLabel(deepseekEdited, balanceLoading, balanceError, balance?.is_available ?? null,
-                data.deepseek_enabled ? configured : data.ark_enabled
+                unreadable('deepseek_api_key') ? unreadableLabel : data.deepseek_enabled ? configured : data.ark_enabled
                   ? labelFor('未配置 · 可用火山主脑') : labelFor('未配置'), cleared.has('deepseek_api_key'),
                 copy('余额不足', '餘額不足', 'Insufficient balance'))}
               {primaryBalance && !balanceLoading && !balanceError && ` · ${primarySym}${primaryBalance.total_balance}`}
@@ -1288,7 +1229,7 @@ export function ProvidersSection({
             <div className="text-[12px] font-semibold text-fg">{labelFor("火山方舟")}</div>
             <div role="status" className="break-words text-[12px] text-fg-muted tabular-nums">
               {configLabel(arkEdited, checkLoading, checkError, modelCheck ? arkAvailableCount > 0 : null,
-                data.ark_enabled ? configured : labelFor('未配置'), cleared.has('volcengine_ark_api_key'))}
+                unreadable('volcengine_ark_api_key') ? unreadableLabel : data.ark_enabled ? configured : labelFor('未配置'), cleared.has('volcengine_ark_api_key'))}
               {modelCheck && !checkLoading && !checkError && ` · ${arkAvailableCount}/${modelCheck.models.length}`}
             </div>
           </div>
@@ -1306,7 +1247,7 @@ export function ProvidersSection({
             <div className="text-[12px] font-semibold text-fg">阿里云百炼</div>
             <div role="status" className="break-words text-[12px] text-fg-muted">
               {configLabel(dashEdited, dashCheckLoading, dashCheckError, dashCheck?.ok ?? null,
-                dashWorkspaceReady ? configured : dashKeyReady
+                unreadable('dashscope_api_key', 'dashscope_endpoint') ? unreadableLabel : dashWorkspaceReady ? configured : dashKeyReady
                   ? copy('已配置 · HappyWan 需专属域名', '已設定 · HappyWan 需專屬網域', 'Configured · HappyWan needs a custom domain')
                   : data.fields.dashscope_endpoint?.configured ? labelFor('配置未完整 · 请补齐 API Key') : optional,
                 cleared.has('dashscope_api_key'))}
@@ -1325,7 +1266,7 @@ export function ProvidersSection({
             <div className="text-[12px] font-semibold text-fg">MiniMax 开放平台</div>
             <div role="status" className="break-words text-[12px] text-fg-muted">
               {configLabel(minimaxEdited, minimaxCheckLoading, minimaxCheckError, connectionOk(minimaxCheck),
-                minimaxReady ? configured : optional, cleared.has('minimax_api_key'))}
+                unreadable('minimax_api_key') ? unreadableLabel : minimaxReady ? configured : optional, cleared.has('minimax_api_key'))}
             </div>
           </div>
         </div>
@@ -1341,7 +1282,7 @@ export function ProvidersSection({
             <div className="text-[12px] font-semibold text-fg">快手可灵开放平台</div>
             <div role="status" className="break-words text-[12px] text-fg-muted">
               {configLabel(klingEdited, klingCheckLoading, klingCheckError, connectionOk(klingCheck),
-                klingReady ? configured : optional, klingAuthMode === 'api_key' ? cleared.has('kling_api_key')
+                klingUnreadable ? unreadableLabel : klingReady ? configured : optional, klingAuthMode === 'api_key' ? cleared.has('kling_api_key')
                   : cleared.has('kling_access_key') || cleared.has('kling_secret_key'))}
             </div>
           </div>
@@ -1357,7 +1298,7 @@ export function ProvidersSection({
           <div className="min-w-0">
             <div className="text-[12px] font-semibold text-fg">{labelFor("火山语音")}</div>
             <div role="status" className="break-words text-[12px] text-fg-muted">
-              {speechEdited ? labelFor('待保存') : data.speech_enabled ? configured
+              {speechEdited ? labelFor('待保存') : speechUnreadable ? unreadableLabel : data.speech_enabled ? configured
                 : data.deepseek_enabled || data.ark_enabled || dashKeyReady
                   ? copy('未配置 · 使用备用语音', '未設定 · 使用備用語音', 'Not configured · using fallback speech') : optional}
             </div>
@@ -1745,7 +1686,7 @@ export function ProvidersSection({
                       <Badge
                         tone={mmDraft.trim() ? 'warn' : mmConfigured ? 'ok' : mmCleared ? 'danger' : 'neutral'}
                       >
-                        {mmDraft.trim() ? labelFor("待保存") : mmConfigured ? labelFor("已配置") : mmCleared ? labelFor("待清除") : labelFor("未配置")}
+                        {mmDraft.trim() ? labelFor("待保存") : mmConfigured ? labelFor("已配置") : mmCleared ? labelFor("待清除") : data.fields.minimax_api_key?.unreadable ? unreadableLabel : labelFor("未配置")}
                       </Badge>
                     </div>
                     <div className="mt-1 flex flex-wrap gap-1 text-[10.5px] text-fg-muted">
@@ -2014,7 +1955,7 @@ export function ProvidersSection({
                           ? labelFor("已配置")
                           : klAnyCleared
                             ? labelFor("待清除")
-                            : klPartialAkSk
+                            : klingUnreadable ? unreadableLabel : klPartialAkSk
                               ? labelFor("配置不完整")
                               : labelFor("未配置")}
                       </Badge>

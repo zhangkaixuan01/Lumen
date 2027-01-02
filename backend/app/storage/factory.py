@@ -29,7 +29,10 @@ def list_storage_providers() -> list[str]:
 
 @lru_cache(maxsize=1)
 def _get_default_storage_provider() -> StorageProvider:
-    settings = get_settings()
+    return build_storage_provider(get_settings())
+
+
+def build_storage_provider(settings: Settings) -> StorageProvider:
     builder = _STORAGE_REGISTRY.get(settings.storage_provider)
     if builder is None:
         raise ValueError(

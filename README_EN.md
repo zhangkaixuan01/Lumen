@@ -64,18 +64,21 @@ Docker Compose runs PostgreSQL 16 and Redis 7. The API, ARQ worker, and frontend
 ### 1. Initialize a fresh installation
 
 ```bash
-git clone https://github.com/zhangkaixuan01/Lumen.git
-cd Lumen
-cp .env.example .env
+git clone https://github.com/zhangkaixuan01/Lumen.git &&
+cd Lumen &&
+(cd backend && uv sync --locked && uv run --no-sync python -m scripts.lumen_check --local)
 ```
 
-Edit `.env` in the repository root. Set `JWT_SECRET_KEY` to a long random secret and choose a separate initial password for `BOOTSTRAP_ADMIN_PASSWORD`. Keep existing configuration when upgrading. The example database and Redis addresses match the local Compose services.
+Initialize only a fresh installation. Choose an initial admin password of 6–128 characters in the terminal or pass `--skip-admin`. The tool generates a unique instance ID and secret. It stops if it finds an existing `.env` or data. For upgrades or restores keep the original file with its volumes. See [startup and release checks](docs/STABILITY.md#启动与发布检查).
 
 ```bash
-docker compose up -d --wait
-(cd backend && uv sync --locked && uv run --no-sync alembic upgrade head)
+(cd backend && uv run --no-sync python -m scripts.lumen_init) &&
+docker compose up -d --wait &&
+(cd backend && uv run --no-sync alembic upgrade head && uv run --no-sync python -m scripts.lumen_check) &&
 (cd frontend && npm ci)
 ```
+
+Before the services start, the worker heartbeat and build may be unknown. Resolve any `BLOCK` entries first. For cloud storage, include the selected [storage extra](docs/STABILITY.md#启动与发布检查) when syncing dependencies.
 
 ### 2. Start three terminals
 

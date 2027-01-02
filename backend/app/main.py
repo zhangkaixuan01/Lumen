@@ -18,12 +18,15 @@ from app.api.v1.router import api_router
 from app.core.client_ip import current_client_ip_var, extract_client_ip_from_headers
 from app.core.config import get_settings
 from app.core.database import close_db, ensure_default_admin_user, init_db_tables
+from app.core.installation import DEPLOYED, InstallationError
 from app.core.redis import close_redis
+from app.core.runtime_identity import start_runtime
 from app.core.stream_drain import watch_drain_file
 from app.providers import get_model_registry
 from app.providers.registry import close_cached_registries
 from app.storage import get_storage_provider
 from app.storage.local import resolve_local_storage_root
+from app.storage.preflight import require_cloud_storage
 
 logger = logging.getLogger(__name__)
 
@@ -93,13 +96,24 @@ class _ClientIPContextMiddleware:
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
+    if settings.app_env in DEPLOYED:
+        require_cloud_storage(settings)
     if settings.app_env in ("development", "dev", "local"):
-        await init_db_tables()
+        try:
+            await init_db_tables()
+        except InstallationError:
+            raise
+        except Exception:
+            raise InstallationError("Cannot initialize database. Check DATABASE_URL, access and migrations.") from None
     if settings.app_env != "test":
         try:
             await ensure_default_admin_user()
-        except Exception as exc:
-            logger.warning("ensure_default_admin_user failed: %s", exc, exc_info=True)
+        except InstallationError:
+            raise
+        except Exception:
+            raise InstallationError(
+                "Cannot verify the user database. Check DATABASE_URL, access and migrations."
+            ) from None
         try:
             from app.evals.spec_registry import ensure_current_agent_spec_version
 
@@ -116,7 +130,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     get_storage_provider()
     get_model_registry()
     async with watch_drain_file(app):
-        yield
+        heartbeat = start_runtime("api", settings)
+        app.state.runtime_id = heartbeat.id if heartbeat else None
+        try:
+            yield
+        finally:
+            app.state.runtime_id = None
+            if heartbeat:
+                await heartbeat.close()
     with contextlib.suppress(Exception):
         from app.services.usage_audit import drain_pending_audit_tasks
 

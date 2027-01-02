@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, Request, Response
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.database import get_db
+from app.core.runtime_identity import HEADER
 
 router = APIRouter(tags=["system"])
 
@@ -38,9 +39,11 @@ async def health_check() -> dict[str, Any]:
 
 
 @router.get("/ready")
-async def readiness(response: Response, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+async def readiness(request: Request, response: Response, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
     """Readiness for accepting background work. /health remains a liveness probe."""
     state = await health_check()
+    if runtime_id := getattr(request.app.state, "runtime_id", None):
+        response.headers[HEADER] = runtime_id
     try:
         async with asyncio.timeout(3):
             await db.execute(text("SELECT 1"))

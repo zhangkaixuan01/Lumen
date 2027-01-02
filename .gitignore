@@ -10,6 +10,7 @@ Thumbs.db
 # Environment & Secrets
 .env
 .env.local
+/.lumen-init-*
 .env.*.local
 
 # Python

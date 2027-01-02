@@ -1,6 +1,6 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
-import { defineConfig } from 'vite';
+import { defineConfig, loadEnv } from 'vite';
 
 const MARKDOWN_EXACT_PKGS = new Set([
   'react-markdown',
@@ -67,7 +67,16 @@ function isMarkdownEcosystemPkg(pkgName: string): boolean {
 }
 
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), {
+    name: 'lumen-release',
+    apply: 'build',
+    generateBundle() {
+      const build = loadEnv('production', false, 'GIT_COMMIT_SHA').GIT_COMMIT_SHA?.trim().toLowerCase();
+      // Only a validated commit is public. Never embed server settings or instance identifiers.
+      const commit = build && /^[0-9a-f]{7,64}$/.test(build) ? build : null;
+      this.emitFile({ type: 'asset', fileName: 'lumen-release.json', source: JSON.stringify({ commit }) });
+    },
+  }],
   resolve: {
     alias: {
       '@': '/src',

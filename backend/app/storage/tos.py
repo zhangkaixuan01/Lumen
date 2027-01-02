@@ -80,7 +80,9 @@ class VolcengineTOSProvider(StorageProvider):
             try:
                 import tos  # type: ignore[import-not-found]
             except ImportError as exc:
-                raise RuntimeError("Volcengine TOS SDK not installed. Run: uv sync --extra volcengine") from exc
+                raise RuntimeError(
+                    "Volcengine TOS SDK not installed. Run: uv sync --locked --extra dev --extra volcengine"
+                ) from exc
             self._client = tos.TosClientV2(
                 ak=self.access_key,
                 sk=self.secret_key,

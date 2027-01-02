@@ -24,6 +24,7 @@ class Settings(BaseSettings):
         env_file=str(ROOT_ENV_FILE),
         env_file_encoding="utf-8",
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
     # --- App ---
@@ -147,6 +148,7 @@ class Settings(BaseSettings):
     eval_trial_timeout_sec: int = 180
     eval_judge_timeout_sec: int = 60
     git_commit_sha: str = ""
+    lumen_instance_id: str = ""
 
     @model_validator(mode="after")
     def _validate_jwt_secret_in_non_dev(self) -> Settings:

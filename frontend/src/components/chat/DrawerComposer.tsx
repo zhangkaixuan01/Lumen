@@ -1077,6 +1077,7 @@ export const DrawerComposer = memo(function DrawerComposer({
     lastExpandTick.current = composerExpandTick;
     if (!canEditActiveCanvas) return;
     if (receptionOpen && (composerExpandTick > 0 || currentThreadId)) {
+      const focusAtRequest = document.activeElement;
       const frame = requestAnimationFrame(() => {
         const el = textareaRef.current;
         if (el) {
@@ -1085,13 +1086,16 @@ export const DrawerComposer = memo(function DrawerComposer({
           setHashMatch(m ? null : detectHashStyleAtCursor(el.value, el.selectionStart));
         }
         const activeEl = document.activeElement;
-        // Session loading may finish after a canvas action or opening the library.
+        // The drawer can finish loading after a user starts operating a splitter
+        // or another control outside the stage. Only an explicit request may take focus.
         if (useRuntimeStore.getState().assetDrawerOpen) return;
-        if (!requestedFocus && activeEl?.closest('[data-canvas-stage]') &&
-            !activeEl.closest('[data-agent-panel-toggle]')) return;
+        if (activeEl && activeEl !== document.body && activeEl !== el &&
+            !activeEl.closest('[data-agent-panel-toggle]') &&
+            (!requestedFocus || activeEl !== focusAtRequest)) return;
         if (
           activeEl instanceof HTMLInputElement ||
-          (activeEl instanceof HTMLTextAreaElement && activeEl !== el)
+          (activeEl instanceof HTMLTextAreaElement && activeEl !== el) ||
+          (activeEl instanceof HTMLElement && activeEl.isContentEditable)
         ) {
           return;
         }

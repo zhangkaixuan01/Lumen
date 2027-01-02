@@ -29,6 +29,7 @@ from app.agents.deps import RunCostTracker
 from app.core.config import get_settings
 from app.core.database import close_db, get_session_factory
 from app.core.events import CanvasEvent
+from app.core.installation import DEPLOYED, InstallationError, check_installation
 from app.core.redis import (
     acquire_leader_lock,
     close_redis,
@@ -38,6 +39,7 @@ from app.core.redis import (
     publish_canvas_event,
     set_task_cancelled,
 )
+from app.core.runtime_identity import start_runtime
 from app.core.user_credentials import resolve_user_registry
 from app.models.canvas import CanvasNode
 from app.models.direct_job import DirectJob
@@ -74,14 +76,26 @@ from app.services.timeline_jobs import (
 from app.services.usage_audit import audit_scope, drain_pending_audit_tasks
 from app.storage import get_storage_provider
 from app.storage.base import aclose_shared_mirror_http_client
+from app.storage.preflight import require_cloud_storage
 
 logger = logging.getLogger(__name__)
 
 
 async def on_worker_startup(ctx: dict[str, Any]) -> None:
     """Snapshot active AgentSpecVersion and heal orphaned tasks/runs on boot."""
+
     settings = get_settings()
+
+    if settings.app_env in DEPLOYED:
+        require_cloud_storage(settings)
     if settings.app_env != "test":
+        try:
+            async with get_session_factory()() as db:
+                await check_installation(db, settings)
+        except InstallationError:
+            raise
+        except Exception:
+            raise InstallationError("Cannot verify worker database. Check DATABASE_URL and migrations.") from None
         try:
             from app.evals.spec_registry import ensure_current_agent_spec_version
 
@@ -93,6 +107,8 @@ async def on_worker_startup(ctx: dict[str, Any]) -> None:
             await _recover_jobs()
     except Exception:
         logger.exception("Orphan recovery failed")
+    if heartbeat := start_runtime("worker", settings, worker_pool=ctx.get("redis")):
+        ctx["runtime_heartbeat"] = heartbeat
 
 
 async def _recover_jobs() -> None:
@@ -146,6 +162,8 @@ async def _close_storage_provider() -> None:
 
 
 async def on_worker_shutdown(ctx: dict[str, Any]) -> None:
+    if heartbeat := ctx.pop("runtime_heartbeat", None):
+        await heartbeat.close()
     for cleanup in (
         lambda: drain_pending_audit_tasks(timeout_sec=5.0),
         close_cached_registries,

@@ -261,6 +261,31 @@ for (const [extension, action] of [['wav', '音频剪辑与淡入淡出'], ['mp4
   });
 }
 
+test('late Agent startup preserves keyboard focus on a panel splitter', async ({ page, request }) => {
+  const { go } = await seed(page, request);
+  const drawer = Promise.withResolvers<void>();
+  await page.route('**/MainChatDrawer-*.js*', async route => {
+    await drawer.promise;
+    await route.continue();
+  }, { times: 1 });
+  const sidebar = page.getByRole('separator', { name: '侧边栏宽度' });
+  try {
+    await go();
+    await sidebar.press('ArrowRight');
+    await expect(sidebar).toBeFocused();
+  } finally {
+    drawer.resolve();
+  }
+  const width = Number(await sidebar.getAttribute('aria-valuenow'));
+  await expect(page.locator('[data-reception-input]')).toBeVisible();
+  await page.evaluate(() => new Promise<void>(resolve => {
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+  }));
+  await expect(sidebar).toBeFocused();
+  await page.keyboard.press('Shift+ArrowRight');
+  await expect(sidebar).toHaveAttribute('aria-valuenow', String(width + 32));
+});
+
 test('both splitters support keyboard, click, drag, fold and reset', async ({ page, request }) => {
   const { go } = await seed(page, request);
   await go();
