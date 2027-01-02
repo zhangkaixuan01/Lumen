@@ -48,8 +48,10 @@ from app.core.canvas_values import finite_coordinate as _safe_comment_float
 from app.core.canvas_values import utc_timestamp as _to_utc_ts
 from app.core.config import Settings, get_settings
 from app.core.database import release_readonly_tx
+from app.core.delivery import file_summary
 from app.core.events import CanvasEvent
 from app.core.pricing import estimate_tokens_from_text
+from app.core.video_audio import video_audio_params
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
 from app.models.task import AgentRun
 from app.models.thread import Message
@@ -3424,6 +3426,8 @@ async def build_canvas_blackboard_and_diff(
             )
             if res_v and n.node_type in ("image", "video"):
                 spec_bits.append(str(res_v))
+        if n.node_type in ("image", "video") and (facts := file_summary(out)):
+            spec_bits.append(f"原件实测:{facts}")
         if n.node_type == "video":
             vmode = (
                 str(cfg_params.get("omni_reference_task_type") or cfg_params.get("video_mode") or "").strip().lower()
@@ -3444,8 +3448,13 @@ async def build_canvas_blackboard_and_diff(
             ref_imgs_cfg = cfg_params.get("reference_images")
             if isinstance(ref_imgs_cfg, list) and ref_imgs_cfg:
                 spec_bits.append(f"参考图x{len(ref_imgs_cfg)}")
-            if cfg_params.get("generate_audio") is False:
-                spec_bits.append("静音")
+            try:
+                requested = video_audio_params(eff_cfg_m or eff_out_m, cfg_params)
+            except ValueError:
+                spec_bits.append("声音设置冲突，待确认")
+            else:
+                if requested.get("generate_audio") is False:
+                    spec_bits.append("要求静音")
         elif n.node_type == "image":
             ref_imgs_cfg = cfg_params.get("reference_images")
             if isinstance(ref_imgs_cfg, list) and ref_imgs_cfg:

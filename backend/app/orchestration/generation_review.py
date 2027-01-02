@@ -32,6 +32,7 @@ from app.agents.turn_intent import (
     TurnIntent,
     build_turn_intent_hint,
 )
+from app.core.delivery import file_summary
 from app.core.media_receipt import content_key, derived_ids, output_problem
 from app.core.media_versions import effective_version
 from app.models.canvas import CanvasNode
@@ -314,6 +315,8 @@ async def _summarize_completed_generations(
                     f"- {al} 修改底图 v{edit.get('version')}，{protection}{measured}。不可仅凭指令宣称只改了目标。"
                 )
             meta_bits_gd: list[str] = [nd.node_type]
+            if nd.node_type in ("video", "image") and (facts := file_summary(nd_out)):
+                meta_bits_gd.append(f"原件实测 {facts}")
             nd_model_used = str(
                 nd_out.get("model_id") or (nd.config or {}).get("model") or tr_pl.get("model_spec") or ""
             ).strip()
@@ -346,8 +349,6 @@ async def _summarize_completed_generations(
                 if nd_out.get("partial_stem_errors"):
                     meta_bits_gd.append(f"部分分轨失败: {len(list(nd_out['partial_stem_errors']))}项")
             elif nd.node_type == "video":
-                if nd_out.get("duration") is not None:
-                    meta_bits_gd.append(f"{nd_out['duration']}s")
                 if nd_out.get("is_draft"):
                     meta_bits_gd.append("draft")
                     if draft_id := str(nd_out.get("vendor_task_id") or "").strip():
@@ -417,6 +418,11 @@ async def review_completed_generations(
     turn_intent: TurnIntent | None = None
     t_rows = await active_rows(deps)
     done_nodes, rep_lines = await _summarize_completed_generations(deps, t_rows)
+    deps.delivery_files = [
+        (nd.title or ("视频" if nd.node_type == "video" else "图像"), file_summary(nd.output or {}))
+        for nd in done_nodes
+        if nd.node_type in ("image", "video")
+    ]
     task_summary = batch_summary(deps, t_rows)
     all_gen_succeeded = (
         bool(t_rows)
@@ -522,6 +528,11 @@ async def review_completed_generations(
     has_media_context = bool(received)
     wake_parts.append(blackboard_str)
     gd_wake_header = f"【{task_summary} · {cost_note(deps)}】只按任务数统计成功，派生文件另列。"
+    if deps.delivery_files:
+        gd_wake_header += (
+            "尺寸、音轨、声音仅以原件实测为准，缺失只说已生成。"
+            "预览尺寸不可代替原件，转写失败不代表无人声。报告偏差，禁止自动付费重试。"
+        )
     if not all_gen_succeeded:
         gd_wake_header += "含未成功或待核对项，失败、跳过、取消和旧版不计作本次成果。"
     if covered:

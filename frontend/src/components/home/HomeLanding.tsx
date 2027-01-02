@@ -1,3 +1,4 @@
+import { currentImport, forgetImport } from '@/lib/homeImport';
 import { agentSetupHint } from '@/lib/agentSetup';
 import { useCopy } from '@/lib/localeText';
 import { REDUCED_MOTION, prefersReducedMotion } from '@/lib/motion';
@@ -154,6 +155,9 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
   const [saved, setSaved] = useState<Partial<Extract<PendingIntent, { type: 'submit_prompt' }>> | null>(() => homeKey === guestHomeKey
     ? readGuestDraft()
     : readDraft<Extract<PendingIntent, { type: 'submit_prompt' }>>(homeKey));
+  const [resumeImport, setResumeImport] = useState(currentImport);
+  const savedCount = resumeImport?.items.filter(item => item.saved).length ?? 0;
+  const remaining = (resumeImport?.items.length ?? 0) - savedCount;
   const [importDraft, setImportDraft] = useState(() => saved?.importOnly === true);
   const [prompt, setPrompt] = useState(() => typeof saved?.prompt === 'string'
     ? saved.prompt : token && live.current?.token === token ? live.current.text : '');
@@ -794,8 +798,7 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
       const setupHint = agentSetupHint(agentModel, curProvider);
       if (!importOnly && !bypassByok && setupHint) {
         setPendingByokAction(() => executeHomeSubmitRef.current(true));
-        useRuntimeStore.getState().showToast(setupHint, 'info');
-        openSettingsModal(true, 'providers');
+        openSettingsModal(true, 'providers', undefined, agentModel);
         return;
       }
 
@@ -972,6 +975,19 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
               }}
             />
 
+            {resumeImport && <div className="mb-2 flex flex-wrap items-center gap-3 text-caption">
+              <span role="status">{copy('已导入', '已匯入', 'Imported')} {savedCount}/{resumeImport.items.length}</span>
+              {!resumeImport.sending && <button type="button" className="font-medium text-accent" disabled={submitting || !!missing.length}
+                onClick={() => void executeHomeSubmit(false, resumeImport.importOnly)}>
+                {resumeImport.importOnly
+                  ? copy(`继续导入剩余 ${remaining} 项`, `繼續匯入剩餘 ${remaining} 項`, `Import remaining ${remaining}`)
+                  : copy('继续导入并发送', '繼續匯入並傳送', 'Continue and send')}
+              </button>}
+              <button type="button" className="text-accent" disabled={submitting}
+                onClick={() => void openCanvasInWorkspace(resumeImport.canvas)}>{copy('查看画布','查看畫布','View canvas')}</button>
+              <button type="button" className="text-fg-muted" disabled={submitting}
+                onClick={() => { forgetImport(); setResumeImport(null); }}>{copy('结束上次导入', '結束上次匯入', 'End previous import')}</button>
+            </div>}
             {importDraft && (
               <div className="mb-2 flex flex-wrap gap-2 text-xs text-fg-muted">
                 {copy('仅导入画布，不发送指令', '僅匯入畫布，不傳送指令', 'Import only. No prompt will be sent.')}
@@ -1270,6 +1286,7 @@ function HomeEditor({ live }: { live: { current: { token: string; text: string }
                 )}
 
                 <textarea
+                  data-home-prompt
                   ref={promptInputRef}
                   rows={2}
                   value={prompt}

@@ -5,7 +5,8 @@ import { explicitRunScope } from '@/api/agentRuns';
 import { getNavigationSeq, getSessionGeneration, useNavigationStore } from '@/store/useNavigationStore';
 import { buildUploadedNodeOutput } from '@/api/library';
 import { agentSetupHint } from '@/lib/agentSetup';
-import { triggerReceptionRun, uploadAssetApi } from '@/lib/api';
+import { triggerReceptionRun } from '@/lib/api';
+import { prepareImport, openImport, verifyReference, recoverAsset, importNode, saveImport, forgetImport } from './homeImport';
 import {
   resolveEffectiveGenerationMode,
   syncUserGenerationModePreference,
@@ -85,7 +86,20 @@ function resolveFallbackMimeType(file: File, modality: NodeModality): string {
  * Create a clean Canvas (without fake duplicate nodes), enter the Agent Canvas Workspace,
  * and dispatch the prompt to the Reception Desk orchestrator over SSE.
  */
+let submittingSession: number | null = null;
+
 export async function continuePromptIntoCanvas(payload: PromptContinuationPayload): Promise<void> {
+  const session = getSessionGeneration();
+  if (submittingSession === session) return;
+  submittingSession = session;
+  try {
+    await submitHome(payload);
+  } finally {
+    if (submittingSession === session) submittingSession = null;
+  }
+}
+
+async function submitHome(payload: PromptContinuationPayload) {
   const { createAndOpenCanvas } = useCanvasStore.getState();
   const {
     appendThreadMessage,
@@ -110,13 +124,20 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
 
   const effectiveModelId = payload.modelId || usePreferencesStore.getState().agentModel;
   const effectiveModelLabel = payload.modelLabel;
+  const mediaTier = usePreferencesStore.getState().mediaQualityTier;
   const checkProvider = () => {
     const hint = agentSetupHint(effectiveModelId, useRuntimeStore.getState().providerStatus);
     if (hint) throw new Error(hint);
   };
   if (!payload.importOnly) checkProvider();
   const submissionSession = getSessionGeneration();
-  const created = await createAndOpenCanvas({
+  const startNav = getNavigationSeq();
+  const batch = await prepareImport(payload.uploadedFiles ?? [], Boolean(payload.importOnly),
+    payload.importOnly ? [trimmed, submittedStyleCardIds] :
+      [trimmed, submittedStyleCardIds, effectiveModelId, payload.thinkingEffort, payload.webSearch, payload.generationMode, mediaTier]);
+  if (startNav !== getNavigationSeq() || submissionSession !== getSessionGeneration()) return;
+  const resuming = !!batch?.canvas;
+  const created = batch?.canvas ? await openImport(batch) : await createAndOpenCanvas({
     title: '未命名画布',
     spaceType: 'personal',
     folderId: null,
@@ -129,27 +150,35 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
     useNavigationStore.getState().currentView !== 'canvas' ||
     submissionSession !== getSessionGeneration() ||
     useCanvasStore.getState().activeCanvasId !== created.id ||
-    !useAuthStore.getState().token;
+    (batch !== null && useCanvasStore.getState().activeSpaceType !== 'personal') ||
+    !useAuthStore.getState().token || !useCanvasStore.getState().canEditActiveCanvas;
+  if (batch && !resuming && submissionSession === getSessionGeneration()) {
+    batch.canvas = created.id;
+    batch.thread = created.threads[0]?.id ?? '';
+    saveImport(batch);
+  }
   if (outsideSession()) return;
 
   // Connect SSE from the beginning of the brand-new canvas stream instead of "$"
-  setLatestStreamId('0-0');
+  if (!resuming) setLatestStreamId('0-0');
 
   // Upload any pasted/dropped files onto the newly created canvas and bind them as selected refs
   const uploadedNodeIds: string[] = [];
   const wireAttachments: MessageAttachmentItem[] = [];
   const failedFileNames: string[] = [];
-  const nodeSaves: Promise<void>[] = [];
-  if (payload.uploadedFiles && payload.uploadedFiles.length > 0) {
+  if (batch && payload.uploadedFiles) {
     for (let i = 0; i < payload.uploadedFiles.length; i += 1) {
       const file = payload.uploadedFiles[i];
       try {
-        const asset = await uploadAssetApi(file, { spaceType: created.space_type });
+        const item = batch.items[i];
+        if (outsideSession()) return;
+        const asset = await recoverAsset(batch, item, file, () => !outsideSession());
         if (outsideSession()) return;
         const modality = inferModalityFromUpload(file, asset.media_type);
         const resolvedMime = resolveFallbackMimeType(file, modality);
         const cleanTitle = file.name.replace(/\.[^.]+$/, '') || '参考素材';
-        const newId = useCanvasStore.getState().addNode(modality, { x: 220, y: 180 }, {
+        const present = verifyReference(item);
+        const newId = present ? importNode(item) : useCanvasStore.getState().addNode(modality, { x: 220, y: 180 }, {
           title: cleanTitle,
           executionMode: 'manual',
           params: { is_uploaded: true, source: 'upload' },
@@ -158,11 +187,16 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
             mimeType: resolvedMime,
             prompt: cleanTitle,
           }),
-        });
+        }, importNode(item));
         if (!newId) throw new Error('无法将素材加入画布');
-        // Subscribe immediately. The first node can fail before the next upload finishes.
-        nodeSaves.push(waitForNodeWrites([newId]).catch(() => { failedFileNames.push(file.name); }));
-        setNodeRuntime(newId, { status: 'done', progress: 100 });
+        if (!present) {
+          await waitForNodeWrites([newId]);
+          if (outsideSession()) return;
+          setNodeRuntime(newId, { status: 'done', progress: 100 });
+        }
+        if (!verifyReference(item)) throw new Error('等待确认节点写入');
+        item.saved = true;
+        saveImport(batch);
         uploadedNodeIds.push(newId);
         wireAttachments.push({
           id: asset.id,
@@ -180,7 +214,6 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
     }
   }
 
-  if (nodeSaves.length) await Promise.all(nodeSaves);
   if (outsideSession()) return;
   const live = useCanvasStore.getState();
   if (failedFileNames.length || !live.canEditActiveCanvas ||
@@ -202,8 +235,10 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
     wireAttachments.push({ name: payload.attachedName });
   }
 
+  if (batch) batch.items.forEach(verifyReference);
   if (payload.importOnly) {
     if (uploadedNodeIds.length) {
+      forgetImport();
       useRuntimeStore.getState().requestViewportFocus({ nodeIds: uploadedNodeIds, ts: Date.now() });
       useCanvasStore.getState().setReceptionOpen(false, { persist: false });
       if (!trimmed && !submittedStyleRefs.length) clearHomeDraft(draftKey('home'));
@@ -321,9 +356,16 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
           usePreferencesStore.getState().generationMode,
         );
       const res = await triggerReceptionRun(created.id, finalPrompt, {
+        ...(batch ? { threadId: batch.thread, homeImport: true } : {}),
+        mediaTier,
         beforeSend: () => {
           if (outsideSession()) throw new Error('已离开画布');
           checkProvider();
+          if (batch) {
+            batch.items.forEach(verifyReference);
+            batch.sending = true;
+            saveImport(batch);
+          }
         },
         model: effectiveModelId,
         thinkingEffort: payload.thinkingEffort,
@@ -334,6 +376,7 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
         ...(submittedStyleCardIds.length > 0 ? { styleCardIds: submittedStyleCardIds } : {}),
       });
       if (outsideSession()) return;
+      if (batch) forgetImport();
       clearHomeDraft(draftKey('home'));
       useRuntimeStore.getState().bindPromptRun(tempMsgId, res);
       const targetTid = res.thread_id || receptionThreadId;
@@ -357,13 +400,23 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
       }
     } catch (err) {
       if (outsideSession()) return;
-      const errMsg = err instanceof Error ? err.message : '发送失败，请重试';
+      // A definite refusal leaves the original batch resumable. On a lost or
+      // ambiguous response keep it locked until the user checks the original canvas.
+      if (batch?.sending && [400, 403, 404, 409, 422].includes((err as { status?: number })?.status ?? 0)) {
+        batch.sending = false;
+        saveImport(batch);
+      }
+      const reason = err instanceof Error ? err.message : '发送失败';
+      const locale = usePreferencesStore.getState().locale;
+      const errMsg = !batch ? reason : batch.sending
+        ? localeText(locale, '提交结果待核对，请先查看当前对话', '提交結果待確認，請先查看目前對話', 'Check this conversation before submitting again.')
+        : reason + ' · ' + localeText(locale, '请回首页继续导入', '請回首頁繼續匯入', 'Resume the import from Home.');
       if (receptionThreadId) {
         useRuntimeStore.getState().clearThreadStreaming(receptionThreadId);
       }
       setComposerBanner({
         kind: 'error',
-        retry: { launchId: tempMsgId },
+        ...(!batch ? { retry: { launchId: tempMsgId } } : {}),
         text: errMsg,
       });
       if (receptionThreadId) {
@@ -371,6 +424,7 @@ export async function continuePromptIntoCanvas(payload: PromptContinuationPayloa
           id: `msg_init_err_${Date.now()}`,
           role: 'assistant',
           isError: true,
+          retryFromHome: Boolean(batch),
           launchId: tempMsgId,
           content: errMsg,
           createdAt: new Date().toISOString(),

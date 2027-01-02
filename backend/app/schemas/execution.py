@@ -152,6 +152,7 @@ class ReceptionPromptRequest(BaseModel):
 
 
 class ReviewedTask(BaseModel):
+    generate_audio: bool | None = Field(default=None, strict=True)
     model_spec: str | None = None
     depends_on: list[str] | None = None
     target_node_id: str | None = None

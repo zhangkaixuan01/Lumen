@@ -72,7 +72,6 @@ import { useNodeMention } from '@/components/canvas/nodes/shared/useNodeMention'
 import { AtMentionMenu } from '@/components/common/AtMentionMenu';
 import {
   isAgentProviderConfigured,
-  isVolcengineAgentModel,
 } from '@/config/agentPreferences';
 import {
   getMissingProviderHintForNodeModel,
@@ -542,10 +541,9 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
       showToast(`无法切换模型：${blockReason}`, 'warning');
       return;
     }
-    if (curStatus.loaded && !isNodeModelProviderConfigured('text', modelId, curStatus)) {
+    if (!curStatus.loaded || !isNodeModelProviderConfigured('text', modelId, curStatus)) {
       setModelMenuOpen(false);
-      showToast(getMissingProviderHintForNodeModel('text', modelId), 'info');
-      openSettingsModal(true, 'providers');
+      openSettingsModal(true, 'providers', undefined, modelId);
       return;
     }
     setSelectedModel(modelId);
@@ -568,9 +566,8 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
     const promptToRun = localPrompt.trim();
     if (!promptToRun || isBusy) return;
     const curStatus = useRuntimeStore.getState().providerStatus;
-    if (curStatus.loaded && !isNodeModelProviderConfigured('text', selectedModel, curStatus)) {
-      showToast(getMissingProviderHintForNodeModel('text', selectedModel), 'info');
-      openSettingsModal(true, 'providers');
+    if (!curStatus.loaded || !isNodeModelProviderConfigured('text', selectedModel, curStatus)) {
+      openSettingsModal(true, 'providers', undefined, selectedModel);
       return;
     }
     const cleanParams: Record<string, unknown> = {
@@ -680,13 +677,7 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
       !runtime.providerStatus.loaded ||
       !isAgentProviderConfigured(agentModel, runtime.providerStatus)
     ) {
-      showToast(
-        isVolcengineAgentModel(agentModel)
-          ? '请先在设置中配置火山方舟 API Key'
-          : '请先在设置中配置 DeepSeek API Key',
-        'info',
-      );
-      runtime.openSettingsModal(true, 'providers');
+      runtime.openSettingsModal(true, 'providers', undefined, agentModel);
       return;
     }
 
@@ -1574,11 +1565,10 @@ function TextMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lume
                 if (!raw || isBusy || polishing || !canMutateNode) return;
                 const curStatus = useRuntimeStore.getState().providerStatus;
                 if (
-                  curStatus.loaded &&
+                  !curStatus.loaded ||
                   !isNodeModelProviderConfigured('text', selectedModel, curStatus)
                 ) {
-                  showToast(getMissingProviderHintForNodeModel('text', selectedModel), 'info');
-                  openSettingsModal(true, 'providers');
+                  openSettingsModal(true, 'providers', undefined, selectedModel);
                   return;
                 }
                 setPolishing(true);

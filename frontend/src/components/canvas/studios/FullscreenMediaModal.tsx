@@ -60,7 +60,6 @@ import {
 } from '@/components/ui';
 import {
   isAgentProviderConfigured,
-  isVolcengineAgentModel,
 } from '@/config/agentPreferences';
 import { useDialogFocus } from '@/hooks/useDialogFocus';
 import { useEscapeLayer } from '@/hooks/useEscapeLayer';
@@ -928,13 +927,7 @@ export function FullscreenMediaModal() {
       !rt.providerStatus.loaded ||
       !isAgentProviderConfigured(curAgentModel, rt.providerStatus)
     ) {
-      rt.showToast(
-        isVolcengineAgentModel(curAgentModel)
-          ? '请先在设置中配置火山方舟 API Key 后再向智能体发送追问'
-          : '请先在设置中配置 DeepSeek API Key 后再向智能体发送追问',
-        'warning',
-      );
-      rt.openSettingsModal(true, 'providers');
+      rt.openSettingsModal(true, 'providers', undefined, curAgentModel);
       return;
     }
     const originCanvasId = activeCanvasId;

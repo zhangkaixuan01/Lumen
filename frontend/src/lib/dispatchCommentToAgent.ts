@@ -97,8 +97,7 @@ export async function dispatchCommentsToAgent(
     rt.setPendingByokAction(() =>
       dispatchCommentsToAgent({ ...options, bypassByok: true }).then(() => undefined),
     );
-    rt.showToast(setupHint, 'info');
-    rt.openSettingsModal(true, 'providers');
+    rt.openSettingsModal(true, 'providers', undefined, curAgentModel);
     return { dispatched: false };
   }
 

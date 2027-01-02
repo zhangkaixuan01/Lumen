@@ -154,7 +154,8 @@ async def test_independent_copy_lock_cycle_and_blocked_inputs(graph):
     assert not (await approve(db, g, ["B"]))["waves"]
 
 
-async def test_http_entry_issues_only_authorized_requests_replays_and_stops_on_drift(graph, monkeypatch):
+@pytest.mark.parametrize("legacy", [None, "audio", "with_audio"])
+async def test_http_entry_issues_only_authorized_requests_replays_and_stops_on_drift(graph, monkeypatch, legacy):
     from app.api.v1 import nodes
 
     db, g, a, b, c = graph
@@ -170,12 +171,26 @@ async def test_http_entry_issues_only_authorized_requests_replays_and_stops_on_d
     monkeypatch.setattr(nodes, "read_user_credentials", lambda *a: {"volcengine_ark_api_key": "fixture"})
     monkeypatch.setattr(nodes, "require_user_credentials_for_generation", lambda *a, **kw: None)
     monkeypatch.setattr(nodes, "is_node_locked", AsyncMock(return_value=False))
+    if legacy:
+        a.node_type = "video"
+        a.config = {"prompt": "rewrite", "model": "volcengine:doubao-seedance-2-5-260628", "params": {legacy: False}}
+        await db.commit()
     before = await nodes.preview_group_plan(g.id, grp.Preview(), user, db)
     plan = await nodes.preview_group_plan(
         g.id, grp.Preview(selected=before["selected"], confirm=before["fingerprint"]), user, db
     )
     first, other = payload(plan, a.id), payload(plan, b.id)
+    if legacy:
+        first.model = a.config["model"]
+        first.params = {legacy: False}
+        with conflict():
+            await nodes.execute_node_direct_endpoint(
+                a.id, first.model_copy(update={"params": {legacy: True}}), user, db
+            )
     receipt = await nodes.execute_node_direct_endpoint(a.id, first, user, db)
+    if legacy:
+        assert first.params == {legacy: False}
+        assert submit.await_args.args[4] == {"generate_audio": False}
     assert receipt.status == "queued"
     g.config = {**g.config, "member_node_ids": ["A", "C"]}
     await db.commit()

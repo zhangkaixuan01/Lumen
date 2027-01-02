@@ -53,7 +53,8 @@ export function SettingsModal() {
   }, [open, isAdmin, section, openSettingsModal]);
 
   const presence = usePresence(open, 200);
-  const modal = useModalFocus(open, '[data-account-trigger], [data-canvas-more]');
+  const setup = useRuntimeStore(s => !!s.pendingByokAction);
+  const modal = useModalFocus(open, setup ? '[data-home-prompt], [data-canvas-stage]' : '[data-account-trigger], [data-canvas-more]');
   const panelId = useId();
   const visibleSection = !isAdmin && section === 'eval' ? 'profile' : section;
   const keepPendingByokOnCloseRef = useRef(false);

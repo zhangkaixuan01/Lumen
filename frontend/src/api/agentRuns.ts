@@ -264,6 +264,7 @@ export async function fetchThreadMessagesApi(
 export interface TriggerCanvasReceptionRunOptions {
   /** Synchronous last check after pending connector writes, before constructing the request. */
   beforeSend?: () => void;
+  homeImport?: boolean;
   retryOfRunId?: string;
   threadId?: string | null;
   selectedNodeIds?: string[];
@@ -336,6 +337,7 @@ export async function triggerReceptionRun(
       message,
       ...(options?.retryOfRunId ? { retry_of_run_id: options.retryOfRunId } : {}),
       thread_id: options?.threadId ?? null,
+      ...(options?.homeImport ? { home_import: true } : {}),
       selected_node_ids: selectedIds,
       ...(focusedIds.length > 0 ? { focused_node_ids: focusedIds } : {}),
       attachments: options?.attachments ?? [],
@@ -354,7 +356,7 @@ export async function triggerReceptionRun(
       client_id: options?.clientId ?? getClientId(),
     }),
   });
-  if (!res.ok) throw new Error(await parseErrorMessage(res, '发送对话任务失败'));
+  if (!res.ok) throw Object.assign(new Error(await parseErrorMessage(res, '发送对话任务失败')), { status: res.status });
   const result = await res.json();
   markGeneration('submit', result.run_id, undefined, undefined, submitted);
   return result;
@@ -405,6 +407,7 @@ export interface ReviewedApprovalTask {
   ratio?: string;
   resolution?: string;
   duration?: number;
+  generate_audio?: boolean;
 }
 
 export interface ApproveRunBatchOptions {

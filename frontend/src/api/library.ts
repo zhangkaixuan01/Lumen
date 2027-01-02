@@ -548,6 +548,9 @@ export async function downloadMediaFile(
 export async function uploadAssetFile(
   file: File,
   opts?: {
+    /** A personal home import can be resumed after an interrupted upload. */
+    importId?: string;
+    current?: () => boolean;
     /** Only set when importing the file into a concrete canvas node. */
     nodeModality?: 'audio' | 'video' | 'image' | 'text';
     operation?: '裁剪' | '宫格切分' | '重打光' | '画笔标注' | '调整尺寸' | '视频抓帧';
@@ -562,6 +565,9 @@ export async function uploadAssetFile(
 ): Promise<UploadedAssetResponse> {
   // Canvas imports also need an editable snapshot. Keep plain asset uploads
   // and assistant attachments independent of the node's text representation.
+  const assertCurrent = () => {
+    if (opts?.current && !opts.current()) throw new DOMException('Import interrupted', 'AbortError');
+  };
   const text = opts?.nodeModality === 'text' ? await readNodeDocument(file) : undefined;
   const result = async (res: Response): Promise<UploadedAssetResponse> => {
     const asset: UploadedAssetResponse = await res.json();
@@ -571,6 +577,7 @@ export async function uploadAssetFile(
     return text === undefined ? asset : { ...asset, media_type: 'text', text };
   };
   if (file.size > DIRECT_UPLOAD_MIN_BYTES) {
+    assertCurrent();
     const presignRes = await fetch(`${API_BASE}/assets/upload-presign`, {
       method: 'POST',
       headers: authHeaders({ 'Content-Type': 'application/json' }),
@@ -592,8 +599,9 @@ export async function uploadAssetFile(
     }
     const presign: UploadPresignResponse = await presignRes.json();
     if (presign.mode === 'direct' && presign.upload_url && presign.upload_token) {
-      const attemptDirectPut = () =>
-        putFileDirectWithProgress(
+      const attemptDirectPut = () => {
+        assertCurrent();
+        return putFileDirectWithProgress(
           presign.upload_url,
           presign.method || 'PUT',
           presign.headers || {},
@@ -601,6 +609,7 @@ export async function uploadAssetFile(
           opts?.onProgress,
           opts?.signal,
         );
+      };
       try {
         await attemptDirectPut();
       } catch (err) {
@@ -612,10 +621,11 @@ export async function uploadAssetFile(
           throw err;
         }
       }
+      assertCurrent();
       const completeRes = await fetch(`${API_BASE}/assets/upload-complete`, {
         method: 'POST',
         headers: authHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ upload_token: presign.upload_token }),
+        body: JSON.stringify({ upload_token: presign.upload_token, import_id: opts?.importId }),
         signal: opts?.signal,
       });
       if (!completeRes.ok) {
@@ -628,12 +638,14 @@ export async function uploadAssetFile(
 
   const form = new FormData();
   form.append('file', file);
+  if (opts?.importId) form.append('import_id', opts.importId);
   if (opts?.spaceType) form.append('space_type', opts.spaceType);
   if (opts?.folder) form.append('folder', opts.folder);
   if (opts?.teamId) form.append('team_id', opts.teamId);
   if (opts?.operation) form.append('operation', opts.operation);
   if (opts?.ephemeral) form.append('ephemeral', 'true');
   if (opts?.canvasId) form.append('canvas_id', opts.canvasId);
+  assertCurrent();
   const res = await fetch(`${API_BASE}/assets/upload`, {
     method: 'POST',
     headers: authHeaders(),
@@ -646,6 +658,14 @@ export async function uploadAssetFile(
 }
 
 export const uploadAssetApi = uploadAssetFile;
+
+export async function importReceipt(item: string): Promise<UploadedAssetResponse | null> {
+  const res = await fetch(`${API_BASE}/assets/import-receipts/${encodeURIComponent(item)}`, {
+    headers: authHeaders(), cache: 'no-store',
+  });
+  if (!res.ok) throw new Error(await parseErrorMessage(res, '无法核对素材回执'));
+  return res.json();
+}
 
 export async function saveNodeToAssetsApi(
   nodeId: string,

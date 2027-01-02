@@ -2599,7 +2599,7 @@ function CanvasInner() {
             ) : (
               <button
                 type="button"
-                onClick={() => openSettingsModal(true, 'providers')}
+                onClick={() => openSettingsModal(true, 'providers', undefined, agentModel)}
                 className="pointer-events-auto inline-flex min-h-[44px] max-w-full cursor-pointer items-center justify-center gap-2 rounded-[10px] border border-warn/30 bg-panel/90 px-3.5 py-2 text-[12px] font-semibold text-warn shadow-lm-sm backdrop-blur-sm hover:bg-panel"
               >
                 <Sparkles aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />

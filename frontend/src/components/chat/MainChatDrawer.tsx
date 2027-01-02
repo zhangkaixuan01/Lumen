@@ -2025,8 +2025,7 @@ export function MainChatDrawer({
               : {}),
           }).then(() => undefined),
         );
-      showToast(setupHint, 'info');
-      openSettingsModal(true, 'providers');
+      openSettingsModal(true, 'providers', undefined, curAgentModel);
       return false;
     }
 

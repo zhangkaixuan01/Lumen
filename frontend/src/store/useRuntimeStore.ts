@@ -233,6 +233,7 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
       assetDrawerOpen: false,
       libraryTab: 'assets',
       settingsModalOpen: false,
+      settingsModel: null,
       settingsSection: 'profile',
       settingsMemoryScope: null,
       shareModalOpen: false,
@@ -813,9 +814,10 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
       openLibraryDrawer: (open, tab = 'assets') =>
         set({ assetDrawerOpen: open, libraryTab: tab }),
 
-      openSettingsModal: (open, section, memoryScope) =>
+      openSettingsModal: (open, section, memoryScope, model) =>
         set((s) => ({
           settingsModalOpen: open,
+          settingsModel: open && section === 'providers' ? model ?? null : null,
           settingsSection: section ?? s.settingsSection,
           settingsMemoryScope:
             !open ? null : memoryScope !== undefined ? memoryScope : null,
@@ -1079,6 +1081,7 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
           fullscreenStartEdit: false,
           assetDrawerOpen: false,
           settingsModalOpen: false,
+          settingsModel: null,
           settingsMemoryScope: null,
           shareModalOpen: false,
           shortcutsModalOpen: false,
@@ -1141,6 +1144,7 @@ export const useRuntimeStore = getOrCreateDevSingleton('useRuntimeStore', () =>
           fullscreenStartEdit: false,
           assetDrawerOpen: false,
           settingsModalOpen: false,
+          settingsModel: null,
           shareModalOpen: false,
           shortcutsModalOpen: false,
           searchModalOpen: false,

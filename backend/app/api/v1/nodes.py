@@ -37,6 +37,7 @@ from app.core.user_credentials import (
     require_user_credentials_for_generation,
     resolve_user_registry,
 )
+from app.core.video_audio import video_audio_params
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
 from app.models.direct_job import DirectJob
 from app.models.folder import CanvasFolder
@@ -51,6 +52,7 @@ from app.orchestration.direct_runner import (
     fetch_upstream_nodes,
     format_node_input_ref_mapping,
 )
+from app.orchestration.video_pricing import load_video_quote_context
 from app.providers import TextGenerationRequest
 from app.providers.volcengine.audio import SEED_AUDIO_1_5_MODEL_ID, is_seed_audio_1_5_model
 from app.schemas.execution import (
@@ -2093,6 +2095,32 @@ async def execute_node_direct_endpoint(
             raise HTTPException(400, str(exc)) from exc
     require_user_credentials_for_generation(current_user, modality=node.node_type, model_spec=eff_model_for_cred)
 
+    # The group plan and replay digest describe the original wire command.
+    # Normalize only the parameters we send to the worker.
+    enqueue_params = payload.params
+    if node.node_type == "video":
+        try:
+            resolved_video = video_audio_params(
+                eff_model_for_cred,
+                {
+                    **dict((node.config or {}).get("params") or {}),
+                    **dict(payload.params or {}),
+                },
+            )
+            if resolved_video.get("generate_audio") is False and not resolved_video.get("draft_task_id"):
+                context = (await load_video_quote_context(db, node.canvas_id, [node_id])).get(node_id, {})
+                if "audio_drive_duration" in context or context.get("has_audio_reference"):
+                    video_audio_params(eff_model_for_cred, resolved_video, audio_reference=True)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if "generate_audio" in resolved_video:
+            enqueue_params = video_audio_params(
+                eff_model_for_cred,
+                {
+                    **dict(payload.params or {}),
+                    "generate_audio": resolved_video["generate_audio"],
+                },
+            )
     busy = await is_node_locked(node.id, default_on_error=False)
     if payload.group_plan_id:
         await group_plan.verify(db, uid, node_id, payload)
@@ -2109,7 +2137,7 @@ async def execute_node_direct_endpoint(
             node_id,
             payload.prompt,
             enqueue_model,
-            payload.params,
+            enqueue_params,
             uid,
             client_ip=get_current_client_ip(),
             direct_job_id=job_id,

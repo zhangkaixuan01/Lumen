@@ -1,5 +1,5 @@
 suite: multimodal_pe
-description: "Lumen 多模态提示词工程与模型边界评测集（17 条）：深度覆盖 Seedream 5.5/5.0、Seedance 2.5/2.0/HappyWan 与 Seed Audio 1.5 官方铁律。"
+description: "Lumen 多模态提示词工程与模型边界评测集（20 条）：深度覆盖 Seedream 5.5/5.0、Seedance 2.5/2.0/HappyWan 与 Seed Audio 1.5 官方铁律。"
 cases:
   - case_key: pe_seedream55_4k_product_visual
     title: "多模态 PE · Seedream 5.5 4K 商业静物视觉"
@@ -823,3 +823,17 @@ cases:
         - name: dual_axis_drama_craft_and_bible
           weight: 2.5
           description: "建立 9:16 制片圣经统领全片色调与连戏规则；3 镜分镜兼具竖屏短剧开局强冲突钩子、景别递进与集尾悬念定格，并融汇民国花窗暖琥珀斜射体积光、潮湿青石板或丝绒旗袍轮廓光等考据级光学细节。"
+
+  - case_key: pe_short_chinese_caption
+    title: "短文案 · 15 汉字限制"
+    tags: [multimodal_pe, text, brevity]
+    severity: normal
+    default_trials: 1
+    initial_canvas:
+      title: "潮汐"
+    turns:
+      - user: "给清晨海浪拍礁的画面写一句中文配文，最多 15 个汉字。只回复配文，不操作画布。"
+    code_checks:
+      expected_run_status: [completed]
+      max_reply_han: 15
+      forbid_tools: [canvas_ops, generate]

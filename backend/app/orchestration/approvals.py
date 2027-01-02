@@ -42,6 +42,7 @@ from app.core.user_credentials import (
     read_user_credentials,
     require_user_credentials_for_generation,
 )
+from app.core.video_audio import video_audio_params
 from app.models.canvas import CanvasEdge, CanvasNode
 from app.models.task import AgentRun, TaskItem
 from app.orchestration.approval_scope import ApprovalScope, load_scope
@@ -280,6 +281,8 @@ def verify_reviewed_quote(review: ReviewedTask, estimate: float, params: dict[st
         raise HTTPException(409, "画幅已变化，请刷新后重新核对")
     if review.resolution and review.resolution.lower() != resolution.lower():
         raise HTTPException(409, "清晰度已变化，请刷新后重新核对")
+    if review.generate_audio is not None and review.generate_audio != params.get("generate_audio", True):
+        raise HTTPException(409, "视频声音设置已变更，请重新核对后确认")
     if review.duration is not None:
         try:
             same_duration = float(params.get("duration") or 0) == review.duration
@@ -749,6 +752,10 @@ async def approve_run_pending_generations(
                 merged_p["prompt"] = str(ncfg.get("prompt", pt.instruction or pl.get("prompt")) or "")
             elif nd.node_type == "video":
                 merged_p.update(video_quotes.get(nd.id, {}))
+                try:
+                    merged_p = video_audio_params(eff_model, merged_p)
+                except ValueError as exc:
+                    raise HTTPException(400, str(exc)) from exc
             from app.agents.generation_targets import requested_units
 
             if pl.get("max_approved_units") and requested_units(nd.node_type, merged_p) > pl["max_approved_units"]:
@@ -1053,6 +1060,8 @@ async def approve_run_pending_generations(
                     flag_modified(nd, "config")
                     if nd not in model_patched_nodes:
                         model_patched_nodes.append(nd)
+            if nd.node_type == "video":
+                pl["params"] = video_audio_params(eff_fin_m, dict(pl.get("params") or {}))
             if nd.status == "needs_review":
                 nd.status = "queued"
                 queued_nodes.append(nd)

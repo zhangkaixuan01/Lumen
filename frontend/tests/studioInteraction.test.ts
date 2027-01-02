@@ -91,6 +91,8 @@ it.each([
   ['text', TextMediaNode], ['image', ImageMediaNode], ['audio', AudioMediaNode], ['video', VideoMediaNode],
 ] as const)('does not reuse the saved %s prompt after clearing and pressing Enter before blur', async (modality, component) => {
   const n = node(modality);
+  useRuntimeStore.setState({ providerStatus: { ...runtime.providerStatus, loaded: true,
+    arkEnabled: true, speechEnabled: true, deepseekEnabled: true } });
   const edit = vi.fn(async () => {});
   useCanvasStore.setState({ nodes: [n], updateNodeData: edit });
   await act(async () => {

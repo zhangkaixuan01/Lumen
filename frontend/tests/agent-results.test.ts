@@ -2,6 +2,7 @@
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { InlineWaitingApprovalBanner } from '@/components/chat/ApprovalCards';
+import { useRuntimeStore } from '@/store/useRuntimeStore';
 import { useCanvasStore } from '@/store/useCanvasStore';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { expect, it, vi } from 'vitest';
@@ -112,11 +113,55 @@ it('recomputes the no-reference rate when the final video source edge is removed
   }
 });
 
+it('explains silent-video conflicts even while unchecked and updates on disconnect', () => {
+  const original = useCanvasStore.getState();
+  const runtime = useRuntimeStore.getState();
+  const host = document.createElement('div');
+  const root = createRoot(host);
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  const model = 'volcengine:doubao-seedance-2-5-flash';
+  const params = { duration: 4, resolution: '480p', generate_audio: false };
+  try {
+    useCanvasStore.setState({
+      graphMetaVersion: original.graphMetaVersion + 1,
+      nodes: [
+        { id: 'a', type: 'mediaNode', position: { x: 0, y: 0 },
+          data: { title: '节拍', modality: 'audio', prompt: '', executionMode: 'agent' } },
+        { id: 'v', type: 'mediaNode', position: { x: 300, y: 0 },
+          data: { title, modality: 'video', model, params, prompt: '推近', executionMode: 'agent' } },
+      ],
+      edges: [{ id: 'audio-ref', source: 'a', target: 'v' }],
+    });
+    act(() => root.render(createElement(InlineWaitingApprovalBanner, {
+      runId: 'silent', approvingRunId: null, rejectingRunId: null, onApprove: vi.fn(), onReject: vi.fn(),
+      tasks: [{ id: 'clip', title, targetNodeId: 'v', runId: 'silent', awaitingApproval: true, status: 'pending',
+        progress: 0, modality: 'video', modelSpec: model, params, estimatedCny: 1 }],
+    })));
+    const toggle = () => act(() => host.querySelector<HTMLElement>('[role=checkbox]')!.click());
+    expect(host.textContent).toContain('请在节点核对声音开关和音频参考');
+    toggle();
+    expect(host.textContent).toContain('请核对声音设置');
+    expect(host.textContent).not.toContain('请在节点核对声音开关和音频参考');
+    toggle();
+    expect(host.textContent).toContain('请在节点核对声音开关和音频参考');
+    act(() => useCanvasStore.setState({ edges: [] }));
+    expect(host.textContent).toContain('无声');
+    expect(host.textContent).not.toContain('请核对声音设置');
+    expect(host.textContent).not.toContain('请在节点核对声音开关和音频参考');
+  } finally {
+    act(() => root.unmount());
+    useRuntimeStore.setState(runtime, true);
+    useCanvasStore.setState(original, true);
+    vi.unstubAllGlobals();
+  }
+});
+
 it.each(['minimax:speech-2.8-turbo', newer, seed])('blocks an explicitly cleared voice draft until it is edited (%s)', (model) => {
   const original = useCanvasStore.getState();
   const host = document.createElement('div');
   const root = createRoot(host);
   const onApprove = vi.fn();
+  const runtime = useRuntimeStore.getState();
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
   const tasks = [{
     id: 't', title, targetNodeId: 'n', runId: 'r', awaitingApproval: true,
@@ -152,9 +197,20 @@ it.each(['minimax:speech-2.8-turbo', newer, seed])('blocks an explicitly cleared
     if (model === 'minimax:speech-2.8-turbo') expect(approve().textContent).toContain('¥0.0116');
     expect(approve().disabled).toBe(false);
     act(() => approve().click());
+    expect(onApprove).not.toHaveBeenCalled();
+    expect(useRuntimeStore.getState().settingsModel).toBe(model);
+    act(() => {
+      runtime.setProviderStatus({ loaded: true, arkEnabled: model === newer,
+        speechEnabled: model === seed, minimaxEnabled: model.startsWith('minimax:') });
+      runtime.openSettingsModal(false);
+    });
+    expect(onApprove).not.toHaveBeenCalled();
+    act(() => approve().click());
+    expect(onApprove).toHaveBeenCalledTimes(1);
     expect(onApprove).toHaveBeenCalledWith('r', expect.objectContaining({ approvedTaskIds: ['t'] }));
   } finally {
     act(() => root.unmount());
+    useRuntimeStore.setState(runtime, true);
     useCanvasStore.setState(original, true);
     vi.unstubAllGlobals();
   }

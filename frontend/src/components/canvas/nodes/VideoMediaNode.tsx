@@ -1,3 +1,5 @@
+import { useCopy } from '@/lib/localeText';
+import { videoSound } from '@/config/models/videoAudio';
 import { NodeActionBounds } from './shared/NodeActionBounds';
 import { markPreviewInView } from '@/lib/generationTiming';
 import { needsMediaInsets } from '@/lib/flowGeometry';
@@ -436,8 +438,9 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     const initRes = clampVideoResolutionForModel(data.params?.resolution, canon, defaultRes);
     return clampVideoDurationForModel(data.params?.duration, canon, initRes);
   });
+  const copySound = useCopy();
   const [audioOn, setAudioOn] = useState<boolean>(
-    data.params?.generate_audio !== undefined ? Boolean(data.params.generate_audio) : true,
+    videoSound(data.model, data.params).enabled,
   );
   const [outputFormat, setOutputFormat] = useState<'mp4' | 'mov'>(() =>
     String(data.params?.output_format ?? '').trim().toLowerCase() === 'mov' ? 'mov' : 'mp4',
@@ -647,7 +650,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     setResolution(nextRes);
     setDuration(clampVideoDurationForModel(data.params?.duration, canon, nextRes));
     setAudioOn(
-      data.params?.generate_audio !== undefined ? Boolean(data.params.generate_audio) : true,
+      videoSound(data.model, data.params).enabled,
     );
     setOutputFormat(
       String(data.params?.output_format ?? '').trim().toLowerCase() === 'mov' ? 'mov' : 'mp4',
@@ -1344,10 +1347,9 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       return;
     }
     const curStatus = useRuntimeStore.getState().providerStatus;
-    if (curStatus.loaded && !isNodeModelProviderConfigured('video', canonicalNext, curStatus)) {
+    if (!curStatus.loaded || !isNodeModelProviderConfigured('video', canonicalNext, curStatus)) {
       setModelMenuOpen(false);
-      showToast(getMissingProviderHintForNodeModel('video', canonicalNext), 'info');
-      openSettingsModal(true, 'providers');
+      openSettingsModal(true, 'providers', undefined, canonicalNext);
       return;
     }
     setModelMenuOpen(false);
@@ -1560,9 +1562,8 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   const handleDraftUpscale = async (targetRes: '1080p' | '4k' = '1080p') => {
     if (!canMutateNode || !canTwoStepDraftUpscale || !activeVendorTaskId) return;
     const curStatus = useRuntimeStore.getState().providerStatus;
-    if (curStatus.loaded && !isNodeModelProviderConfigured('video', selectedModel, curStatus)) {
-      showToast(getMissingProviderHintForNodeModel('video', selectedModel), 'info');
-      openSettingsModal(true, 'providers');
+    if (!curStatus.loaded || !isNodeModelProviderConfigured('video', selectedModel, curStatus)) {
+      openSettingsModal(true, 'providers', undefined, selectedModel);
       return;
     }
     stopDictation({ discardPending: true });
@@ -1616,9 +1617,8 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
   const handlePromoteDraftTo1080p = () => {
     if (!canMutateNode || isBusy) return;
     const curStatus = useRuntimeStore.getState().providerStatus;
-    if (curStatus.loaded && !isNodeModelProviderConfigured('video', selectedModel, curStatus)) {
-      showToast(getMissingProviderHintForNodeModel('video', selectedModel), 'info');
-      openSettingsModal(true, 'providers');
+    if (!curStatus.loaded || !isNodeModelProviderConfigured('video', selectedModel, curStatus)) {
+      openSettingsModal(true, 'providers', undefined, selectedModel);
       return;
     }
     stopDictation({ discardPending: true });
@@ -1670,15 +1670,18 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
       ? ''
       : localPrompt.trim();
     if (requiresPrompt && !promptToRun) return;
-
-    const curStatus = useRuntimeStore.getState().providerStatus;
-    if (curStatus.loaded && !isNodeModelProviderConfigured('video', selectedModel, curStatus)) {
-      showToast(getMissingProviderHintForNodeModel('video', selectedModel), 'info');
-      openSettingsModal(true, 'providers');
+    const refCounts = getEffectiveVideoRefCounts();
+    if (!isAudioLipSyncMode && videoSound(selectedModel, data.params, refCounts.audios > 0).conflict) {
+      setComposerBanner({ kind: 'error', text: copySound('视频声音设置冲突，请核对声音开关和音频参考', '請核對聲音開關和音訊參考', 'Check audio settings and references') });
       return;
     }
 
-    const refCounts = getEffectiveVideoRefCounts();
+    const curStatus = useRuntimeStore.getState().providerStatus;
+    if (!curStatus.loaded || !isNodeModelProviderConfigured('video', selectedModel, curStatus)) {
+      openSettingsModal(true, 'providers', undefined, selectedModel);
+      return;
+    }
+
     if (isAudioLipSyncMode && (refCounts.images < 1 || refCounts.audios < 1)) {
       showToast('万相 Wan 2.2 数字人口型需连入 1 张人像图 + 1 段人声音频（≤20s）', 'warning');
       return;
@@ -1729,9 +1732,8 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     const raw = localPrompt.trim();
     if (!raw || isBusy || polishing || !canMutateNode) return;
     const curStatus = useRuntimeStore.getState().providerStatus;
-    if (curStatus.loaded && !isNodeModelProviderConfigured('video', selectedModel, curStatus)) {
-      showToast(getMissingProviderHintForNodeModel('video', selectedModel), 'info');
-      openSettingsModal(true, 'providers');
+    if (!curStatus.loaded || !isNodeModelProviderConfigured('video', selectedModel, curStatus)) {
+      openSettingsModal(true, 'providers', undefined, selectedModel);
       return;
     }
     const target = captureMediaTarget(id);
@@ -2562,6 +2564,9 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
 
               <span className="pointer-events-none absolute bottom-2 left-2 z-10 rounded-[6px] border border-white/15 bg-black/75 px-2 py-0.5 text-[11px] font-medium tabular-nums text-white">
                 ▶ {videoCornerBadgeText}
+                {data.output?.audio_mismatch ? copySound(' · 视频仍含声音', ' · 影片仍有聲音', ' · Still contains sound')
+                  : data.output?.has_audio === false ? copySound(' · 无音轨', ' · 無音軌', ' · No audio track')
+                  : data.output?.has_audio_signal === false ? copySound(' · 静音轨', ' · 靜音軌', ' · Silent track') : ''}
                 {hasTimelineSpec && timelineVideoCount > 0 ? ` · ${timelineVideoCount}镜` : ''}
               </span>
 
@@ -3138,6 +3143,7 @@ function VideoMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                                 ? '自适应'
                                 : `${duration}s`}
                           </span>
+                          {modelCaps.supportsAudioGenerate && !audioOn && <span>{copySound('无声', '無聲', 'Silent')}</span>}
                           {modelCaps.supportsAudioGenerate &&
                             (audioOn ? (
                               <Volume2 className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />

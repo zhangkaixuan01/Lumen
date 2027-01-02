@@ -1,3 +1,4 @@
+import { isSoundEffect, videoSound, soundEffectSeconds } from '@/config/models/videoAudio';
 import { currentVersion, duplicateLabel } from '@/lib/nodeIdentity';
 import { TargetThumbnail, targetPreview } from './TargetThumbnail';
 import { useCopy } from '@/lib/localeText';
@@ -1096,14 +1097,8 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
   onPatchTaskParams,
 }: ApprovalTaskItemCardProps) {
   const copy = useCopy();
-  const handleOpenMissingProviderSettings = (hint?: string | null) => {
-    // Keep the task options mounted so closing Settings can restore the trigger.
-    const rt = useRuntimeStore.getState();
-    if (hint) {
-      rt.showToast(hint, 'info');
-    }
-    rt.openSettingsModal(true, 'providers');
-  };
+  const configure = (model: string) =>
+    useRuntimeStore.getState().openSettingsModal(true, 'providers', undefined, model);
   const audioCompat =
     resolvedModality === 'audio'
       ? resolveCompatibleAudioModels(
@@ -1290,6 +1285,16 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
   const isWan22S2v =
     resolvedModality === 'video' && isWan22S2vModel(effectiveModelSpec);
   const metaHints: string[] = [];
+  if (resolvedModality === 'video') {
+    const sound = videoSound(effectiveModelSpec, mergedParams, audioInputEdgeCount > 0);
+    metaHints.push(sound.conflict ? copy('请核对声音设置', '請核對聲音設定', 'Check audio settings')
+      : sound.enabled ? copy('有声', '有聲', 'Sound on') : copy('无声', '無聲', 'Silent'));
+  }
+  if (resolvedModality === 'audio' && isSoundEffect(mergedParams) && !(typeof mergedParams.duration === 'number' && mergedParams.duration > 0) &&
+      (isSeedAudio15Model(effectiveModelSpec) || effectiveModelSpec.includes('seed-audio-1.0'))) {
+    const seconds = soundEffectSeconds({ ...mergedParams, prompt: effectivePrompt });
+    metaHints.push(seconds ? seconds + 's' : copy('按 30 秒估算', '按 30 秒估算', 'Based on 30s'));
+  }
   if (!isWan22S2v) {
     if (typeof mergedParams.aspect_ratio === 'string' && mergedParams.aspect_ratio.trim()) {
       metaHints.push(mergedParams.aspect_ratio.trim());
@@ -1604,7 +1609,7 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
                     blocked={isSelected || opt.compatible ? null : opt.incompatReason || labelFor("当前任务无其他兼容模型")}
                     missing={opt.configured ? null : opt.unconfiguredReason ||
                       getMissingProviderHintForNodeModel('audio', opt.id) || labelFor("未配置对应厂商 API Key")}
-                    onConfigure={handleOpenMissingProviderSettings}
+                    onConfigure={() => configure(opt.id)}
                     onChoose={() => {
                       applyTaskModelSwitch(task, 'audio', opt.id, mergedParams, {
                         onRecordParamOverride,
@@ -1639,7 +1644,7 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
                     selected={isSelected}
                     blocked={compatReason}
                     missing={missingHint}
-                    onConfigure={handleOpenMissingProviderSettings}
+                    onConfigure={() => configure(m.id)}
                     onChoose={() => {
                       applyTaskModelSwitch(task, 'image', m.id, mergedParams, {
                         imageRefCount,
@@ -1675,7 +1680,7 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
                     selected={isSelected}
                     blocked={compatReason}
                     missing={missingHint}
-                    onConfigure={handleOpenMissingProviderSettings}
+                    onConfigure={() => configure(m.id)}
                     onChoose={() => {
                       applyTaskModelSwitch(task, 'video', m.id, mergedParams, {
                         onRecordParamOverride,
@@ -1705,7 +1710,7 @@ const ApprovalTaskItemCard = memo(function ApprovalTaskItemCard({
                     selected={isSelected}
                     blocked={compatReason}
                     missing={missingHint}
-                    onConfigure={handleOpenMissingProviderSettings}
+                    onConfigure={() => configure(m.id)}
                     onChoose={() => {
                       applyTaskModelSwitch(task, 'text', m.id, mergedParams);
                     }}
@@ -2026,7 +2031,7 @@ function useWaitingApprovalBatchState(options: {
         (Boolean(nodeInfo?.params) && haveParamsDiverged(mergedParams, task.params));
       const estimatedCny =
         (modality === 'image' || modality === 'video' || modality === 'audio') &&
-        (priceVoice || priceVideo || videoQuote || modelChanged || paramsChanged || typeof task.estimatedCny !== 'number')
+        (priceVoice || priceVideo || (modality === 'audio' && isSoundEffect(mergedParams)) || videoQuote || modelChanged || paramsChanged || typeof task.estimatedCny !== 'number')
           ? estimateGenerationCostCny(modality, modelSpec, pricingParams)
           : typeof task.estimatedCny === 'number'
             ? task.estimatedCny
@@ -2136,6 +2141,16 @@ function useWaitingApprovalBatchState(options: {
     unlockedSelectableTasks.every((t) => !uncheckedIds.has(t.id));
 
   const selectedCount = approvedTasks.length;
+  const missingServices = approvedTasks.flatMap(task => {
+    const info = taskPricingById.get(task.id);
+    if (!info || (providerStatus.loaded && isNodeModelProviderConfigured(info.modality, info.modelSpec, providerStatus))) return [];
+    return [{ id: task.id, title: task.title, model: info.modelSpec }];
+  });
+  const conflictingAudio = approvedTasks.filter(task => {
+    const info = taskPricingById.get(task.id);
+    const audioCount = audioInputCountByTargetId.get(task.targetNodeId ?? '') ?? 0;
+    return info?.modality === 'video' && videoSound(info.modelSpec, info.mergedParams, audioCount > 0).conflict;
+  });
   const invalidScript = approvedTasks.some((task) => {
     const info = taskPricingById.get(task.id);
     if (info?.modality !== 'audio') return false;
@@ -2317,6 +2332,13 @@ function useWaitingApprovalBatchState(options: {
   });
   const gate = (
     <>
+      {!readOnly && missingServices.length > 0 && <div className="my-2 space-y-1 text-caption">
+        {missingServices.map(item => <button key={item.id} type="button" className="block max-w-full break-words text-left text-accent"
+          disabled={isBusy} onClick={() => useRuntimeStore.getState().openSettingsModal(true, 'providers', undefined, item.model)}>
+          {item.title} · {providerStatus.loaded ? copy('配置','設定','Set up') : copy('核对配置','核對設定','Check settings')} {item.model.split(':').pop()}
+        </button>)}
+      </div>}
+      {conflictingAudio.map(t => <p role="alert" key={t.id} className="text-caption text-warn">{t.title} · {copy('请在节点核对声音开关和音频参考', '請在節點核對聲音開關和音訊參考', 'Check the audio switch and references on the node')}</p>)}
       {needsReview.size > 0 && <div role="status" className="my-2 max-h-32 overflow-y-auto break-words text-caption text-warn">
         {labelFor("以下项目未选中，请核对后勾选")}
         {pendingTasks.filter((task) => needsReview.has(task.id)).map((task) => (
@@ -2375,6 +2397,7 @@ function useWaitingApprovalBatchState(options: {
       prompt: node?.prompt,
       ratio: typeof (p.ratio ?? p.aspect_ratio) === 'string' ? String(p.ratio ?? p.aspect_ratio) : undefined,
       resolution: typeof (p.resolution ?? p.size) === 'string' ? String(p.resolution ?? p.size) : undefined,
+      generate_audio: info.modality === 'video' ? videoSound(info.modelSpec, p).enabled : undefined,
       duration: typeof p.duration === 'number' ? p.duration : undefined,
     }];
   }));
@@ -2442,7 +2465,7 @@ function useWaitingApprovalBatchState(options: {
     unlockedSelectableTasks,
     allSelectableChecked,
     selectedCount,
-    invalidScript,
+    invalidScript, conflictingAudio, missingServices,
     selectedTotalCny,
     incompleteEstimate,
     hasApprovedPrice,
@@ -2505,7 +2528,7 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
     unlockedSelectableTasks,
     allSelectableChecked,
     selectedCount,
-    invalidScript,
+    invalidScript, conflictingAudio, missingServices,
     selectedTotalCny,
     incompleteEstimate,
     hasApprovedPrice: hasAnyPrice,
@@ -2658,6 +2681,8 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
         })}
       </div>
 
+      {approvedTasks.some(t => ['image', 'audio', 'video'].includes(taskPricingById.get(t.id)?.modality ?? '')) &&
+        <span className="text-caption text-fg-muted">{copy('辅助检查费用待定', '輔助檢查費用待定', 'Review costs unknown')}</span>}
       <ApprovalBudget runId={runId} selected={selectedTotalCny} skipped={skippedEstimate} incomplete={incompleteEstimate} />
       {highCostWarning}
 
@@ -2689,10 +2714,11 @@ export const InlineWaitingApprovalBanner = memo(function InlineWaitingApprovalBa
               </button>
             <button
               type="button"
-              disabled={isBusy || invalidScript || showPreview || !selectedCount}
+              disabled={isBusy || invalidScript || conflictingAudio.length > 0 || showPreview || !selectedCount}
               title={invalidScript ? labelFor("请修改朗读内容或取消勾选该任务") : undefined}
               onClick={(event) => {
                 if (overBudget) return focusApprovalSelection(event.currentTarget);
+                if (missingServices.length) return useRuntimeStore.getState().openSettingsModal(true, 'providers', undefined, missingServices[0].model);
                 if (!selectedCount) return;
                 const taskModelsPayload = collectApprovedTaskModels();
                 const taskParamsPayload = collectApprovedTaskParams();
@@ -3402,7 +3428,7 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
     selectedTotalCny: totalEstCny,
     incompleteEstimate,
     hasApprovedPrice: hasPrice,
-    invalidScript,
+    invalidScript, conflictingAudio, missingServices,
     highCostWarning,
     taskPricingById,
     nodeInfoById,
@@ -3585,10 +3611,11 @@ export const FloatingWaitingApprovalCard = memo(function FloatingWaitingApproval
             </button>
             <button
               type="button"
-              disabled={floatingIsBusy || invalidScript || showPreview || !approvedTasks.length}
+              disabled={floatingIsBusy || invalidScript || conflictingAudio.length > 0 || showPreview || !approvedTasks.length}
               title={invalidScript ? labelFor("请修改朗读内容或取消勾选该任务") : undefined}
               onClick={(event) => {
                 if (overBudget) return focusApprovalSelection(event.currentTarget);
+                if (missingServices.length) return useRuntimeStore.getState().openSettingsModal(true, 'providers', undefined, missingServices[0].model);
                 const taskModelsPayload = collectApprovedTaskModels();
                 const taskParamsPayload = collectApprovedTaskParams();
                 const hasTaskModelsPayload = Object.keys(taskModelsPayload).length > 0;

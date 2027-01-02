@@ -19,6 +19,7 @@ from app.agents.ops.edge_rules import _is_derived_provenance_edge, normalize_edg
 from app.core.media_versions import effective_version
 from app.core.pricing import estimate_generation_cost_cny
 from app.core.redis import get_redis
+from app.core.video_audio import video_audio_params
 from app.models.base import generate_id
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
 from app.models.direct_job import DirectJob
@@ -157,6 +158,11 @@ async def snapshot(db: AsyncSession, group: CanvasNode, *, lock: bool = False) -
         if unpriced or not cmd["model"]:
             cost = None
         reason = _reason(n)
+        if n.node_type == "video" and not reason:
+            try:
+                video_audio_params(cmd["model"], pricing)
+            except ValueError as exc:
+                reason = str(exc)
         inputs = []
         for e in links[i]:
             src = sources.get(e.source_node_id)

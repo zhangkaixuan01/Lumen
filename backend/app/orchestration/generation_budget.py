@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.deps import RunCostTracker
 from app.core.model_catalog import DEFAULT_NODE_MODELS, normalize_node_model_spec
+from app.core.video_audio import video_audio_params
 from app.models.audit import UsageAuditLog
 from app.models.task import AgentRun, TaskItem
 from app.services.run_costs import refresh_run_cost
@@ -33,6 +34,8 @@ _METER_KEYS = frozenset(
 def approval_quote(modality: str, model: str | None, params: dict[str, Any], amount: float) -> dict[str, Any]:
     normalized, error = normalize_node_model_spec(modality, model)
     effective = model if error else normalized or DEFAULT_NODE_MODELS.get(modality)
+    if modality == "video":
+        params = video_audio_params(effective, params)
     inputs = {k: v for k, v in params.items() if k in _METER_KEYS and v is not None}
     packed = json.dumps(inputs, sort_keys=True, separators=(",", ":"), default=str)
     return {

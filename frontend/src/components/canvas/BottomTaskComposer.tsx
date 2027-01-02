@@ -413,7 +413,7 @@ const StandaloneComposerBanner = memo(function StandaloneComposerBanner({
             <Button
               size="sm"
               variant="primary"
-              onClick={() => openSettingsModal(true, 'providers')}
+              onClick={() => openSettingsModal(true, 'providers', undefined, usePreferencesStore.getState().agentModel)}
               className="!h-6 !px-2.5 !text-[11px]"
             >
               去配置 API Key
@@ -1688,8 +1688,7 @@ const ActiveBottomTaskComposer = memo(function ActiveBottomTaskComposer({
           explicitThreadId: opts?.explicitThreadId,
         }).then(() => undefined),
       );
-      showToast(setupHint, 'info');
-      openSettingsModal(true, 'providers');
+      openSettingsModal(true, 'providers', undefined, curAgentModel);
       return false;
     }
 
@@ -3641,8 +3640,7 @@ export const BottomTaskComposer = memo(function BottomTaskComposer({
       const setupHint = agentSetupHint(curAgentModel, curProvider);
       if (!bypassByok && setupHint) {
         rt.setPendingByokAction(() => handleRetryPrompt(info, true));
-        rt.showToast(setupHint, 'info');
-        rt.openSettingsModal(true, 'providers');
+        rt.openSettingsModal(true, 'providers', undefined, curAgentModel);
         return;
       }
 

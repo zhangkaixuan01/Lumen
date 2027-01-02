@@ -727,14 +727,7 @@ export function ImageStudioModal() {
     const isUp = Boolean(curNode?.data.params?.is_uploaded);
     let initStudioModel = SEEDREAM_55_MODEL_ID;
     if (rawModel && !isUp) {
-      const canonical = resolveCanonicalNodeModel('image', rawModel);
-      if (!curStatus.loaded || isNodeModelProviderConfigured('image', canonical, curStatus)) {
-        initStudioModel = canonical;
-      } else if (curStatus.arkEnabled) {
-        initStudioModel = SEEDREAM_55_MODEL_ID;
-      } else if (curStatus.dashscopeKeyEnabled) {
-        initStudioModel = WAN_27_IMAGE_PRO_MODEL_ID;
-      }
+      initStudioModel = resolveCanonicalNodeModel('image', rawModel);
     } else if (curStatus.loaded) {
       if (curStatus.arkEnabled) {
         initStudioModel = SEEDREAM_55_MODEL_ID;
@@ -1037,9 +1030,8 @@ export function ImageStudioModal() {
 
   const guardConfiguredStudioImageModel = (targetModel: string): boolean => {
     const curStatus = useRuntimeStore.getState().providerStatus;
-    if (curStatus.loaded && !isNodeModelProviderConfigured('image', targetModel, curStatus)) {
-      showToast(getMissingProviderHintForNodeModel('image', targetModel), 'info');
-      openSettingsModal(true, 'providers');
+    if (!curStatus.loaded || !isNodeModelProviderConfigured('image', targetModel, curStatus)) {
+      openSettingsModal(true, 'providers', undefined, targetModel);
       return false;
     }
     return true;
@@ -1076,11 +1068,7 @@ export function ImageStudioModal() {
 
   const resolveSelectedStudioAiModel = (): string => {
     const chosen = studioModel ? resolveCanonicalNodeModel('image', studioModel) : '';
-    const curStatus = useRuntimeStore.getState().providerStatus;
-    if (chosen && (!curStatus.loaded || isNodeModelProviderConfigured('image', chosen, curStatus))) {
-      return chosen;
-    }
-    return resolveEffectiveStudioImageModel(chosen || activeNode.data.model);
+    return chosen || resolveEffectiveStudioImageModel(activeNode.data.model);
   };
 
   const handleOutpaintGenerate = async () => {
@@ -1523,8 +1511,7 @@ export function ImageStudioModal() {
   const handleSmartCutoutGenerate = () => {
     if (!canEditActiveCanvas || busy) return;
     if (isArkCutoutBlocked) {
-      showToast(ARK_CUTOUT_EXCLUSIVE_HINT, 'info');
-      openSettingsModal(true, 'providers');
+      openSettingsModal(true, 'providers', undefined, SEEDREAM_55_MODEL_ID);
       return;
     }
     const model = SEEDREAM_55_MODEL_ID;
@@ -1554,8 +1541,7 @@ export function ImageStudioModal() {
   const handleLayerDecompositionGenerate = () => {
     if (!canEditActiveCanvas || busy) return;
     if (isArkCutoutBlocked) {
-      showToast(ARK_CUTOUT_EXCLUSIVE_HINT, 'info');
-      openSettingsModal(true, 'providers');
+      openSettingsModal(true, 'providers', undefined, SEEDREAM_55_MODEL_ID);
       return;
     }
     const model = SEEDREAM_55_MODEL_ID;
@@ -2375,24 +2361,6 @@ export function ImageStudioModal() {
               <div className="space-y-3">
                 <div className="text-[14px] font-semibold text-fg">智能抠图与分层拆解</div>
 
-                {isArkCutoutBlocked && (
-                  <div className="rounded-[10px] border border-warn/35 bg-warn/10 p-3 text-[12px] leading-relaxed text-warn">
-                    <div className="flex items-start gap-1.5">
-                      <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                      <div>
-                        <div>{ARK_CUTOUT_EXCLUSIVE_HINT}</div>
-                        <button
-                          type="button"
-                          onClick={() => openSettingsModal(true, 'providers')}
-                          className="mt-1 font-semibold text-accent hover:underline cursor-pointer"
-                        >
-                          前往设置配置火山方舟 API Key →
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                )}
-
                 <SegmentedControl<'cutout' | 'layers'>
                   kind="radio" ariaLabel="抠图方式"
                   size="sm"
@@ -2762,7 +2730,7 @@ export function ImageStudioModal() {
                 quoteParams={activeTool === 'cutout' ? cutoutParams(cutoutSubMode === 'layers') : { size: effectiveStudioSize }}
                 size={effectiveStudioSize} input={origSizeKnown ? origSize : null} output={{ w: targetW, h: targetH }}
                 rect={cropRect} grid={gridDim} hasPrompt={!!editPrompt.trim()} ratio={outpaintRatio}
-                layers={cutoutSubMode === 'layers'} blocked={planBlock} configure={() => openSettingsModal(true, 'providers')} />
+                layers={cutoutSubMode === 'layers'} blocked={planBlock} configure={() => openSettingsModal(true, 'providers', undefined, planModel)} />
               {activeTool === 'outpaint' && (
                 <Button
                   variant="primary"

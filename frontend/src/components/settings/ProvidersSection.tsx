@@ -32,7 +32,7 @@ import {
   isAgentProviderConfigured,
   isVolcengineAgentModel,
 } from '@/config/agentPreferences';
-import { getShortNodeModelLabel, isVolcengineIcl20Model } from '@/config/models';
+import { getShortNodeModelLabel, isVolcengineIcl20Model, isHappyWanVideoModel, isSeedAudio15Model } from '@/config/models';
 import {
   Badge,
   Button,
@@ -119,6 +119,12 @@ export function ProvidersSection({
   onSubmitEnter: () => void;
   closeModal: (opts?: { keepPendingByok?: boolean }) => void;
 }) {
+  const currentAgentModel = usePreferencesStore((s) => s.agentModel);
+  const target = useRuntimeStore(s => s.settingsModel);
+  const targetModel = target?.split(':').pop();
+  const service = target?.startsWith('volcengine:')
+    ? (isVolcengineIcl20Model(target) || (target.includes('seed-audio') && !isSeedAudio15Model(target)) ? 'speech' : 'ark')
+    : target?.split(':')[0];
   const [data, setData] = useState<ProviderSettingsData | null>(null);
   const [loadError, setLoadError] = useState('');
   const [reloadTick, setReloadTick] = useState(0);
@@ -131,13 +137,13 @@ export function ProvidersSection({
     result: balance, loading: balanceLoading, error: balanceError,
     setError: setBalanceError, run: loadBalance, invalidate: resetBalance,
   } = useProviderCheck(fetchDeepSeekBalanceApi, labelFor("查询余额失败"), [
-    data, drafts.deepseek_api_key, cleared.has('deepseek_api_key'),
+    target, currentAgentModel, data, drafts.deepseek_api_key, cleared.has('deepseek_api_key'),
   ]);
   const {
     result: modelCheck, loading: checkLoading, error: checkError,
     setError: setCheckError, run: runVolcengineModelCheck, invalidate: resetArk,
   } = useProviderCheck(checkVolcengineModelsApi, labelFor("检测模型开通状态失败"), [
-    data?.ark_enabled, drafts.volcengine_ark_api_key, cleared.has('volcengine_ark_api_key'),
+    target, currentAgentModel, data?.revision, data?.ark_enabled, drafts.volcengine_ark_api_key, cleared.has('volcengine_ark_api_key'),
   ]);
   const {
     result: dashCheck, loading: dashCheckLoading, error: dashCheckError,
@@ -145,7 +151,7 @@ export function ProvidersSection({
   } = useProviderCheck(
     (apiKey?: string, endpoint?: string) => checkDashScopeConnectionApi({ apiKey, endpoint }),
     labelFor("检测阿里云百炼连通状态失败"),
-    [data?.dashscope_enabled, data?.dashscope_audio_enabled, drafts.dashscope_api_key,
+    [target, data?.revision, data?.dashscope_enabled, data?.dashscope_audio_enabled, drafts.dashscope_api_key,
       drafts.dashscope_endpoint, cleared.has('dashscope_api_key'), cleared.has('dashscope_endpoint')],
   );
   const {
@@ -154,19 +160,16 @@ export function ProvidersSection({
   } = useProviderCheck(
     (apiKey?: string) => checkMinimaxConnectionApi(apiKey ? { apiKey } : {}),
     labelFor("检测 MiniMax 连通状态失败"),
-    [data?.fields?.minimax_api_key?.configured, drafts.minimax_api_key, cleared.has('minimax_api_key')],
+    [target, data?.revision, data?.fields?.minimax_api_key?.configured, drafts.minimax_api_key, cleared.has('minimax_api_key')],
   );
   const {
     result: klingCheck, loading: klingCheckLoading, error: klingCheckError,
     setError: setKlingCheckError, run: runKlingCheck, invalidate: resetKling,
   } = useProviderCheck(checkKlingConnectionApi, labelFor("检测快手可灵连通状态失败"), [
-    klingAuthMode, drafts.kling_api_key, drafts.kling_access_key, drafts.kling_secret_key,
+    target, data?.revision, klingAuthMode, drafts.kling_api_key, drafts.kling_access_key, drafts.kling_secret_key,
     cleared.has('kling_api_key'), cleared.has('kling_access_key'), cleared.has('kling_secret_key'),
   ]);
 
-  useEffect(() => {
-    if (data?.deepseek_enabled) void loadBalance();
-  }, [data, loadBalance]);
 
   // Volcengine ICL 2.0 collapsible advanced credentials section
   const [iclAdvancedOpen, setIclAdvancedOpen] = useState(false);
@@ -184,8 +187,11 @@ export function ProvidersSection({
   const copy = useCopy();
   const [showAllProviders, setShowAllProviders] = useState(false);
   const pendingByokAction = useRuntimeStore((s) => s.pendingByokAction);
-  const currentAgentModel = usePreferencesStore((s) => s.agentModel);
 
+  const focused = Boolean(target || pendingByokAction);
+  const all = !focused || showAllProviders;
+  const required = service ?? (isVolcengineAgentModel(currentAgentModel) ? 'ark' : 'deepseek');
+  const workspace = isHappyWanVideoModel(target);
   const edits = useMemo(() => providerEdits(data, drafts, cleared, klingAuthMode), [data, drafts, cleared, klingAuthMode]);
   const [confirmedEdits, setConfirmedEdits] = useState<typeof edits | null>(null);
   const recovery = useRef<HTMLDivElement>(null);
@@ -327,7 +333,7 @@ export function ProvidersSection({
       const hasKlingApiKey = Boolean(next.fields?.kling_api_key?.configured);
       setKlingAuthMode(hasKlingAkSk && !hasKlingApiKey ? 'ak_sk' : 'api_key');
 
-      const hasPendingByok = Boolean(useRuntimeStore.getState().pendingByokAction);
+      const hasPendingByok = Boolean(useRuntimeStore.getState().pendingByokAction || useRuntimeStore.getState().settingsModel);
       if (!hasPendingByok) {
         usePreferencesStore.getState().syncAgentModelForProviderStatus(nextStatus);
       }
@@ -346,11 +352,14 @@ export function ProvidersSection({
       .catch((err) => {
         if (!cancelled) setLoadError(err instanceof Error ? err.message : labelFor("加载模型服务配置失败"));
       });
-    void loadVoiceClones();
     return () => {
       cancelled = true;
     };
-  }, [applyLoaded, loadVoiceClones, reloadTick]);
+  }, [applyLoaded, reloadTick]);
+
+  useEffect(() => {
+    if (all) void loadVoiceClones();
+  }, [all, loadVoiceClones, reloadTick]);
 
   const save = useCallback(async () => {
     const { patch, affected, incomplete } = edits;
@@ -441,9 +450,9 @@ export function ProvidersSection({
           ? `${primaryBalance.currency} `
           : '';
 
-  const arkAvailableCount = modelCheck
-    ? modelCheck.models.filter((m) => m.status === 'available').length
-    : 0;
+  const checkedArk = (modelCheck?.models ?? []).filter(item => all || !targetModel ||
+    item.model_id === targetModel || item.model_id.replace(/-\d{6}$/, '') === targetModel);
+  const checkedTime = modelCheck?.checked_at ? new Date(modelCheck.checked_at).toLocaleString() : '';
 
   const deepseekMeta = PROVIDER_FIELDS[0];
   const arkMeta = PROVIDER_FIELDS[1];
@@ -627,7 +636,7 @@ export function ProvidersSection({
                       setCheckError('请先粘贴你的火山方舟 API Key');
                       return;
                     }
-                    void runVolcengineModelCheck(draftKey || undefined);
+                    void runVolcengineModelCheck(draftKey || undefined, !all && required === 'ark' ? targetModel : undefined);
                   }}
                 >
                   {checkLoading ? labelFor("检测中") : modelCheck ? labelFor("重新检测") : labelFor("检测模型开通")}
@@ -953,9 +962,9 @@ export function ProvidersSection({
 
           {f.key === 'deepseek_api_key' &&
             !balanceError &&
-            balance &&
-            balance.balance_infos.length > 0 && (
+            balance && (
               <div className="mt-3 space-y-1.5">
+                <p className="text-caption text-fg-muted">{copy('仅查询余额，未验证推理', '僅查詢餘額，未驗證推理', 'Balance only. Inference unverified.')}</p>
                 {balance.balance_infos.map((info) => {
                   const sym =
                     info.currency === 'CNY'
@@ -1020,13 +1029,12 @@ export function ProvidersSection({
           {f.key === 'volcengine_ark_api_key' &&
             !checkError &&
             modelCheck &&
-            modelCheck.models.length > 0 && (
+            (
               <div className="mt-3.5 space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-fg-muted">
                   <span className="tabular-nums">
-                    已开通{' '}
-                    <strong className="font-semibold text-fg">{arkAvailableCount}</strong> /{' '}
-                    {modelCheck.models.length} 个画布模型
+                    {checkedTime} · {checkedArk.length ? copy('仅检查请求，未验证生成', '僅檢查請求，未驗證生成', 'Request check only. Generation unverified.')
+                      : copy('目标模型未验证', '目標模型未驗證', 'Target model unverified')}
                   </span>
                   {modelCheck.open_management_url && (
                     <a
@@ -1042,7 +1050,7 @@ export function ProvidersSection({
                 </div>
 
                 <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-                  {modelCheck.models.map((item) => {
+                  {checkedArk.map((item) => {
                     const catLabel =
                       item.category === 'image'
                         ? '生图'
@@ -1077,7 +1085,7 @@ export function ProvidersSection({
 
                         <div className="flex shrink-0 items-center gap-1.5">
                           {item.status === 'available' ? (
-                            <span className="text-[11px] font-medium text-ok">已开通</span>
+                            <span className="text-[11px] font-medium text-ok">{copy('请求已检查','請求已檢查','Request checked')}</span>
                           ) : item.status === 'not_activated' ? (
                             <a
                               href={
@@ -1145,11 +1153,11 @@ export function ProvidersSection({
     failed ? 'var(--lm-danger)' : edited ? 'var(--lm-warn)' : configured ? 'var(--lm-ok)' : 'var(--lm-fg-faint)';
   const configLabel = (edited: boolean, loading: boolean, error: string,
     result: boolean | null, fallback: string, removing = false,
-    negative = copy('检测未通过', '檢測未通過', 'Check did not pass')) => {
+    negative = copy('检测未通过', '檢測未通過', 'Check did not pass'), positive = copy('检测通过', '檢測通過', 'Check passed')) => {
     if (removing) return labelFor('待保存 · 清除配置');
     const check = loading ? labelFor('检测中')
       : error ? copy('检测失败', '檢測失敗', 'Check failed')
-      : result == null ? '' : result ? copy('检测通过', '檢測通過', 'Check passed')
+      : result == null ? '' : result ? positive
       : negative;
     if (edited) return check ? check + ' · ' + labelFor('待保存') : labelFor('配置已修改 · 请重新检测');
     return check || fallback;
@@ -1169,7 +1177,8 @@ export function ProvidersSection({
             setDrafts(prev => ({ ...prev, [key]: '' }));
           }} />
       </div>}
-      {pendingByokAction && <>
+      {focused && <>
+        {pendingByokAction ? <>
         <div className="space-y-2 rounded-[12px] border border-accent/35 bg-accent-soft p-4 text-[13px] text-fg">
           <p className="font-semibold">
             {copy('本次 Agent 只需','本次 Agent 只需','This Agent needs only')} {isVolcengineAgentModel(currentAgentModel) ? 'Volcengine Ark' : 'DeepSeek'}
@@ -1178,7 +1187,7 @@ export function ProvidersSection({
             '儲存後仍需確認。生成媒體可能另需金鑰，上傳、整理和裁剪無需金鑰。',
             'Confirm after saving. Generation may need other keys. Uploading, organizing and trimming need none.')}</p>
           <div className="flex flex-wrap gap-3">
-            {selectedBrainReady && <button type="button" className="font-semibold text-accent disabled:opacity-50" disabled={isDirty}
+            {(!target || currentAgentModel === target) && selectedBrainReady && <button type="button" className="font-semibold text-accent disabled:opacity-50" disabled={isDirty}
               onClick={() => {
                 const rt = useRuntimeStore.getState();
                 if (rt.pendingByokAction !== pendingByokAction || isDirty ||
@@ -1190,13 +1199,20 @@ export function ProvidersSection({
               onClick={() => closeModal()}>{copy('稍后配置，返回创作','稍後設定，返回創作','Back to editing')}</button>
           </div>
         </div>
-        {!showAllProviders && renderProviderCard(isVolcengineAgentModel(currentAgentModel) ? arkMeta : deepseekMeta)}
+        </> : <div className="flex flex-wrap items-center justify-between gap-2 text-label">
+          <span role="status" className="break-words">{targetModel} · {copy('保存后返回确认','儲存後返回確認','Confirm after saving')}</span>
+          <button type="button" disabled={isDirty} onClick={() => closeModal()} className="text-accent disabled:opacity-50">
+            {copy('稍后配置，返回创作','稍後設定，返回創作','Back to editing')}
+          </button>
+        </div>}
+        {!all && ['ark','speech','deepseek'].includes(required) && renderProviderCard(
+          required === 'ark' ? arkMeta : required === 'speech' ? speechMeta : deepseekMeta)}
         <button type="button" className="text-sm text-accent" aria-expanded={showAllProviders}
           onClick={() => setShowAllProviders(v => !v)}>
           {showAllProviders ? copy('只看本次所需','只看本次所需','Show required service') : copy('查看其他可选服务','查看其他可選服務','Show optional services')}
         </button>
       </>}
-      {(!pendingByokAction || showAllProviders) && <>
+      {all && <>
       {/* Crisp Connection Status Header Strip (6 Providers) */}
       <div className="grid grid-cols-1 gap-3 rounded-[12px] border border-line bg-panel px-4 py-3 sm:grid-cols-2 lg:grid-cols-3">
         <div className="flex items-center gap-2.5">
@@ -1210,9 +1226,8 @@ export function ProvidersSection({
             <div className="text-[12px] font-semibold text-fg">DeepSeek</div>
             <div role="status" className="break-words text-[12px] text-fg-muted tabular-nums">
               {configLabel(deepseekEdited, balanceLoading, balanceError, balance?.is_available ?? null,
-                unreadable('deepseek_api_key') ? unreadableLabel : data.deepseek_enabled ? configured : data.ark_enabled
-                  ? labelFor('未配置 · 可用火山主脑') : labelFor('未配置'), cleared.has('deepseek_api_key'),
-                copy('余额不足', '餘額不足', 'Insufficient balance'))}
+                unreadable('deepseek_api_key') ? unreadableLabel : data.deepseek_enabled ? configured : labelFor('未配置'), cleared.has('deepseek_api_key'),
+                copy('余额不足', '餘額不足', 'Insufficient balance'), copy('余额查询成功','餘額查詢成功','Balance retrieved'))}
               {primaryBalance && !balanceLoading && !balanceError && ` · ${primarySym}${primaryBalance.total_balance}`}
             </div>
           </div>
@@ -1222,15 +1237,14 @@ export function ProvidersSection({
           <span
             className="h-2 w-2 shrink-0 rounded-full"
             style={{
-              backgroundColor: statusColor(arkEdited, data.ark_enabled, !!checkError || (!!modelCheck && !arkAvailableCount)),
+              backgroundColor: statusColor(arkEdited, data.ark_enabled, !!checkError),
             }}
           />
           <div className="min-w-0">
             <div className="text-[12px] font-semibold text-fg">{labelFor("火山方舟")}</div>
             <div role="status" className="break-words text-[12px] text-fg-muted tabular-nums">
-              {configLabel(arkEdited, checkLoading, checkError, modelCheck ? arkAvailableCount > 0 : null,
+              {configLabel(arkEdited, checkLoading, checkError, null,
                 unreadable('volcengine_ark_api_key') ? unreadableLabel : data.ark_enabled ? configured : labelFor('未配置'), cleared.has('volcengine_ark_api_key'))}
-              {modelCheck && !checkLoading && !checkError && ` · ${arkAvailableCount}/${modelCheck.models.length}`}
             </div>
           </div>
         </div>
@@ -1333,9 +1347,10 @@ export function ProvidersSection({
 
       {/* Full-Width Volcengine Ark Card (with 2-Col 9-Model Probe List) */}
       {renderProviderCard(arkMeta)}
+      </>}
 
       {/* Full-Width Alibaba Cloud Bailian / Model Studio Card */}
-      {(() => {
+      {(all || required === 'dashscope') && (() => {
         const keySt = data.fields.dashscope_api_key;
         const epSt = data.fields.dashscope_endpoint;
         const keyDraft = drafts.dashscope_api_key ?? '';
@@ -1537,8 +1552,8 @@ export function ProvidersSection({
                 </div>
               </FieldBlock>
 
-              <FieldBlock
-                label="业务空间专属域名（可选）"
+              {(all || workspace) && <FieldBlock
+                label={!all && workspace ? copy('业务空间专属域名','業務空間專屬網域','Workspace endpoint') : '业务空间专属域名（可选）'}
                 meta={
                   epCleared ? (
                     <button
@@ -1621,7 +1636,7 @@ export function ProvidersSection({
                     </IconButton>
                   )}
                 </div>
-              </FieldBlock>
+              </FieldBlock>}
             </div>
 
             {dashCheckError && (
@@ -1660,9 +1675,9 @@ export function ProvidersSection({
       })()}
 
       {/* 2-Column Domestic Direct Providers: MiniMax + Kling */}
-      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+      {(all || required === 'minimax' || required === 'kling') && <div className={all ? 'grid grid-cols-1 gap-4 md:grid-cols-2' : ''}>
         {/* MiniMax Open Platform Card */}
-        {(() => {
+        {(all || required === 'minimax') && (() => {
           const mmSt = data.fields.minimax_api_key;
           const mmDraft = drafts.minimax_api_key ?? '';
           const mmCleared = cleared.has('minimax_api_key');
@@ -1871,7 +1886,7 @@ export function ProvidersSection({
         })()}
 
         {/* Kling AI Open Platform Card */}
-        {(() => {
+        {(all || required === 'kling') && (() => {
           const klKeySt = data.fields.kling_api_key;
           const klAkSt = data.fields.kling_access_key;
           const klSkSt = data.fields.kling_secret_key;
@@ -2339,8 +2354,9 @@ export function ProvidersSection({
             </div>
           );
         })()}
-      </div>
+      </div>}
 
+      {all && <>
       {/* Compact My Cloned Voices Management Card */}
       <div className={PANEL_CLS}>
         <div className="flex flex-wrap items-center justify-between gap-2">

@@ -401,7 +401,7 @@ async def test_seedance_pure_t2v_guardrail_direct_execution_and_model_not_open_m
                     "is_draft": True,
                     "resolution": "480p",
                     "video_mode": "first_last",
-                    "generate_audio": False,
+                    "audio": False,  # legacy Agent task
                     "first_frame_url": stored.public_url,
                     "last_frame_url": stored.public_url,
                 },

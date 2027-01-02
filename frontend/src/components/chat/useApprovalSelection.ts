@@ -45,7 +45,7 @@ function quoteDescription(price?: Price) {
 function quoteKey(task: TaskBoardItem, price?: Price, locked?: boolean) {
   const p = price?.mergedParams;
   return JSON.stringify([task.targetNodeId, price?.modelSpec, price?.estimatedCny, price?.effectivePrompt,
-    p?.resolution, p?.size, p?.duration, p?.ratio, p?.aspect_ratio, task.dependsOn, Boolean(locked)]);
+    p?.resolution, p?.size, p?.duration, p?.ratio, p?.aspect_ratio, p?.generate_audio, p?.with_audio, typeof p?.audio === 'boolean' ? p.audio : null, p?.sound, task.dependsOn, Boolean(locked)]);
 }
 
 // Persist positive choices, including an empty selection. Recompute lock/dependency skips
@@ -85,7 +85,7 @@ export function useApprovalSelection(
       } else if (!previous && saved?.[batch]) {
         reason = '新增任务';
       } else if (!previous && task.restoredApproval) {
-        reason = '没有可恢复的选择';
+        reason = '尚未选择，请勾选要生成的项目';
       }
       const unsafe = Boolean(reason);
       if (unsafe) changed.set(task.id, reason);

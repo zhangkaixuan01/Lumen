@@ -68,6 +68,7 @@ from app.agents.turn_intent import (
 )
 from app.core.client_ip import get_current_client_ip
 from app.core.database import release_readonly_tx
+from app.core.delivery import delivery_reply
 from app.core.events import CanvasEvent
 from app.core.pricing import (
     calculate_actual_cost_cny,
@@ -3247,6 +3248,7 @@ async def run_canvas_agent_session(
             effective_reply = throttler.accumulated_text
 
         final_reply_str = effective_reply or throttler.accumulated_text or "已完成。"
+        final_reply_str = delivery_reply(final_reply_str, deps.delivery_files)
         ctx_usage, should_bg, compacted_count = await measure_context(
             db,
             canvas_id=run.canvas_id,

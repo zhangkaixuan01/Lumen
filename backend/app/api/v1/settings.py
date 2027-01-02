@@ -102,6 +102,7 @@ class DeepSeekBalanceQuery(BaseModel):
 
 
 class VolcengineModelCheckQuery(BaseModel):
+    model_id: str | None = None
     api_key: str | None = None
 
 
@@ -334,6 +335,7 @@ async def check_my_volcengine_models(
     result = await probe_volcengine_models(
         api_key,
         base_url=get_settings().volcengine_ark_base_url,
+        **({"model_id": payload.model_id} if payload and payload.model_id else {}),
     )
     return VolcengineModelCheckRead.model_validate(result)
 

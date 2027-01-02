@@ -3035,3 +3035,275 @@ async def test_large_layout_conflict_in_last_row_does_not_commit_first_five_hund
     result = await c.patch(base + "/nodes/batch", json=payload)
     assert result.status_code == 200 and len(result.json()["updated"]) == 501
     assert len(events) == 1
+
+
+async def test_missing_speech_and_conflicting_sound_never_reserve_work(graph, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from app.api.v1 import nodes
+    from app.models.audit import UsageAuditLog
+    from app.models.direct_job import DirectJob
+    from app.models.task import TaskItem
+
+    c, base, factory, _, _ = graph
+    pool = AsyncMock()
+    monkeypatch.setattr(nodes, "get_arq_pool", AsyncMock(return_value=pool))
+    monkeypatch.setattr(nodes, "is_node_locked", AsyncMock(return_value=False))
+    (
+        await c.put("settings/providers", json={"deepseek_api_key": "fixture", "volcengine_ark_api_key": "fixture"})
+    ).raise_for_status()
+    audio = (await _node(c, base, node_type="audio"))["id"]
+    video = (await _node(c, base, node_type="video"))["id"]
+    for target, spec, params, reason in [
+        (audio, "seed-audio-1.0", {}, "语音"),
+        (audio, "Seed Audio 1.0", {}, "语音"),
+        (video, "seedance", {"audio": False, "generate_audio": True}, "冲突"),
+    ]:
+        result = await c.post(
+            f"nodes/{target}/execute-direct",
+            json={
+                "model": spec,
+                "prompt": "sample",
+                "request_id": "uncharged",
+                "params": params,
+            },
+        )
+        assert result.status_code == 400 and reason in result.json()["detail"]
+    from app.models.canvas import CanvasEdge
+
+    async with factory() as db:
+        source = CanvasEdge(
+            canvas_id=base.split("/")[-1], source_node_id=audio, target_node_id=video, edge_meta={"slot": "reference"}
+        )
+        db.add(source)
+        await db.commit()
+        result = await c.post(
+            f"nodes/{video}/execute-direct", json={"model": "seedance", "prompt": "sample", "params": {"audio": False}}
+        )
+        assert result.status_code == 400 and "冲突" in result.json()["detail"]
+        await db.delete(source)
+        await db.commit()
+    pool.enqueue_job.assert_not_called()
+    async with factory() as db:
+        for model, column in [
+            (DirectJob, DirectJob.node_id),
+            (TaskItem, TaskItem.target_node_id),
+            (UsageAuditLog, UsageAuditLog.node_id),
+        ]:
+            assert not await db.scalar(select(model.id).where(column.in_([audio, video])))
+    # Reusing the key after an unaccepted request is allowed, and double clicking cannot enqueue twice.
+    payload = {"model": "seedance", "prompt": "sample", "request_id": "uncharged", "params": {"audio": False}}
+    first = await c.post(f"nodes/{video}/execute-direct", json=payload)
+    assert first.status_code == 202
+    assert (await c.post(f"nodes/{video}/execute-direct", json=payload)).json() == first.json()
+    assert pool.enqueue_job.await_count == 1
+    assert pool.enqueue_job.await_args.args[4] == {"generate_audio": False}
+
+
+async def test_shared_pending_approval_does_not_follow_user_after_setup_or_source_deletion(graph, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from app.models import CanvasEdge, TaskItem, UsageAuditLog
+    from app.models.collaboration import EditPermissionGrant
+    from app.models.team import Team, TeamMember
+    from app.orchestration import approvals
+    from app.orchestration.generation_contract import bind_generation_inputs
+
+    c, _, factory, _, owner = graph
+    original = dict(c.headers)
+    member, other = await _canvas(c)
+    pool = AsyncMock()
+    monkeypatch.setattr(approvals, "get_arq_pool", AsyncMock(return_value=pool))
+    async with factory() as db:
+        team = Team(name="Creation", owner_id=owner)
+        db.add(team)
+        await db.flush()
+        db.add(TeamMember(team_id=team.id, user_id=member, role="member"))
+        canvas = Canvas(user_id=owner, space_type="team", team_id=team.id, title="Shared")
+        db.add(canvas)
+        await db.flush()
+        grant = dict(resource_type="canvas", resource_id=canvas.id, grantee_user_id=member, granted_by_user_id=owner)
+        access = EditPermissionGrant(**grant)
+        run = AgentRun(
+            canvas_id=canvas.id,
+            status="waiting_approval",
+            goal="test",
+            state={"run_config": {"requester_user_id": member}},
+        )
+        src = CanvasNode(
+            canvas_id=canvas.id, node_type="image", status="done", output={"url": "test.png", "active_version": 1}
+        )
+        target = CanvasNode(canvas_id=canvas.id, node_type="video", status="needs_review", config={"prompt": "test"})
+        db.add_all([access, run, src, target])
+        await db.flush()
+        task = TaskItem(
+            run_id=run.id,
+            canvas_id=canvas.id,
+            target_node_id=target.id,
+            title="video",
+            instruction="test",
+            assigned_agent="video_agent",
+            status="pending",
+            result_payload={
+                "model_spec": "volcengine:doubao-seedance-2-5-260628",
+                "awaiting_approval": True,
+                "params": {"audio": False},
+                "requester_user_id": member,
+            },
+        )
+        db.add_all(
+            [
+                task,
+                CanvasEdge(
+                    canvas_id=canvas.id,
+                    source_node_id=src.id,
+                    target_node_id=target.id,
+                    edge_meta={"slot": "first_frame"},
+                ),
+            ]
+        )
+        await bind_generation_inputs(db, canvas.id, [task], set())
+        await db.commit()
+    base = f"canvases/{canvas.id}"
+    path = f"/runs/{run.id}/approve"
+    body = {"approved_task_ids": [task.id]}
+    assert (await c.get(base)).json()["can_edit"]
+    (
+        await c.put("settings/providers", json={"deepseek_api_key": "fixture", "volcengine_ark_api_key": "fixture"})
+    ).raise_for_status()
+    (await c.get(other)).raise_for_status()
+    assert (await c.post(other + path, json=body)).status_code == 404
+    assert (await c.post(base + path, json=body, headers=original)).status_code == 403
+    (await c.delete("permissions/grants/" + access.id, headers=original)).raise_for_status()
+    assert (await c.post(base + path, json=body)).status_code == 403
+    (
+        await c.delete(f"{base}/nodes/{src.id}", headers=original, params={"operation_id": uuid.uuid4().hex})
+    ).raise_for_status()
+    async with factory() as db:
+        db.add(EditPermissionGrant(**grant))
+        await db.commit()
+    reviewed = {
+        **body,
+        "reviewed_tasks": {
+            task.id: {
+                "target_node_id": target.id,
+                "estimated_cny": 1.0,
+                "generate_audio": False,
+            }
+        },
+    }
+    stale = await c.post(base + path, json=reviewed)
+    assert stale.status_code == 409
+    # Legacy clients can also receive an idempotent no-op after cancellation.
+    legacy = await c.post(base + path, json=body)
+    assert legacy.status_code == 409 or (legacy.status_code == 200 and legacy.json()["approved_task_ids"] == [])
+    pool.enqueue_job.assert_not_called()
+    async with factory() as db:
+        assert (await db.get(TaskItem, task.id)).status != "ready"
+        assert not await db.scalar(select(UsageAuditLog.id).where(UsageAuditLog.run_id == run.id))
+
+
+async def test_home_import_receipts_are_personal_idempotent_and_item_scoped(graph):
+    import io
+
+    from PIL import Image
+
+    c, _, _, _, _ = graph
+    data = io.BytesIO()
+    Image.new("RGB", (32, 16)).save(data, "PNG")
+    key = uuid.uuid4().hex
+    files = {"file": ("home.png", data.getvalue(), "image/png")}
+    endpoint = "assets/import-receipts/" + key
+
+    async def upload(item):
+        return (await c.post("assets/upload", data={"import_id": item}, files=files)).raise_for_status().json()
+
+    assert (await c.get(endpoint)).raise_for_status().json() is None
+    first = await upload(key)
+    assert (await c.get(endpoint)).raise_for_status().json()["id"] == first["id"]
+    assert (await upload(key))["id"] == first["id"]
+    assert (await upload(uuid.uuid4().hex))["id"] != first["id"]
+    assert (
+        await c.post("assets/upload", data={"import_id": key, "space_type": "team"}, files=files)
+    ).status_code == 400
+    await _canvas(c)
+    assert (await c.get(endpoint)).raise_for_status().json() is None
+    assert (await upload(key))["id"] != first["id"]
+
+
+async def test_home_submission_requires_the_original_thread_asset_and_active_version(graph, monkeypatch):
+    import io
+    from unittest.mock import AsyncMock, Mock
+
+    from PIL import Image
+
+    from app.api.v1 import runs
+
+    c, base, factory, _, _ = graph
+    queue = AsyncMock()
+    monkeypatch.setattr(runs, "get_arq_pool", AsyncMock(return_value=queue))
+    monkeypatch.setattr(runs, "clear_run_cancelled", AsyncMock())
+    monkeypatch.setattr(runs, "schedule_auto_title_generation", Mock())
+    monkeypatch.setattr(runs, "_safe_publish", AsyncMock())
+    (await c.put("settings/providers", json={"deepseek_api_key": "fixture"})).raise_for_status()
+    thread = (await c.get(base)).raise_for_status().json()["threads"][0]["id"]
+    data = io.BytesIO()
+    Image.new("RGB", (22, 22)).save(data, "PNG")
+    attachments = []
+    for _ in range(2):
+        key = uuid.uuid4().hex
+        asset = (
+            (
+                await c.post(
+                    "assets/upload", data={"import_id": key}, files={"file": ("same.png", data.getvalue(), "image/png")}
+                )
+            )
+            .raise_for_status()
+            .json()
+        )
+        nid = "nod_" + key
+        await _node(
+            c,
+            base,
+            id=nid,
+            node_type="image",
+            status="done",
+            config={"params": {"is_uploaded": True}},
+            output={"active_version": 1, "asset_id": asset["id"], "url": asset["url"]},
+        )
+        attachments.append({"id": asset["id"], "url": asset["url"], "node_id": nid, "media_type": "image"})
+
+    selected = [a["node_id"] for a in attachments]
+    payload = {
+        "message": "保留原稿",
+        "home_import": True,
+        "thread_id": thread,
+        "attachments": attachments,
+        "selected_node_ids": selected,
+    }
+    assert (await c.post(base + "/runs", json={**payload, "home_import": "false"})).status_code == 422
+    for changed in (
+        {"thread_id": "missing"},
+        {"selected_node_ids": selected[::-1]},
+        {"attachments": attachments[1:]},
+        {"attachments": [{**attachments[0], "id": attachments[1]["id"]}, attachments[1]]},
+        {"attachments": [{**attachments[0], "url": attachments[1]["url"]}, attachments[1]]},
+        {"attachments": [{**attachments[0], "media_type": "video"}, attachments[1]]},
+    ):
+        response = await c.post(base + "/runs", json={**payload, **changed})
+        assert response.status_code == 409, response.text
+    async with factory() as db:
+        node = await db.get(CanvasNode, nid)
+        original = node.output
+        for stale in ({"active_version": 2}, {"url": attachments[0]["url"]}):
+            node.output = {**original, **stale}
+            await db.commit()
+            assert (await c.post(base + "/runs", json=payload)).status_code == 409
+    queue.enqueue_job.assert_not_awaited()
+    async with factory() as db:
+        node = await db.get(CanvasNode, nid)
+        node.output = original
+        await db.commit()
+    result = await c.post(base + "/runs", json=payload)
+    assert result.status_code == 202, result.text
+    queue.enqueue_job.assert_awaited_once()

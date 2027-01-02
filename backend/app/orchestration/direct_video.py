@@ -17,6 +17,7 @@ from sqlalchemy import select
 
 from app.agents.character_cards import normalize_ark_asset_id
 from app.core.database import release_readonly_tx
+from app.core.video_audio import video_audio_params
 from app.models.asset import Asset
 from app.models.canvas import CanvasNode
 from app.orchestration.direct_dispatch import Dispatch, ExecutionCancelledError, GenerationIO
@@ -159,9 +160,8 @@ async def _prepare_video(
         ref_audios: list[str] = []
         omni_task_type: Any = None
         duration_sec = 0
-        gen_audio = _coerce_bool(
-            params.get("generate_audio") if params.get("generate_audio") is not None else params.get("with_audio"),
-            default=True,
+        gen_audio = video_audio_params(vid_full_spec_exec, params, audio_reference=bool(ref_audios)).get(
+            "generate_audio", True
         )
         want_last_frame = _coerce_bool(params.get("return_last_frame"), True)
         enable_web_search = False
@@ -238,9 +238,8 @@ async def _prepare_video(
             else:
                 duration_sec = 10 if duration_sec >= 8 else 6
 
-        gen_audio = _coerce_bool(
-            params.get("generate_audio") if params.get("generate_audio") is not None else params.get("with_audio"),
-            default=True,
+        gen_audio = video_audio_params(vid_full_spec_exec, params, audio_reference=bool(ref_audios)).get(
+            "generate_audio", True
         )
         want_last_frame = _coerce_bool(params.get("return_last_frame"), True)
         is_pure_t2v = not (first_frame or last_frame or ref_images or ref_videos or ref_audios)
@@ -1615,7 +1614,9 @@ async def _convert_video(
                     pass
         if eff_result_dur <= 0:
             eff_result_dur = 5
-        result_entry["duration"] = eff_result_dur
+        result_entry.setdefault("duration", eff_result_dur)
+        if plan.request.generate_audio is False and result_entry.get("has_audio_signal") is True:
+            result_entry["audio_mismatch"] = True
         result_entry["is_draft"] = bool(video_plan.draft)
         served_res_out = str(usage_obj.get("resolution") or "").strip().lower()
         result_entry["resolution"] = served_res_out or video_plan.resolution

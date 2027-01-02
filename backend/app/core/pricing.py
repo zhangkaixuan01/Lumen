@@ -16,10 +16,11 @@ from datetime import UTC, datetime
 from typing import Any
 
 from app.core.model_params import is_enabled_param as _coerce_bool
+from app.core.video_audio import video_audio_params
 
 # Internal revision of the rates and routing rules in this module. Bump
 # when changing a rate or metering rule and retain the source/date by its table.
-PRICING_VERSION = "lumen-2026-12.2"
+PRICING_VERSION = "lumen-2026-12.3"
 
 # --- DeepSeek V4.1 Official Vision Token Grid Constants ---
 PATCH_SIZE = 14
@@ -274,6 +275,32 @@ def estimate_minimax_speech_characters(text: str) -> int:
     return len(text) + sum(1 for _ in _HAN_CHARACTER.finditer(text))
 
 
+def sound_effect_seconds(params: dict[str, Any]) -> float:
+    for key, scale in (("duration", 1), ("duration_sec", 1), ("estimated_duration", 1), ("duration_ms", 1000)):
+        value = params.get(key)
+        if isinstance(value, bool):
+            continue
+        suffix = r"(?:ms|毫秒)?" if scale == 1000 else r"(?:s|秒)?"
+        match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*" + suffix, str(value).strip(), re.I)
+        if match and 0 < (seconds := float(match[1]) / scale) <= 3600:
+            return seconds
+    # Only a single explicit leading duration or a labelled length is an estimate.
+    # A timestamp, range or list of cues must never lower the approval quote.
+    prompt = str(params.get("prompt") or "").strip()
+    units = r"(?:秒|s(?:ec(?:onds?)?)?\b)"
+    mentions = re.findall(r"(?<![0-9.])[0-9]+(?:\.[0-9]+)?\s*" + units, prompt, re.I | re.ASCII)
+    if len(mentions) == 1:
+        match = re.search(
+            r"(?:^|时长|時長|\bduration)\s*[:：]?\s*([0-9]+(?:\.[0-9]+)?)\s*" + units, prompt, re.I | re.ASCII
+        )
+        if match and not re.match(
+            r"\s*(?:后|後|处|處|开始|開始|[时時](?![长長])|later\b|in\b)", prompt[match.end() :], re.I | re.ASCII
+        ):
+            if 0 < (seconds := float(match[1])) <= 3600:
+                return seconds
+    return 0
+
+
 def estimate_generation_cost_cny(
     modality: str,
     model_spec: str | None = None,
@@ -363,6 +390,11 @@ def estimate_generation_cost_cny(
             mult = max(mult, layer_mult)
         return round(unit * mult, 4), False
     if mod == "video":
+        # Price candidate models even if incompatible. Dispatch validates strictly.
+        try:
+            p = video_audio_params(mspec, p)
+        except ValueError:
+            pass
         res_str = str(p.get("resolution") or "720p").strip().lower()
         has_explicit_dur = p.get("duration") is not None and str(p.get("duration")).strip() != ""
         raw_audio_dur = (
@@ -592,6 +624,14 @@ def estimate_generation_cost_cny(
             return round(base_unit * est_stems * dur_factor, 4), False
         elif is_sa15 and (purpose_a in ("dubbing", "dub", "translate_dub") or (not purpose_a and has_dubbing_cfg)):
             base_unit = SEED_AUDIO_CNY_PER_MINUTE["seed_audio_1_5_dubbing"] * 0.5
+        if str(p.get("purpose") or purpose_a).strip().lower() in ("sfx", "sound_effect") and purpose_a in (
+            "generate",
+            "sfx",
+            "sound_effect",
+        ):
+            seconds = sound_effect_seconds(p)
+            if seconds > 0:
+                return max(0.0001, round(base_unit * seconds / 30, 4)), False
         raw_aud_dur = p.get("duration") or p.get("estimated_duration")
         if raw_aud_dur is not None and str(raw_aud_dur).strip() != "":
             aud_dur = _coerce_duration_sec(raw_aud_dur, default=0)

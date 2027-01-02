@@ -1144,6 +1144,11 @@ def evaluate_code_checks(
                 f"actual={len(memories)}, min={mm}",
             )
 
+    if (limit := checks.get("max_reply_han")) is not None:
+        han_range = r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U0002fa1f\U00030000-\U000323af]"
+        han_count = len(re.findall(han_range, final_reply))
+        _add("max_reply_han", 0 < han_count <= limit, f"han={han_count}, limit={limit}")
+
     # 14. reply_must_contain
     if checks.get("reply_must_contain"):
         needles = _as_str_list(checks["reply_must_contain"])

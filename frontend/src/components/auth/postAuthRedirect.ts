@@ -112,8 +112,7 @@ export async function continueAfterAuth(opts: ContinueAfterAuthOptions = {}): Pr
           }
         });
         goHome();
-        useRuntimeStore.getState().showToast(setupHint, 'info');
-        useRuntimeStore.getState().openSettingsModal(true, 'providers');
+        useRuntimeStore.getState().openSettingsModal(true, 'providers', undefined, targetAgentModel);
       } else {
         await runPromptContinuation();
       }

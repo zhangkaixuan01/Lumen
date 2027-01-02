@@ -58,7 +58,7 @@ it('keeps draft task ids out of edits, model switches, ordinary runs and uploads
 it('clears incompatible options and respects model capabilities', () => {
   const lip = planVideoModelSwitch(input, 'dashscope:wan2.2-s2v');
   expect(lip.mode).toBe('reference');
-  for (const key of ['first_frame_url', 'last_frame_url', 'kling_mode', 'duration', 'ratio',
+  for (const key of ['first_frame_url', 'last_frame_url', 'kling_mode', 'generate_audio', 'duration', 'ratio',
     'omni_reference_task_type', 'web_search', 'output_format']) expect(lip.params).not.toHaveProperty(key);
   const hailuo = planVideoModelSwitch(input, 'minimax:MiniMax-Hailuo-2.3-Fast');
   expect(hailuo.params.first_frame_url).toBe('a');

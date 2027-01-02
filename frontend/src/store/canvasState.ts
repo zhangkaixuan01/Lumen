@@ -198,6 +198,7 @@ export interface CanvasStoreState {
     modality: NodeModality,
     position?: { x: number; y: number },
     initialPatch?: Partial<MediaNodeData>,
+    importNodeId?: string,
   ) => string;
   branchDownstreamNode: (
     sourceNodeId: string,

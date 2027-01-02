@@ -110,7 +110,8 @@ SKILL_CARDS: dict[str, str] = {
         "`Hailuo-2.3-Fast` **仅单首帧 I2V 1 图**（首尾帧/多参用 `MiniMax-H3`）；\n"
         '  - `"minimax:MiniMax-H3"`：`4~15`s，最高 `2k`，**4图/1视/1音**。\n'
         "- **共性**：**Seedance 全系 4 模型纯 T2V 均支持 `web_search: true`**；"
-        "首尾帧建议同画幅防拉伸；`ratio` 含 `adaptive`（可灵仅三标准比例）、`generate_audio` 默认 `true`；"
+        "首尾帧建议同画幅防拉伸；`ratio` 含 `adaptive`（可灵仅三标准比例）、"
+        "声音仅用 `generate_audio` 布尔值，明确无声时设 `false`（默认 `true`），不保证移除音轨；"
         '**禁用废弃参数 `camera_fixed`/`seed`/`frames`/`prompt_extend`/`service_tier="flex"`**'
         "（定机位写「固定机位」）。\n"
         "\n"

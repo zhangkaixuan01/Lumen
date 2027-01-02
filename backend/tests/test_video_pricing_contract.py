@@ -30,6 +30,10 @@ def test_quotes_only_live_drive_edges_with_longest_duration():
         ]
     )
     assert inputs == {"v": {"audio_drive_duration": 12.5}, "pending": {"audio_drive_duration": 0}}
+    assert reference_video_context([("v", "s3", {"slot": "reference"}, 15, "audio")]) == {
+        "v": {"has_audio_reference": True}
+    }
+    assert reference_video_context([("v", "s3", {"relation": "derived"}, 15, "audio")]) == {}
     for target, seconds in [("v", 12.5), ("pending", 5)]:
         quote = estimate_generation_cost_cny(
             "video", "dashscope:wan2.2-s2v", {"resolution": "720p", "duration": 20, **inputs[target]}

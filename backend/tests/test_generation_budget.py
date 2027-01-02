@@ -711,3 +711,36 @@ async def test_manual_batch_is_not_widened_by_auto_mode_or_a_second_approval(ses
         # Pending B and previously accepted C each count once. A/D cost nothing.
         reserved = (await db.get(AgentRun, run.id)).state["cost"]["reserved_cny"]
         assert reserved == pytest.approx(0.09 + b.result_payload["estimated_cny"])
+
+
+async def test_silent_approval_dispatches_the_reviewed_legacy_value_once(sessions):
+    from fastapi import HTTPException
+
+    from app.schemas.execution import ReviewedTask
+
+    model = "volcengine:doubao-seedance-2-5-260628"
+    run, [task] = await seed(sessions, model=model)
+    async with sessions() as db:
+        target = await db.get(CanvasNode, task.target_node_id)
+        params = {**target.config["params"], "audio": False}
+        target.config = {**target.config, "params": params}
+        await db.commit()
+        reviewed = ReviewedTask(
+            model_spec=model,
+            target_node_id=target.id,
+            generate_audio=True,
+            estimated_cny=estimate_generation_cost_cny("video", model, params)[0],
+        )
+        args = dict(run=run, approved_task_ids=[task.id], reviewed_tasks={task.id: reviewed})
+        with pytest.raises(HTTPException) as exc:
+            await approvals.approve_run_pending_generations(db=db, **args)
+        assert exc.value.status_code == 409 and "声音" in exc.value.detail
+        await db.rollback()
+    async with sessions() as db:
+        reviewed.generate_audio = False
+        assert await approvals.approve_run_pending_generations(db=db, **args) == [task.id]
+        accepted = await db.get(TaskItem, task.id)
+        assert accepted.result_payload["params"]["generate_audio"] is False
+    with pytest.raises(SentToProvider):
+        await execute(task)
+    assert worker.execute_node_directly.await_args.kwargs["params"]["generate_audio"] is False

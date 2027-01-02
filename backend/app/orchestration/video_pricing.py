@@ -22,6 +22,7 @@ def reference_video_context(
     """Transient inputs for generation, approval and dispatch. Legacy four-tuples are videos."""
     refs: dict[str, dict[str, float]] = {}
     audio: dict[str, float] = {}
+    audio_refs: set[str] = set()
     for target_id, source_id, metadata, raw_duration, *kind in rows:
         meta = metadata if isinstance(metadata, dict) else {}
         if str(meta.get("relation") or "").strip().lower() == "derived":
@@ -36,6 +37,8 @@ def reference_video_context(
         if kind and kind[0] == "audio":
             if slot == "audio_drive":
                 audio[target_id] = max(audio.get(target_id, 0.0), duration)
+            else:
+                audio_refs.add(target_id)
             continue
         refs.setdefault(target_id, {})[source_id] = max(0.0, duration)
 
@@ -47,6 +50,9 @@ def reference_video_context(
     for target, duration in audio.items():
         # A zero marks an unresolved driver, distinct from an absent edge.
         result.setdefault(target, {})["audio_drive_duration"] = duration
+    # Unslotted audio is also sent to Seedance but must not set a billing duration.
+    for target in audio_refs.difference(audio):
+        result.setdefault(target, {})["has_audio_reference"] = True
     return result
 
 

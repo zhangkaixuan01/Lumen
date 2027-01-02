@@ -61,8 +61,6 @@ def classify_ark_probe_response(
     msg_low = message.lower()
     combined_low = f"{code_low} {msg_low}"
 
-    if status_code == 200:
-        return "available", "已开通可用"
     if "invalidaccountstatus" in combined_low:
         return (
             "error",
@@ -101,17 +99,33 @@ def classify_ark_probe_response(
         or status_code == 402
     ):
         return "quota_error", "账户欠费、用量上限已达或免费额度已用尽"
-    if status_code == 400:
-        return "available", "已开通可用"
-    return "error", f"探测失败 ({status_code})"
+    if status_code == 403:
+        return "auth_error", "无权访问该模型，请核对权限"
+    if status_code == 429:
+        return "error", "请求过于频繁，请稍后重试"
+    # Only credit a known validation response to our intentionally empty input.
+    # This verifies request validation, never a successful inference.
+    if (
+        status_code == 400
+        and code_low in {"invalidparameter", "missingparameter", "invalidparameter.value"}
+        and re.search(r"\b(messages|prompt|content|size)\b", msg_low)
+        and re.search(r"empty|required|missing|0x0|at least one", msg_low)
+    ):
+        return "available", "已通过请求检查，未验证生成"
+    return "error", "暂时无法确认，请稍后重试"
 
 
 async def probe_volcengine_models(
     api_key: str,
     *,
     base_url: str,
+    model_id: str | None = None,
 ) -> dict[str, Any]:
-    """Concurrently probe all 11 Ark models at ¥0.00 cost (0 tasks created, 0 images generated)."""
+    """Only send empty validation requests for catalog entries, never arbitrary IDs."""
+    targets = ARK_PROBE_MODELS
+    if model_id:
+        target = model_id.removeprefix("volcengine:")
+        targets = tuple(entry for entry in targets if entry[0] == target or re.sub(r"-\d{6}$", "", entry[0]) == target)
     clean_base = base_url.rstrip("/")
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -144,8 +158,10 @@ async def probe_volcengine_models(
             except Exception:
                 body = {}
             status_val, detail = classify_ark_probe_response(resp.status_code, body)
-        except Exception as exc:
-            status_val, detail = "error", f"探测失败 ({type(exc).__name__})"
+        except httpx.TimeoutException:
+            status_val, detail = "error", "检查超时，请稍后重试"
+        except Exception:
+            status_val, detail = "error", "暂时无法确认，请稍后重试"
 
         return {
             "model_id": model_id,
@@ -156,7 +172,7 @@ async def probe_volcengine_models(
         }
 
     async with httpx.AsyncClient(timeout=8.0, trust_env=False) as client:
-        results = await asyncio.gather(*(_probe_one(client, mid, lbl, cat) for mid, lbl, cat in ARK_PROBE_MODELS))
+        results = await asyncio.gather(*(_probe_one(client, mid, lbl, cat) for mid, lbl, cat in targets))
 
     return {
         "checked_at": datetime.now(UTC).isoformat(),

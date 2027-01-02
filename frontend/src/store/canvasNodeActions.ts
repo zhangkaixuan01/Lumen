@@ -50,7 +50,7 @@ export function createCanvasNodeActions(context: CanvasActionContext): Actions {
       selectCopy?: boolean;
       timelineSplit?: Parameters<typeof createCanvasNodeApi>[1]['timeline_split'];
     },
-    ...[modality, position, initialPatch]: Parameters<Actions['addNode']>
+    ...[modality, position, initialPatch, importNodeId]: Parameters<Actions['addNode']>
   ) {
     if (!get().canEditActiveCanvas) return '';
     const existingNodes = get().nodes;
@@ -64,6 +64,10 @@ export function createCanvasNodeActions(context: CanvasActionContext): Actions {
     const { node, apiPayload } = buildNewMediaNode(
       existingNodes, modality, placement.position, placement.patch, selectCopy || undefined,
     );
+    if (importNodeId) {
+      if (existingNodes.some(item => item.id === importNodeId)) return '';
+      node.id = apiPayload.id = importNodeId;
+    }
     const nodeId = node.id;
 
     set((state) => {

@@ -113,6 +113,7 @@ from app.schemas.execution import (
 )
 from app.services import direct_jobs
 from app.services.canvas_lock import begin_sqlite_canvas_write
+from app.services.home_import import verify_home_sources
 from app.services.run_termination import sync_cancelled_run
 from app.services.task_cancellation import prune_task_journal
 from app.services.usage_audit import audit_scope
@@ -625,6 +626,7 @@ class TurnBinding(BaseModel):
 
 
 class TriggerRunRequest(ReceptionPromptRequest):
+    home_import: bool = Field(default=False, strict=True)
     turn_binding: TurnBinding | None = None
     focused_node_ids: list[str] = Field(
         default_factory=list,
@@ -734,6 +736,10 @@ async def start_reception_run(
         if is_pg:
             t_stmt = t_stmt.with_for_update()
         target_thread = await db.scalar(t_stmt)
+    if getattr(payload, "home_import", False):
+        if target_thread is None:
+            raise HTTPException(409, "原会话已移除，请核对画布")
+        await verify_home_sources(db, canvas, current_user.id, effective_selected_node_ids, clean_attachments)
     if target_thread is None:
         t_stmt = select(Thread).where(Thread.canvas_id == canvas_id, Thread.role == "reception_desk")
         if is_pg:

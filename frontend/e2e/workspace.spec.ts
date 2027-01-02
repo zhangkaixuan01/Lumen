@@ -944,6 +944,14 @@ test('media review previews a real WAV at precise times without adding assets to
   expect(preview.headers()['cache-control']).toContain('no-store');
   expect(preview.headers()['content-type']).toMatch(/^audio\//);
   const old = await processed.elementHandle();
+  await start.fill('0.45');
+  await start.press('Shift+ArrowUp');
+  await expect(start).toHaveValue('1.45');
+  await start.press('ArrowDown');
+  await expect(start).toHaveValue('1.44');
+  await start.press('ArrowUp');
+  await start.press('Shift+ArrowDown');
+  await expect(start).toHaveValue('0.45');
   await start.press('Shift+ArrowRight');
   await expect(start).toHaveValue('1.45');
   await expect(dialog.getByText(/旧试听已失效/)).toBeVisible();

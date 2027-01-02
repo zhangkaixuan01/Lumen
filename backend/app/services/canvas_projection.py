@@ -124,7 +124,8 @@ _MEDIA = _fields(
     "id version prompt created_at text transcript subtitle_srt subtitle_srt_url url thumbnail_url poster_url "
     "first_frame_url last_frame_url extra_image_urls duration duration_ms duration_sec duration_unit mime_type "
     "model_id seed source is_uploaded is_draft resolution ratio aspect_ratio width height size_bytes fps "
-    "has_audio generation_provider purpose operation track_type track_description dubbed_video_url "
+    "has_audio has_audio_signal audio_mismatch "
+    "generation_provider purpose operation track_type track_description dubbed_video_url "
     "origin_node_id origin_version origin_unavailable ancestor_node_id ancestor_version ancestor_unavailable "
     "derived_dubbed_video_node_id updated_dubbed_video_node_id derived_from_audio_node_id spawned_subtitle_node_id "
     "spawned_subtitle_edge_id updated_subtitle_group_id updated_layer_group_id updated_audio_derived_group_id "
@@ -153,7 +154,12 @@ def shared_settings(settings: dict) -> dict:
 
 
 def shared_config(config: dict) -> dict:
-    return _project(config, _CONFIG)
+    result = _project(config, _CONFIG)
+    # Only the legacy boolean is public. Audio references can contain private data.
+    params = config.get("params") if isinstance(config, dict) else None
+    if isinstance(params, dict) and isinstance(params.get("audio"), bool):
+        result.setdefault("params", {})["audio"] = params["audio"]
+    return result
 
 
 def shared_output(output: dict, *, clone: bool = False) -> dict:

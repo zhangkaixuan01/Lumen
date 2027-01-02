@@ -32,6 +32,9 @@ export interface MediaFacts {
   };
   purpose?: string;
   has_audio?: boolean;
+  has_audio_signal?: boolean;
+  duration_sec?: number;
+  audio_mismatch?: boolean;
   fps?: number;
   operation?: string;
   subtitle_position?: 'top' | 'bottom';
@@ -866,6 +869,8 @@ export interface ReceptionMessage {
   streaming?: boolean;
   fromLiveStream?: boolean;
   isError?: boolean;
+  /** Resume via the original import receipt, never as an ordinary chat retry. */
+  retryFromHome?: boolean;
   selectedNodeIds?: string[];
   focusedNodeIds?: string[];
   characterIds?: string[];

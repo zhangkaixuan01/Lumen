@@ -598,6 +598,7 @@ export async function exportCanvasRoughCutApi(
 }
 
 export interface NodeVideoClipPayload {
+  remove_audio?: boolean;
   expected_source?: ExpectedSource;
   mode: 'trim' | 'split' | 'burn_subtitles' | 'extract_audio';
   start_sec?: number;

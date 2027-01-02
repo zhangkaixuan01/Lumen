@@ -17,13 +17,14 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from app.core.config import get_settings
 from app.core.crypto import decrypt_secret_checked, encrypt_secret, is_masked_secret
+from app.core.model_catalog import normalize_node_model_spec
 from app.models.user import User
 from app.providers.registry import (
     ALLOWED_AGENT_SPECS,
     ModelRegistry,
     get_registry_for_credentials,
 )
-from app.providers.volcengine.audio import is_seed_audio_1_5_model, is_seed_icl_2_0_model
+from app.providers.volcengine.audio import is_seed_audio_1_5_model
 
 USER_CREDENTIAL_KEYS: tuple[str, ...] = (
     "deepseek_api_key",
@@ -310,6 +311,95 @@ def _resolve_restricted_agent_provider(
     return _extract_provider_prefix(normalized) or "deepseek"
 
 
+def _missing_model_credential(
+    creds: dict[str, Any], modality: str | None, model_spec: str | None, requires_agent: bool
+) -> str | None:
+    # Resolve shorthands identically at enqueue and execution. Only an unspecified
+    # audio provider can choose DeepSeek instead of Volcengine Speech.
+    canonical, _ = normalize_node_model_spec(modality or "", model_spec)
+    model_spec = canonical or model_spec
+    prefix = _extract_provider_prefix(model_spec)
+    if modality == "text":
+        if prefix == "deepseek":
+            if not creds.get("deepseek_api_key"):
+                return MISSING_DEEPSEEK_KEY_DETAIL
+        elif prefix == "volcengine":
+            if not creds.get("volcengine_ark_api_key"):
+                return MISSING_ARK_KEY_DETAIL
+        elif prefix == "dashscope":
+            if not creds.get("dashscope_api_key"):
+                return MISSING_DASHSCOPE_KEY_ONLY_DETAIL
+        elif prefix == "minimax":
+            if not creds.get("minimax_api_key"):
+                return MISSING_MINIMAX_KEY_DETAIL
+        elif prefix == "openai":
+            if not creds.get("openai_api_key"):
+                return MISSING_OPENAI_KEY_DETAIL
+        else:
+            if not (
+                creds.get("volcengine_ark_api_key")
+                or creds.get("deepseek_api_key")
+                or creds.get("dashscope_api_key")
+                or creds.get("minimax_api_key")
+            ):
+                return MISSING_DEEPSEEK_KEY_DETAIL
+    elif modality == "image":
+        if prefix == "dashscope":
+            if not creds.get("dashscope_api_key"):
+                return MISSING_DASHSCOPE_KEY_ONLY_DETAIL
+        elif not creds.get("volcengine_ark_api_key"):
+            return MISSING_ARK_KEY_DETAIL
+    elif modality == "video":
+        if prefix == "dashscope":
+            if _requires_dashscope_workspace_endpoint(model_spec):
+                if not creds.get("dashscope_api_key"):
+                    return MISSING_DASHSCOPE_KEY_DETAIL
+                if not creds.get("dashscope_endpoint"):
+                    return MISSING_DASHSCOPE_ENDPOINT_DETAIL
+            elif not creds.get("dashscope_api_key"):
+                return MISSING_DASHSCOPE_KEY_ONLY_DETAIL
+        elif prefix == "minimax":
+            if not creds.get("minimax_api_key"):
+                return MISSING_MINIMAX_KEY_DETAIL
+        elif prefix == "kling":
+            if not _has_kling_credentials(creds):
+                return MISSING_KLING_KEY_DETAIL
+        elif not creds.get("volcengine_ark_api_key"):
+            return MISSING_ARK_KEY_DETAIL
+    elif modality == "audio":
+        has_volc_speech = bool(
+            creds.get("volcengine_speech_api_key")
+            or (creds.get("volcengine_speech_app_id") and creds.get("volcengine_speech_access_token"))
+        )
+        if prefix == "minimax":
+            if not creds.get("minimax_api_key"):
+                return MISSING_MINIMAX_KEY_DETAIL
+        elif prefix == "dashscope":
+            if not creds.get("dashscope_api_key"):
+                return MISSING_DASHSCOPE_AUDIO_KEY_DETAIL
+        elif prefix == "deepseek":
+            if not creds.get("deepseek_api_key"):
+                return MISSING_DEEPSEEK_KEY_DETAIL
+        elif _is_ark_seed_audio_1_5(model_spec):
+            if not creds.get("volcengine_ark_api_key"):
+                return MISSING_ARK_KEY_DETAIL
+        elif prefix == "volcengine":
+            if not has_volc_speech:
+                return MISSING_SPEECH_KEY_DETAIL
+        elif not has_volc_speech and not creds.get("deepseek_api_key"):
+            return MISSING_SPEECH_KEY_DETAIL
+    elif modality is None and not requires_agent:
+        if prefix == "deepseek" and not creds.get("deepseek_api_key"):
+            return MISSING_DEEPSEEK_KEY_DETAIL
+        elif prefix == "minimax" and not creds.get("minimax_api_key"):
+            return MISSING_MINIMAX_KEY_DETAIL
+        elif prefix == "kling" and not _has_kling_credentials(creds):
+            return MISSING_KLING_KEY_DETAIL
+        elif prefix == "dashscope" and not creds.get("dashscope_api_key"):
+            return MISSING_DASHSCOPE_KEY_ONLY_DETAIL
+    return None
+
+
 def require_user_credentials_for_generation(
     user: User | None,
     *,
@@ -319,7 +409,6 @@ def require_user_credentials_for_generation(
 ) -> None:
     """Raise HTTP 400 if the requesting user has not configured the required API key."""
     creds = read_user_credentials(user)
-    prefix = _extract_provider_prefix(model_spec)
     if requires_agent:
         agent_prov = _resolve_restricted_agent_provider(
             model_spec,
@@ -332,84 +421,10 @@ def require_user_credentials_for_generation(
                 raise HTTPException(status_code=400, detail=MISSING_AGENT_ARK_KEY_DETAIL)
         elif not creds.get("deepseek_api_key"):
             raise HTTPException(status_code=400, detail=MISSING_DEEPSEEK_KEY_DETAIL)
-    if modality == "text":
-        if prefix == "deepseek":
-            if not creds.get("deepseek_api_key"):
-                raise HTTPException(status_code=400, detail=MISSING_DEEPSEEK_KEY_DETAIL)
-        elif prefix == "volcengine":
-            if not creds.get("volcengine_ark_api_key"):
-                raise HTTPException(status_code=400, detail=MISSING_ARK_KEY_DETAIL)
-        elif prefix == "dashscope":
-            if not creds.get("dashscope_api_key"):
-                raise HTTPException(status_code=400, detail=MISSING_DASHSCOPE_KEY_ONLY_DETAIL)
-        elif prefix == "minimax":
-            if not creds.get("minimax_api_key"):
-                raise HTTPException(status_code=400, detail=MISSING_MINIMAX_KEY_DETAIL)
-        elif prefix == "openai":
-            if not creds.get("openai_api_key") and not get_settings().openai_api_key:
-                raise HTTPException(status_code=400, detail=MISSING_OPENAI_KEY_DETAIL)
-        else:
-            if not (
-                creds.get("volcengine_ark_api_key")
-                or creds.get("deepseek_api_key")
-                or creds.get("dashscope_api_key")
-                or creds.get("minimax_api_key")
-            ):
-                raise HTTPException(status_code=400, detail=MISSING_DEEPSEEK_KEY_DETAIL)
-    elif modality == "image":
-        if prefix == "dashscope":
-            if not creds.get("dashscope_api_key"):
-                raise HTTPException(status_code=400, detail=MISSING_DASHSCOPE_KEY_ONLY_DETAIL)
-        elif not creds.get("volcengine_ark_api_key"):
-            raise HTTPException(status_code=400, detail=MISSING_ARK_KEY_DETAIL)
-    elif modality == "video":
-        if prefix == "dashscope":
-            if _requires_dashscope_workspace_endpoint(model_spec):
-                if not creds.get("dashscope_api_key"):
-                    raise HTTPException(status_code=400, detail=MISSING_DASHSCOPE_KEY_DETAIL)
-                if not creds.get("dashscope_endpoint"):
-                    raise HTTPException(status_code=400, detail=MISSING_DASHSCOPE_ENDPOINT_DETAIL)
-            elif not creds.get("dashscope_api_key"):
-                raise HTTPException(status_code=400, detail=MISSING_DASHSCOPE_KEY_ONLY_DETAIL)
-        elif prefix == "minimax":
-            if not creds.get("minimax_api_key"):
-                raise HTTPException(status_code=400, detail=MISSING_MINIMAX_KEY_DETAIL)
-        elif prefix == "kling":
-            if not _has_kling_credentials(creds):
-                raise HTTPException(status_code=400, detail=MISSING_KLING_KEY_DETAIL)
-        elif not creds.get("volcengine_ark_api_key"):
-            raise HTTPException(status_code=400, detail=MISSING_ARK_KEY_DETAIL)
-    elif modality == "audio":
-        has_volc_speech = bool(
-            creds.get("volcengine_speech_api_key")
-            or (creds.get("volcengine_speech_app_id") and creds.get("volcengine_speech_access_token"))
-        )
-        if prefix == "minimax":
-            if not creds.get("minimax_api_key"):
-                raise HTTPException(status_code=400, detail=MISSING_MINIMAX_KEY_DETAIL)
-        elif prefix == "dashscope":
-            if not creds.get("dashscope_api_key"):
-                raise HTTPException(status_code=400, detail=MISSING_DASHSCOPE_AUDIO_KEY_DETAIL)
-        elif prefix == "deepseek":
-            if not creds.get("deepseek_api_key"):
-                raise HTTPException(status_code=400, detail=MISSING_DEEPSEEK_KEY_DETAIL)
-        elif _is_ark_seed_audio_1_5(model_spec):
-            if not creds.get("volcengine_ark_api_key"):
-                raise HTTPException(status_code=400, detail=MISSING_ARK_KEY_DETAIL)
-        elif is_seed_icl_2_0_model(model_spec):
-            if not has_volc_speech:
-                raise HTTPException(status_code=400, detail=MISSING_SPEECH_KEY_DETAIL)
-        elif not has_volc_speech and not creds.get("deepseek_api_key"):
-            raise HTTPException(status_code=400, detail=MISSING_SPEECH_KEY_DETAIL)
-    elif modality is None and not requires_agent:
-        if prefix == "deepseek" and not creds.get("deepseek_api_key"):
-            raise HTTPException(status_code=400, detail=MISSING_DEEPSEEK_KEY_DETAIL)
-        elif prefix == "minimax" and not creds.get("minimax_api_key"):
-            raise HTTPException(status_code=400, detail=MISSING_MINIMAX_KEY_DETAIL)
-        elif prefix == "kling" and not _has_kling_credentials(creds):
-            raise HTTPException(status_code=400, detail=MISSING_KLING_KEY_DETAIL)
-        elif prefix == "dashscope" and not creds.get("dashscope_api_key"):
-            raise HTTPException(status_code=400, detail=MISSING_DASHSCOPE_KEY_ONLY_DETAIL)
+    if modality == "text" and not creds.get("openai_api_key"):
+        creds = {**creds, "openai_api_key": get_settings().openai_api_key}
+    if detail := _missing_model_credential(creds, modality, model_spec, requires_agent):
+        raise HTTPException(status_code=400, detail=detail)
 
 
 def assert_registry_can_generate(
@@ -420,7 +435,6 @@ def assert_registry_can_generate(
     model_spec: str | None = None,
 ) -> None:
     """Worker-side guard ensuring generation never runs without the requester's own key."""
-    prefix = _extract_provider_prefix(model_spec)
     if requires_agent:
         raw_agent_spec = (model_spec or "").strip()
         if bool(getattr(models, "allow_unrestricted_agent_models", False)) and raw_agent_spec:
@@ -459,81 +473,11 @@ def assert_registry_can_generate(
                     raise RuntimeError(MISSING_AGENT_ARK_KEY_DETAIL)
             elif not models.settings.deepseek_api_key:
                 raise RuntimeError(MISSING_DEEPSEEK_KEY_DETAIL)
-    if modality == "text":
-        if prefix == "deepseek":
-            if not models.settings.deepseek_api_key:
-                raise RuntimeError(MISSING_DEEPSEEK_KEY_DETAIL)
-        elif prefix == "volcengine":
-            if not models.settings.volcengine_ark_api_key:
-                raise RuntimeError(MISSING_ARK_KEY_DETAIL)
-        elif prefix == "dashscope":
-            if not models.settings.dashscope_api_key:
-                raise RuntimeError(MISSING_DASHSCOPE_KEY_ONLY_DETAIL)
-        elif prefix == "minimax":
-            if not models.settings.minimax_api_key:
-                raise RuntimeError(MISSING_MINIMAX_KEY_DETAIL)
-        elif prefix == "openai":
-            if not models.settings.openai_api_key:
-                raise RuntimeError(MISSING_OPENAI_KEY_DETAIL)
-        else:
-            if not (
-                models.settings.volcengine_ark_api_key
-                or models.settings.deepseek_api_key
-                or models.settings.dashscope_api_key
-                or models.settings.minimax_api_key
-            ):
-                raise RuntimeError(MISSING_DEEPSEEK_KEY_DETAIL)
-    elif modality == "image":
-        if prefix == "dashscope":
-            if not models.settings.dashscope_api_key:
-                raise RuntimeError(MISSING_DASHSCOPE_KEY_ONLY_DETAIL)
-        elif not models.settings.volcengine_ark_api_key:
-            raise RuntimeError(MISSING_ARK_KEY_DETAIL)
-    elif modality == "video":
-        if prefix == "dashscope":
-            if _requires_dashscope_workspace_endpoint(model_spec):
-                if not models.settings.dashscope_api_key:
-                    raise RuntimeError(MISSING_DASHSCOPE_KEY_DETAIL)
-                if not models.settings.dashscope_base_url:
-                    raise RuntimeError(MISSING_DASHSCOPE_ENDPOINT_DETAIL)
-            elif not models.settings.dashscope_api_key:
-                raise RuntimeError(MISSING_DASHSCOPE_KEY_ONLY_DETAIL)
-        elif prefix == "minimax":
-            if not models.settings.minimax_api_key:
-                raise RuntimeError(MISSING_MINIMAX_KEY_DETAIL)
-        elif prefix == "kling":
-            if not _has_kling_credentials(models.settings):
-                raise RuntimeError(MISSING_KLING_KEY_DETAIL)
-        elif not models.settings.volcengine_ark_api_key:
-            raise RuntimeError(MISSING_ARK_KEY_DETAIL)
-    elif modality == "audio":
-        has_volc_speech = bool(
-            models.settings.volcengine_speech_api_key
-            or (models.settings.volcengine_speech_app_id and models.settings.volcengine_speech_access_token)
-        )
-        if prefix == "minimax":
-            if not models.settings.minimax_api_key:
-                raise RuntimeError(MISSING_MINIMAX_KEY_DETAIL)
-        elif prefix == "dashscope":
-            if not models.settings.dashscope_api_key:
-                raise RuntimeError(MISSING_DASHSCOPE_AUDIO_KEY_DETAIL)
-        elif prefix == "deepseek":
-            if not models.settings.deepseek_api_key:
-                raise RuntimeError(MISSING_DEEPSEEK_KEY_DETAIL)
-        elif _is_ark_seed_audio_1_5(model_spec):
-            if not models.settings.volcengine_ark_api_key:
-                raise RuntimeError(MISSING_ARK_KEY_DETAIL)
-        elif is_seed_icl_2_0_model(model_spec):
-            if not has_volc_speech:
-                raise RuntimeError(MISSING_SPEECH_KEY_DETAIL)
-        elif not has_volc_speech and not models.settings.deepseek_api_key:
-            raise RuntimeError(MISSING_SPEECH_KEY_DETAIL)
-    elif modality is None and not requires_agent:
-        if prefix == "deepseek" and not models.settings.deepseek_api_key:
-            raise RuntimeError(MISSING_DEEPSEEK_KEY_DETAIL)
-        elif prefix == "minimax" and not models.settings.minimax_api_key:
-            raise RuntimeError(MISSING_MINIMAX_KEY_DETAIL)
-        elif prefix == "kling" and not _has_kling_credentials(models.settings):
-            raise RuntimeError(MISSING_KLING_KEY_DETAIL)
-        elif prefix == "dashscope" and not models.settings.dashscope_api_key:
-            raise RuntimeError(MISSING_DASHSCOPE_KEY_ONLY_DETAIL)
+    if modality is None and requires_agent:
+        return
+    settings = models.settings
+    creds = {k: getattr(settings, k, None) for k in USER_CREDENTIAL_KEYS}
+    creds["openai_api_key"] = getattr(settings, "openai_api_key", None)
+    creds["dashscope_endpoint"] = getattr(settings, "dashscope_base_url", None)
+    if detail := _missing_model_credential(creds, modality, model_spec, requires_agent):
+        raise RuntimeError(detail)

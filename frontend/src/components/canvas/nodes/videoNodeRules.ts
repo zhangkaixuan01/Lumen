@@ -147,8 +147,12 @@ export function planVideoParams(input: VideoInput, patch: VideoChange, action: '
     is_draft: draft,
     generate_audio: caps.supportsAudioGenerate ? patch.generate_audio ?? input.audioOn : false,
   };
+  delete params.with_audio;
+  if (model.toLowerCase().includes('seedance') && typeof params.audio === 'boolean') delete params.audio;
+  if (isKlingVideoModel(model)) delete params.sound;
   if (action === 'run') params.is_uploaded = false;
   if (lipSync) {
+    delete params.generate_audio;
     delete params.ratio;
     delete params.duration;
   } else {
@@ -181,6 +185,7 @@ export function planVideoModelSwitch(input: VideoInput, model: string) {
     : leavingLipSync || (!caps.supportsEditExtend && ['edit', 'extend'].includes(input.videoMode))
       ? 'reference' : input.videoMode;
   const next = planVideoParams({ ...input, model }, { video_mode: mode }, 'switch');
+  if (input.model.toLowerCase().includes('seedance') && typeof next.params.audio === 'boolean') delete next.params.audio;
   return { ...next, leavingLipSync };
 }
 

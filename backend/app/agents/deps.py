@@ -170,6 +170,7 @@ class AgentDeps:
     dispatched_generation_batches: int = 0
     unapproved_spent_cny: float = 0.0
     active_generation_task_ids: list[str] = field(default_factory=list)
+    delivery_files: list[tuple[str, str]] = field(default_factory=list)
     promised_review_task_ids: list[str] = field(default_factory=list)
     waiting_approval_task_ids: list[str] = field(default_factory=list)
     approval_plan_note: str = ""

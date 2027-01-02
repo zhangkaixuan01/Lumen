@@ -580,7 +580,7 @@ export const ChatMessageCard = memo(function ChatMessageCard({
     const displayErrText = agentErrorText(m.content, errCode);
     const partial = hasRetainedWork(m);
     const missingTargets = prevUserMsg?.selectedNodeIds?.some((id) => !nodesById.has(id));
-    const replayable = prevUserMsg && !partial && !missingTargets;
+    const replayable = prevUserMsg && !partial && !missingTargets && !m.retryFromHome;
     if (m.supersededError) return (
       <details className="text-xs text-fg-muted">
         <summary className="cursor-pointer">本次尝试未完成，已重试</summary>{displayErrText}

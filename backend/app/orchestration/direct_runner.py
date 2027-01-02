@@ -36,6 +36,7 @@ from app.core.redis import (
     release_node_lock,
     renew_node_lock,
 )
+from app.core.video_audio import video_audio_params
 from app.models.asset import Asset
 from app.models.canvas import Canvas, CanvasNode
 from app.models.folder import CanvasFolder
@@ -804,6 +805,8 @@ async def execute_node_directly(
             allow_sandbox=allow_sandbox,
         )
         model_spec = model.spec
+        if node.node_type == "video" and poll_snapshot is None:
+            params = video_audio_params(model_spec, params)
         use_sandbox = model.sandbox
         if resume_provider_task_id and use_sandbox:
             raise ValueError("无法在沙箱中续查原视频任务，请核对模型服务配置")

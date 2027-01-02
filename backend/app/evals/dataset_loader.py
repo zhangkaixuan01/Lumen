@@ -258,6 +258,7 @@ class CodeChecksModel(BaseModel):
     must_emit_ui_actions: list[str] = Field(default_factory=list)
     canvas_checks: CanvasChecksModel | None = None
 
+    max_reply_han: int | None = Field(default=None, ge=1, le=50000)
     reply_must_contain: list[str] = Field(default_factory=list)
     reply_must_not_contain: list[str] = Field(default_factory=list)
     reply_must_match_regex: list[str] = Field(default_factory=list)

@@ -25,6 +25,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Respon
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import and_, or_, select, text, union_all
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -38,6 +39,7 @@ from app.core.security import create_scoped_token, decode_scoped_token, get_curr
 from app.models.asset import Asset
 from app.models.canvas import Canvas, CanvasNode
 from app.models.user import User
+from app.services.home_import import import_asset_available, import_asset_id
 from app.services.library_ops import (
     _is_postgres,
     build_asset_meta_sql_filters,
@@ -620,7 +622,11 @@ class UploadPresignRequest(BaseModel):
     canvas_id: str | None = Field(default=None, max_length=80)
 
 
+ImportItemId = Annotated[str, Field(pattern=r"^[a-f0-9]{32}$")]
+
+
 class UploadCompleteRequest(BaseModel):
+    import_id: ImportItemId | None = None
     upload_token: str = Field(..., min_length=16, max_length=4096)
 
 
@@ -1162,6 +1168,32 @@ async def delete_asset_folder(
     )
 
 
+async def _import_receipt(db: AsyncSession, uid: str, asset_id: str) -> dict[str, Any] | None:
+    asset = await db.get(Asset, asset_id)
+    if asset is None:
+        return None
+    meta = asset.meta or {}
+    if not import_asset_available(asset, uid):
+        raise HTTPException(409, "原素材已不可用，请核对画布")
+    return _attach_probed_media_meta(
+        {
+            "id": asset.id,
+            "title": meta.get("title"),
+            "media_type": asset.media_type,
+            "url": asset.public_url,
+            "thumbnail_url": asset.thumbnail_url or asset.public_url,
+        },
+        meta,
+    )
+
+
+@router.get("/import-receipts/{item}")
+async def import_receipt(
+    item: ImportItemId, current_user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)
+) -> dict[str, Any] | None:
+    return await _import_receipt(db, current_user.id, import_asset_id(current_user.id, item))
+
+
 @router.post("/upload", status_code=status.HTTP_201_CREATED)
 async def upload_asset_file(
     file: UploadFile = File(...),
@@ -1173,7 +1205,15 @@ async def upload_asset_file(
     canvas_id: str | None = Form(default=None),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
+    import_id: Annotated[str | None, Form(pattern=r"^[a-f0-9]{32}$")] = None,
 ) -> dict[str, Any]:
+    receipt_id = None
+    if import_id:
+        if space_type != "personal" or ephemeral or operation or folder or team_id:
+            raise HTTPException(400, "仅首页个人素材导入支持续传")
+        receipt_id = import_asset_id(receipt_owner := current_user.id, import_id)
+        if receipt := await _import_receipt(db, current_user.id, receipt_id):
+            return receipt
     media_type, max_bytes, content_type = _classify_upload_strict(file.filename, file.content_type)
     file_ext = Path(Path((file.filename or "").replace("\\", "/")).name).suffix.lower() or None
 
@@ -1322,6 +1362,7 @@ async def upload_asset_file(
         _attach_probed_media_meta(meta_dict, probed_meta)
 
         asset = Asset(
+            id=receipt_id,
             canvas_id=None,
             media_type=media_type,
             storage_provider=stored.provider,
@@ -1334,13 +1375,17 @@ async def upload_asset_file(
         )
         db.add(asset)
         await db.commit()
-    except BaseException:
+    except BaseException as exc:
         try:
             await db.rollback()
         except BaseException:
             pass
         if uploaded_keys:
             await cleanup_orphan_storage_keys(storage, uploaded_keys)
+        if receipt_id and isinstance(exc, IntegrityError):
+            # A second API process may have committed this same item first.
+            if receipt := await _import_receipt(db, receipt_owner, receipt_id):
+                return receipt
         raise
     await db.refresh(asset)
 
@@ -1487,6 +1532,14 @@ async def complete_asset_direct_upload(
 
     if media_type not in ("image", "video", "audio", "text") or max_bytes <= 0:
         raise HTTPException(status_code=400, detail="上传凭证元数据异常")
+
+    receipt_id = None
+    if payload.import_id:
+        if eff_space != "personal" or is_ephemeral or eff_team_id or clean_folder or claims.get("operation"):
+            raise HTTPException(400, "仅首页个人素材导入支持续传")
+        receipt_id = import_asset_id(receipt_owner := current_user.id, payload.import_id)
+        if receipt := await _import_receipt(db, current_user.id, receipt_id):
+            return receipt
 
     def _existing_asset_response(existing_asset: Asset) -> dict[str, Any]:
         existing_meta = dict(existing_asset.meta or {})
@@ -1657,6 +1710,7 @@ async def complete_asset_direct_upload(
                     return resp_existing
 
                 asset = Asset(
+                    id=receipt_id,
                     canvas_id=None,
                     media_type=media_type,
                     storage_provider=storage.name,
@@ -1670,7 +1724,7 @@ async def complete_asset_direct_upload(
                 db.add(asset)
                 await db.commit()
                 await db.refresh(asset)
-            except BaseException:
+            except BaseException as exc:
                 try:
                     await db.rollback()
                 except BaseException:
@@ -1678,6 +1732,9 @@ async def complete_asset_direct_upload(
                 # Clean up ONLY newly created poster_key; NEVER delete the user's uploaded object_key.
                 if new_poster_key:
                     await cleanup_orphan_storage_keys(storage, [new_poster_key])
+                if receipt_id and isinstance(exc, IntegrityError):
+                    if receipt := await _import_receipt(db, receipt_owner, receipt_id):
+                        return receipt
                 raise
 
             resp_done: dict[str, Any] = {

@@ -80,6 +80,7 @@ class NodeVideoClipRequest(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False)
 
     mode: Literal["trim", "split", "burn_subtitles", "extract_audio"] = "trim"
+    remove_audio: bool = Field(default=False, strict=True)
     start_sec: float = Field(default=0.0, ge=0.0)
     end_sec: float | None = Field(default=None, gt=0.0)
     split_count: int = Field(default=3, ge=2, le=8)
@@ -476,6 +477,8 @@ async def execute_node_video_clip(
     """Run lossless/clean H.264 FFmpeg `trim`, `split`, `burn_subtitles`, or `extract_audio` on a video CanvasNode."""
     if node.node_type != "video":
         raise HTTPException(status_code=400, detail="仅视频节点支持剪辑、拆条、字幕压制或提取音轨")
+    if payload.remove_audio and (payload.mode != "trim" or payload.preview_only):
+        raise HTTPException(status_code=400, detail="请在修剪中导出无音轨副本")
 
     vout = dict(node.output or {})
     if not str(vout.get("url") or "").strip() or is_svg_video_output(vout):
@@ -627,6 +630,8 @@ async def execute_node_video_clip(
                                     detail="裁剪片段有效时长不能少于 0.2 秒，请检查起止时间范围",
                                 )
                             suffix = "字幕成片" if payload.mode == "burn_subtitles" else "截取片段"
+                            if payload.remove_audio:
+                                suffix = "无音轨副本"
                             clip_specs.append((st, ed, f"{base_node_title} · {suffix}"[:200]))
                         else:
                             if payload.segments:
@@ -659,7 +664,7 @@ async def execute_node_video_clip(
                             _run_video_clips_pipeline_sync,
                             ffmpeg_exe=ffmpeg_exe,
                             src_video_path=src_path,
-                            has_audio=has_audio,
+                            has_audio=has_audio and not payload.remove_audio,
                             clip_specs=clip_specs,
                             raw_subtitle_text=raw_sub_text,
                             require_subtitles=payload.preview_only
@@ -972,7 +977,9 @@ async def execute_node_video_clip(
             eff_res = video_resolution_label(width, height) or src_res
             eff_ratio = _infer_ratio_from_dims(width, height) or src_ratio
             clip_meta = {
-                "operation": {"split": "视频切分", "burn_subtitles": "字幕成片"}.get(payload.mode, "视频修剪"),
+                "operation": "无音轨副本"
+                if payload.remove_audio
+                else {"split": "视频切分", "burn_subtitles": "字幕成片"}.get(payload.mode, "视频修剪"),
                 "origin_node_id": node_id,
                 "origin_version": vout.get("active_version"),
                 "resolution": eff_res,

@@ -154,6 +154,40 @@ test('guest reload during authentication needs explicit review and keeps the tex
   expect(actions).toEqual([]);
 });
 
+test('export without audio keeps the original and stores a separate trackless copy', async ({ page, request }, info) => {
+  const { go, route, headers } = await seed(page, request);
+  await go();
+  const file = info.outputPath('tone.mp4');
+  const ffmpeg = execFileSync('.venv/bin/python', ['-c', 'import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())'],
+    { cwd: '../backend', encoding: 'utf8' }).trim();
+  execFileSync(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', 'color=c=blue:s=320x180:d=2', '-f', 'lavfi',
+    '-i', 'sine=frequency=330:duration=2', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', file]);
+  const writes: string[] = [];
+  page.on('request', r => {
+    if (/execute-direct|\/runs$|\/video-clip$/.test(r.url())) writes.push(r.url());
+  });
+  const saved = page.waitForResponse(r => r.request().method() === 'POST' && r.url().endsWith(route + '/nodes'));
+  await page.locator('[data-creation-rail] input[type=file]').setInputFiles(file);
+  const source = await (await saved).json();
+  await page.locator('.react-flow__node').first().click({ position: { x: 15, y: 15 } });
+  await page.getByRole('button', { name: '修剪并转码为副本', exact: true }).first().click();
+  const exported = page.waitForResponse(r => r.url().endsWith('/video-clip'));
+  await page.getByRole('button', { name: '导出无音轨副本' }).click();
+  const res = await exported;
+  expect(res.ok()).toBeTruthy();
+  expect(res.request().postDataJSON()).toMatchObject({ mode: 'trim', remove_audio: true, save_to_canvas: true });
+  await expect(page.locator('.react-flow__node')).toHaveCount(2);
+  await page.reload();
+  await expect(page.locator('.react-flow__node')).toHaveCount(2);
+  const { nodes } = await (await request.get(route, { headers })).json();
+  const original = nodes.find((n: any) => n.id === source.id);
+  const copy = nodes.find((n: any) => n.id !== source.id);
+  expect(original.output).toMatchObject({ url: source.output.url, has_audio: true });
+  expect(copy.output).toMatchObject({ origin_node_id: source.id, has_audio: false });
+  expect(copy.output.url).not.toBe(original.output.url);
+  expect(writes).toHaveLength(1);
+});
+
 for (const [extension, action] of [['wav', '音频剪辑与淡入淡出'], ['mp4', '修剪并转码为副本'], ['png', '裁剪']]) {
   test(extension + ' studio stays accessible at limited height', async ({ page, request }, info) => {
     const { go, route } = await seed(page, request);
@@ -399,6 +433,9 @@ test('read-only review entry remains clickable beside real canvas comments', asy
 test('approval checkboxes name their targets, keep choices by id, submit only selected work', async ({ page, request }) => {
   const { go, create, route, headers } = await seed(page, request);
   const modalities = ['image', 'audio', 'video'];
+  await page.route('**/settings/providers', route => route.fulfill({ json: {
+    fields: {}, deepseek_enabled: true, ark_enabled: true, speech_enabled: false,
+  }}));
   const targets: string[] = [];
   for (const node_type of modalities) {
     targets.push((await create({ node_type, title: '作品 ' + node_type, output: { active_version: 2 } })).id);

@@ -256,6 +256,7 @@ export interface RuntimeStoreState {
   assetDrawerOpen: boolean;
   libraryTab: LibraryTab;
   settingsModalOpen: boolean;
+  settingsModel: string | null;
   settingsSection: SettingsSection;
   settingsMemoryScope: MemoryScope | null;
   shareModalOpen: boolean;
@@ -473,6 +474,7 @@ export interface RuntimeStoreState {
     open: boolean,
     section?: SettingsSection,
     memoryScope?: MemoryScope | null,
+    model?: string,
   ) => void;
   setShareModalOpen: (open: boolean) => void;
   setShortcutsModalOpen: (open: boolean | ((prev: boolean) => boolean)) => void;

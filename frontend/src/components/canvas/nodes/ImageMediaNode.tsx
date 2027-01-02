@@ -486,10 +486,9 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     }
 
     const curStatus = useRuntimeStore.getState().providerStatus;
-    if (curStatus.loaded && !isNodeModelProviderConfigured('image', modelId, curStatus)) {
+    if (!curStatus.loaded || !isNodeModelProviderConfigured('image', modelId, curStatus)) {
       setModelMenuOpen(false);
-      showToast(getMissingProviderHintForNodeModel('image', modelId), 'info');
-      openSettingsModal(true, 'providers');
+      openSettingsModal(true, 'providers', undefined, modelId);
       return;
     }
     setModelMenuOpen(false);
@@ -606,13 +605,8 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
         targetModel = WAN_27_IMAGE_PRO_MODEL_ID;
       }
     }
-    if (curStatus.loaded && !isNodeModelProviderConfigured('image', targetModel, curStatus)) {
-      const hint =
-        overrideModel === SEEDREAM_55_MODEL_ID && !curStatus.arkEnabled
-          ? ARK_SEEDREAM55_EXCLUSIVE_HINT
-          : getMissingProviderHintForNodeModel('image', targetModel);
-      showToast(hint, 'info');
-      openSettingsModal(true, 'providers');
+    if (!curStatus.loaded || !isNodeModelProviderConfigured('image', targetModel, curStatus)) {
+      openSettingsModal(true, 'providers', undefined, targetModel);
       return;
     }
     const rawBase = localPrompt.trim();
@@ -696,9 +690,8 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     const promptToRun = localPrompt.trim();
     if ((!promptToRun && !isLayerDecomp) || isBusy) return;
     const curStatus = useRuntimeStore.getState().providerStatus;
-    if (curStatus.loaded && !isNodeModelProviderConfigured('image', selectedModel, curStatus)) {
-      showToast(getMissingProviderHintForNodeModel('image', selectedModel), 'info');
-      openSettingsModal(true, 'providers');
+    if (!curStatus.loaded || !isNodeModelProviderConfigured('image', selectedModel, curStatus)) {
+      openSettingsModal(true, 'providers', undefined, selectedModel);
       return;
     }
     const effectiveRes = clampImageResolutionForModel(resolution, selectedModel, '2K');
@@ -752,9 +745,8 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     const raw = localPrompt.trim();
     if (!raw || isBusy || polishing || !canMutateNode) return;
     const curStatus = useRuntimeStore.getState().providerStatus;
-    if (curStatus.loaded && !isNodeModelProviderConfigured('image', selectedModel, curStatus)) {
-      showToast(getMissingProviderHintForNodeModel('image', selectedModel), 'info');
-      openSettingsModal(true, 'providers');
+    if (!curStatus.loaded || !isNodeModelProviderConfigured('image', selectedModel, curStatus)) {
+      openSettingsModal(true, 'providers', undefined, selectedModel);
       return;
     }
     const target = captureMediaTarget(id);
@@ -1046,8 +1038,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                 description={isArkSeedream55Blocked ? ARK_SEEDREAM55_EXCLUSIVE_HINT : undefined}
                 onClick={() => {
                   if (isArkSeedream55Blocked) {
-                    showToast(ARK_SEEDREAM55_EXCLUSIVE_HINT, 'info');
-                    openSettingsModal(true, 'providers');
+                    openSettingsModal(true, 'providers', undefined, SEEDREAM_55_MODEL_ID);
                     return;
                   }
                   handleSpawnAiImageAction(
@@ -1067,8 +1058,7 @@ function ImageMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                 description={isArkSeedream55Blocked ? ARK_SEEDREAM55_EXCLUSIVE_HINT : undefined}
                 onClick={() => {
                   if (isArkSeedream55Blocked) {
-                    showToast(ARK_SEEDREAM55_EXCLUSIVE_HINT, 'info');
-                    openSettingsModal(true, 'providers');
+                    openSettingsModal(true, 'providers', undefined, SEEDREAM_55_MODEL_ID);
                     return;
                   }
                   openImageStudio(id, 'cutout');

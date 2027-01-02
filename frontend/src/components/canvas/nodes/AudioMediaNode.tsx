@@ -1172,9 +1172,8 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
     stopDictation({ discardPending: true });
 
     const curStatus = useRuntimeStore.getState().providerStatus;
-    if (curStatus.loaded && !isNodeModelProviderConfigured('audio', selectedModel, curStatus)) {
-      showToast(getMissingProviderHintForNodeModel('audio', selectedModel), 'info');
-      openSettingsModal(true, 'providers');
+    if (!curStatus.loaded || !isNodeModelProviderConfigured('audio', selectedModel, curStatus)) {
+      openSettingsModal(true, 'providers', undefined, selectedModel);
       return;
     }
 
@@ -2672,12 +2671,11 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                             onClick={() => {
                               const curStatus = useRuntimeStore.getState().providerStatus;
                               if (
-                                curStatus.loaded &&
+                                !curStatus.loaded ||
                                 !isNodeModelProviderConfigured('audio', m.id, curStatus)
                               ) {
                                 setModelMenuOpen(false);
-                                showToast(getMissingProviderHintForNodeModel('audio', m.id), 'info');
-                                openSettingsModal(true, 'providers');
+                                openSettingsModal(true, 'providers', undefined, m.id);
                                 return;
                               }
                               if (m.id === selectedModel) {
@@ -3856,11 +3854,10 @@ function AudioMediaNodeComponent({ id, data, selected, dragging }: NodeProps<Lum
                   if (!raw || isBusy || polishing || !canMutateNode) return;
                   const curStatus = useRuntimeStore.getState().providerStatus;
                   if (
-                    curStatus.loaded &&
+                    !curStatus.loaded ||
                     !isNodeModelProviderConfigured('audio', selectedModel, curStatus)
                   ) {
-                    showToast(getMissingProviderHintForNodeModel('audio', selectedModel), 'info');
-                    openSettingsModal(true, 'providers');
+                    openSettingsModal(true, 'providers', undefined, selectedModel);
                     return;
                   }
                   setPolishing(true);

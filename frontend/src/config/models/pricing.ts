@@ -1,3 +1,4 @@
+import { isSoundEffect, videoSound, soundEffectSeconds } from '@/config/models/videoAudio';
 import { coerceParamBool } from '@/lib/mediaParams';
 import {
   isCosyVoiceV3FlashModel,
@@ -208,7 +209,8 @@ export function estimateGenerationCostCny(
   modelSpec?: string | null,
   params?: Record<string, unknown> | null,
 ): number {
-  const p = params ?? {};
+  const sound = modality === 'video' ? videoSound(modelSpec, params) : null;
+  const p = sound && !sound.conflict ? { ...params, generate_audio: sound.enabled } : params ?? {};
   const normalizedSpec = tryNormalizeNodeModel(modality, modelSpec) ?? String(modelSpec ?? '');
   const mspec = normalizedSpec.toLowerCase();
   if (modality === 'text') return 0.02;
@@ -278,6 +280,10 @@ export function estimateGenerationCostCny(
       (['dubbing', 'dub', 'translate_dub'].includes(purposeA) || (!purposeA && hasDubbingConfig))
     ) {
       baseUnit = 0.75;
+    }
+    if (isSoundEffect(p)) {
+      const seconds = soundEffectSeconds(p);
+      if (seconds) return Math.max(0.0001, roundQuote(baseUnit * seconds / 30));
     }
     const rawAudDur = p.duration || p.estimated_duration;
     if (rawAudDur !== undefined && rawAudDur !== null && String(rawAudDur).trim() !== '') {

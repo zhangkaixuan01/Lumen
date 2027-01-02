@@ -1,3 +1,4 @@
+import { videoSound } from '@/config/models/videoAudio';
 import { SubtitleProof } from './SubtitleProof';
 import { TimeInput } from './TimeInput';
 import { useCopy } from '@/lib/localeText';
@@ -50,7 +51,6 @@ import {
   clampVideoDurationForModel,
   clampVideoRatioForModel,
   clampVideoResolutionForModel,
-  getMissingProviderHintForNodeModel,
   getVideoModelCapabilities,
   isKling45VideoModel,
   isKlingVideoModel,
@@ -201,10 +201,6 @@ export function VideoStudioModal() {
   const requestViewportFocus = useRuntimeStore((s) => s.requestViewportFocus);
   const providerStatus = useRuntimeStore((s) => s.providerStatus);
   const openSettingsModal = useRuntimeStore((s) => s.openSettingsModal);
-  const hasNativeVideoEditProvider =
-    !providerStatus.loaded ||
-    providerStatus.arkEnabled ||
-    isNodeModelProviderConfigured('video', WAN_30_VIDEO_MODEL_ID, providerStatus);
   const hasAnyConfiguredI2vVideoProvider =
     !providerStatus.loaded ||
     VIDEO_MODELS.some(
@@ -578,7 +574,14 @@ export function VideoStudioModal() {
     }, '生成失败', execModel);
   };
 
-  const handleExportTrimmed = async () => {
+  const editSourceModel = !activeNode.data.params?.is_uploaded && activeNode.data.model &&
+    getVideoModelCapabilities(activeNode.data.model).supportsEditExtend
+    ? resolveCanonicalNodeModel('video', activeNode.data.model) : null;
+  const editSetupModel = editSourceModel || SEEDANCE_25_FLAGSHIP_MODEL_ID;
+  const hasNativeVideoEditProvider = !providerStatus.loaded || (editSourceModel
+    ? isNodeModelProviderConfigured('video', editSourceModel, providerStatus)
+    : providerStatus.arkEnabled || isNodeModelProviderConfigured('video', WAN_30_VIDEO_MODEL_ID, providerStatus));
+  const handleExportTrimmed = async (removeAudio = false) => {
     if (!guardWritable() || busy || !canClip || !validRange || staleSubtitle) return;
     setBusyAction('trim');
     setBusyMessage(
@@ -590,6 +593,7 @@ export function VideoStudioModal() {
     try {
       const res = await clipVideoNodeApi(activeNode.id, {
         ...trimOptions,
+        remove_audio: removeAudio,
         save_to_canvas: true,
       }, op.signal);
       await finalizeVideoClipSuccess(op, res);
@@ -691,15 +695,9 @@ export function VideoStudioModal() {
     const rawNodeModel =
       typeof activeNode.data.model === 'string' ? activeNode.data.model.trim() : '';
     const isUploadedSource = Boolean(activeNode.data.params?.is_uploaded);
-    if (rawNodeModel && !isUploadedSource) {
-      const canonical = resolveCanonicalNodeModel('video', rawNodeModel);
-      const curCaps = getVideoModelCapabilities(canonical);
-      if (
-        curCaps.supportsEditExtend &&
-        (!curStatus.loaded || isNodeModelProviderConfigured('video', canonical, curStatus))
-      ) {
-        return canonical;
-      }
+    if (rawNodeModel && !isUploadedSource && editSourceModel) {
+      return curStatus.loaded && isNodeModelProviderConfigured('video', editSourceModel, curStatus)
+        ? editSourceModel : null;
     }
     if (!curStatus.loaded || curStatus.arkEnabled) {
       return SEEDANCE_25_FLAGSHIP_MODEL_ID;
@@ -753,6 +751,11 @@ export function VideoStudioModal() {
     delete next.reference_images;
     delete next.reference_audios;
     delete next.web_search;
+    if ('generate_audio' in overrides) {
+      delete next.with_audio;
+      if (typeof next.audio === 'boolean' && activeNode.data.model?.includes('seedance')) delete next.audio;
+      if (isKlingVideoModel(activeNode.data.model)) delete next.sound;
+    }
     const merged: Record<string, unknown> = {
       ...next,
       ...overrides,
@@ -872,7 +875,7 @@ export function VideoStudioModal() {
           resolution: contRes,
           duration: contDur,
           generate_audio: contCaps.supportsAudioGenerate
-            ? Boolean(activeNode.data.params?.generate_audio ?? true)
+            ? videoSound(activeNode.data.model, activeNode.data.params).enabled
             : false,
         },
         continuationModel,
@@ -931,6 +934,10 @@ export function VideoStudioModal() {
         : null;
     const currentCaps = currentCanonical ? getVideoModelCapabilities(currentCanonical) : null;
 
+    if (editSourceModel && (!curStatus.loaded || !isNodeModelProviderConfigured('video', editSourceModel, curStatus))) {
+      openSettingsModal(true, 'providers', undefined, editSourceModel);
+      return;
+    }
     const dashKeyReady = isNodeModelProviderConfigured('video', WAN_30_VIDEO_MODEL_ID, curStatus);
     const currentModelConfigured = Boolean(
       currentCanonical &&
@@ -946,8 +953,7 @@ export function VideoStudioModal() {
       const fallbackModel = resolveForwardExtendFallbackModel();
       if (!fallbackModel) {
         const hintModel = currentCanonical || SEEDANCE_25_FLAGSHIP_MODEL_ID;
-        showToast(getMissingProviderHintForNodeModel('video', hintModel), 'info');
-        openSettingsModal(true, 'providers');
+        openSettingsModal(true, 'providers', undefined, hintModel);
         return;
       }
       void handleForwardExtendViaLastFrame(fallbackModel);
@@ -956,8 +962,7 @@ export function VideoStudioModal() {
 
     const targetModel = resolveEditExtendTargetModel();
     if (!targetModel) {
-      showToast(VIDEO_RETAKE_PREPEND_PROVIDER_HINT, 'info');
-      openSettingsModal(true, 'providers');
+      openSettingsModal(true, 'providers', undefined, editSetupModel);
       return;
     }
     const isWan30 = isWan30VideoModel(targetModel);
@@ -1048,8 +1053,7 @@ export function VideoStudioModal() {
     if (!guardWritable() || busy) return;
     const targetModel = resolveEditExtendTargetModel();
     if (!targetModel) {
-      showToast(VIDEO_RETAKE_PREPEND_PROVIDER_HINT, 'info');
-      openSettingsModal(true, 'providers');
+      openSettingsModal(true, 'providers', undefined, editSetupModel);
       return;
     }
     const isWan30 = isWan30VideoModel(targetModel);
@@ -1093,8 +1097,7 @@ export function VideoStudioModal() {
     const refNode = isErase ? null : selectedRefImageNode;
     const targetModel = resolveEditExtendTargetModel();
     if (!targetModel) {
-      showToast(VIDEO_REPLACE_ERASE_PROVIDER_HINT, 'info');
-      openSettingsModal(true, 'providers');
+      openSettingsModal(true, 'providers', undefined, editSetupModel);
       return;
     }
     const isWan30 = isWan30VideoModel(targetModel);
@@ -2027,7 +2030,7 @@ export function VideoStudioModal() {
                         </div>
                         <button
                           type="button"
-                          onClick={() => openSettingsModal(true, 'providers')}
+                          onClick={() => openSettingsModal(true, 'providers', undefined, editSetupModel)}
                           className="mt-1 font-semibold text-accent hover:underline cursor-pointer"
                         >
                           前往设置配置 API Key →
@@ -2125,7 +2128,7 @@ export function VideoStudioModal() {
                         <div>{VIDEO_REPLACE_ERASE_PROVIDER_HINT}</div>
                         <button
                           type="button"
-                          onClick={() => openSettingsModal(true, 'providers')}
+                          onClick={() => openSettingsModal(true, 'providers', undefined, editSetupModel)}
                           className="mt-1 font-semibold text-accent hover:underline cursor-pointer"
                         >
                           前往设置配置 API Key →
@@ -2232,6 +2235,11 @@ export function VideoStudioModal() {
               )}
 
               {activeTool === 'trim' && <>
+                {activeNode.data.output?.audio_mismatch && <p role="status" className="text-caption text-warn">{copy('视频仍含声音', '影片仍有聲音', 'This video still contains sound')}</p>}
+                {activeNode.data.output?.has_audio !== false && <Button
+                  disabled={busy || !canClip || !validRange || staleSubtitle}
+                  onClick={() => void handleExportTrimmed(true)} className="w-full"
+                >{copy('导出无音轨副本', '匯出無音軌副本', 'Export without audio')}</Button>}
                 <p className="text-caption text-fg-muted tabular-nums">
                   MP4 · 约 {clipSeconds(selectedSegmentDur)}s · 重新编码，保留原片
                 </p>

@@ -182,12 +182,13 @@ export interface VolcengineModelCheckResult {
 
 export async function checkVolcengineModelsApi(
   apiKey?: string,
+  modelId?: string,
 ): Promise<VolcengineModelCheckResult> {
   const trimmed = apiKey?.trim();
   const res = await fetch(`${API_BASE}/settings/providers/volcengine/check-models`, {
     method: 'POST',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify(trimmed ? { api_key: trimmed } : {}),
+    body: JSON.stringify({ api_key: trimmed || undefined, model_id: modelId }),
   });
   if (!res.ok) throw new Error(await parseErrorMessage(res, '检测火山模型开通状态失败'));
   return res.json();

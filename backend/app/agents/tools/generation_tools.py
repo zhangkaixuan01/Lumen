@@ -96,6 +96,7 @@ from app.core.redis import (
     is_node_locked as _default_is_node_locked,
 )
 from app.core.user_credentials import assert_registry_can_generate
+from app.core.video_audio import video_audio_params
 from app.models.base import generate_id
 from app.models.canvas import Canvas, CanvasEdge, CanvasNode
 from app.models.folder import CanvasFolder
@@ -1661,8 +1662,19 @@ video 用 `volcengine:doubao-seedance-2-5-260628`(旗舰全能 4~30s/-1、30图/
                         explicit_char_ids=item_cids_i,
                         remaining_budget_cny=rem_bgt,
                     )
-                    if nd.node_type == "video" and model_cand:
-                        clamp_video_params_for_model(model_cand, merged_p)
+                    if nd.node_type == "video":
+                        try:
+                            merged_p = video_audio_params(
+                                model_cand,
+                                merged_p,
+                                audio_reference="audio_drive_duration" in video_quotes.get(nd.id, {})
+                                or bool(video_quotes.get(nd.id, {}).get("has_audio_reference")),
+                            )
+                        except ValueError as err:
+                            await cleanup_orphan_storage_keys(deps.storage, inherited_mask_keys)
+                            return f"无法派发生成：{err}"
+                        if model_cand:
+                            clamp_video_params_for_model(model_cand, merged_p)
                     prompt_val_i = _compute_effective_prompt(raw, nd, eff_model=model_cand, eff_params=merged_p)
                 item_prompts_list.append(prompt_val_i)
                 item_cids_list.append(item_cids_i)

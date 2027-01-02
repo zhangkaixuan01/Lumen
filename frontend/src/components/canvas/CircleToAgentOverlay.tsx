@@ -995,14 +995,13 @@ function MarkupSession({ storageKey }: { storageKey: string }) {
       const submissionSession = getSessionGeneration();
       const originCanvasId = activeCanvasId;
 
-      const { providerStatus, openSettingsModal, setPendingByokAction, showToast } =
+      const { providerStatus, openSettingsModal, setPendingByokAction } =
         useRuntimeStore.getState();
       const curAgentModel = usePreferencesStore.getState().agentModel;
       const setupHint = agentSetupHint(curAgentModel, providerStatus);
       if (!opts?.bypassByok && setupHint) {
         setPendingByokAction(() => handleSendAllRef.current({ bypassByok: true, approved: plan.signature }));
-        showToast(setupHint, 'info');
-        openSettingsModal(true, 'providers');
+        openSettingsModal(true, 'providers', undefined, curAgentModel);
         return;
       }
 
