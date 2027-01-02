@@ -1,0 +1,45 @@
+name: Local Docker trial
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'lumen-trial'
+      - 'deploy/trial/**'
+      - 'backend/scripts/lumen_trial.py'
+      - 'backend/uv.lock'
+      - 'frontend/package-lock.json'
+      - 'frontend/trial/**'
+      - '.github/workflows/local-trial.yml'
+  pull_request:
+    paths:
+      - 'lumen-trial'
+      - 'deploy/trial/**'
+      - 'backend/scripts/lumen_trial.py'
+      - 'backend/uv.lock'
+      - 'frontend/package-lock.json'
+      - 'frontend/trial/**'
+      - '.github/workflows/local-trial.yml'
+permissions:
+  contents: read
+jobs:
+  smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install the browser test harness
+        working-directory: frontend
+        run: npm ci && npx playwright install --with-deps chromium
+      - name: First login, media copy and restart from a different directory
+        run: deploy/trial/smoke.sh

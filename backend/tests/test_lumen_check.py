@@ -20,7 +20,7 @@ from app.core.installation import InstallationError, migration_heads
 from app.core.runtime_identity import PREFIX, RuntimeHeartbeat, identity
 from app.storage import preflight
 from app.storage.local import LocalStorageProvider
-from scripts import lumen_check, lumen_init, lumen_local
+from scripts import lumen_check, lumen_init, lumen_local, lumen_monitor, lumen_trial
 from scripts import lumen_dependencies as checks
 from scripts.lumen_media_check import probe_storage
 from scripts.lumen_monitor import queue_snapshot
@@ -32,7 +32,7 @@ def clean(monkeypatch, tmp_path):
         if name.lower() in Settings.model_fields or name.upper().startswith("COMPOSE_"):
             monkeypatch.delenv(name)
     monkeypatch.setattr(lumen_init, "available", lambda port: True)
-    monkeypatch.setattr(lumen_init, "compose_status", lambda root: "fresh")
+    monkeypatch.setattr(lumen_init, "compose_status", lambda root, **opts: "fresh")
     (tmp_path / "backend").mkdir()
     return tmp_path
 
@@ -93,7 +93,7 @@ def test_init_refuses_ambiguous_or_existing_target(case, clean, monkeypatch):
     elif case == "link":
         target.symlink_to(clean / "gone")
     elif case == "volumes":
-        monkeypatch.setattr(lumen_init, "compose_status", lambda root: "existing")
+        monkeypatch.setattr(lumen_init, "compose_status", lambda root, **opts: "existing")
     elif case == "env":
         monkeypatch.setenv("DATABASE_URL", "never-print-this")
     elif case == "permissions":
@@ -473,3 +473,86 @@ def test_broken_encoder_blocks_release_only(settings, monkeypatch):
     monkeypatch.setattr(lumen_check, "media_check", lambda: "ffmpeg_failed")
     assert not any(c.blocking for c in lumen_check.media_checks(settings))
     assert any(c.scope == "media" and c.blocking for c in lumen_check.media_checks(settings, strict=True))
+
+
+async def test_unversioned_trial_still_requires_every_live_identity(settings):
+    redis = RedisFixture()
+    settings.git_commit_sha = ""
+    api = RuntimeHeartbeat("api", settings)
+    worker = RuntimeHeartbeat("worker", settings)
+    redis.rows = {api.key: (api.value, 30), worker.key: (worker.value, 30)}
+
+    async def blocked(api_id, *, archive=True):
+        report = await checks.inspect_runtime(redis, settings, True, api_id, trial_archive=archive)
+        return {row.scope for row in report if row.blocking}
+
+    assert not await blocked(api.id)
+    assert await blocked(api.id, archive=False) == {"api", "worker"}
+    assert await blocked("other") == {"api"}
+    redis.rows[worker.key] = (json.dumps({**identity(settings), "commit": "b" * 40}), 30)
+    assert await blocked(api.id) == {"worker"}
+    del redis.rows[worker.key]
+    assert await blocked(api.id) == {"worker"}
+
+
+async def test_trial_archive_only_relaxes_missing_revision(clean, settings, monkeypatch):
+    manifest = clean / "lumen-release.json"
+    manifest.write_text('{"commit": null}')
+    settings.git_commit_sha = ""
+    for key in ("app_env", "jwt_secret_key", "lumen_instance_id", "database_url", "storage_local_root"):
+        monkeypatch.setenv(key.upper(), getattr(settings, key))
+    monkeypatch.setattr(lumen_check, "media_check", lambda: "ffmpeg_failed")
+    monkeypatch.setattr(lumen_check, "database_checks", AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        lumen_monitor,
+        "readiness",
+        AsyncMock(
+            return_value={
+                "ready": True,
+                "runtime": "instance",
+                "redis": "ok",
+                "worker": "ok",
+                "database": "ok",
+            }
+        ),
+    )
+    redis = AsyncMock(return_value=[])
+    monkeypatch.setattr(lumen_check, "redis_checks", redis)
+    argv = ["--ready-url", "http://web/api/v1/ready", "--frontend-manifest", str(manifest)]
+    args = lumen_check.arguments(argv, trial_archive=True)
+    _, report = await lumen_check.run(args, clean / ".env")
+    redis.assert_awaited_once_with(settings, True, "instance", trial_archive=True)
+    assert [c.scope for c in report if c.blocking] == ["media"]
+    assert any(c.code == "source_archive" for c in report)
+    for raw in ("{}", '{"commit":"abcdef1"}', '{"commit":null,"unexpected":true}'):
+        manifest.write_text(raw)
+        assert (await checks.frontend_check(settings, str(manifest), 1, trial_archive=True))[0].blocking
+    with pytest.raises(SystemExit):
+        lumen_check.arguments(["--release", *argv], trial_archive=True)
+
+
+@pytest.mark.parametrize("revision", ["", "a" * 40])
+def test_trial_checker_requires_manifest_and_runtime_in_both_modes(clean, monkeypatch, revision):
+    monkeypatch.setenv("GIT_COMMIT_SHA", revision)
+    monkeypatch.setattr(lumen_check, "main", lumen_check.arguments)
+    args = lumen_trial.check()
+    assert args.strict and args.release == bool(revision) and args.trial_archive != args.release
+    assert args.ready_url == "http://web/api/v1/ready"
+    assert args.frontend_manifest == "http://web/lumen-release.json"
+
+
+async def test_monitor_and_release_default_to_the_configured_api_port(settings, monkeypatch):
+    settings.lumen_api_port = 15203
+    monkeypatch.setattr(lumen_monitor, "get_settings", lambda: settings)
+    response = lumen_monitor.httpx.Response(200, json={"status": "ok", "worker": "ok", "database": "ok", "redis": "ok"})
+    get = AsyncMock(return_value=response)
+    monkeypatch.setattr(lumen_monitor.httpx.AsyncClient, "get", get)
+    monkeypatch.setattr(lumen_check, "redis_checks", AsyncMock(return_value=[]))
+    await lumen_monitor.readiness(None)
+    await lumen_check.service_checks(settings, lumen_check.arguments(["--release"]))
+    await lumen_monitor.readiness("http://web/api/v1/ready")
+    assert [call.args[0] for call in get.await_args_list] == [
+        "http://127.0.0.1:15203/api/v1/ready",
+        "http://127.0.0.1:15203/api/v1/ready",
+        "http://web/api/v1/ready",
+    ]

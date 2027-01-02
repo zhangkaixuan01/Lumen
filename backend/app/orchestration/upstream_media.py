@@ -168,10 +168,10 @@ async def _encode_url_for_cloud_provider(
         limit_mb = max(1, eff_max_bytes // (1024 * 1024))
         actual_mb = round(media.size / (1024 * 1024), 1)
         is_img_too_big = (media.mime_type or "").startswith("image/")
-        media_cn = "图片" if is_img_too_big else "音频"
+        media_cn = "图片" if is_img_too_big else "视频" if (media.mime_type or "").startswith("video/") else "音频"
         raise ValueError(
             f"{media_cn}文件体积（{actual_mb} MB）超出内联上传上限（{limit_mb} MB），"
-            f"请压缩{media_cn}文件或配置公网对象存储 URL 后重试"
+            f"请压缩{media_cn}文件，或请管理员配置对象存储后重新上传"
         )
     return None
 

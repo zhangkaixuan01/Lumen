@@ -63,6 +63,8 @@ Lumen 是一款可自行部署的开源创作工作台。**你和 Agent 在同�
 
 使用 Docker Compose 启动 PostgreSQL 16 和 Redis 7。API、ARQ Worker 和前端在本机运行。需要 Git、Python 3.12+、[uv](https://docs.astral.sh/uv/)、Node.js 和 npm。推荐使用与 CI 一致的 Node.js 24。
 
+只想先用自己的素材试一下？可选[本机容器试用](#本机容器试用)。
+
 ### 1. 初始化新环境
 
 ```bash
@@ -80,7 +82,7 @@ docker compose up -d --wait &&
 (cd frontend && npm ci)
 ```
 
-首次启动服务前，Worker 心跳和构建版本可显示为未知。遇到 `BLOCK` 请先处理对应项。使用云存储时，在同步依赖时带上[对应的可选依赖](docs/STABILITY.md#启动与发布检查)。
+首次启动服务前，Worker 心跳和构建版本可显示为未知。遇到 `BLOCK` 请先处理对应项。并行开发、目录搬迁和存储依赖见[本机配置](docs/STABILITY.md#本机开发与多实例)。
 
 ### 2. 在三个终端分别启动
 
@@ -90,30 +92,51 @@ docker compose up -d --wait &&
 
 ```bash
 cd backend
-uv run --no-sync uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+uv run --no-sync python -m scripts.lumen_dev api
 ```
 
 **终端二 · 后台任务**
 
 ```bash
 cd backend
-uv run --no-sync arq app.workers.arq_worker.WorkerSettings
+uv run --no-sync python -m scripts.lumen_dev worker
 ```
 
 **终端三 · 前端**
 
 ```bash
 cd frontend
-npm run dev -- --host localhost
+npm run dev
 ```
 
 ### 3. 检查服务并登录
 
-打开[就绪检查](http://127.0.0.1:8000/api/v1/ready)，确认 `database`、`redis` 和 `worker` 均为 `ok`，再访问 [Lumen 工作台](http://localhost:5173)。
+打开[就绪检查](http://127.0.0.1:8000/api/v1/ready)，确认 `database`、`redis` 和 `worker` 均为 `ok`，再访问 [Lumen 工作台](http://127.0.0.1:5173)。
 
 - 空用户表首次启动时，若配置了初始密码，使用 `admin` 登录并按提示修改密码。显式留空会跳过自动创建。已有用户时，改这个变量不会重置密码或授予权限。
 - 首页能打开但任务排队时，先查看第二个终端和就绪检查。只有 API 存活时，[存活检查](http://127.0.0.1:8000/api/v1/health) 也可能成功。
-- 停止本地环境时，在三个终端按 `Ctrl+C`，再从仓库根目录执行 `docker compose stop`。下次启动先执行 `docker compose up -d --wait`。
+- 停止本地环境时，在三个终端按 `Ctrl+C`，再从仓库根目录执行 `docker compose stop`。下次启动先执行 `docker compose start --wait`。
+
+使用旧配置时请打开 Vite 打印的原地址。第二个开发项目可在预检和初始化时都加上 `--project studio2 --web-port 15173 --api-port 18000 --postgres-port 15432 --redis-port 16379`。
+
+## 本机容器试用
+
+在源码根目录运行。需要本机 Docker、BuildKit、支持健康检查的新版 Docker Compose 和 POSIX 终端。首次构建需要联网，宿主机无需 Python 或 Node.js。
+
+```bash
+./lumen-trial init studio 5181
+```
+
+按提示设置密码。看到 `Ready` 后打开 [Lumen](http://127.0.0.1:5181)，用 `admin` 登录并修改密码。点「已有素材」选择图片，再点「仅导入画布」。选中图片后可裁剪、调整像素并导出副本，全程无需模型 Key。
+
+```bash
+./lumen-trial list
+./lumen-trial check studio
+./lumen-trial stop studio
+./lumen-trial up studio
+```
+
+停止会保留配置与作品。再次使用同一个名字和端口，移动源码目录后也一样。第二套使用新名字和空闲端口。仅本机访问，默认本地存储。遇到问题请看[试用排障与数据位置](docs/STABILITY.md#容器试用)。
 
 ## 参与项目
 

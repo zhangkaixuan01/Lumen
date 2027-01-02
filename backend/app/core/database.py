@@ -165,7 +165,10 @@ async def init_db_tables() -> None:
     """Ensure all ORM tables exist (used in local dev & SQLite test suites; production uses Alembic)."""
     engine = get_engine()
     async with engine.begin() as conn:
-        await conn.run_sync(require_current_schema, allow_unversioned=True)
+        if await conn.run_sync(require_current_schema, allow_unversioned=True):
+            # Alembic owns managed schemas. Even ALTER ... IF NOT EXISTS takes
+            # exclusive locks and can deadlock with Worker startup reads.
+            return
         await conn.run_sync(Base.metadata.create_all)
         await conn.run_sync(_upgrade_local_runtime_columns)
         # create_all skips new indexes on pre-existing development tables.

@@ -61,6 +61,8 @@ In Settings, open Connectors to configure a remote HTTP MCP service. Select the 
 
 Docker Compose runs PostgreSQL 16 and Redis 7. The API, ARQ worker, and frontend run on your machine. Install Git, Python 3.12+, [uv](https://docs.astral.sh/uv/), Node.js, and npm. Node.js 24 matches CI.
 
+To try Lumen with your own files, see the [local Docker trial](#local-docker-trial).
+
 ### 1. Initialize a fresh installation
 
 ```bash
@@ -78,7 +80,7 @@ docker compose up -d --wait &&
 (cd frontend && npm ci)
 ```
 
-Before the services start, the worker heartbeat and build may be unknown. Resolve any `BLOCK` entries first. For cloud storage, include the selected [storage extra](docs/STABILITY.md#启动与发布检查) when syncing dependencies.
+Before the services start, the worker heartbeat and build may be unknown. Resolve any `BLOCK` entries first. For multiple projects, moved checkouts and storage SDKs, see [local configuration](docs/STABILITY.md#本机开发与多实例).
 
 ### 2. Start three terminals
 
@@ -88,30 +90,51 @@ Start each terminal in the repository root. Keep all three processes running.
 
 ```bash
 cd backend
-uv run --no-sync uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+uv run --no-sync python -m scripts.lumen_dev api
 ```
 
 **Terminal 2 · Background jobs**
 
 ```bash
 cd backend
-uv run --no-sync arq app.workers.arq_worker.WorkerSettings
+uv run --no-sync python -m scripts.lumen_dev worker
 ```
 
 **Terminal 3 · Frontend**
 
 ```bash
 cd frontend
-npm run dev -- --host localhost
+npm run dev
 ```
 
 ### 3. Check readiness and sign in
 
-Open the [readiness endpoint](http://127.0.0.1:8000/api/v1/ready). Once `database`, `redis`, and `worker` all report `ok`, visit [Lumen](http://localhost:5173).
+Open the [readiness endpoint](http://127.0.0.1:8000/api/v1/ready). Once `database`, `redis`, and `worker` all report `ok`, visit [Lumen](http://127.0.0.1:5173).
 
 - With an empty users table and an initial password configured, sign in as `admin` and change the password when prompted. An explicitly empty value skips account creation. Changing this variable later cannot reset passwords or promote users.
 - If the page loads but jobs stay queued, check terminal 2 and the readiness endpoint. The [liveness endpoint](http://127.0.0.1:8000/api/v1/health) can respond while the worker is offline.
-- To stop, press `Ctrl+C` in each terminal and run `docker compose stop` in the repository root. Next time, run `docker compose up -d --wait` before starting the three processes.
+- To stop, press `Ctrl+C` in each terminal and run `docker compose stop` in the repository root. Next time, run `docker compose start --wait` before starting the three processes.
+
+For an older configuration, use the URL printed by Vite. For a second checkout, add `--project studio2 --web-port 15173 --api-port 18000 --postgres-port 15432 --redis-port 16379` to both the local check and initialization.
+
+## Local Docker trial
+
+Run from the source directory with local Docker, BuildKit, a recent Docker Compose with health checks and a POSIX shell. The first build needs network access. Python and Node.js run inside Docker.
+
+```bash
+./lumen-trial init studio 5181
+```
+
+Set the password when prompted. Once you see `Ready`, open [Lumen](http://127.0.0.1:5181), sign in as `admin` and change the initial password. Attach an image on the home page and import it directly to the canvas. Select it, crop or resize it and export a copy without a model key.
+
+```bash
+./lumen-trial list
+./lumen-trial check studio
+./lumen-trial stop studio
+./lumen-trial up studio
+```
+
+Stopping preserves settings and work. Use the same name to reopen the same port even after moving the checkout. Choose a different name and free port for a second trial. This local-only setup uses Docker volumes. Run `./lumen-trial logs studio` for diagnostics. If a volume is missing, restore the original set before restarting.
 
 ## Get involved
 

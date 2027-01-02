@@ -1,0 +1,180 @@
+#!/bin/sh
+# A trial never uses the developer's .env, services, ports or volumes.
+set -eu
+umask 077
+cd -P "$(dirname "$0")"
+unset COMPOSE_FILE COMPOSE_PROJECT_NAME COMPOSE_ENV_FILES COMPOSE_PROFILES COMPOSE_REMOVE_ORPHANS
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+usage() {
+    printf '%s\n' 'Usage: ./lumen-trial init NAME [PORT] [--password-stdin]' \
+        '       ./lumen-trial up|check|stop|logs NAME' '       ./lumen-trial list'
+}
+action=${1:-help}
+case "$action" in
+    help|-h|--help) usage; exit 0 ;;
+    init|up|stop|check|logs|list) ;;
+    *) usage >&2; exit 1 ;;
+esac
+docker compose version >/dev/null 2>&1 || fail "Install Docker with Compose v2 and BuildKit."
+docker info >/dev/null 2>&1 || fail "Start Docker and check the local Docker context."
+if [ "$action" = list ]; then
+    docker volume ls --filter label=io.lumen.trial.role=config \
+        --format '{{.Label "io.lumen.trial.name"}}  127.0.0.1:{{.Label "io.lumen.trial.port"}}  {{.Name}}'
+    exit
+fi
+name=${2:-}
+case "$name" in ''|[!a-z0-9]*|*[!a-z0-9-]*) fail 'Use a name like studio or studio-2.' ;; esac
+[ "${#name}" -le 32 ] || fail "Name too long (maximum 32)."
+shift 2
+TRIAL_PROJECT=lumen-trial-$name
+config=${TRIAL_PROJECT}_config
+export TRIAL_PROJECT TRIAL_ID TRIAL_PORT
+compose() {
+    docker compose --env-file /dev/null --project-name "$TRIAL_PROJECT" -f deploy/trial/compose.yml "$@"
+}
+volume_meta() {
+    docker volume inspect --format '{{index .Labels "io.lumen.trial.name"}} {{index .Labels "io.lumen.trial.id"}} {{index .Labels "io.lumen.trial.port"}} {{index .Labels "io.lumen.trial.role"}}' "$1"
+}
+verify_volume() {
+    v=${TRIAL_PROJECT}_$1
+    meta=$(volume_meta "$v") || fail "Missing $v. Restore the original volume. No replacement created."
+    [ "$meta" = "$name $TRIAL_ID $TRIAL_PORT $1" ] || fail "Volume mismatch: $v. Check ./lumen-trial list and restore matching data."
+}
+create_volume() {
+    docker volume create --label "io.lumen.trial.name=$name" --label "io.lumen.trial.id=$TRIAL_ID" \
+        --label "io.lumen.trial.port=$TRIAL_PORT" --label "io.lumen.trial.role=$1" "${TRIAL_PROJECT}_$1" >/dev/null
+    verify_volume "$1"
+}
+check_port() {
+    case "$TRIAL_PORT" in ''|0*|*[!0-9]*) fail "Expected a port from 1024 to 65535." ;; esac
+    [ "$TRIAL_PORT" -ge 1024 ] && [ "$TRIAL_PORT" -le 65535 ] || fail "Expected a port from 1024 to 65535."
+}
+bind_test() {
+    # Docker holds the actual published port, even on Docker Desktop.
+    docker run --rm --pull never --entrypoint /bin/true -p "127.0.0.1:$TRIAL_PORT:80" "$web" ||
+        fail "Cannot bind 127.0.0.1:$TRIAL_PORT. Check the listener. Choose a free port for a new trial, e.g. ./lumen-trial init studio-2 5182."
+}
+inspect_project() {
+    # Refuse to operate on unrelated services using the same Compose project name.
+    ids=$(docker ps -aq --filter "label=com.docker.compose.project=$TRIAL_PROJECT")
+    for cid in $ids; do
+        owner=$(docker inspect -f '{{index .Config.Labels "io.lumen.trial.id"}}' "$cid")
+        [ "$owner" = "$TRIAL_ID" ] || fail "Another project owns containers in $TRIAL_PROJECT. Check Docker and ./lumen-trial list."
+    done
+}
+[ "$action" = init ] || [ "$#" -eq 0 ] || fail "Only init accepts options."
+discard_build=0
+finish() {
+    if [ "$discard_build" = 1 ]; then
+        # Only the random tags from this attempt, before any configuration was saved.
+        docker image rm "$web" "$backend" >/dev/null 2>&1 || true
+    fi
+    rmdir "$lock" "$@"
+}
+if [ "$action" != logs ]; then
+    lock=${TMPDIR:-/tmp}/$TRIAL_PROJECT.lock
+    mkdir "$lock" 2>/dev/null || fail "Operation in progress. Check $lock before retrying."
+    trap finish EXIT
+    trap 'exit 1' HUP INT TERM
+fi
+if [ "$action" = init ]; then
+    TRIAL_PORT=5181
+    input=-it
+    if [ "$#" -gt 0 ] && [ "$1" != --password-stdin ]; then TRIAL_PORT=$1; shift; fi
+    if [ "$#" -gt 0 ]; then
+        [ "$#" -eq 1 ] && [ "$1" = --password-stdin ] || fail "Unexpected option."
+        input=-i
+    fi
+    check_port
+    # Different names share a browser origin if they claim the same port.
+    # Serialize the check and creation of its persistent reservation.
+    port_lock=${TMPDIR:-/tmp}/lumen-trial.port-$TRIAL_PORT.lock
+    mkdir "$port_lock" 2>/dev/null || fail "Port $TRIAL_PORT is being reserved. Check $port_lock before retrying."
+    trap 'finish "$port_lock"' EXIT
+    reserved=$(docker volume ls -q --filter "label=io.lumen.trial.port=$TRIAL_PORT")
+    [ -z "$reserved" ] || fail "Port $TRIAL_PORT belongs to a saved trial. Run ./lumen-trial list or select another port."
+    dev=$(docker ps -aq --filter "label=io.lumen.dev.web-port=$TRIAL_PORT")
+    [ -z "$dev" ] || fail "Port $TRIAL_PORT belongs to a development instance. Select another port."
+    TRIAL_ID=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+    inspect_project
+    for role in config pg redis media; do
+        if docker volume inspect "${TRIAL_PROJECT}_$role" >/dev/null 2>&1; then
+            fail "Existing trial volumes. Use ./lumen-trial up $name or restore the original set."
+        fi
+    done
+    backend=$TRIAL_PROJECT-backend:$TRIAL_ID
+    web=$TRIAL_PROJECT-web:$TRIAL_ID
+    revision=
+    if [ -d .git ] && command -v git >/dev/null && [ -z "$(git status --porcelain -- backend frontend deploy/trial lumen-trial)" ]; then
+        revision=$(git rev-parse HEAD)
+    fi
+    printf 'Trial %s · 127.0.0.1:%s · Docker volumes %s_{config,pg,redis,media}\n' "$name" "$TRIAL_PORT" "$TRIAL_PROJECT"
+    compose pull --policy missing postgres redis || fail "Dependency images unavailable. Check Docker connectivity."
+    discard_build=1
+    docker build -f deploy/trial/Dockerfile --build-arg "REVISION=$revision" --target web -t "$web" . ||
+        fail "Web build failed. Check BuildKit, disk and npm connectivity."
+    bind_test
+    docker build -f deploy/trial/Dockerfile --build-arg "REVISION=$revision" --target backend -t "$backend" . ||
+        fail "Backend build failed. Check BuildKit, disk and package downloads."
+    discard_build=0
+    create_volume config
+    if ! docker run --rm --pull never "$input" --network none -e TRIAL_ID -e TRIAL_PORT -v "$config:/state" "$backend" init "$@"; then
+        # Remove only our own, still-empty staging volume. Keep any written data.
+        verify_volume config
+        if docker run --rm --pull never --entrypoint python --network none -v "$config:/state:ro" "$backend" \
+            -c 'from pathlib import Path; exit(int(any(Path("/state").iterdir())))'; then
+            docker volume rm "$config" >/dev/null
+            discard_build=1
+        fi
+        fail "Initialization stopped. Check the password and Docker volumes before retrying."
+    fi
+    for role in pg redis media; do create_volume "$role"; done
+else
+    meta=$(volume_meta "$config") || fail "Missing $config. Check ./lumen-trial list and restore the original configuration."
+    read -r _name TRIAL_ID TRIAL_PORT _role <<EOF
+$meta
+EOF
+    case "$TRIAL_ID" in ''|*[!a-f0-9]*) fail "Invalid instance id." ;; esac
+    [ "${#TRIAL_ID}" -eq 32 ] || fail "Invalid instance id."
+    check_port
+    for role in config pg redis media; do verify_volume "$role"; done
+    inspect_project
+    web=$TRIAL_PROJECT-web:$TRIAL_ID
+fi
+running() {
+    services=$(compose ps --status running --services "$1") || fail "Cannot determine $1 state."
+    [ "$services" = "$1" ]
+}
+case "$action" in
+    logs) compose logs --tail=80; exit ;;
+    stop)
+        compose stop web
+        if running api; then
+            compose exec -T api touch /tmp/lumen-drain
+            compose stop api
+        fi
+        if running worker; then
+            compose exec -T worker python -m scripts.lumen_trial drain
+            compose stop worker
+        fi
+        compose stop redis postgres
+        echo "Stopped $name. Data retained. Resume with ./lumen-trial up $name"
+        exit ;;
+    init|up)
+        if [ "$action" = up ] && ! running web; then bind_test; fi
+        compose run --rm -T --no-deps --pull never migrate validate
+        compose up -d --no-recreate --pull never --wait --wait-timeout 100 postgres redis
+        compose run --rm -T --no-deps --pull never migrate ||
+            fail "Migration check failed. Check backups and the installed version before retrying."
+        compose up -d --no-recreate --pull never --wait --wait-timeout 135 api worker ||
+            fail "Backend not ready. Inspect ./lumen-trial logs $name"
+        compose up -d --no-recreate --pull never web
+        ;;
+esac
+for service in postgres redis api worker web; do
+    running "$service" || fail "$service is not running. Inspect ./lumen-trial logs $name"
+done
+[ "$(compose port web 80)" = "127.0.0.1:$TRIAL_PORT" ] || fail "Unexpected web port. Check the Compose project."
+compose exec -T api python -m scripts.lumen_trial check ||
+    fail "Trial not ready. Inspect ./lumen-trial logs $name"
+printf 'Ready · http://127.0.0.1:%s · admin · stop with ./lumen-trial stop %s\n' "$TRIAL_PORT" "$name"

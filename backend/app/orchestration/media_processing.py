@@ -583,7 +583,7 @@ async def _ensure_sa15_supported_audio_url(
             actual_mb = round(len(wav_b) / (1024 * 1024), 1)
             raise ValueError(
                 f"音频转码 WAV 后体积（{actual_mb} MB）超出 Seed Audio 1.5 上限（{limit_mb} MB），"
-                "请先转为更短的 MP3/WAV 或配置公网对象存储 URL 后重试"
+                "请缩短音频后上传 MP3 或 WAV，或请管理员配置对象存储后重新上传"
             )
         return "data:audio/wav;base64," + await _b64encode_async(wav_b)
     if s.startswith(("http://", "https://")):

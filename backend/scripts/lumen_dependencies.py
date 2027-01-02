@@ -125,8 +125,13 @@ async def database_checks(settings: Settings) -> list[Check]:
         await engine.dispose()
 
 
-async def inspect_runtime(redis: Redis, settings: Settings, strict: bool, api_id: str | None) -> list[Check]:
+async def inspect_runtime(
+    redis: Redis, settings: Settings, strict: bool, api_id: str | None, *, trial_archive: bool = False
+) -> list[Check]:
     expected = identity(settings)
+    # The isolated trial can be built from a source archive without Git. Still require
+    # exact equality on every field, including the absence of a commit on both processes.
+    required = [v for k, v in expected.items() if not (trial_archive and k == "commit")]
     entries: dict[str, dict[str, dict]] = {"api": {}, "worker": {}}
     count = 0
     async for key in redis.scan_iter(match=PREFIX + "*", count=64):
@@ -166,7 +171,7 @@ async def inspect_runtime(redis: Redis, settings: Settings, strict: bool, api_id
                     retryable=True,
                 )
             )
-        elif not stamps or not all(expected.values()) or any(v != expected for v in stamps.values()):
+        elif not stamps or not all(required) or any(v != expected for v in stamps.values()):
             results.append(
                 Check(
                     role,
@@ -186,7 +191,9 @@ async def inspect_runtime(redis: Redis, settings: Settings, strict: bool, api_id
     return results
 
 
-async def redis_checks(settings: Settings, strict: bool, api_id: str | None) -> list[Check]:
+async def redis_checks(
+    settings: Settings, strict: bool, api_id: str | None, *, trial_archive: bool = False
+) -> list[Check]:
     from scripts.lumen_monitor import queue_snapshot
 
     async with Redis.from_url(settings.redis_url, decode_responses=True) as redis:
@@ -198,7 +205,7 @@ async def redis_checks(settings: Settings, strict: bool, api_id: str | None) -> 
             if 0 < ttl <= 60
             else Check("arq", "unknown", "no_recent_heartbeat", "Check Worker logs and Redis DB.", strict, True)
         )
-        results.extend(await inspect_runtime(redis, settings, strict, api_id))
+        results.extend(await inspect_runtime(redis, settings, strict, api_id, trial_archive=trial_archive))
         queue = await queue_snapshot(redis)
         limited = queue["queued_total"] > 256
         results.append(
@@ -236,7 +243,9 @@ async def bounded(scope: str, timeout: float, operation, *, strict: bool = True)
         ]
 
 
-async def frontend_check(settings: Settings, target: str, timeout: float) -> list[Check]:
+async def frontend_check(
+    settings: Settings, target: str, timeout: float, *, trial_archive: bool = False
+) -> list[Check]:
     if target.startswith(("https://", "http://")):
         async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
             async with client.stream("GET", target, headers={"Cache-Control": "no-cache"}) as res:
@@ -251,6 +260,10 @@ async def frontend_check(settings: Settings, target: str, timeout: float) -> lis
             raw = stream.read(2049)
     value = json.loads(raw) if len(raw) <= 2048 else {}
     commit = identity(settings)["commit"]
+    if trial_archive:
+        if settings.git_commit_sha or value != {"commit": None}:
+            return [failure("frontend", "build_mismatch", "Check the trial images and source revision.")]
+        return [Check("frontend", "unknown", "source_archive", "No clean Git revision to verify.")]
     if not commit or not value.get("commit"):
         return [Check("frontend", "unknown", "unversioned", "Build with GIT_COMMIT_SHA and verify release file.", True)]
     if commit != value["commit"]:

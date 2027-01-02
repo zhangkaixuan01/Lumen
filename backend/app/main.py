@@ -30,6 +30,23 @@ from app.storage.preflight import require_cloud_storage
 
 logger = logging.getLogger(__name__)
 
+
+def _omit_stream_query(record: logging.LogRecord) -> bool:
+    """Speech and both SSE routes accept query tokens, including on rejected requests."""
+
+    def safe_target(value):
+        if isinstance(value, str) and value.startswith("/api/v1/") and "?" in value:
+            path = value.partition("?")[0]
+            if path.rstrip("/").endswith(("/stream", "/events")):
+                return path
+        return value
+
+    # Uvicorn records WebSocket handshakes in uvicorn.error even without access logs.
+    if isinstance(record.args, tuple):
+        record.args = tuple(safe_target(arg) for arg in record.args)
+    return True
+
+
 _STATIC_STORAGE_CSP = (
     "sandbox; default-src 'none'; img-src 'self' data: blob:; "
     "media-src 'self' data: blob:; style-src 'none'; script-src 'none'"
@@ -160,6 +177,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 
 def create_app() -> FastAPI:
+    for name in ("uvicorn.error", "uvicorn.access"):
+        logging.getLogger(name).addFilter(_omit_stream_query)
     settings = get_settings()
     app = FastAPI(
         title=f"{settings.app_name} API",

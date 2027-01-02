@@ -57,14 +57,16 @@ def current_heads(conn: Connection) -> frozenset[str]:
     return frozenset(MigrationContext.configure(conn).get_current_heads())
 
 
-def require_current_schema(conn: Connection, *, allow_unversioned: bool = False) -> None:
+def require_current_schema(conn: Connection, *, allow_unversioned: bool = False) -> bool:
+    """Return True for a current managed schema, False only for an allowed legacy dev database."""
     actual = current_heads(conn)
     if not actual and allow_unversioned and not inspect(conn).has_table("alembic_version"):
-        return
+        return False
     if not actual or actual != migration_heads():
         raise InstallationError(
             "Database revision not current. Check the target database, back up and run alembic upgrade head."
         )
+    return True
 
 
 async def has_users(db: AsyncSession) -> bool:
@@ -73,7 +75,8 @@ async def has_users(db: AsyncSession) -> bool:
 
 async def check_account_schema(db: AsyncSession) -> None:
     # A current version stamp alone does not prove that a restored schema is intact.
-    for model in (User, Team):
+    # Match the order of legacy development table upgrades.
+    for model in (Team, User):
         await db.execute(select(model).limit(0))
 
 

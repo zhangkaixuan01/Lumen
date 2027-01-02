@@ -369,3 +369,28 @@ async def test_worker_never_recovers_jobs_with_lagging_local_migrations(installa
         await arq_worker.on_worker_startup({})
     recover.assert_not_awaited()
     snapshot.assert_not_awaited()
+
+
+async def test_migrated_dev_restart_never_runs_ddl_during_worker_checks(installation, monkeypatch):
+    """Schema reads on users/teams must not compete with legacy ALTER TABLE on restart."""
+    from sqlalchemy import event
+
+    _, factory = installation
+    engine = factory.kw["bind"]
+    monkeypatch.setattr(database, "get_engine", lambda: engine)
+    attempted = []
+
+    @event.listens_for(engine.sync_engine, "before_cursor_execute")
+    def record_ddl(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().upper().startswith(("CREATE ", "ALTER ", "DROP ", "UPDATE ")):
+            attempted.append(statement.split()[0])
+            raise AssertionError("Migrated database received runtime DDL")
+
+    try:
+        async with factory() as worker:
+            await worker.execute(select(User).limit(0))
+            await asyncio.wait_for(database.init_db_tables(), timeout=10)
+            await worker.execute(select(Team).limit(0))
+        assert not attempted
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", record_ddl)

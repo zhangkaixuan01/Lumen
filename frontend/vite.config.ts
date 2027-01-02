@@ -1,3 +1,4 @@
+import { devServer, guardWebPort, readDevPorts } from './devServer';
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import { defineConfig, loadEnv } from 'vite';
@@ -66,67 +67,51 @@ function isMarkdownEcosystemPkg(pkgName: string): boolean {
   return MARKDOWN_PKG_PREFIXES.some((prefix) => pkgName.startsWith(prefix));
 }
 
-export default defineConfig({
-  plugins: [react(), tailwindcss(), {
-    name: 'lumen-release',
-    apply: 'build',
-    generateBundle() {
-      const build = loadEnv('production', false, 'GIT_COMMIT_SHA').GIT_COMMIT_SHA?.trim().toLowerCase();
-      // Only a validated commit is public. Never embed server settings or instance identifiers.
-      const commit = build && /^[0-9a-f]{7,64}$/.test(build) ? build : null;
-      this.emitFile({ type: 'asset', fileName: 'lumen-release.json', source: JSON.stringify({ commit }) });
+export default defineConfig(({ command, isPreview, mode }) => {
+  const dev = command === 'serve' && !isPreview && mode !== 'test';
+  const server = devServer(dev ? readDevPorts('../.env', loadEnv(mode, false, ['LUMEN_', 'lumen_'])) : {});
+  return {
+    server,
+    plugins: [react(), tailwindcss(), dev && guardWebPort(server.port!), {
+      name: 'lumen-release',
+      apply: 'build',
+      generateBundle() {
+        const build = loadEnv('production', false, 'GIT_COMMIT_SHA').GIT_COMMIT_SHA?.trim().toLowerCase();
+        // Only a validated commit is public. Never embed server settings or instance identifiers.
+        const commit = build && /^[0-9a-f]{7,64}$/.test(build) ? build : null;
+        this.emitFile({ type: 'asset', fileName: 'lumen-release.json', source: JSON.stringify({ commit }) });
+      },
+    }],
+    resolve: {
+      alias: {
+        '@': '/src',
+      },
     },
-  }],
-  resolve: {
-    alias: {
-      '@': '/src',
+    esbuild: {
+      legalComments: 'none',
     },
-  },
-  esbuild: {
-    legalComments: 'none',
-  },
-  build: {
-    sourcemap: false,
-    rollupOptions: {
-      output: {
-        manualChunks(id) {
-          if (!id.includes('node_modules')) return undefined;
-          const pkgName = getNodeModulePackageName(id);
-          if (id.includes('@xyflow')) return 'xyflow';
-          if (id.includes('lucide-react')) return 'icons';
-          if (pkgName && isMarkdownEcosystemPkg(pkgName)) return 'markdown';
-          if (id.includes('immer')) return undefined;
-          if (
-            id.includes('react-dom') ||
-            id.includes('/react/') ||
-            id.includes('zustand')
-          ) {
-            return 'vendor';
-          }
-          return undefined;
+    build: {
+      sourcemap: false,
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (!id.includes('node_modules')) return undefined;
+            const pkgName = getNodeModulePackageName(id);
+            if (id.includes('@xyflow')) return 'xyflow';
+            if (id.includes('lucide-react')) return 'icons';
+            if (pkgName && isMarkdownEcosystemPkg(pkgName)) return 'markdown';
+            if (id.includes('immer')) return undefined;
+            if (
+              id.includes('react-dom') ||
+              id.includes('/react/') ||
+              id.includes('zustand')
+            ) {
+              return 'vendor';
+            }
+            return undefined;
+          },
         },
       },
     },
-  },
-  server: {
-    host: true,
-    port: 5173,
-    strictPort: true,
-    hmr: {
-      protocol: 'ws',
-      host: 'localhost',
-      port: 5173,
-    },
-    proxy: {
-      '/api': {
-        target: 'http://127.0.0.1:8000',
-        changeOrigin: true,
-        ws: true,
-      },
-      '/static': {
-        target: 'http://127.0.0.1:8000',
-        changeOrigin: true,
-      },
-    },
-  },
+  };
 });

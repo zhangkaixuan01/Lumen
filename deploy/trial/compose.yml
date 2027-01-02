@@ -1,0 +1,80 @@
+# Managed by ./lumen-trial. Missing external volumes must never become an empty installation.
+x-backend: &backend
+  image: ${TRIAL_PROJECT:?}-backend:${TRIAL_ID:?}
+  labels: &identity
+    io.lumen.trial.id: ${TRIAL_ID:?}
+  pull_policy: never
+  environment:
+    TRIAL_ID: ${TRIAL_ID:?}
+    TRIAL_PORT: ${TRIAL_PORT:?}
+  volumes:
+    - config:/state:ro
+    - media:/media/lumen
+  init: true
+
+services:
+  postgres:
+    labels: *identity
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: lumen
+      POSTGRES_USER: lumen
+      POSTGRES_PASSWORD_FILE: /state/database
+    volumes:
+      - config:/state:ro
+      - pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "lumen", "-d", "lumen"]
+      interval: 2s
+      timeout: 3s
+      retries: 40
+
+  redis:
+    labels: *identity
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "512mb", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 40
+
+  migrate:
+    <<: *backend
+    profiles: [setup]
+    command: migrate
+    volumes:
+      - config:/state
+
+  api:
+    <<: *backend
+    command: api
+    stop_grace_period: 60s
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/api/v1/ready',timeout=5).close()"]
+      interval: 15s
+      start_period: 90s
+      start_interval: 2s
+      timeout: 7s
+      retries: 3
+
+  worker:
+    <<: *backend
+    command: worker
+    stop_grace_period: 60s
+
+  web:
+    labels: *identity
+    image: ${TRIAL_PROJECT:?}-web:${TRIAL_ID:?}
+    pull_policy: never
+    stop_signal: SIGTERM
+    ports:
+      - "127.0.0.1:${TRIAL_PORT:?}:80"
+
+volumes:
+  config: { external: true, name: "${TRIAL_PROJECT:?}_config" }
+  pg: { external: true, name: "${TRIAL_PROJECT:?}_pg" }
+  redis: { external: true, name: "${TRIAL_PROJECT:?}_redis" }
+  media: { external: true, name: "${TRIAL_PROJECT:?}_media" }

@@ -26,7 +26,48 @@ uv run --no-sync python -m scripts.lumen_check --release --wait 30 --timeout 6 \
   --ready-url "$ORIGIN/api/v1/ready" --frontend-manifest "$ORIGIN/lumen-release.json" --json
 ```
 
-`ORIGIN` 指向待发布站点，不带末尾斜杠。省略参数时检查本机 8000 端口及本地 `frontend/dist/lumen-release.json`，仅能证明本地制品版本。新进程每 15 秒刷新独立 Redis 心跳，45 秒到期。检查会比较实例、环境、提交、Worker 实际监听的队列、数据库目标及媒体配置，核对 API 响应与进程心跳是否对应。编码失败会阻止发布，无法确认字幕字体时需人工复核。任一 Worker 退出时，共用的 ARQ 心跳可能暂时消失，剩余 Worker 会在下一轮刷新，发布检查建议保留 `--wait 30`。旧进程只有共用的 ARQ 心跳，无法证明其版本。升级时隔离 Redis、停止旧 Worker 并等待旧心跳失效，发现混版或证据缺失先停止放量。相同路径名不能证明两台机器的磁盘实际共享，跨机部署需另做共享介质核验。队列只抽查最早到期的 256 项，等待时间为零仍可能有执行中、延迟或未抽到的任务。
+`ORIGIN` 指向待发布站点，不带末尾斜杠。省略参数时检查本机 `LUMEN_API_PORT`（默认 8000）及本地 `frontend/dist/lumen-release.json`，仅能证明本地制品版本。新进程每 15 秒刷新独立 Redis 心跳，45 秒到期。检查会比较实例、环境、提交、Worker 实际监听的队列、数据库目标及媒体配置，核对 API 响应与进程心跳是否对应。编码失败会阻止发布，无法确认字幕字体时需人工复核。任一 Worker 退出时，共用的 ARQ 心跳可能暂时消失，剩余 Worker 会在下一轮刷新，发布检查建议保留 `--wait 30`。旧进程只有共用的 ARQ 心跳，无法证明其版本。升级时隔离 Redis、停止旧 Worker 并等待旧心跳失效，发现混版或证据缺失先停止放量。相同路径名不能证明两台机器的磁盘实际共享，跨机部署需另做共享介质核验。队列只抽查最早到期的 256 项，等待时间为零仍可能有执行中、延迟或未抽到的任务。
+
+## 本机开发与多实例
+
+已有开发环境保留原 `.env`、卷和浏览器地址。新装按[本地启动](../README.md#本地启动)执行。以下命令都在根目录执行，适用于另一份全新检出。先同步依赖，再用相同选项预检和初始化。
+
+```bash
+cd backend &&
+uv sync --locked --extra dev &&
+uv run --no-sync python -m scripts.lumen_check --local --project studio2 --web-port 15173 --api-port 18000 --postgres-port 15432 --redis-port 16379 &&
+uv run --no-sync python -m scripts.lumen_init --project studio2 --web-port 15173 --api-port 18000 --postgres-port 15432 --redis-port 16379
+```
+
+回到仓库根继续执行 README 中的首次启动、迁移和三个终端命令。端口占用时先查进程，给新项目另选一组空闲端口。项目名和容器前缀由初始化命令写入根目录 `.env`。新装的默认容器名与历史版本兼容。要并行启动另一套开发环境必须显式选用不同的 `--project` 与端口。即使容器名不同，也不能复用其他 Compose 项目名。
+
+| 本机配置 | 生效位置 |
+| --- | --- |
+| `LUMEN_WEB_PORT` | Vite、热更新、允许的浏览器来源和本地媒体 URL。新装使用 `127.0.0.1`，老配置沿用原地址 |
+| `LUMEN_API_PORT` | `scripts.lumen_dev api` 监听、Vite 的 API、ASR 和媒体代理、就绪检查 |
+| `LUMEN_POSTGRES_PORT` / `LUMEN_REDIS_PORT` | 本机 Compose 映射，API、Worker 和 Alembic 使用相同的目标 |
+| `COMPOSE_PROJECT_NAME` / `LUMEN_CONTAINER_PREFIX` | 原项目和容器归属。保留初始值，避免接入另一个库 |
+
+前后端开发端口只读取根目录 `.env` 和进程环境，进程环境优先。请用不带前导零的十进制端口。Vite 的 `.env.local` 和模式配置不会覆盖这些端口。新开发实例停止后，保留的容器仍会标记其网页端口，避免其他实例复用浏览器登录状态。
+
+自管服务可以显式指定 `DATABASE_URL`、`REDIS_URL`、`CORS_ORIGINS` 与 `STORAGE_PUBLIC_BASE_URL`。显式地址优先于推导值。已有外部服务时跳过对应的 Compose 启动步骤。避免另外给 Vite 传入冲突的 `--port`。旧媒体可能保存了原始绝对地址，请保留原入口。更换开发端口后需重新启动对应进程。
+
+目录移动前停止三个进程并在原目录执行 `docker compose stop`。一起移动 `.env` 和本地媒体。若旧配置缺少项目名，先在原目录通过 `docker compose ls --all`、`docker volume ls` 核对原项目，在新目录保留相同的 `COMPOSE_PROJECT_NAME`。从新目录的 `backend/` 执行 `uv run --no-sync python -m scripts.lumen_dev sync --reinstall` 重建依赖脚本。回到根目录执行 `docker compose start --wait` 并重开三个终端。缺卷、缺容器或实例不符时停止并核对备份，不要执行初始化。已迁移的库只核对版本，迁移仍需显式执行。
+
+日常在 `backend/` 运行 `uv run --no-sync python -m scripts.lumen_dev sync`。它保留 `dev` 和当前 `STORAGE_PROVIDER` 所需的 SDK。只有切换服务时才会变更对应的云存储依赖。自定义环境额外安装的包请按自己的依赖清单维护。
+
+## 容器试用
+
+从[试用入口](../README.md#本机容器试用)启动。使用本机 Docker 的 Linux 容器，需支持 BuildKit、Compose 的 `up --wait` 与健康检查启动间隔。准备可用的网络和数 GB 空间。首次构建下载基础镜像、锁定依赖和中文字幕字体。API 和 Worker 共用同一个后端镜像。进程只有在库版本、队列、Worker 和同源访问检查通过后才输出 `Ready`。没有干净 Git 版本的源码包会明确提示无法核对发布提交，仍会检查运行实例、前端清单和媒体编码器。
+
+本地实测 ARM64 和 AMD64 每套的后端、Web、PostgreSQL、Redis 镜像逻辑大小合计约 1.8 GB。首次下载量受缓存和压缩影响，构建缓存、数据库和作品另占空间。
+
+- `./lumen-trial list` 列出实例、端口和配置卷。`./lumen-trial check studio` 检查实际服务，`./lumen-trial logs studio` 查看近期日志。分享日志前遮住私人信息。
+- `./lumen-trial init studio 5181` 为首次创建，省略端口时使用 5181。请使用 6–128 个字符的独立密码。再次启动使用 `./lumen-trial up studio`，无需重装和拉取镜像。移动目录后从同版源码根目录执行相同命令。保留每个实例的原始端口，停止状态也不复用。
+- `./lumen-trial stop studio` 先关闭网页入口和 API，等待后台任务完成后再停 Worker、Redis 与数据库。30 秒后仍有未完成任务会保留后台服务，稍后再次停止。需要查看任务时可用 `up` 恢复入口。
+- 实例 `studio` 的卷为 `lumen-trial-studio_config`、`lumen-trial-studio_pg`、`lumen-trial-studio_redis` 和 `lumen-trial-studio_media`。配置卷包含密钥和引导密码，请按敏感数据保护。数据库和队列只在实例网络内提供服务。清理 Docker 资源时保留上述卷和镜像。
+- 只有第一次遇到空库才自动迁移。已有库错版、卷缺失、归属冲突或镜像丢失时，先恢复匹配的卷与镜像。试用入口不自动升级存量库。服务启动失败时先检查对应日志，依赖下载中断且尚未创建卷时可重新执行 `init`。
+- 本地预览和裁剪无需外部模型。支持内联输入的模型仍受媒体类型和请求体积限制。只接收链接的模型无法拉取本机地址，需提供有权使用且该模型可访问的链接，或在自管部署配置对象存储后重新上传。试用命令不会公开媒体、调整桶权限或调用付费模型。
 
 ## 升级顺序
 

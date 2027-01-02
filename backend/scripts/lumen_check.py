@@ -15,7 +15,8 @@ from dotenv import dotenv_values
 from pydantic import ValidationError
 from pydantic_settings import SettingsError
 
-from app.core.config import _INSECURE_JWT_SECRETS, ROOT_ENV_FILE, Settings
+from app.core.config import _INSECURE_JWT_SECRETS, ROOT_ENV_FILE, LocalPorts, Settings
+from app.core.installation import InstallationError
 from app.storage.factory import build_storage_provider
 from app.storage.local import resolve_local_storage_root
 from app.storage.preflight import storage_issues
@@ -28,7 +29,7 @@ from scripts.lumen_dependencies import (
     redis_checks,
     success,
 )
-from scripts.lumen_local import ROOT, local_checks, writable
+from scripts.lumen_local import ROOT, add_local_options, local_checks, local_options, writable
 from scripts.lumen_media_check import media_check, probe_storage
 
 
@@ -117,10 +118,11 @@ async def service_checks(settings: Settings, args) -> list[Check]:
 
     results = []
     api_id = None
-    if args.release or args.ready_url:
+    if args.strict or args.ready_url:
         try:
             async with asyncio.timeout(args.timeout):
-                state = await readiness(args.ready_url or "http://127.0.0.1:8000/api/v1/ready", include_runtime=True)
+                url = args.ready_url or settings.local_ready_url
+                state = await readiness(url, include_runtime=True)
             api_id = state.get("runtime")
             ok = state["ready"] and all(state.get(key) == "ok" for key in ("database", "redis", "worker"))
         except Exception:
@@ -130,16 +132,21 @@ async def service_checks(settings: Settings, args) -> list[Check]:
             if ok
             else failure("ready", "not_ready", "Check API address, DB, Redis and Worker.", retryable=True)
         )
-    results.extend(await bounded("redis", args.timeout, redis_checks(settings, args.release, api_id)))
+    redis = redis_checks(settings, args.strict, api_id, trial_archive=args.trial_archive)
+    results.extend(await bounded("redis", args.timeout, redis))
     return results
 
 
 async def run(args, env_path: Path = ROOT_ENV_FILE) -> tuple[dict, list[Check]]:
     origin = sources(env_path)
     if args.local:
+        try:
+            project, ports = local_options(args, env_path.parent)
+        except InstallationError as exc:
+            return origin, [failure("local", "invalid", str(exc))]
         return origin, [
             success("local", name) if ok else failure("local", name, action, retryable=True)
-            for name, ok, action in local_checks()
+            for name, ok, action in local_checks(env_path.parent, project=project, ports=ports)
         ]
     try:
         settings = Settings(_env_file=env_path)
@@ -159,8 +166,8 @@ async def run(args, env_path: Path = ROOT_ENV_FILE) -> tuple[dict, list[Check]]:
         return origin, [
             failure("config", "invalid", "Check " + (", ".join(fields) or "JWT_SECRET_KEY and field formats"))
         ]
-    checks = config_checks(settings, args.release)
-    checks.extend(media_checks(settings, strict=args.release))
+    checks = config_checks(settings, args.strict)
+    checks.extend(media_checks(settings, strict=args.strict))
     checks.extend(await bounded("database", args.timeout, database_checks(settings)))
     deadline = time.monotonic() + args.wait
     while True:
@@ -169,9 +176,10 @@ async def run(args, env_path: Path = ROOT_ENV_FILE) -> tuple[dict, list[Check]]:
             break
         await asyncio.sleep(min(1, max(0, deadline - time.monotonic())))
     checks.extend(services)
-    if args.release or args.frontend_manifest:
+    if args.strict or args.frontend_manifest:
         manifest = args.frontend_manifest or str(ROOT / "frontend/dist/lumen-release.json")
-        checks.extend(await bounded("frontend", args.timeout, frontend_check(settings, manifest, args.timeout)))
+        frontend = frontend_check(settings, manifest, args.timeout, trial_archive=args.trial_archive)
+        checks.extend(await bounded("frontend", args.timeout, frontend))
     if not args.probe_storage:
         checks.append(
             Check("storage_write", "unknown", "unverified", "Opt in with --probe-storage for one 1 KiB object.")
@@ -190,7 +198,7 @@ async def run(args, env_path: Path = ROOT_ENV_FILE) -> tuple[dict, list[Check]]:
     return origin, checks
 
 
-def arguments(argv=None):
+def arguments(argv=None, *, trial_archive: bool = False):
     parser = argparse.ArgumentParser(description=__doc__)
     exclusive = parser.add_mutually_exclusive_group()
     exclusive.add_argument(
@@ -199,15 +207,25 @@ def arguments(argv=None):
     exclusive.add_argument(
         "--release", action="store_true", help="Require matching API, Worker, frontend and ready state."
     )
+    add_local_options(parser)
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--wait", type=int, default=0, help="Worker startup grace in seconds (0–120).")
     parser.add_argument("--timeout", type=int, default=6, help="Timeout per dependency in seconds (1–30).")
-    parser.add_argument("--ready-url", help="Ready endpoint, defaults to local port 8000 in release mode.")
+    parser.add_argument("--ready-url", help="Ready endpoint. Release checks default to the configured local API port.")
     parser.add_argument("--frontend-manifest", help="Served URL or local file path for lumen-release.json.")
     parser.add_argument(
         "--probe-storage", action="store_true", help="Write, verify and remove one random lumen-check/ object."
     )
     args = parser.parse_args(argv)
+    # The archive mode belongs to the container launcher only. It cannot relax --release.
+    if trial_archive and (args.release or args.local or not args.ready_url or not args.frontend_manifest):
+        parser.error("A source trial requires its own ready and manifest endpoints.")
+    args.trial_archive = trial_archive
+    args.strict = args.release or trial_archive
+    if not args.local and (
+        args.project is not None or any(getattr(args, k) is not None for k in LocalPorts.model_fields)
+    ):
+        parser.error("Project and port options require --local.")
     if not 1 <= args.timeout <= 30 or not 0 <= args.wait <= 120:
         parser.error("Check --wait and --timeout ranges.")
     if args.local and (args.probe_storage or args.frontend_manifest or args.ready_url or args.wait):
@@ -215,8 +233,8 @@ def arguments(argv=None):
     return args
 
 
-def main(argv=None) -> int:
-    args = arguments(argv)
+def main(argv=None, *, trial_archive: bool = False) -> int:
+    args = arguments(argv, trial_archive=trial_archive)
     # Third-party diagnostics may include environment values or connection strings.
     previous = logging.root.manager.disable
     logging.disable(logging.CRITICAL)

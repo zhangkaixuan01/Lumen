@@ -405,7 +405,7 @@ def _assert_seed_audio_1_5_video_url(url: str, *, scene_label: str) -> str:
     if clean.startswith("data:") or not _is_public_http_url(clean):
         raise ValueError(
             f"Seed Audio 1.5 {scene_label}仅支持公网可访问的 HTTP(S) 视频链接或火山 TOS URI"
-            "（不支持本地 Base64 或内网地址视频），请确保视频已存储在公网对象存储中"
+            "。本机预览地址和 Base64 视频无法使用，请换用模型可读取的链接。"
         )
     return clean
 

@@ -70,7 +70,7 @@ async def readiness(url, *, include_runtime=False):
     from app.core.runtime_identity import HEADER
 
     async with httpx.AsyncClient(timeout=7, trust_env=False) as client:
-        res = await client.get(url)
+        res = await client.get(url or get_settings().local_ready_url)
         state = res.json()
         return {
             **({"runtime": res.headers.get(HEADER)} if include_runtime else {}),
@@ -142,5 +142,5 @@ async def monitor(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path("/opt/lumen/backup/sets"))
-    parser.add_argument("--ready", default="http://127.0.0.1:8000/api/v1/ready")
+    parser.add_argument("--ready", help="Ready endpoint. Defaults to the configured local API port.")
     raise SystemExit(asyncio.run(monitor(parser.parse_args())))

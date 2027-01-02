@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT_ENV_FILE = Path(__file__).resolve().parents[3] / ".env"
@@ -19,7 +20,7 @@ _INSECURE_JWT_SECRETS: frozenset[str] = frozenset(
 )
 
 
-class Settings(BaseSettings):
+class LocalPorts(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=str(ROOT_ENV_FILE),
         env_file_encoding="utf-8",
@@ -27,6 +28,27 @@ class Settings(BaseSettings):
         hide_input_in_errors=True,
     )
 
+    lumen_postgres_port: int = Field(5432, ge=1, le=65535)
+    lumen_redis_port: int = Field(6379, ge=1, le=65535)
+    lumen_api_port: int = Field(8000, ge=1, le=65535)
+    lumen_web_port: int = Field(5173, ge=1, le=65535)
+
+    @field_validator("lumen_postgres_port", "lumen_redis_port", "lumen_api_port", "lumen_web_port", mode="before")
+    @classmethod
+    def _decimal_port(cls, value):
+        if isinstance(value, str) and not re.fullmatch(r"[1-9][0-9]{0,4}", value):
+            raise ValueError("Use a decimal port without leading zeros.")
+        return value
+
+    def listeners(self) -> tuple[int, ...]:
+        return self.lumen_postgres_port, self.lumen_redis_port, self.lumen_api_port, self.lumen_web_port
+
+    @property
+    def local_ready_url(self) -> str:
+        return f"http://127.0.0.1:{self.lumen_api_port}/api/v1/ready"
+
+
+class Settings(LocalPorts):
     # --- App ---
     app_name: str = "Lumen"
     app_env: Literal["development", "dev", "test", "local", "staging", "production"] = "development"
@@ -149,6 +171,24 @@ class Settings(BaseSettings):
     eval_judge_timeout_sec: int = 60
     git_commit_sha: str = ""
     lumen_instance_id: str = ""
+
+    @model_validator(mode="after")
+    def _local_targets(self) -> Settings:
+        # Existing installations keep their explicit DSNs and public media URLs.
+        if self.app_env in {"development", "dev", "local"}:
+            supplied = self.model_fields_set
+            if "lumen_postgres_port" in supplied and "database_url" not in supplied:
+                self.database_url = self.database_url.replace("localhost:5432", f"127.0.0.1:{self.lumen_postgres_port}")
+            if "lumen_redis_port" in supplied and "redis_url" not in supplied:
+                self.redis_url = f"redis://127.0.0.1:{self.lumen_redis_port}/0"
+            if {"lumen_web_port", "lumen_api_port"} & supplied:
+                origin = f"http://127.0.0.1:{self.lumen_web_port}"
+                if "cors_origins" not in supplied:
+                    self.cors_origins = [origin, f"http://localhost:{self.lumen_web_port}"]
+                if "storage_public_base_url" not in supplied:
+                    host = "127.0.0.1" if "lumen_web_port" in supplied else "localhost"
+                    self.storage_public_base_url = f"http://{host}:{self.lumen_web_port}/static/storage"
+        return self
 
     @model_validator(mode="after")
     def _validate_jwt_secret_in_non_dev(self) -> Settings:

@@ -55,28 +55,16 @@ _DEFAULT_AUTO_LAYER_PROMPTS = frozenset(
 )
 _QUOTE_SPAN_RE = re.compile(r'“[^”]*”|‘[^’]*’|"[^"\n]*"|「[^」]*」|『[^』]*』|\{[^{}\n]*\}')
 _SPATIAL_TAG_SPAN_RE = re.compile(r"<(?:point|bbox)>.*?</(?:point|bbox)>", re.IGNORECASE | re.DOTALL)
-_SEED_AUDIO_1_5_LOCAL_VIDEO_ERROR = (
-    "Seed Audio 1.5 参考视频/翻配仅支持公网 HTTP(S) 或 tos:// 链接，"
-    "当前本地存储视频无法通过 Base64 上传，请配置公网访问地址或云存储/TOS 后重试"
+_REMOTE_MEDIA_HINT = (
+    "本机预览地址无法供模型读取。请改用模型可访问的公网 HTTP(S) 链接，或请管理员配置对象存储后重新上传。"
 )
-_SEEDANCE_LOCAL_VIDEO_ERROR = (
-    "Seedance 不支持 Base64 视频输入（也不可读取本机/内网视频地址），"
-    "请在系统设置中配置 TOS/OSS 公网对象存储，或使用公网 HTTP(S) 视频链接 / 方舟 asset:// 资产 ID"
-)
-_KLING_LOCAL_VIDEO_ERROR = (
-    "可灵 Kling 参考视频仅支持公网 http(s):// 链接（不支持本地 Base64 视频直传），"
-    "请配置 S3/OSS/TOS 公网对象存储或 STORAGE_PUBLIC_BASE_URL，或使用公网视频链接"
-)
-_MINIMAX_LOCAL_VIDEO_ERROR = (
-    "海螺 MiniMax 参考视频仅支持公网 http(s):// 链接（不支持本地 Base64 视频直传），"
-    "请配置 S3/OSS/TOS 公网对象存储或 STORAGE_PUBLIC_BASE_URL，或使用公网视频链接"
-)
-_MINIMAX_LOCAL_AUDIO_ERROR = (
-    "海螺 MiniMax-H3 参考音频仅支持公网 http(s):// 链接（不支持本地 Base64 音频直传），"
-    "请配置 S3/OSS/TOS 公网对象存储或 STORAGE_PUBLIC_BASE_URL，或使用公网音频链接"
-)
+_SEED_AUDIO_1_5_LOCAL_VIDEO_ERROR = "Seed Audio 1.5 参考视频和翻配需要可访问的视频或 tos:// 链接。" + _REMOTE_MEDIA_HINT
+_SEEDANCE_LOCAL_VIDEO_ERROR = "Seedance 参考视频需使用可访问的链接或方舟 asset:// 资产 ID。" + _REMOTE_MEDIA_HINT
+_KLING_LOCAL_VIDEO_ERROR = "可灵 Kling 参考视频不支持 Base64 直传。" + _REMOTE_MEDIA_HINT
+_MINIMAX_LOCAL_VIDEO_ERROR = "海螺 MiniMax 参考视频不支持 Base64 直传。" + _REMOTE_MEDIA_HINT
+_MINIMAX_LOCAL_AUDIO_ERROR = "海螺 MiniMax-H3 参考音频不支持 Base64 直传。" + _REMOTE_MEDIA_HINT
 _LOCAL_INLINE_BUDGET_EXCEEDED_ERROR = (
-    "本地存储模式下当前参考素材总体积超过云端请求体上限，请减少参考素材数量或在系统设置中配置 TOS/OSS 公网存储"
+    "参考素材总体积超过云端请求体上限。请压缩或减少素材，或请管理员配置对象存储后重新上传。"
 )
 _SEED_AUDIO_1_5_TASK_GATE_ERROR = "音频分轨与视频翻配仅支持 Seed Audio 1.5，请先将音频节点模型切换为 Seed Audio 1.5"
 _RAW_ARK_ASSET_LEAK_RE = re.compile(r"asset://[^\s\"'<>，。,；;）)]+|asset-[0-9]{4,}[^\s\"'<>，。,；;）)]*")
